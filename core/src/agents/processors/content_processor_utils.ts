@@ -6,11 +6,9 @@
 import {Content, createUserContent, Part} from '@google/genai';
 import {cloneDeep} from 'lodash-es';
 
+import {isCompactedEvent} from '../../events/compacted_event.js';
 import {
-  CompactedEvent,
-  isCompactedEvent,
-} from '../../events/compacted_event.js';
-import {
+  AF_FUNCTION_CALL_ID_PREFIX,
   createEvent,
   Event,
   getFunctionCalls,
@@ -19,13 +17,17 @@ import {
 import {isSegmentPrefix} from '../../utils/branch_trie.js';
 import {isLiveArtifactPart} from '../../utils/content_utils.js';
 
-import {isEventVisibleInIsolationScope} from '../../context/compaction_utils.js';
 import {
-  AF_FUNCTION_CALL_ID_PREFIX,
+  hasVisibleCompactedParts,
+  isCompactionEvent,
+  isEventCompaction,
+  isEventVisibleInIsolationScope,
+} from '../../context/compaction_utils.js';
+import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
-} from '../functions.js';
+} from '../framework_function_calls.js';
 
 /** Returned by {@link safeStringify} when a value defeats every conversion. */
 const UNSTRINGIFIABLE_VALUE = '<unstringifiable value>';
@@ -49,19 +51,47 @@ export function removeClientFunctionCallId(content: Content): void {
 }
 
 /**
- * Get the contents for the LLM request.
+ * Returns `events` with rewind marker events and rewound invocations removed.
  *
- * @param events A list of all session events.
- * @param agentName The name of the agent.
- * @param currentBranch The current branch of the agent.
- * @param currentIsolationScope The isolation scope of the current node, if any.
- * @param preserveFunctionCallIds Whether to preserve client-generated
- *     `adk-*` function call and response IDs instead of stripping them.
- *
- * @returns A list of processed contents.
+ * Iterates backward: when an event carries `actions.rewindBeforeInvocationId`,
+ * that marker and every event back to the earliest event of that target
+ * invocation (inclusive) are omitted.
  */
-export function getContents(
-  events: Event[],
+export function filterRewoundEvents(events: readonly Event[]): Event[] {
+  if (
+    !events.some((event) => Boolean(event.actions?.rewindBeforeInvocationId))
+  ) {
+    return [...events];
+  }
+
+  const firstIndexByInvocationId = new Map<string, number>();
+  for (let idx = 0; idx < events.length; idx++) {
+    const invocationId = events[idx].invocationId;
+    if (invocationId && !firstIndexByInvocationId.has(invocationId)) {
+      firstIndexByInvocationId.set(invocationId, idx);
+    }
+  }
+
+  const kept: Event[] = [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    const rewindTargetId = event.actions?.rewindBeforeInvocationId;
+    if (rewindTargetId) {
+      const rewindIdx = firstIndexByInvocationId.get(rewindTargetId);
+      if (rewindIdx !== undefined && rewindIdx < i) {
+        i = rewindIdx;
+      }
+    } else {
+      kept.push(event);
+    }
+  }
+
+  kept.reverse();
+  return kept;
+}
+
+function buildContents(
+  events: readonly Event[],
   agentName: string,
   currentBranch?: string,
   currentIsolationScope?: string,
@@ -74,8 +104,11 @@ export function getContents(
   const filteredEvents: Event[] = [];
 
   for (const includedEvent of mergeTranscriptionEvents(includedEvents)) {
-    if (isCompactedEvent(includedEvent)) {
-      filteredEvents.push(convertCompactedEvent(includedEvent));
+    if (isCompactionEvent(includedEvent)) {
+      const converted = convertCompactedEvent(includedEvent, agentName);
+      if (converted) {
+        filteredEvents.push(converted);
+      }
       continue;
     }
 
@@ -95,7 +128,10 @@ export function getContents(
     rearrangeEventsForAsyncFunctionResponsesInHistory(resultEvents);
   const contents = [];
   for (const event of resultEvents) {
-    const content = cloneDeep(event.content!);
+    if (!event.content) {
+      continue;
+    }
+    const content = cloneDeep(event.content);
     if (!preserveFunctionCallIds) {
       removeClientFunctionCallId(content);
     }
@@ -105,9 +141,53 @@ export function getContents(
 }
 
 /**
+ * Get the contents for the LLM request.
+ *
+ * @param events A list of all session events.
+ * @param agentName The name of the agent.
+ * @param currentBranch The current branch of the agent.
+ * @param currentIsolationScope The isolation scope of the current node, if any.
+ * @param preserveFunctionCallIds Whether to preserve client-generated
+ *     `adk-*` function call and response IDs instead of stripping them.
+ *
+ * @returns A list of processed contents.
+ */
+export function getContents(
+  events: Event[],
+  agentName: string,
+  currentBranch?: string,
+  currentIsolationScope?: string,
+  preserveFunctionCallIds = false,
+): Content[] {
+  return buildContents(
+    filterRewoundEvents(events),
+    agentName,
+    currentBranch,
+    currentIsolationScope,
+    preserveFunctionCallIds,
+  );
+}
+
+function isEventBelongsToBranch(event: Event, currentBranch?: string): boolean {
+  return (
+    !currentBranch ||
+    !event.branch ||
+    isSegmentPrefix(currentBranch, event.branch)
+  );
+}
+
+function isRenderableCompactionEvent(event: Event): boolean {
+  const compaction = event.actions?.compaction;
+  if (isEventCompaction(compaction)) {
+    return hasVisibleCompactedParts(compaction.compactedContent);
+  }
+  return isCompactedEvent(event);
+}
+
+/**
  * Whether {@link getContents} builds a content from the event: the event is
- * visible in the isolation scope, and it is a compaction summary or passes
- * {@link shouldIncludeEventInContext}.
+ * visible in the isolation scope, and it is a renderable compaction summary on
+ * a visible branch or passes {@link shouldIncludeEventInContext}.
  */
 function isEventInContents(
   event: Event,
@@ -116,8 +196,14 @@ function isEventInContents(
 ): boolean {
   return (
     isEventVisibleInIsolationScope(event, currentIsolationScope) &&
-    (isCompactedEvent(event) ||
-      shouldIncludeEventInContext(event, currentBranch, currentIsolationScope))
+    (isCompactionEvent(event)
+      ? isRenderableCompactionEvent(event) &&
+        isEventBelongsToBranch(event, currentBranch)
+      : shouldIncludeEventInContext(
+          event,
+          currentBranch,
+          currentIsolationScope,
+        ))
   );
 }
 
@@ -260,11 +346,7 @@ function shouldIncludeEventInContext(
   ) {
     return false;
   }
-  if (
-    currentBranch &&
-    event.branch &&
-    !isSegmentPrefix(currentBranch, event.branch)
-  ) {
+  if (!isEventBelongsToBranch(event, currentBranch)) {
     return false;
   }
   if (!isEventVisibleInIsolationScope(event, currentIsolationScope)) {
@@ -326,10 +408,13 @@ export function getCurrentTurnContents(
   currentIsolationScope?: string,
   preserveFunctionCallIds = false,
 ): Content[] {
+  const activeEvents = filterRewoundEvents(events);
+
   // Find the latest event that starts the current turn and process from there.
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
+  for (let i = activeEvents.length - 1; i >= 0; i--) {
+    const event = activeEvents[i];
     if (
+      isCompactionEvent(event) ||
       !shouldIncludeEventInContext(event, currentBranch, currentIsolationScope)
     ) {
       continue;
@@ -342,11 +427,16 @@ export function getCurrentTurnContents(
             isVisibleForeignPart,
           )))
     ) {
-      return getContents(
-        events.slice(
+      return buildContents(
+        activeEvents.slice(
           turnStart(
-            events,
-            spokenTurnStart(events, i, currentBranch, currentIsolationScope),
+            activeEvents,
+            spokenTurnStart(
+              activeEvents,
+              i,
+              currentBranch,
+              currentIsolationScope,
+            ),
           ),
         ),
         agentName,
@@ -370,7 +460,7 @@ export function getCurrentTurnContents(
  * that a request keeps and that is not a part of the same utterance.
  */
 function spokenTurnStart(
-  events: Event[],
+  events: readonly Event[],
   anchor: number,
   currentBranch?: string,
   currentIsolationScope?: string,
@@ -401,7 +491,7 @@ function spokenTurnStart(
  * sits before it. Left split, the model is shown a result for a call it cannot
  * see — it re-issues the call, and the confirmation never resolves.
  */
-function turnStart(events: Event[], anchor: number): number {
+function turnStart(events: readonly Event[], anchor: number): number {
   const answered = new Set<string>();
   for (const event of events.slice(anchor)) {
     for (const part of event.content?.parts ?? []) {
@@ -686,7 +776,7 @@ export function mergeFunctionResponseEvents(events: Event[]): Event {
  * Rearrange the async functionResponse events in the history.
  */
 function rearrangeEventsForLatestFunctionResponse(events: Event[]): Event[] {
-  if (events.length === 0) {
+  if (events.length < 2) {
     return events;
   }
 
@@ -901,13 +991,44 @@ function safeStringify(obj: unknown): string {
 }
 
 /**
- * Formats a CompactedEvent to a user-content event for the LLM context.
+ * Formats a compaction event for LLM context: emits `actions.compaction` as
+ * native `model` content attributed to `agentName || 'model'`, falling back to
+ * legacy `CompactedEvent` user-role summary text when `actions.compaction` is
+ * absent.
  *
- * @param event The CompactedEvent to convert.
- *
- * @returns The converted event.
+ * @param event The compaction event to convert.
+ * @param agentName Current agent name for summary attribution.
+ * @returns The converted event, or `undefined` when no summary content exists.
  */
-function convertCompactedEvent(event: CompactedEvent): Event {
+function convertCompactedEvent(
+  event: Event,
+  agentName: string,
+): Event | undefined {
+  const compaction = event.actions?.compaction;
+  if (isEventCompaction(compaction)) {
+    const compactedContent = compaction.compactedContent;
+    if (!hasVisibleCompactedParts(compactedContent)) {
+      return undefined;
+    }
+    return withoutLiveArtifactParts(
+      createEvent({
+        invocationId: event.invocationId,
+        author: agentName || 'model',
+        content: compactedContent.role
+          ? compactedContent
+          : {...compactedContent, role: 'model'},
+        actions: event.actions,
+        branch: event.branch,
+        isolationScope: event.isolationScope,
+        timestamp: compaction.endTimestamp,
+      }),
+    );
+  }
+
+  if (!isCompactedEvent(event)) {
+    return undefined;
+  }
+
   const content = createUserContent(
     `[Previous Context Summary]:\n${event.compactedContent}`,
   );
@@ -917,6 +1038,7 @@ function convertCompactedEvent(event: CompactedEvent): Event {
     author: 'user',
     content,
     branch: event.branch,
+    isolationScope: event.isolationScope,
     timestamp: event.timestamp,
   });
 }

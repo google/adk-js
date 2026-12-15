@@ -60,6 +60,23 @@ describe('createLlmResponse', () => {
       expect(result.citationMetadata).toBe(citationMetadata);
     });
 
+    it('leaves citationMetadata undefined when explicitly undefined with content', () => {
+      const response = makeResponse({
+        candidates: [
+          {
+            content: {parts: [{text: 'Response text'}], role: 'model'},
+            finishReason: FinishReason.STOP,
+            citationMetadata: undefined,
+          },
+        ],
+      });
+
+      const result = createLlmResponse(response);
+
+      expect(result.citationMetadata).toBeUndefined();
+      expect(result.content?.parts?.[0]?.text).toBe('Response text');
+    });
+
     it('includes usageMetadata when present', () => {
       const usageMetadata = {totalTokenCount: 42};
       const response = makeResponse({
@@ -164,6 +181,36 @@ describe('createLlmResponse', () => {
 
       expect(withoutContent.finishReason).toBe(FinishReason.SAFETY);
       expect(withEmptyParts.finishReason).toBe(FinishReason.MAX_TOKENS);
+    });
+
+    it('preserves citationMetadata on candidate error responses without content', () => {
+      const citationMetadata = {
+        citations: [
+          {
+            startIndex: 0,
+            endIndex: 10,
+            uri: 'https://example.com',
+          },
+        ],
+      };
+      const response = makeResponse({
+        candidates: [
+          {
+            content: undefined,
+            finishReason: FinishReason.RECITATION,
+            finishMessage: 'Response blocked due to recitation triggered',
+            citationMetadata,
+          },
+        ],
+      });
+
+      const result = createLlmResponse(response);
+
+      expect(result.citationMetadata).toEqual(citationMetadata);
+      expect(result.errorCode).toBe(FinishReason.RECITATION);
+      expect(result.errorMessage).toBe(
+        'Response blocked due to recitation triggered',
+      );
     });
   });
 
@@ -507,5 +554,104 @@ describe('createLlmResponse logprobs', () => {
     expect(result.logprobsResult?.topCandidates).toEqual([]);
     expect(result.logprobsResult?.chosenCandidates?.[0]?.token).toBe('Hello');
     expect(result.logprobsResult?.chosenCandidates?.[1]?.token).toBe(' world');
+  });
+});
+
+describe('createLlmResponse empty content with FinishReason.STOP and modelVersion', () => {
+  it('treats candidate with empty or omitted content and FinishReason.STOP as non-error response', () => {
+    const groundingMetadata = {groundingChunks: []};
+    const citationMetadata = {citations: []};
+    const emptyPartsResult = createLlmResponse(
+      makeResponse({
+        modelVersion: 'gemini-flash-latest',
+        candidates: [
+          {
+            content: {parts: []},
+            finishReason: FinishReason.STOP,
+            groundingMetadata,
+            citationMetadata,
+          },
+        ],
+      }),
+    );
+    const omittedContentResult = createLlmResponse(
+      makeResponse({
+        candidates: [
+          {
+            content: undefined,
+            finishReason: FinishReason.STOP,
+          },
+        ],
+      }),
+    );
+
+    expect(emptyPartsResult.errorCode).toBeUndefined();
+    expect(emptyPartsResult.errorMessage).toBeUndefined();
+    expect(emptyPartsResult.content).toEqual({parts: []});
+    expect(emptyPartsResult.finishReason).toBe(FinishReason.STOP);
+    expect(emptyPartsResult.groundingMetadata).toBe(groundingMetadata);
+    expect(emptyPartsResult.citationMetadata).toBe(citationMetadata);
+    expect(emptyPartsResult.modelVersion).toBe('gemini-flash-latest');
+
+    expect(omittedContentResult.errorCode).toBeUndefined();
+    expect(omittedContentResult.errorMessage).toBeUndefined();
+    expect(omittedContentResult.content).toBeUndefined();
+    expect(omittedContentResult.finishReason).toBe(FinishReason.STOP);
+  });
+
+  it('populates modelVersion across all response branches and leaves it undefined when absent', () => {
+    const success = createLlmResponse(
+      makeResponse({
+        modelVersion: 'gemini-flash-latest',
+        candidates: [
+          {
+            content: {parts: [{text: 'Response text'}]},
+            finishReason: FinishReason.STOP,
+          },
+        ],
+      }),
+    );
+    const candidateError = createLlmResponse(
+      makeResponse({
+        modelVersion: 'gemini-flash-latest',
+        candidates: [
+          {
+            content: undefined,
+            finishReason: FinishReason.SAFETY,
+            finishMessage: 'Safety blocked',
+          },
+        ],
+      }),
+    );
+    const promptBlocked = createLlmResponse(
+      makeResponse({
+        modelVersion: 'gemini-flash-latest',
+        promptFeedback: {
+          blockReason: BlockedReason.SAFETY,
+          blockReasonMessage: 'Prompt blocked',
+        },
+      }),
+    );
+    const unknownFallback = createLlmResponse(
+      makeResponse({
+        modelVersion: 'gemini-flash-latest',
+      }),
+    );
+    const absentVersion = createLlmResponse(
+      makeResponse({
+        candidates: [
+          {
+            content: {parts: [{text: 'No version'}]},
+            finishReason: FinishReason.STOP,
+          },
+        ],
+      }),
+    );
+
+    expect(success.modelVersion).toBe('gemini-flash-latest');
+    expect(candidateError.modelVersion).toBe('gemini-flash-latest');
+    expect(promptBlocked.modelVersion).toBe('gemini-flash-latest');
+    expect(unknownFallback.modelVersion).toBe('gemini-flash-latest');
+    expect(absentVersion.modelVersion).toBeUndefined();
   });
 });

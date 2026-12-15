@@ -8,9 +8,9 @@ import {
   SpannerCapabilities,
   SpannerToolSettings,
   isSpannerToolSettings,
-  resolveMaxExecutedQueryResultRows,
 } from '@google/adk-integrations';
 import {describe, expect, it} from 'vitest';
+import {resolveMaxExecutedQueryResultRows} from '../../src/spanner/settings.js';
 
 describe('SpannerToolSettings and SpannerCapabilities', () => {
   it('exposes the expected string value for SpannerCapabilities.DATA_READ', () => {

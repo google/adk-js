@@ -12,23 +12,25 @@ import {
   type Skill,
   SkillToolset,
   createSession,
-  internalStateKey,
   isGoogleTool,
 } from '@google/adk';
 import {
   BigtableCredentialsConfig,
-  BigtableDataClient,
   BigtableToolSettings,
   BigtableToolset,
-  DEFAULT_BIGTABLE_TOOL_NAME_PREFIX,
-  type GetBigtableClientOptions,
-  getBigtableDataClient,
   isBigtableToolset,
 } from '@google/adk-integrations';
+import {internalStateKey} from '@google/adk/internal';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {DEFAULT_BIGTABLE_TOOL_NAME_PREFIX} from '../../src/bigtable/bigtable_toolset.js';
 
-import type {InternalGetBigtableClientOptions} from '../../src/bigtable/client.js';
+import {
+  BigtableDataClient,
+  type GetBigtableClientOptions,
+  type InternalGetBigtableClientOptions,
+  getBigtableDataClient,
+} from '../../src/bigtable/client.js';
 
 const realExecuteQuery = BigtableDataClient.prototype.executeQuery;
 

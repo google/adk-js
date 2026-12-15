@@ -530,6 +530,56 @@ describe('AdkApiClient', () => {
         }),
       });
     });
+
+    it('should forward invocationId and omit newMessage when resuming without a message', async () => {
+      mockEmptyStream(fetchMock);
+
+      await client
+        .runAsync({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-1',
+        })
+        .next();
+
+      expect(global.fetch).toHaveBeenCalledWith(`${mockBackendUrl}/run_sse`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-1',
+        }),
+      });
+    });
+
+    it('should forward invocationId alongside converted string newMessage', async () => {
+      mockEmptyStream(fetchMock);
+
+      await client
+        .runAsync({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-2',
+          newMessage: 'resume prompt',
+        })
+        .next();
+
+      expect(global.fetch).toHaveBeenCalledWith(`${mockBackendUrl}/run_sse`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-2',
+          newMessage: {role: 'user', parts: [{text: 'resume prompt'}]},
+        }),
+      });
+    });
   });
 
   describe('listArtifacts', () => {

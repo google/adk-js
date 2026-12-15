@@ -29,6 +29,7 @@ import {
   SingleBeforeToolCallback,
   createBaseAgentState,
   createEvent,
+  createResumabilityConfig,
   createSession,
   isLlmAgent,
   validateAgentName,
@@ -1936,6 +1937,27 @@ describe('BaseAgent', () => {
       const endEvent = agent.buildStateEvent(ctx);
       expect(endEvent.actions.endOfAgent).toBe(true);
       expect(endEvent.actions.agentState).toBeUndefined();
+    });
+
+    it('returns undefined from loadAgentState when agent state is unset and omits state fields after setAgentState reset', () => {
+      const agent = new StatefulTestAgent({name: 'resettableAgent'});
+      const ctx = new InvocationContext({
+        invocationId: 'inv-reset',
+        agent,
+        session: createSession({id: 'sess-reset', appName: 'reset-app'}),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: false}),
+      });
+
+      expect(agent.loadRaw(ctx)).toBeUndefined();
+
+      ctx.setAgentState(agent.name, {endOfAgent: true});
+      expect(agent.buildStateEvent(ctx).actions.endOfAgent).toBe(true);
+
+      ctx.setAgentState(agent.name);
+      const clearedEvent = agent.buildStateEvent(ctx);
+      expect(clearedEvent.actions.agentState).toBeUndefined();
+      expect(clearedEvent.actions.endOfAgent).toBeUndefined();
     });
 
     it('emits events from beforeAgentCallback and afterAgentCallback when non-default eventActions are set without stateDelta', async () => {

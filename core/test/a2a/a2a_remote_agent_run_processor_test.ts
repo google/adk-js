@@ -226,7 +226,13 @@ describe('A2ARemoteAgentRunProcessor', () => {
     if (!customMetadata) {
       return;
     }
-    expect(Object.getPrototypeOf(customMetadata)).toBeNull();
+    expect(Object.getPrototypeOf(customMetadata)).toBe(Object.prototype);
+    expect(Reflect.get(customMetadata, 'hasOwnProperty')).toBe(
+      Object.prototype.hasOwnProperty,
+    );
+    expect(String(customMetadata)).toBe('[object Object]');
+    expect(Object.hasOwn(customMetadata, '__proto__')).toBe(true);
+    expect(customMetadata['__proto__']).toEqual({polluted: true});
     expect('polluted' in customMetadata).toBe(false);
     expect(customMetadata['safe']).toBe('ok');
     expect(customMetadata['extra']).toBe('val');

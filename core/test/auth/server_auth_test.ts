@@ -28,15 +28,7 @@ import {
 } from 'node:crypto';
 import type {IncomingHttpHeaders} from 'node:http';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {
-  bearerTokenAuthenticator as a2aBearerTokenAuthenticator,
-  extractBearerToken as a2aExtractBearerToken,
-  googleIapAuthenticator as a2aGoogleIapAuthenticator,
-  googleIdTokenAuthenticator as a2aGoogleIdTokenAuthenticator,
-  isUserAuthorizedForTarget as a2aIsUserAuthorizedForTarget,
-  timingSafeEqualStrings as a2aTimingSafeEqualStrings,
-  toA2aUserBuilder as a2aToA2aUserBuilder,
-} from '../../src/a2a/index.js';
+import * as a2aBarrel from '../../src/a2a/index.js';
 import {
   bearerTokenAuthenticator,
   extractBearerToken,
@@ -501,6 +493,11 @@ describe('googleIdTokenAuthenticator', () => {
     ).toThrow(TypeError);
     expect(() =>
       Reflect.apply(googleIdTokenAuthenticator, undefined, [
+        {audience: SAMPLE_AUDIENCE, userIdClaim: null},
+      ]),
+    ).toThrow(TypeError);
+    expect(() =>
+      Reflect.apply(googleIdTokenAuthenticator, undefined, [
         {audience: SAMPLE_AUDIENCE, requireVerifiedEmail: 'true'},
       ]),
     ).toThrow(TypeError);
@@ -530,15 +527,21 @@ describe('googleIdTokenAuthenticator', () => {
     emails.splice(0, emails.length);
     domains.splice(0, domains.length);
 
-    vi.spyOn(client, 'verifyIdToken').mockImplementation(
-      async () =>
-        new LoginTicket(undefined, createTokenPayload({hd: 'example.com'})),
-    );
+    const verifySpy = vi
+      .spyOn(client, 'verifyIdToken')
+      .mockImplementation(
+        async () =>
+          new LoginTicket(undefined, createTokenPayload({hd: 'example.com'})),
+      );
 
     const caller = await auth(
       createRequest({authorization: `Bearer ${SAMPLE_ID_TOKEN}`}),
     );
 
+    expect(verifySpy).toHaveBeenCalledWith({
+      idToken: SAMPLE_ID_TOKEN,
+      audience: SAMPLE_AUDIENCE,
+    });
     expect(caller?.authenticated).toBe(true);
     expect(caller?.userId).toBe('user-sub-123');
   });
@@ -571,7 +574,7 @@ describe('googleIdTokenAuthenticator', () => {
     expect(Object.isFrozen(caller?.claims)).toBe(true);
   });
 
-  it('supports multiple audiences and rejects mismatched aud claims', async () => {
+  it('forwards multiple audiences to verifyIdToken and returns null when verifyIdToken rejects', async () => {
     const client = new OAuth2Client();
     const audiences = ['aud-one', 'aud-two'];
     const verifySpy = vi
@@ -580,10 +583,7 @@ describe('googleIdTokenAuthenticator', () => {
         async () =>
           new LoginTicket(undefined, createTokenPayload({aud: 'aud-two'})),
       )
-      .mockImplementationOnce(
-        async () =>
-          new LoginTicket(undefined, createTokenPayload({aud: 'aud-other'})),
-      );
+      .mockRejectedValueOnce(new Error('Wrong recipient'));
     const auth = googleIdTokenAuthenticator({
       audience: audiences,
       oauth2Client: client,
@@ -687,7 +687,7 @@ describe('googleIdTokenAuthenticator', () => {
     ).toBeNull();
   });
 
-  it('enforces default and custom allowedIssuers', async () => {
+  it('enforces default and custom allowedIssuers when a custom oauth2Client is passed', async () => {
     const client = new OAuth2Client();
     vi.spyOn(client, 'verifyIdToken')
       .mockImplementationOnce(
@@ -695,6 +695,13 @@ describe('googleIdTokenAuthenticator', () => {
           new LoginTicket(
             undefined,
             createTokenPayload({iss: 'accounts.google.com'}),
+          ),
+      )
+      .mockImplementationOnce(
+        async () =>
+          new LoginTicket(
+            undefined,
+            createTokenPayload({iss: 'googleapis.com'}),
           ),
       )
       .mockImplementationOnce(
@@ -721,14 +728,27 @@ describe('googleIdTokenAuthenticator', () => {
         createRequest({authorization: `Bearer ${SAMPLE_ID_TOKEN}`}),
       ),
     ).toBeNull();
+    expect(
+      await defaultAuth(
+        createRequest({authorization: `Bearer ${SAMPLE_ID_TOKEN}`}),
+      ),
+    ).toBeNull();
 
-    vi.spyOn(client, 'verifyIdToken').mockImplementation(
-      async () =>
-        new LoginTicket(
-          undefined,
-          createTokenPayload({iss: 'https://issuer.custom.example'}),
-        ),
-    );
+    vi.spyOn(client, 'verifyIdToken')
+      .mockImplementationOnce(
+        async () =>
+          new LoginTicket(
+            undefined,
+            createTokenPayload({iss: 'https://issuer.custom.example'}),
+          ),
+      )
+      .mockImplementationOnce(
+        async () =>
+          new LoginTicket(
+            undefined,
+            createTokenPayload({iss: 'https://accounts.google.com'}),
+          ),
+      );
     const customAuth = googleIdTokenAuthenticator({
       audience: SAMPLE_AUDIENCE,
       allowedIssuers: ['https://issuer.custom.example'],
@@ -742,6 +762,11 @@ describe('googleIdTokenAuthenticator', () => {
         )
       )?.userId,
     ).toBe('user-sub-123');
+    expect(
+      await customAuth(
+        createRequest({authorization: `Bearer ${SAMPLE_ID_TOKEN}`}),
+      ),
+    ).toBeNull();
   });
 
   it('forwards custom allowedIssuers to the default OAuth2Client', async () => {
@@ -1264,7 +1289,7 @@ describe('googleIdTokenAuthenticator', () => {
     ).toBeNull();
   });
 
-  it('verifies real RS256 OIDC JWT signatures and enforces exp, nbf, and unknown kid end-to-end', async () => {
+  it('verifies real RS256 OIDC JWT signatures and enforces iss, aud, iat, exp, nbf, and unknown kid end-to-end', async () => {
     const {privateKey, publicKey} = generateKeyPairSync('rsa', {
       modulusLength: 2048,
     });
@@ -1291,21 +1316,32 @@ describe('googleIdTokenAuthenticator', () => {
     );
 
     const auth = googleIdTokenAuthenticator({audience: SAMPLE_AUDIENCE});
+    const multiAudAuth = googleIdTokenAuthenticator({
+      audience: ['aud-one', 'aud-two'],
+    });
+    const customClient = new OAuth2Client();
+    const customClientAuth = googleIdTokenAuthenticator({
+      audience: SAMPLE_AUDIENCE,
+      oauth2Client: customClient,
+    });
 
-    const validJwt = createSignedJwt({
-      header: {alg: 'RS256', kid: 'oidc-key-1', typ: 'JWT'},
-      payload: {
-        iss: 'https://accounts.google.com',
-        aud: SAMPLE_AUDIENCE,
-        sub: 'real-oidc-user',
-        iat: nowSec - 10,
-        exp: nowSec + 300,
-        nbf: nowSec - 5,
-        email: 'alice@example.com',
-        email_verified: true,
-      },
-      privateKey,
-      algorithm: 'RS256',
+    const signOidc = (payload: Readonly<Record<string, unknown>>) =>
+      createSignedJwt({
+        header: {alg: 'RS256', kid: 'oidc-key-1', typ: 'JWT'},
+        payload,
+        privateKey,
+        algorithm: 'RS256',
+      });
+
+    const validJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+      nbf: nowSec - 5,
+      email: 'alice@example.com',
+      email_verified: true,
     });
     const wrongKeyJwt = createSignedJwt({
       header: {alg: 'RS256', kid: 'oidc-key-1', typ: 'JWT'},
@@ -1330,30 +1366,20 @@ describe('googleIdTokenAuthenticator', () => {
     ).toString('base64url');
     const validParts = validJwt.split('.');
     const tamperedJwt = `${validParts[0]}.${tamperedPayloadSegment}.${validParts[2]}`;
-    const expiredJwt = createSignedJwt({
-      header: {alg: 'RS256', kid: 'oidc-key-1', typ: 'JWT'},
-      payload: {
-        iss: 'https://accounts.google.com',
-        aud: SAMPLE_AUDIENCE,
-        sub: 'real-oidc-user',
-        iat: nowSec - 3600,
-        exp: nowSec - 600,
-      },
-      privateKey,
-      algorithm: 'RS256',
+    const expiredJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 3600,
+      exp: nowSec - 600,
     });
-    const futureNbfJwt = createSignedJwt({
-      header: {alg: 'RS256', kid: 'oidc-key-1', typ: 'JWT'},
-      payload: {
-        iss: 'https://accounts.google.com',
-        aud: SAMPLE_AUDIENCE,
-        sub: 'real-oidc-user',
-        iat: nowSec - 10,
-        exp: nowSec + 3600,
-        nbf: nowSec + 600,
-      },
-      privateKey,
-      algorithm: 'RS256',
+    const futureNbfJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+      nbf: nowSec + 600,
     });
     const unknownKidJwt = createSignedJwt({
       header: {alg: 'RS256', kid: 'unknown-oidc-kid', typ: 'JWT'},
@@ -1366,6 +1392,60 @@ describe('googleIdTokenAuthenticator', () => {
       },
       privateKey,
       algorithm: 'RS256',
+    });
+    const wrongIssJwt = signOidc({
+      iss: 'https://untrusted.example',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+    });
+    const googleapisIssJwt = signOidc({
+      iss: 'googleapis.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+    });
+    const wrongAudJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: 'other-audience',
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+    });
+    const secondAudJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: 'aud-two',
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+    });
+    const missingIatJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      exp: nowSec + 300,
+    });
+    const missingExpJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+    });
+    const stringIatJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: String(nowSec - 10),
+      exp: nowSec + 300,
+    });
+    const stringExpJwt = signOidc({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_AUDIENCE,
+      sub: 'real-oidc-user',
+      iat: nowSec - 10,
+      exp: String(nowSec + 300),
     });
 
     const caller = await auth(
@@ -1380,6 +1460,23 @@ describe('googleIdTokenAuthenticator', () => {
         email: 'alice@example.com',
       }),
     });
+    expect(
+      (
+        await multiAudAuth(
+          createRequest({authorization: `Bearer ${secondAudJwt}`}),
+        )
+      )?.userId,
+    ).toBe('real-oidc-user');
+    expect(
+      await multiAudAuth(
+        createRequest({authorization: `Bearer ${wrongAudJwt}`}),
+      ),
+    ).toBeNull();
+    expect(
+      await customClientAuth(
+        createRequest({authorization: `Bearer ${googleapisIssJwt}`}),
+      ),
+    ).toBeNull();
 
     for (const invalidJwt of [
       wrongKeyJwt,
@@ -1387,6 +1484,13 @@ describe('googleIdTokenAuthenticator', () => {
       expiredJwt,
       futureNbfJwt,
       unknownKidJwt,
+      wrongIssJwt,
+      googleapisIssJwt,
+      wrongAudJwt,
+      missingIatJwt,
+      missingExpJwt,
+      stringIatJwt,
+      stringExpJwt,
     ]) {
       expect(
         await auth(createRequest({authorization: `Bearer ${invalidJwt}`})),
@@ -1415,6 +1519,11 @@ describe('googleIapAuthenticator', () => {
         {audience: SAMPLE_IAP_AUDIENCE, userIdClaim: 'invalid'},
       ]),
     ).toThrow(TypeError);
+    expect(() =>
+      Reflect.apply(googleIapAuthenticator, undefined, [
+        {audience: SAMPLE_IAP_AUDIENCE, userIdClaim: null},
+      ]),
+    ).toThrow(TypeError);
   });
 
   it('defensively copies caller-supplied arrays', async () => {
@@ -1440,14 +1549,22 @@ describe('googleIapAuthenticator', () => {
       pubkeys: SAMPLE_PUBKEYS,
       res: null,
     }));
-    vi.spyOn(client, 'verifySignedJwtWithCertsAsync').mockImplementation(
-      async () => new LoginTicket(undefined, createIapPayload()),
-    );
+    const verifySpy = vi
+      .spyOn(client, 'verifySignedJwtWithCertsAsync')
+      .mockImplementation(
+        async () => new LoginTicket(undefined, createIapPayload()),
+      );
 
     const caller = await auth(
       createRequest({'x-goog-iap-jwt-assertion': SAMPLE_IAP_ASSERTION}),
     );
 
+    expect(verifySpy).toHaveBeenCalledWith(
+      SAMPLE_IAP_ASSERTION,
+      SAMPLE_PUBKEYS,
+      SAMPLE_IAP_AUDIENCE,
+      ['https://cloud.google.com/iap'],
+    );
     expect(caller?.authenticated).toBe(true);
     expect(caller?.userId).toBe('accounts.google.com:100200300');
   });
@@ -1637,31 +1754,35 @@ describe('googleIapAuthenticator', () => {
     );
   });
 
-  it('rejects wrong issuer, wrong audience, and disallowed email', async () => {
+  it('forwards audience and allowedIssuers to verifySignedJwtWithCertsAsync and rejects verification errors or disallowed email', async () => {
     const client = new OAuth2Client();
     vi.spyOn(client, 'getIapPublicKeys').mockImplementation(async () => ({
       pubkeys: SAMPLE_PUBKEYS,
       res: null,
     }));
-    vi.spyOn(client, 'verifySignedJwtWithCertsAsync')
+    const verifySpy = vi
+      .spyOn(client, 'verifySignedJwtWithCertsAsync')
+      .mockRejectedValueOnce(new Error('Invalid issuer'))
+      .mockRejectedValueOnce(new Error('Wrong audience'))
       .mockResolvedValueOnce(
         new LoginTicket(
           undefined,
-          createIapPayload({iss: 'https://accounts.google.com'}),
+          createIapPayload({
+            iss: 'https://iap.custom.example',
+            email: 'other@example.com',
+          }),
         ),
       )
       .mockResolvedValueOnce(
-        new LoginTicket(undefined, createIapPayload({aud: '/projects/other'})),
-      )
-      .mockResolvedValueOnce(
         new LoginTicket(
           undefined,
-          createIapPayload({email: 'other@example.com'}),
+          createIapPayload({iss: 'https://iap.custom.example'}),
         ),
       );
 
     const auth = googleIapAuthenticator({
-      audience: SAMPLE_IAP_AUDIENCE,
+      audience: [SAMPLE_IAP_AUDIENCE, '/projects/789/global/backendServices/1'],
+      allowedIssuers: ['https://iap.custom.example'],
       allowedEmails: ['bob@example.com'],
       oauth2Client: client,
     });
@@ -1673,6 +1794,19 @@ describe('googleIapAuthenticator', () => {
         ),
       ).toBeNull();
     }
+    expect(
+      (
+        await auth(
+          createRequest({'x-goog-iap-jwt-assertion': SAMPLE_IAP_ASSERTION}),
+        )
+      )?.userId,
+    ).toBe('accounts.google.com:100200300');
+    expect(verifySpy).toHaveBeenCalledWith(
+      SAMPLE_IAP_ASSERTION,
+      SAMPLE_PUBKEYS,
+      [SAMPLE_IAP_AUDIENCE, '/projects/789/global/backendServices/1'],
+      ['https://iap.custom.example'],
+    );
   });
 
   it('independently enforces allowedDomains without allowedEmails', async () => {
@@ -2289,7 +2423,7 @@ describe('googleIapAuthenticator', () => {
     ).toBe('accounts.google.com:100200300');
   });
 
-  it('verifies real ES256 IAP JWT signatures and enforces exp, nbf, and unknown kid end-to-end', async () => {
+  it('verifies real ES256 IAP JWT signatures and enforces iss, aud, iat, exp, nbf, and unknown kid end-to-end', async () => {
     const {privateKey, publicKey} = generateKeyPairSync('ec', {
       namedCurve: 'prime256v1',
     });
@@ -2314,20 +2448,27 @@ describe('googleIapAuthenticator', () => {
       audience: SAMPLE_IAP_AUDIENCE,
       oauth2Client: client,
     });
+    const multiAudAuth = googleIapAuthenticator({
+      audience: ['/projects/111/global/backendServices/1', SAMPLE_IAP_AUDIENCE],
+      oauth2Client: client,
+    });
 
-    const validJwt = createSignedJwt({
-      header: {alg: 'ES256', kid: 'iap-key-1', typ: 'JWT'},
-      payload: {
-        iss: 'https://cloud.google.com/iap',
-        aud: SAMPLE_IAP_AUDIENCE,
-        sub: 'accounts.google.com:real-iap-user',
-        email: 'bob@example.com',
-        iat: nowSec - 10,
-        exp: nowSec + 300,
-        nbf: nowSec - 5,
-      },
-      privateKey,
-      algorithm: 'ES256',
+    const signIap = (payload: Readonly<Record<string, unknown>>) =>
+      createSignedJwt({
+        header: {alg: 'ES256', kid: 'iap-key-1', typ: 'JWT'},
+        payload,
+        privateKey,
+        algorithm: 'ES256',
+      });
+
+    const validJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      email: 'bob@example.com',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+      nbf: nowSec - 5,
     });
     const wrongKeyJwt = createSignedJwt({
       header: {alg: 'ES256', kid: 'iap-key-1', typ: 'JWT'},
@@ -2352,30 +2493,20 @@ describe('googleIapAuthenticator', () => {
     ).toString('base64url');
     const validParts = validJwt.split('.');
     const tamperedJwt = `${validParts[0]}.${tamperedPayloadSegment}.${validParts[2]}`;
-    const expiredJwt = createSignedJwt({
-      header: {alg: 'ES256', kid: 'iap-key-1', typ: 'JWT'},
-      payload: {
-        iss: 'https://cloud.google.com/iap',
-        aud: SAMPLE_IAP_AUDIENCE,
-        sub: 'accounts.google.com:real-iap-user',
-        iat: nowSec - 3600,
-        exp: nowSec - 600,
-      },
-      privateKey,
-      algorithm: 'ES256',
+    const expiredJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      iat: nowSec - 3600,
+      exp: nowSec - 600,
     });
-    const futureNbfJwt = createSignedJwt({
-      header: {alg: 'ES256', kid: 'iap-key-1', typ: 'JWT'},
-      payload: {
-        iss: 'https://cloud.google.com/iap',
-        aud: SAMPLE_IAP_AUDIENCE,
-        sub: 'accounts.google.com:real-iap-user',
-        iat: nowSec - 10,
-        exp: nowSec + 3600,
-        nbf: nowSec + 600,
-      },
-      privateKey,
-      algorithm: 'ES256',
+    const futureNbfJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+      nbf: nowSec + 600,
     });
     const unknownKidJwt = createSignedJwt({
       header: {alg: 'ES256', kid: 'unknown-iap-kid', typ: 'JWT'},
@@ -2388,6 +2519,46 @@ describe('googleIapAuthenticator', () => {
       },
       privateKey,
       algorithm: 'ES256',
+    });
+    const wrongIssJwt = signIap({
+      iss: 'https://accounts.google.com',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+    });
+    const wrongAudJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: '/projects/other/global/backendServices/9',
+      sub: 'accounts.google.com:real-iap-user',
+      iat: nowSec - 10,
+      exp: nowSec + 300,
+    });
+    const missingIatJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      exp: nowSec + 300,
+    });
+    const missingExpJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      iat: nowSec - 10,
+    });
+    const stringIatJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      iat: String(nowSec - 10),
+      exp: nowSec + 300,
+    });
+    const stringExpJwt = signIap({
+      iss: 'https://cloud.google.com/iap',
+      aud: SAMPLE_IAP_AUDIENCE,
+      sub: 'accounts.google.com:real-iap-user',
+      iat: nowSec - 10,
+      exp: String(nowSec + 300),
     });
 
     const caller = await auth(
@@ -2402,6 +2573,18 @@ describe('googleIapAuthenticator', () => {
         email: 'bob@example.com',
       }),
     });
+    expect(
+      (
+        await multiAudAuth(
+          createRequest({'x-goog-iap-jwt-assertion': validJwt}),
+        )
+      )?.userId,
+    ).toBe('accounts.google.com:real-iap-user');
+    expect(
+      await multiAudAuth(
+        createRequest({'x-goog-iap-jwt-assertion': wrongAudJwt}),
+      ),
+    ).toBeNull();
 
     for (const invalidJwt of [
       wrongKeyJwt,
@@ -2409,6 +2592,12 @@ describe('googleIapAuthenticator', () => {
       expiredJwt,
       futureNbfJwt,
       unknownKidJwt,
+      wrongIssJwt,
+      wrongAudJwt,
+      missingIatJwt,
+      missingExpJwt,
+      stringIatJwt,
+      stringExpJwt,
     ]) {
       expect(
         await auth(createRequest({'x-goog-iap-jwt-assertion': invalidJwt})),
@@ -2561,7 +2750,7 @@ describe('toA2aUserBuilder', () => {
 });
 
 describe('barrel re-exports', () => {
-  it('re-exports server auth primitives from @google/adk and @google/adk/a2a', () => {
+  it('exports general server auth primitives from @google/adk and keeps @google/adk/a2a scoped to A2A', () => {
     expect(rootBearerTokenAuthenticator).toBe(bearerTokenAuthenticator);
     expect(rootExtractBearerToken).toBe(extractBearerToken);
     expect(rootGoogleIdTokenAuthenticator).toBe(googleIdTokenAuthenticator);
@@ -2570,12 +2759,17 @@ describe('barrel re-exports', () => {
     expect(rootTimingSafeEqualStrings).toBe(timingSafeEqualStrings);
     expect(rootToA2aUserBuilder).toBe(toA2aUserBuilder);
 
-    expect(a2aBearerTokenAuthenticator).toBe(bearerTokenAuthenticator);
-    expect(a2aExtractBearerToken).toBe(extractBearerToken);
-    expect(a2aGoogleIdTokenAuthenticator).toBe(googleIdTokenAuthenticator);
-    expect(a2aGoogleIapAuthenticator).toBe(googleIapAuthenticator);
-    expect(a2aIsUserAuthorizedForTarget).toBe(isUserAuthorizedForTarget);
-    expect(a2aTimingSafeEqualStrings).toBe(timingSafeEqualStrings);
-    expect(a2aToA2aUserBuilder).toBe(toA2aUserBuilder);
+    expect(a2aBarrel.toA2aUserBuilder).toBe(toA2aUserBuilder);
+    for (const nonA2aExport of [
+      'bearerTokenAuthenticator',
+      'extractBearerToken',
+      'googleIdTokenAuthenticator',
+      'googleIapAuthenticator',
+      'isUserAuthorizedForTarget',
+      'timingSafeEqualStrings',
+      'getA2aCallerKind',
+    ]) {
+      expect(Object.hasOwn(a2aBarrel, nonA2aExport)).toBe(false);
+    }
   });
 });

@@ -8,23 +8,36 @@ import {
   BaseAgent,
   BaseAgentConfig,
   type ContextCacheConfig,
-  Event,
-  InMemoryCredentialService,
-  InvocationContext,
-  LlmCallsLimitExceededError,
-  LoopAgent,
-  PluginManager,
-  type RealtimeCacheEntry,
-  Session,
   createContextCacheConfig,
   createEvent,
   createEventActions,
   createResumabilityConfig,
+  createRunConfig,
   createSession,
+  Event,
+  InMemoryCredentialService,
+  InvocationContext,
   isLlmCallsLimitExceededError,
+  LlmAgent,
+  LlmCallsLimitExceededError,
+  LoopAgent,
+  node,
+  NodeTool,
+  PluginManager,
+  type RealtimeCacheEntry,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
+  Session,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
-import {PauseTracker} from '../../src/agents/invocation_context.js';
+import {z} from 'zod';
+import {
+  getTrailingCallPauseState,
+  hasPausedTrailingEvent,
+  isLastBranchEventPaused,
+  PauseTracker,
+} from '../../src/agents/invocation_context.js';
 
 function makeSession(): Session {
   return {
@@ -690,9 +703,15 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
       pluginManager: new PluginManager(),
       resumabilityConfig: createResumabilityConfig({isResumable: false}),
     });
+    const defaultCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({id: 'sess-pause', appName: 'pause-app'}),
+      pluginManager: new PluginManager(),
+    });
 
     expect(resumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
-    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
+    expect(defaultCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
     expect(
       resumableCtx.shouldPauseInvocation({
         ...longRunningEvent,
@@ -715,28 +734,111 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
       resumableCtx.shouldPauseInvocation({...longRunningEvent, partial: true}),
     ).toBe(false);
 
+    // Legacy adk_request_input and adk_request_credential calls pause even when
+    // longRunningToolIds was omitted on serialized events.
+    const legacyRequestInputEvent = createEvent({
+      id: 'evt-legacy-input',
+      invocationId: 'inv-pause',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-legacy-input',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {},
+            },
+          },
+        ],
+      },
+    });
+    const legacyRequestCredentialEvent = createEvent({
+      id: 'evt-legacy-cred',
+      invocationId: 'inv-pause',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-legacy-cred',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              args: {},
+            },
+          },
+        ],
+      },
+    });
+    expect(resumableCtx.shouldPauseInvocation(legacyRequestInputEvent)).toBe(
+      true,
+    );
+    expect(nonResumableCtx.shouldPauseInvocation(legacyRequestInputEvent)).toBe(
+      true,
+    );
+    expect(
+      resumableCtx.shouldPauseInvocation({
+        ...legacyRequestInputEvent,
+        partial: true,
+      }),
+    ).toBe(false);
+    expect(
+      resumableCtx.shouldPauseInvocation(legacyRequestCredentialEvent),
+    ).toBe(true);
+    expect(
+      nonResumableCtx.shouldPauseInvocation(legacyRequestCredentialEvent),
+    ).toBe(true);
+    expect(
+      nonResumableCtx.shouldPauseInvocation({
+        ...legacyRequestCredentialEvent,
+        partial: true,
+      }),
+    ).toBe(false);
+
     // Resolved by a later user event on a sub-branch whose run ID matches fc-lro-1.
+    const subBranchEvents = [
+      longRunningEvent,
+      createEvent({
+        invocationId: 'inv-pause',
+        author: 'user',
+        branch: 'agent.nodeTool@fc-lro-1',
+        content: {role: 'user', parts: [{text: 'resumed input'}]},
+      }),
+    ];
     const subBranchCtx = new InvocationContext({
       invocationId: 'inv-pause',
       session: createSession({
         id: 'sess-sub-branch',
         appName: 'pause-app',
-        events: [
-          longRunningEvent,
-          createEvent({
-            invocationId: 'inv-pause',
-            author: 'user',
-            branch: 'agent.nodeTool@fc-lro-1',
-            content: {role: 'user', parts: [{text: 'resumed input'}]},
-          }),
-        ],
+        events: subBranchEvents,
       }),
       pluginManager: new PluginManager(),
       resumabilityConfig: createResumabilityConfig({isResumable: true}),
     });
+    const subBranchNonResumableCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({
+        id: 'sess-sub-branch-non-resumable',
+        appName: 'pause-app',
+        events: subBranchEvents,
+      }),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: false}),
+    });
     expect(subBranchCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+    expect(
+      subBranchNonResumableCtx.shouldPauseInvocation(longRunningEvent),
+    ).toBe(false);
 
-    // PauseTracker stays paused for unresolved calls and clears synchronously completed NodeTool calls.
+    // PauseTracker pauses only for resumable contexts and clears synchronously completed NodeTool calls.
+    const nonResumableTracker = new PauseTracker();
+    nonResumableTracker.observe(nonResumableCtx, longRunningEvent);
+    expect(nonResumableTracker.shouldPause).toBe(false);
+
+    const defaultTracker = new PauseTracker();
+    defaultTracker.observe(defaultCtx, longRunningEvent);
+    expect(defaultTracker.shouldPause).toBe(false);
+
     const tracker = new PauseTracker();
     tracker.observe(resumableCtx, longRunningEvent);
     expect(tracker.shouldPause).toBe(true);
@@ -745,5 +847,934 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
     childCtx.markCompletedNodeToolCall('fc-lro-1');
     expect(resumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
     expect(tracker.shouldPause).toBe(false);
+
+    nonResumableCtx.markCompletedNodeToolCall('fc-lro-1');
+    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+  });
+
+  it('detects paused trailing events across single, mixed, pending, user-resolved, and descendant-branch LROs', () => {
+    const lroCall = createEvent({
+      id: 'evt-lro-call',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {id: 'fast-1', name: 'fastTool', args: {}}},
+          {functionCall: {id: 'lro-1', name: 'slowTool', args: {}}},
+        ],
+      },
+      longRunningToolIds: ['lro-1'],
+    });
+    const agentFastResponse = createEvent({
+      id: 'evt-agent-fast-resp',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fast-1',
+              name: 'fastTool',
+              response: {ok: true},
+            },
+          },
+        ],
+      },
+    });
+    const agentPendingLroResponse = createEvent({
+      id: 'evt-agent-pending-resp',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'lro-1',
+              name: 'slowTool',
+              response: {status: 'pending'},
+            },
+          },
+        ],
+      },
+    });
+    const userLroAnswer = createEvent({
+      id: 'evt-user-lro-answer',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'lro-1',
+              name: 'slowTool',
+              response: {status: 'done'},
+            },
+          },
+        ],
+      },
+    });
+
+    const makeCtx = (events: Event[], isResumable = true, branch?: string) =>
+      new InvocationContext({
+        invocationId: 'inv-trail',
+        branch,
+        session: createSession({
+          id: 'sess-trail',
+          appName: 'trail-app',
+          events,
+        }),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable}),
+      });
+
+    // Non-resumable invocations never pause.
+    expect(hasPausedTrailingEvent(makeCtx([lroCall], false))).toBe(false);
+    expect(isLastBranchEventPaused(makeCtx([lroCall], false))).toBe(false);
+
+    // Trailing LRO at -1, mixed fast-tool response at -1, and pending agent response at -1 all stay paused.
+    expect(hasPausedTrailingEvent(makeCtx([lroCall]))).toBe(true);
+    expect(hasPausedTrailingEvent(makeCtx([lroCall, agentFastResponse]))).toBe(
+      true,
+    );
+    expect(
+      hasPausedTrailingEvent(makeCtx([lroCall, agentPendingLroResponse])),
+    ).toBe(true);
+
+    // User-authored functionResponse matching the unresolved LRO resolves the pause.
+    expect(hasPausedTrailingEvent(makeCtx([lroCall, userLroAnswer]))).toBe(
+      false,
+    );
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([lroCall, agentFastResponse, userLroAnswer]),
+      ),
+    ).toBe(false);
+
+    // Partially answered multi-LRO stays paused until every unresolved ID is answered.
+    const twoLroCall = createEvent({
+      id: 'evt-two-lro',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {id: 'lro-1', name: 'slowA', args: {}}},
+          {functionCall: {id: 'lro-2', name: 'slowB', args: {}}},
+        ],
+      },
+      longRunningToolIds: ['lro-1', 'lro-2'],
+    });
+    expect(hasPausedTrailingEvent(makeCtx([twoLroCall, userLroAnswer]))).toBe(
+      true,
+    );
+
+    // Descendant branch ending on [lroCall, agentPendingLroResponse] pauses the ancestor context.
+    const branchLroCall = {...lroCall, branch: 'par.worker'};
+    const branchPendingResp = {
+      ...agentPendingLroResponse,
+      branch: 'par.worker',
+    };
+    expect(
+      isLastBranchEventPaused(makeCtx([branchLroCall, branchPendingResp])),
+    ).toBe(true);
+    expect(
+      isLastBranchEventPaused(
+        makeCtx([branchLroCall, branchPendingResp, userLroAnswer]),
+      ),
+    ).toBe(false);
+
+    // Partially answered mixed [fast-1, lro-1, lro-2] keeps call at -3 paused until lro-2 is answered.
+    const mixedThreeCall = createEvent({
+      id: 'evt-mixed-three',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {id: 'fast-1', name: 'fastTool', args: {}}},
+          {functionCall: {id: 'lro-1', name: 'slowA', args: {}}},
+          {functionCall: {id: 'lro-2', name: 'slowB', args: {}}},
+        ],
+      },
+      longRunningToolIds: ['lro-1', 'lro-2'],
+    });
+    const userSecondLroAnswer = createEvent({
+      id: 'evt-user-lro-2-answer',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'lro-2',
+              name: 'slowB',
+              response: {status: 'done'},
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      getTrailingCallPauseState(makeCtx([mixedThreeCall, agentFastResponse])),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: false});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([mixedThreeCall, agentFastResponse, userLroAnswer]),
+      ),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: true});
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([
+          mixedThreeCall,
+          agentFastResponse,
+          userLroAnswer,
+          userSecondLroAnswer,
+        ]),
+      ),
+    ).toBe(false);
+
+    // Backward scan skips partial/contentless events but stops at an earlier non-partial model turn response.
+    const partialModelChunk = createEvent({
+      id: 'evt-partial-text',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      partial: true,
+      content: {role: 'model', parts: [{text: 'streaming...'}]},
+    });
+    const stateOnlyEvent = createEvent({
+      id: 'evt-state-only',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      actions: createEventActions({stateDelta: {step: 1}}),
+    });
+    const completedModelTurn = createEvent({
+      id: 'evt-model-text-turn',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {role: 'model', parts: [{text: 'Completed turn'}]},
+    });
+    const laterUserText = createEvent({
+      id: 'evt-user-followup',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'next question'}]},
+    });
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([lroCall, partialModelChunk, stateOnlyEvent]),
+      ),
+    ).toBe(true);
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([lroCall, completedModelTurn, laterUserText]),
+      ),
+    ).toBe(false);
+
+    // Plain-text confirmation resolves adk_request_confirmation once the agent
+    // or user emits the pinned call response.
+    const gateCall = createEvent({
+      id: 'evt-gate-call',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionCall: {
+              id: 'gate-1',
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              args: {
+                originalFunctionCall: {
+                  id: 'orig-1',
+                  name: 'deleteFile',
+                  args: {path: '/tmp/a'},
+                },
+              },
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['gate-1'],
+    });
+    const userPlainYes = createEvent({
+      id: 'evt-user-yes',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'yes'}]},
+    });
+    const agentPinnedResponse = createEvent({
+      id: 'evt-agent-pinned-resp',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'orig-1',
+              name: 'deleteFile',
+              response: {deleted: '/tmp/a'},
+            },
+          },
+        ],
+      },
+    });
+    const userPinnedResponse = createEvent({
+      id: 'evt-user-pinned-resp',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'orig-1',
+              name: 'deleteFile',
+              response: {deleted: '/tmp/a'},
+            },
+          },
+        ],
+      },
+    });
+    const userGateApproval = createEvent({
+      id: 'evt-user-gate-approval',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'gate-1',
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      getTrailingCallPauseState(makeCtx([gateCall, userPlainYes])),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: true});
+    // Answering gate-1 structurally still stays paused until orig-1 receives a response.
+    expect(
+      getTrailingCallPauseState(makeCtx([gateCall, userGateApproval])),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: true});
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([gateCall, userPlainYes, agentPinnedResponse]),
+      ),
+    ).toBe(false);
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([gateCall, userGateApproval, agentPinnedResponse]),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([gateCall, userPlainYes, userPinnedResponse]),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+
+    // Mixed earlier LRO plus later confirmation gate stays paused after gate
+    // approval until the earlier LRO is also answered; an earlier LRO answered
+    // before a later trailing LRO reports hasUserEventAfterCall: false.
+    const mixedConfirmAndLroCall = createEvent({
+      id: 'evt-mixed-confirm-lro',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'orig-1',
+              name: 'deleteFile',
+              args: {path: '/tmp/a'},
+            },
+          },
+          {functionCall: {id: 'lro-2', name: 'slowB', args: {}}},
+        ],
+      },
+      longRunningToolIds: ['lro-2'],
+    });
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([
+          mixedConfirmAndLroCall,
+          gateCall,
+          userGateApproval,
+          agentPinnedResponse,
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      hasPausedTrailingEvent(
+        makeCtx([
+          mixedConfirmAndLroCall,
+          gateCall,
+          userGateApproval,
+          agentPinnedResponse,
+          userSecondLroAnswer,
+        ]),
+      ),
+    ).toBe(false);
+    const secondLroCall = createEvent({
+      id: 'evt-second-lro',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'lro-2', name: 'slowB', args: {}}}],
+      },
+      longRunningToolIds: ['lro-2'],
+    });
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([lroCall, userLroAnswer, secondLroCall]),
+      ),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: false});
+
+    // Completed NodeTool call clears its sub-branch in isLastBranchEventPaused,
+    // both via in-memory markCompletedNodeToolCall and via an ancestor-branch
+    // functionResponse in a fresh InvocationContext.
+    const nodeToolBranchInterrupt = createEvent({
+      id: 'evt-node-int',
+      invocationId: 'inv-trail',
+      author: 'researchNode',
+      branch: 'par.worker.researchNode@fc-node-1',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'int-1',
+              name: 'adk_request_input',
+              args: {prompt: 'region?'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['int-1'],
+    });
+    const branchCtx = makeCtx([nodeToolBranchInterrupt, userPlainYes]);
+    expect(isLastBranchEventPaused(branchCtx)).toBe(true);
+    branchCtx.markCompletedNodeToolCall('fc-node-1');
+    expect(isLastBranchEventPaused(branchCtx)).toBe(false);
+
+    const parentNodeCall = createEvent({
+      id: 'evt-parent-node-call',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      branch: 'par.worker',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-node-1',
+              name: 'researchNode',
+              args: {topic: 'kelp'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['fc-node-1'],
+    });
+    const parentNodeResponse = createEvent({
+      id: 'evt-parent-node-resp',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      branch: 'par.worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-node-1',
+              name: 'researchNode',
+              response: {result: null},
+            },
+          },
+        ],
+      },
+    });
+    const freshAfterPlainResumeCtx = makeCtx([
+      parentNodeCall,
+      nodeToolBranchInterrupt,
+      userPlainYes,
+      parentNodeResponse,
+    ]);
+    expect(isLastBranchEventPaused(freshAfterPlainResumeCtx)).toBe(false);
+    expect(
+      hasPausedTrailingEvent(
+        freshAfterPlainResumeCtx.clone({branch: 'par.worker'}),
+      ),
+    ).toBe(false);
+
+    // Denied confirmation on a long-running requireConfirmation tool resolves
+    // both the gate and original call once the agent emits the rejection
+    // response, while approved-and-pending responses stay paused for user input.
+    const origLroCall = createEvent({
+      id: 'evt-orig-lro-call',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'orig-1',
+              name: 'slowDelete',
+              args: {path: '/tmp/a'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['orig-1'],
+    });
+    const userGateDenial = createEvent({
+      id: 'evt-user-gate-denial',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'gate-1',
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: false},
+            },
+          },
+        ],
+      },
+    });
+    const userPlainNo = createEvent({
+      id: 'evt-user-no',
+      invocationId: 'inv-trail',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'no'}]},
+    });
+    const agentRejectionResponse = createEvent({
+      id: 'evt-agent-rejection',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'orig-1',
+              name: 'slowDelete',
+              response: {error: 'This tool call is rejected.'},
+            },
+          },
+        ],
+      },
+    });
+    const agentPendingOrigResponse = createEvent({
+      id: 'evt-agent-pending-orig',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'orig-1',
+              name: 'slowDelete',
+              response: {status: 'pending'},
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([
+          origLroCall,
+          gateCall,
+          userGateDenial,
+          agentRejectionResponse,
+        ]),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([origLroCall, gateCall, userPlainNo, agentRejectionResponse]),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+    expect(
+      getTrailingCallPauseState(
+        new InvocationContext({
+          invocationId: 'inv-trail',
+          session: createSession({
+            id: 'sess-trail-plain-off',
+            appName: 'trail-app',
+            events: [
+              origLroCall,
+              gateCall,
+              userPlainNo,
+              agentRejectionResponse,
+            ],
+          }),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({isResumable: true}),
+          runConfig: createRunConfig({plainTextToolConfirmation: false}),
+        }),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([
+          origLroCall,
+          gateCall,
+          userGateApproval,
+          agentPendingOrigResponse,
+        ]),
+      ),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: true});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([
+          origLroCall,
+          gateCall,
+          userPlainYes,
+          agentPendingOrigResponse,
+        ]),
+      ),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: true});
+
+    // Pre-gate placeholder responses emitted alongside settled parallel tools
+    // must not clear the gate or original LRO before post-gate resumption.
+    const mixedPreGateCall = createEvent({
+      id: 'evt-mixed-pre-gate',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {id: 'fast-1', name: 'fastTool', args: {}}},
+          {
+            functionCall: {
+              id: 'orig-1',
+              name: 'slowDelete',
+              args: {path: '/tmp/a'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['orig-1'],
+    });
+    const preGateResponse = createEvent({
+      id: 'evt-pre-gate-resp',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fast-1',
+              name: 'fastTool',
+              response: {ok: true},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'orig-1',
+              name: 'slowDelete',
+              response: {
+                error:
+                  'This tool call requires confirmation, please approve or reject.',
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([mixedPreGateCall, preGateResponse, gateCall]),
+      ),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: false});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([
+          mixedPreGateCall,
+          preGateResponse,
+          gateCall,
+          userGateApproval,
+        ]),
+      ),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: true});
+
+    // A silent NodeTool emitting zero sub-branch events still resolves across
+    // fresh InvocationContexts when context.agent exposes that NodeTool.
+    const silentNode = node(() => undefined, {
+      name: 'silentNode',
+      inputSchema: z.object({topic: z.string()}),
+    });
+    const silentNodeAgentWithWrapper = new LlmAgent({
+      name: 'worker',
+      tools: [new NodeTool(silentNode)],
+    });
+    const silentNodeAgentWithBareNode = new LlmAgent({
+      name: 'worker',
+      tools: [silentNode],
+    });
+    const silentNodeAndLroCall = createEvent({
+      id: 'evt-silent-node-lro',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-silent-node',
+              name: 'silentNode',
+              args: {topic: 'kelp'},
+            },
+          },
+          {functionCall: {id: 'lro-1', name: 'slowA', args: {}}},
+        ],
+      },
+      longRunningToolIds: ['fc-silent-node', 'lro-1'],
+    });
+    const agentSilentNodeResponse = createEvent({
+      id: 'evt-silent-node-resp',
+      invocationId: 'inv-trail',
+      author: 'worker',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-silent-node',
+              name: 'silentNode',
+              response: {result: null},
+            },
+          },
+        ],
+      },
+    });
+    const silentNodeEvents = [
+      silentNodeAndLroCall,
+      agentSilentNodeResponse,
+      userLroAnswer,
+    ];
+    expect(hasPausedTrailingEvent(makeCtx(silentNodeEvents))).toBe(true);
+    expect(
+      hasPausedTrailingEvent(
+        new InvocationContext({
+          invocationId: 'inv-trail',
+          agent: silentNodeAgentWithWrapper,
+          session: createSession({
+            id: 'sess-silent-node',
+            appName: 'trail-app',
+            events: silentNodeEvents,
+          }),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      hasPausedTrailingEvent(
+        new InvocationContext({
+          invocationId: 'inv-trail',
+          agent: silentNodeAgentWithBareNode,
+          session: createSession({
+            id: 'sess-silent-node-bare',
+            appName: 'trail-app',
+            events: silentNodeEvents,
+          }),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        }),
+      ),
+    ).toBe(false);
+
+    // Content-less stateDelta-only user events do not count as user replies in
+    // getTrailingCallPauseState and do not mask a preceding plain-text denial.
+    const stateDeltaOnlyUserEvent = createEvent({
+      id: 'evt-user-state-delta-only',
+      invocationId: 'inv-trail',
+      author: 'user',
+      actions: createEventActions({stateDelta: {note: 'metadata'}}),
+    });
+    expect(
+      getTrailingCallPauseState(makeCtx([lroCall, stateDeltaOnlyUserEvent])),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: false});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([
+          origLroCall,
+          gateCall,
+          userPlainNo,
+          stateDeltaOnlyUserEvent,
+          agentRejectionResponse,
+        ]),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+  });
+
+  it('resets states of sibling and nested sub-agents without clearing root state or failing on missing agents', () => {
+    const subSubAgent1 = new LoopAgent({name: 'subSubAgent1'});
+    const subAgent1 = new LoopAgent({
+      name: 'subAgent1',
+      subAgents: [subSubAgent1],
+    });
+    const subAgent2 = new LoopAgent({name: 'subAgent2'});
+    const rootAgent = new LoopAgent({
+      name: 'rootAgent',
+      subAgents: [subAgent1, subAgent2],
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-reset-sub',
+      agent: rootAgent,
+      session: createSession({id: 'sess-reset-sub', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 0}});
+    ctx.setAgentState('subAgent1', {agentState: {step: 1}});
+    ctx.setAgentState('subAgent2', {endOfAgent: true});
+    ctx.setAgentState('subSubAgent1', {agentState: {step: 2}});
+
+    ctx.resetSubAgentStates('rootAgent');
+
+    expect(Object.hasOwn(ctx.agentStates, 'rootAgent')).toBe(true);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subSubAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subSubAgent1')).toBe(false);
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 3}});
+    ctx.resetSubAgentStates('unknownAgent');
+    expect(ctx.agentStates['rootAgent']).toEqual({step: 3});
+
+    const agentLessCtx = new InvocationContext({
+      invocationId: 'inv-no-agent',
+      session: createSession({id: 'sess-no-agent', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    expect(() => agentLessCtx.resetSubAgentStates('rootAgent')).not.toThrow();
+  });
+
+  it('excludes rewound events from getEvents, getUnresolvedLongRunningCallIds, and pause-state helpers', () => {
+    const inv1Call = createEvent({
+      id: 'evt-inv1-call',
+      invocationId: 'inv-1',
+      author: 'worker',
+      branch: 'branchA',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-lro-1', name: 'longTask', args: {}}}],
+      },
+      longRunningToolIds: ['fc-lro-1'],
+    });
+    const inv2BranchCall = createEvent({
+      id: 'evt-inv2-branch-call',
+      invocationId: 'inv-2',
+      author: 'worker',
+      branch: 'branchA',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-rewound', name: 'toolA', args: {}}}],
+      },
+    });
+    const inv2EndOfAgent = createEvent({
+      id: 'evt-inv2-end',
+      invocationId: 'inv-1',
+      author: 'worker',
+      branch: 'branchA',
+      content: {role: 'model', parts: [{text: 'completed wrong'}]},
+      actions: createEventActions({endOfAgent: true}),
+    });
+    const inv2SubBranchUser = createEvent({
+      id: 'evt-inv2-sub-user',
+      invocationId: 'inv-2',
+      author: 'user',
+      branch: 'agent.nodeTool@fc-lro-1',
+      content: {role: 'user', parts: [{text: 'rewound sub-branch input'}]},
+    });
+    const rewindMarker = createEvent({
+      id: 'evt-rewind-marker',
+      invocationId: 'inv-rewind',
+      author: 'user',
+      actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+    });
+    const inv3UserResponseForRewoundCall = createEvent({
+      id: 'evt-inv3-user-fr',
+      invocationId: 'inv-3',
+      author: 'user',
+      branch: 'branchA',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-rewound',
+              name: 'toolA',
+              response: {ok: true},
+            },
+          },
+        ],
+      },
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-1',
+      branch: 'branchA',
+      session: createSession({
+        id: 'sess-rewind-ctx',
+        appName: 'rewind-ctx-app',
+        events: [
+          inv1Call,
+          inv2BranchCall,
+          inv2EndOfAgent,
+          inv2SubBranchUser,
+          rewindMarker,
+          inv3UserResponseForRewoundCall,
+        ],
+      }),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    expect(ctx.getEvents()).toEqual([inv1Call, inv3UserResponseForRewoundCall]);
+    expect(ctx.getEvents({currentInvocation: true})).toEqual([inv1Call]);
+    expect(ctx.getEvents({currentBranch: true})).toEqual([inv1Call]);
+    expect(
+      ctx.getEvents({currentInvocation: true, currentBranch: true}),
+    ).toEqual([inv1Call]);
+
+    ctx.populateInvocationAgentStates();
+    expect(Object.hasOwn(ctx.endOfAgents, 'worker')).toBe(true);
+    expect(ctx.endOfAgents['worker']).toBe(false);
+
+    expect(ctx.getUnresolvedLongRunningCallIds(inv1Call)).toEqual(['fc-lro-1']);
+    expect(ctx.shouldPauseInvocation(inv1Call)).toBe(true);
+
+    const rootCtx = ctx.clone({branch: undefined});
+    expect(getTrailingCallPauseState(ctx)).toEqual({
+      isPaused: true,
+      hasUserEventAfterCall: false,
+    });
+    expect(hasPausedTrailingEvent(ctx)).toBe(true);
+    expect(isLastBranchEventPaused(rootCtx)).toBe(true);
   });
 });

@@ -1335,5 +1335,112 @@ describe('A2ARemoteAgent', () => {
       );
       expect(events[0].turnComplete).toBe(true);
     });
+
+    it('skips message-less status updates, emits status messages and combined artifacts without duplicating chunks, and attaches task and context metadata', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'streamingRemoteAgent',
+        client: mockClient,
+      });
+      const streamEvents: A2AStreamEventData[] = [
+        {
+          kind: 'status-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          final: false,
+          status: {state: 'working'},
+        },
+        {
+          kind: 'status-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          final: false,
+          status: {
+            state: 'working',
+            message: {
+              kind: 'message',
+              messageId: 'status-msg-1',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'working status message'}],
+            },
+          },
+        },
+        {
+          kind: 'artifact-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          append: true,
+          lastChunk: false,
+          artifact: {
+            artifactId: 'artifact-stream-1',
+            parts: [{kind: 'text', text: 'Hello '}],
+          },
+        },
+        {
+          kind: 'artifact-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          append: true,
+          lastChunk: true,
+          artifact: {
+            artifactId: 'artifact-stream-1',
+            parts: [{kind: 'text', text: 'world'}],
+          },
+        },
+        {
+          kind: 'status-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          final: true,
+          status: {state: 'completed'},
+        },
+      ];
+      vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(
+        (async function* () {
+          for (const chunk of streamEvents) {
+            yield chunk;
+          }
+        })(),
+      );
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(4);
+      expect(
+        events.map((event) => ({
+          text: event.content?.parts?.[0]?.text,
+          partial: event.partial,
+          taskId: event.customMetadata?.[AdkMetadataKeys.TASK_ID],
+          contextId: event.customMetadata?.[AdkMetadataKeys.CONTEXT_ID],
+        })),
+      ).toEqual([
+        {
+          text: 'working status message',
+          partial: true,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+        {
+          text: 'Hello ',
+          partial: true,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+        {
+          text: 'world',
+          partial: true,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+        {
+          text: 'Hello world',
+          partial: false,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+      ]);
+    });
   });
 });

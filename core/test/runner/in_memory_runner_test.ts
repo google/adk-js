@@ -290,4 +290,33 @@ describe('InMemoryRunner', () => {
       createContextCacheConfig({ttlSeconds: 3600, minTokens: 1024}),
     );
   });
+
+  it('closes reachable toolsets when disposed with await using', async () => {
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+
+    class DisposableToolset extends BaseToolset {
+      constructor() {
+        super([]);
+      }
+      override async getTools(): Promise<BaseTool[]> {
+        return [];
+      }
+      override async close(): Promise<void> {
+        await closeSpy();
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'disposableInMemoryAgent',
+      tools: [new DisposableToolset()],
+    });
+
+    {
+      await using runner = new InMemoryRunner({agent});
+      expect(runner.agent).toBe(agent);
+      expect(closeSpy).not.toHaveBeenCalled();
+    }
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });

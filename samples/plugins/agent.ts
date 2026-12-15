@@ -38,8 +38,10 @@ import {
   BasePlugin,
   ContextFilterPlugin,
   FunctionTool,
+  GlobalInstructionPlugin,
   InMemoryRunner,
   LlmAgent,
+  ReflectAndRetryToolPlugin,
   SaveFilesAsArtifactsPlugin,
 } from '@google/adk';
 import type {Content} from '@google/genai';
@@ -111,6 +113,13 @@ export const app = new App({
   rootAgent,
   plugins: [
     new CountInvocationPlugin(),
+    new GlobalInstructionPlugin(
+      'Always answer concisely after running any requested tools.',
+    ),
+    new ReflectAndRetryToolPlugin({
+      maxRetries: 2,
+      throwExceptionIfRetryExceeded: false,
+    }),
     new ContextFilterPlugin({numInvocationsToKeep: 5}),
     new SaveFilesAsArtifactsPlugin(),
   ],
@@ -124,6 +133,13 @@ async function main() {
     appName,
     plugins: [
       new CountInvocationPlugin(),
+      new GlobalInstructionPlugin(
+        'Always answer concisely after running any requested tools.',
+      ),
+      new ReflectAndRetryToolPlugin({
+        maxRetries: 2,
+        throwExceptionIfRetryExceeded: false,
+      }),
       new ContextFilterPlugin({numInvocationsToKeep: 5}),
       new SaveFilesAsArtifactsPlugin(),
     ],

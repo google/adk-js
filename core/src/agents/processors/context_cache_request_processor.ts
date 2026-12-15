@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getActiveEvents} from '../../context/compaction_utils.js';
-import {isCompactedEvent} from '../../events/compacted_event.js';
+import {
+  applyCompactionRanges,
+  isCompactionEvent,
+} from '../../context/compaction_utils.js';
 import type {Event} from '../../events/event.js';
 import type {CacheMetadata} from '../../models/cache_metadata.js';
 import type {LlmRequest} from '../../models/llm_request.js';
@@ -13,6 +15,7 @@ import {isSegmentPrefix} from '../../utils/branch_trie.js';
 import {logger} from '../../utils/logger.js';
 import {type InvocationContext, requireAgent} from '../invocation_context.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+import {filterRewoundEvents} from './content_processor_utils.js';
 
 interface ExtractedCacheInfo {
   cacheMetadata?: CacheMetadata;
@@ -38,13 +41,16 @@ function findCacheInfoFromEvents({
     return {};
   }
 
-  const activeEvents = getActiveEvents(events, currentIsolationScope);
+  const activeEvents = applyCompactionRanges(
+    filterRewoundEvents(events),
+    currentIsolationScope,
+  );
   let cacheMetadata: CacheMetadata | undefined;
   let previousTokenCount: number | undefined;
 
   for (let i = activeEvents.length - 1; i >= 0; i--) {
     const event = activeEvents[i];
-    if (isCompactedEvent(event)) {
+    if (isCompactionEvent(event)) {
       continue;
     }
     if (event.author !== agentName) {
@@ -131,8 +137,9 @@ export class ContextCacheRequestProcessor extends BaseLlmRequestProcessor {
   readonly [CONTEXT_CACHE_REQUEST_PROCESSOR_SIGNATURE_SYMBOL] = true;
   /**
    * Attaches `contextCacheConfig`, clones the latest active, visible,
-   * author-matched `cacheMetadata`, and records `cacheableContentsTokenCount`
-   * on the request when context caching is enabled on the invocation.
+   * non-rewound, author-matched `cacheMetadata`, and records
+   * `cacheableContentsTokenCount` on the request when context caching is
+   * enabled on the invocation.
    *
    * @param invocationContext Current invocation context with cache settings
    *     and session history.

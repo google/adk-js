@@ -30,13 +30,13 @@ import {
   Event,
   InvocationContext,
   createEvent,
-  tempInternalStateKey,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../../src/agents/functions.js';
 import {AuthCredential} from '../../src/auth/auth_credential.js';
 import {AuthConfig} from '../../src/auth/auth_tool.js';
 import {bindCredentialResponse} from '../../src/auth/credential_response_binding.js';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 
 vi.mock('node:dns/promises', () => ({
   lookup: async () => [{address: '93.184.216.34', family: 4}],

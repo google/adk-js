@@ -27,13 +27,12 @@ import {
   Choice,
   ClassifierInput,
   isClassifierContentInput,
-  JsonValue,
   MAX_JSON_CONTENT_DEPTH,
   Question,
   serializeAnswer,
   setOwnProperty,
   validateAnswer,
-  validateClassifierInput,
+  validateJSONContent,
   validateQuestion,
 } from './types.js';
 
@@ -109,41 +108,21 @@ function validateAnswerKey(nodeName: string, answerKey: string): void {
   }
 }
 
-function isNonDataObjectInstance(value: object): boolean {
+function isDataObject(value: unknown): value is Record<string, unknown> {
   return (
-    value instanceof Date ||
-    value instanceof Map ||
-    value instanceof Set ||
-    value instanceof WeakMap ||
-    value instanceof WeakSet ||
-    value instanceof RegExp ||
-    value instanceof Error ||
-    value instanceof Promise ||
-    value instanceof ArrayBuffer ||
-    ArrayBuffer.isView(value)
+    typeof value === 'object' &&
+    value !== null &&
+    Object.prototype.toString.call(value) === '[object Object]'
   );
 }
 
-function convertNodeValueToJson(
+function coerceNodeJson(
   value: unknown,
-  depth: number,
-  seen: Set<object>,
-): JsonValue {
-  if (
-    typeof value === 'string' ||
-    typeof value === 'boolean' ||
-    value === null
-  ) {
+  depth = 0,
+  seen = new Set<object>(),
+): unknown {
+  if (value === null || typeof value !== 'object') {
     return value;
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new Error('JSON content numbers must be finite.');
-    }
-    return value + 0;
-  }
-  if (typeof value !== 'object') {
-    throw new Error(`Unsupported value of type ${typeof value} in JSON input.`);
   }
   if (value instanceof Date) {
     if (Number.isNaN(value.getTime())) {
@@ -151,10 +130,8 @@ function convertNodeValueToJson(
     }
     return value.toISOString();
   }
-  if (isNonDataObjectInstance(value)) {
-    throw new Error(
-      `Unsupported ${value.constructor?.name ?? 'object'} instance in JSON input.`,
-    );
+  if (!Array.isArray(value) && !isDataObject(value)) {
+    return value;
   }
   if (depth >= MAX_JSON_CONTENT_DEPTH) {
     throw new Error(
@@ -167,14 +144,14 @@ function convertNodeValueToJson(
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => convertNodeValueToJson(item, depth + 1, seen));
+      return value.map((item) => coerceNodeJson(item, depth + 1, seen));
     }
-    const copy: Record<string, JsonValue> = {};
+    const copy: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
       if (entry === undefined) {
         continue;
       }
-      setOwnProperty(copy, key, convertNodeValueToJson(entry, depth + 1, seen));
+      setOwnProperty(copy, key, coerceNodeJson(entry, depth + 1, seen));
     }
     return copy;
   } finally {
@@ -192,19 +169,11 @@ function toClassifierInput(
     );
   }
   if (typeof nodeInput === 'string' || isClassifierContentInput(nodeInput)) {
-    try {
-      return validateClassifierInput(nodeInput);
-    } catch (error: unknown) {
-      throw new WorkflowDataError(
-        `ClassifierNode '${nodeName}' received an invalid input.`,
-        {cause: error},
-      );
-    }
+    return nodeInput;
   }
-  if (typeof nodeInput === 'object' && !isNonDataObjectInstance(nodeInput)) {
+  if (Array.isArray(nodeInput) || isDataObject(nodeInput)) {
     try {
-      const converted = convertNodeValueToJson(nodeInput, 0, new Set<object>());
-      return validateClassifierInput(converted);
+      return validateJSONContent(coerceNodeJson(nodeInput));
     } catch (error: unknown) {
       throw new WorkflowDataError(
         `ClassifierNode '${nodeName}' received an input that is not valid JSON content.`,
@@ -426,7 +395,6 @@ export class ClassifierNode extends BaseNode {
 
     const route = this.routeFor(answer);
     if (this.answerKey !== undefined) {
-      validateAnswerKey(this.name, this.answerKey);
       ctx.state.set(this.answerKey, serializeAnswer(answer));
     }
     let stateDelta: Record<string, unknown> | undefined;

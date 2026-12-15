@@ -4,8 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Content, FunctionDeclaration, Type} from '@google/genai';
-import {isEqual} from 'lodash-es';
+import {
+  Content,
+  FunctionDeclaration,
+  GroundingMetadata,
+  Type,
+} from '@google/genai';
 
 import {BaseAgent} from '../agents/base_agent.js';
 import {
@@ -13,24 +17,14 @@ import {
   type ResolvedContextCacheConfig,
 } from '../agents/context_cache_config.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
-import {Event} from '../events/event.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
 import {Runner} from '../runner/runner.js';
-import type {
-  AppendEventRequest,
-  BaseSessionService,
-  CreateSessionRequest,
-  DeleteSessionRequest,
-  GetSessionRequest,
-} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {
   defineStateProperty,
   isInternalStateKey,
   publicState,
 } from '../sessions/internal_state.js';
-import type {CompositeSessionKey, Session} from '../sessions/session.js';
-import {sha256Hex} from '../utils/hash_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 
 import {State} from '../sessions/state.js';
@@ -112,24 +106,18 @@ export interface AgentToolConfig {
   /**
    * Whether to inherit plugins registered on the parent runner context.
    * Defaults to `true`, so parent plugins observe and gate nested child runs
-   * (including persistent child session checks such as
-   * {@link ToolCallIntegrityPlugin}). Set to `false` to isolate the child
-   * runner and restore plugin-free nested execution.
+   * (including {@link ToolCallIntegrityPlugin}). Set to `false` to isolate the
+   * child runner and restore plugin-free nested execution.
    */
   includePlugins?: boolean;
 
   /**
-   * Whether to isolate child sessions in an LRU-bounded in-memory store
-   * weakly keyed by the parent session service.
-   *
-   * Useful when wrapping `VertexAiSessionService` or another custom
-   * `BaseSessionService` that cannot partition sessions by derived child
-   * `appName`s (custom services can also opt in directly by setting
-   * `[{@link ISOLATE_CHILD_SESSIONS_SYMBOL}] = true`).
-   * Setting this to `false` never disables isolation for
-   * `VertexAiSessionService` or symbol-marked services.
+   * Whether to forward `GroundingMetadata` from the last child response event
+   * with content into `toolContext.state` at `temp:_adk_grounding_metadata`
+   * when present (leaving any prior value unchanged if omitted). Defaults to
+   * `false`.
    */
-  isolateChildSessions?: boolean;
+  propagateGroundingMetadata?: boolean;
 }
 
 /**
@@ -152,8 +140,8 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
   );
 }
 
-/** Maximum readable prefix length kept in derived child `appName`s. */
-const MAX_CHILD_APP_PREFIX_LENGTH = 48;
+/** Prefix for framework-managed state keys omitted from child sessions. */
+const ADK_STATE_PREFIX = '_adk';
 
 /** Maximum cache TTL in seconds propagated to nested {@link AgentTool} runs. */
 const MAX_CHILD_AGENT_CACHE_TTL_SECONDS = 300;
@@ -173,188 +161,14 @@ function resolveChildContextCacheConfig(
   });
 }
 
-/** Maximum child sessions cached per isolated `VertexAiSessionService` store. */
-export const MAX_ISOLATED_CHILD_SESSIONS = 1024;
-
-const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
-  'google.adk.vertexAiSessionService',
-);
-
-/**
- * Symbol (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) that a
- * custom `BaseSessionService` wrapper (such as one delegating to
- * `VertexAiSessionService`) can define as `true` to opt into isolated,
- * LRU-bounded child session storage in {@link AgentTool}.
- */
-export const ISOLATE_CHILD_SESSIONS_SYMBOL = Symbol.for(
-  'google.adk.agentTool.isolateChildSessions',
-);
-
-/** Options for {@link resolveChildSessionService}. */
-export interface ResolveChildSessionServiceOptions {
-  /**
-   * Whether to isolate child sessions in an LRU-bounded in-memory store weakly
-   * keyed by the parent session service. Setting this to `false` never disables
-   * isolation for `VertexAiSessionService` or services marked with
-   * `Symbol.for('google.adk.agentTool.isolateChildSessions')`
-   * (`ISOLATE_CHILD_SESSIONS_SYMBOL`).
-   */
-  isolateChildSessions?: boolean;
-}
-
-function toSessionMapKey(key: CompositeSessionKey): string {
-  return JSON.stringify([key.appName, key.userId, key.sessionId]);
-}
-
-class BoundedChildSessionService extends InMemorySessionService {
-  private readonly lruKeys = new Map<string, CompositeSessionKey>();
-  private readonly deletingKeys = new Set<string>();
-
-  constructor(private readonly maxSessions = MAX_ISOLATED_CHILD_SESSIONS) {
-    super();
+function propagateGroundingMetadataIfPresent(
+  state: State,
+  shouldPropagate: boolean,
+  groundingMetadata: GroundingMetadata | undefined,
+): void {
+  if (shouldPropagate && groundingMetadata) {
+    state.set('temp:_adk_grounding_metadata', groundingMetadata);
   }
-
-  private touchSessionKey(key: CompositeSessionKey): void {
-    const mapKey = toSessionMapKey(key);
-    if (this.deletingKeys.has(mapKey)) {
-      return;
-    }
-    this.lruKeys.delete(mapKey);
-    this.lruKeys.set(mapKey, key);
-  }
-
-  override async createSession(
-    request: CreateSessionRequest,
-  ): Promise<Session> {
-    const session = await super.createSession(request);
-    this.touchSessionKey({
-      appName: session.appName,
-      userId: session.userId,
-      sessionId: session.id,
-    });
-    while (this.lruKeys.size > this.maxSessions) {
-      const oldest = this.lruKeys.entries().next().value;
-      if (!oldest) {
-        break;
-      }
-      const [oldestMapKey, oldestSessionKey] = oldest;
-      this.lruKeys.delete(oldestMapKey);
-      await this.deleteSession(oldestSessionKey);
-    }
-    return session;
-  }
-
-  override async getSession(
-    request: GetSessionRequest,
-  ): Promise<Session | undefined> {
-    const session = await super.getSession(request);
-    if (session) {
-      this.touchSessionKey({
-        appName: request.appName,
-        userId: request.userId,
-        sessionId: request.sessionId,
-      });
-    }
-    return session;
-  }
-
-  override async deleteSession(request: DeleteSessionRequest): Promise<void> {
-    const mapKey = toSessionMapKey(request);
-    this.lruKeys.delete(mapKey);
-    this.deletingKeys.add(mapKey);
-    try {
-      await super.deleteSession(request);
-    } finally {
-      this.deletingKeys.delete(mapKey);
-    }
-  }
-
-  override async appendEvent(request: AppendEventRequest): Promise<Event> {
-    const event = await super.appendEvent(request);
-    const key: CompositeSessionKey = {
-      appName: request.session.appName,
-      userId: request.session.userId,
-      sessionId: request.session.id,
-    };
-    if (this.lruKeys.has(toSessionMapKey(key))) {
-      this.touchSessionKey(key);
-    }
-    return event;
-  }
-}
-
-/**
- * Dedicated child session stores for parent session services that cannot
- * partition by arbitrary `appName` (such as `VertexAiSessionService`, which
- * ignores `appName` when `agentEngineId` is set or rejects derived names
- * otherwise). Keyed weakly by parent service instance and LRU-bounded so
- * repeated child calls reuse their child session without leaking memory or
- * crossing parent services or callers.
- */
-const isolatedChildSessionServices = new WeakMap<
-  BaseSessionService,
-  BoundedChildSessionService
->();
-
-function requiresIsolatedChildSessions(obj: unknown): boolean {
-  if (typeof obj !== 'object' || obj === null) {
-    return false;
-  }
-  return (
-    (VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
-      obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true) ||
-    (ISOLATE_CHILD_SESSIONS_SYMBOL in obj &&
-      obj[ISOLATE_CHILD_SESSIONS_SYMBOL] === true)
-  );
-}
-
-/**
- * Returns the child session service used by {@link AgentTool} for a parent
- * session service, isolating `VertexAiSessionService` instances, services
- * marked with `ISOLATE_CHILD_SESSIONS_SYMBOL`, and callers requesting
- * `isolateChildSessions: true` into a dedicated LRU-bounded in-memory store.
- */
-export function resolveChildSessionService(
-  parentSessionService: BaseSessionService | undefined,
-  options?: ResolveChildSessionServiceOptions,
-): BaseSessionService {
-  if (!parentSessionService) {
-    return new InMemorySessionService();
-  }
-  if (
-    options?.isolateChildSessions !== true &&
-    !requiresIsolatedChildSessions(parentSessionService)
-  ) {
-    return parentSessionService;
-  }
-  let childService = isolatedChildSessionServices.get(parentSessionService);
-  if (!childService) {
-    childService = new BoundedChildSessionService();
-    isolatedChildSessionServices.set(parentSessionService, childService);
-  }
-  return childService;
-}
-
-/**
- * Derives a deterministic, monotonic, collision-free `appName` for an
- * {@link AgentTool} child runner from `(parentAppName, childAgentName)`.
- *
- * Hashing the JSON tuple prevents delimiter ambiguity, isolates cross-app
- * callers wrapping same-named helper agents, breaks multi-hop cycles such as
- * `A -> B -> A` and `A -> A -> A`, and stays at most 125 characters so it fits
- * inside `DatabaseSessionService`'s 191-character `app_name` column.
- */
-export function deriveChildAppName(
-  parentAppName: string | undefined,
-  childAgentName: string,
-): string {
-  const safePrefix = childAgentName
-    .replace(/[^a-zA-Z0-9._-]/g, '_')
-    .slice(0, MAX_CHILD_APP_PREFIX_LENGTH);
-  const digest = sha256Hex(
-    JSON.stringify([parentAppName ?? null, childAgentName]),
-  );
-  return `${safePrefix}__agent_tool_${digest}`;
 }
 
 /**
@@ -364,14 +178,11 @@ export function deriveChildAppName(
  * application. The agent's input schema is used to define the tool's input
  * parameters, and the agent's output is returned as the tool's result.
  *
- * Child invocations run under an isolated per-parent `appName` derived via
- * `deriveChildAppName` (using an LRU-bounded dedicated child
- * `InMemorySessionService` when the parent uses `VertexAiSessionService`,
- * defines {@link ISOLATE_CHILD_SESSIONS_SYMBOL}
- * (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) as `true`, or sets
- * `isolateChildSessions: true` in `AgentToolConfig`), propagate non-internal
- * `app:` updates across turns via `allowAppStateDelta: true`, and isolate
- * ADK-internal (`__adk_internal_*`) and `temp:` keys in both directions.
+ * Each invocation runs in a fresh ephemeral {@link InMemorySessionService}
+ * session inheriting the parent `appName` (falling back to the wrapped agent's
+ * name when absent), forwarding non-internal parent state (excluding `temp:`,
+ * `_adk*`, and `__adk_internal_*` keys), and merging non-internal, non-`temp:`
+ * emitted state deltas back into `toolContext.state`.
  *
  * @param config The configuration of the agent tool.
  */
@@ -385,7 +196,12 @@ export class AgentTool extends BaseTool {
 
   private readonly includePlugins: boolean;
 
-  private readonly isolateChildSessions: boolean;
+  /**
+   * Whether `GroundingMetadata` from the last child response event with
+   * content is forwarded to `toolContext.state` at
+   * `temp:_adk_grounding_metadata`.
+   */
+  readonly propagateGroundingMetadata: boolean;
 
   constructor(config: AgentToolConfig) {
     super({
@@ -395,7 +211,8 @@ export class AgentTool extends BaseTool {
     this.agent = config.agent;
     this.skipSummarization = config.skipSummarization || false;
     this.includePlugins = config.includePlugins ?? true;
-    this.isolateChildSessions = config.isolateChildSessions ?? false;
+    this.propagateGroundingMetadata =
+      config.propagateGroundingMetadata ?? false;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -467,18 +284,13 @@ export class AgentTool extends BaseTool {
     const parentAppName =
       toolContext.invocationContext.appName ??
       toolContext.invocationContext.session?.appName;
-    const childAppName = deriveChildAppName(parentAppName, this.agent.name);
-
-    const childSessionService = resolveChildSessionService(
-      toolContext.invocationContext.sessionService,
-      {isolateChildSessions: this.isolateChildSessions},
-    );
+    const childAppName = parentAppName ? parentAppName : this.agent.name;
 
     const runner = new Runner({
       appName: childAppName,
       agent: this.agent,
       artifactService: new ForwardingArtifactService(toolContext),
-      sessionService: childSessionService,
+      sessionService: new InMemorySessionService(),
       memoryService:
         toolContext.invocationContext.memoryService ??
         new InMemoryMemoryService(),
@@ -491,47 +303,33 @@ export class AgentTool extends BaseTool {
       ),
     });
 
-    // Strip ADK-internal and temp: keys so internal control-plane state stays
-    // isolated to its owning session while non-internal app:/user:/session keys
-    // propagate across turns.
+    // Strip ADK-internal, _adk*, and temp: keys so internal and framework
+    // control-plane state stays isolated to its owning session while
+    // non-internal app:/user:/session keys propagate into the ephemeral child.
     const parentState = Object.fromEntries(
       Object.entries(publicState(toolContext.state.toRecord())).filter(
-        ([key]) => !key.startsWith(State.TEMP_PREFIX),
+        ([key]) =>
+          !key.startsWith(State.TEMP_PREFIX) &&
+          !key.startsWith(ADK_STATE_PREFIX),
       ),
     );
-    const session = await runner.sessionService.getOrCreateSession({
+    const session = await runner.sessionService.createSession({
       appName: childAppName,
       userId: toolContext.invocationContext.userId,
-      sessionId: toolContext.invocationContext.session.id,
       state: parentState,
     });
-
-    // A reused session still holds the state from the previous call, so carry
-    // over whatever non-internal parent state changed since then. Internal state
-    // keys stay isolated per app boundary and are not shared across AgentTool
-    // calls unless backed by a custom cross-app BaseCredentialService.
-    const stateDelta = Object.fromEntries(
-      Object.entries(parentState).filter(
-        ([key, value]) =>
-          !isEqual(
-            Object.hasOwn(session.state, key) ? session.state[key] : undefined,
-            value,
-          ),
-      ),
-    );
 
     if (toolContext.abortSignal?.aborted) {
       return '';
     }
 
     let lastContent: Content | undefined;
+    let lastGroundingMetadata: GroundingMetadata | undefined;
     for await (const event of new Aclosing(
       runner.runAsync({
         userId: session.userId,
         sessionId: session.id,
         newMessage: content,
-        stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
-        allowAppStateDelta: true,
         abortSignal: toolContext.abortSignal,
       }),
     )) {
@@ -553,6 +351,7 @@ export class AgentTool extends BaseTool {
 
       if (event.content?.parts?.length) {
         lastContent = event.content;
+        lastGroundingMetadata = event.groundingMetadata;
       }
     }
 
@@ -569,11 +368,23 @@ export class AgentTool extends BaseTool {
       .join('\n');
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
-      return validateAndStripAgentOutput(this.agent, mergedText);
+      const toolResult = validateAndStripAgentOutput(this.agent, mergedText);
+      propagateGroundingMetadataIfPresent(
+        toolContext.state,
+        this.propagateGroundingMetadata,
+        lastGroundingMetadata,
+      );
+      return toolResult;
     }
 
     // TODO - b/425992518: In case of output schema, the output should be
     // validated against that schema before being returned.
-    return hasOutputSchema ? JSON.parse(mergedText) : mergedText;
+    const toolResult = hasOutputSchema ? JSON.parse(mergedText) : mergedText;
+    propagateGroundingMetadataIfPresent(
+      toolContext.state,
+      this.propagateGroundingMetadata,
+      lastGroundingMetadata,
+    );
+    return toolResult;
   }
 }

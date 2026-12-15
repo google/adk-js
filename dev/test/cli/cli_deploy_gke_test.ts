@@ -36,16 +36,26 @@ import {
 } from '../../src/utils/file_utils.js';
 import {AdkLogger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
+import {
+  createSpawnChild,
+  EXPECTED_GCLOUD_CMD,
+  FAKE_WIN_GCLOUD_CMD,
+  FAKE_WIN_GCLOUD_PY,
+  FAKE_WIN_PYTHON,
+  FAKE_WIN_SDK_ROOT,
+  getGcloudSubcommandArgs,
+  IS_WIN32,
+  toExpectedGcloudArgs,
+} from './deploy_test_utils.js';
 
-type ExecCallback = (error: Error | null, result?: {stdout: string}) => void;
+const regularFileStat = statSync(process.execPath);
 
-const execMock = vi.fn<(cmd: string, callback: ExecCallback) => void>();
 const spawnMock =
   vi.fn<(cmd: string, args: string[], opts: unknown) => unknown>();
+
 const disposeAllMock = vi.fn<() => Promise<void>>();
 
 vi.mock('node:child_process', () => ({
-  exec: (cmd: string, callback: ExecCallback) => execMock(cmd, callback),
   spawn: (cmd: string, args: string[], opts: unknown) =>
     spawnMock(cmd, args, opts),
 }));
@@ -58,10 +68,24 @@ vi.mock('node:fs/promises', () => {
       .fn()
       .mockRejectedValue(Object.assign(new Error('ENOENT'), {code: 'ENOENT'})),
     mkdir: vi.fn().mockResolvedValue(undefined),
+    readlink: vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error('EINVAL'), {code: 'EINVAL'})),
     realpath: vi.fn((targetPath: string) =>
       Promise.resolve(path.resolve(targetPath)),
     ),
     rm: vi.fn().mockResolvedValue(undefined),
+    stat: vi.fn(async (targetPath: string) => {
+      if (
+        IS_WIN32 &&
+        [FAKE_WIN_GCLOUD_CMD, FAKE_WIN_GCLOUD_PY, FAKE_WIN_PYTHON].includes(
+          String(targetPath),
+        )
+      ) {
+        return regularFileStat;
+      }
+      throw Object.assign(new Error('ENOENT'), {code: 'ENOENT'});
+    }),
   };
   return {
     ...mockFs,
@@ -353,29 +377,71 @@ describe('createGkeDeploymentManifest', () => {
     },
   );
 
-  it.each(['', '.', '..', 'proj with spaces', 'proj\nenv:'])(
-    'rejects invalid project %j',
-    (project) => {
-      expect(() =>
+  function expectInputValidationError(
+    fn: () => unknown,
+    pattern: RegExp,
+  ): void {
+    let caught: unknown;
+    try {
+      fn();
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(InputValidationError);
+    if (caught instanceof Error) {
+      expect(caught.message).toMatch(pattern);
+    }
+  }
+
+  it('rejects empty project with non-empty string InputValidationError', () => {
+    expectInputValidationError(
+      () =>
+        createGkeDeploymentManifest({
+          ...defaultManifestOptions,
+          project: '',
+        }),
+      /project must be a non-empty string/,
+    );
+  });
+
+  it.each([
+    '.',
+    '..',
+    'proj with spaces',
+    'proj\nenv:',
+    '--flag',
+    '-p',
+    'bad/proj',
+    'example.com:my-proj',
+  ])('rejects invalid project %j', (project) => {
+    expectInputValidationError(
+      () =>
         createGkeDeploymentManifest({
           ...defaultManifestOptions,
           project,
         }),
-      ).toThrow(/Invalid project/);
-    },
-  );
+      /Invalid project/,
+    );
+  });
 
-  it.each(['.', '..', 'us central1', 'us-east1\nenv:'])(
-    'rejects invalid region %j',
-    (region) => {
-      expect(() =>
+  it.each([
+    '.',
+    '..',
+    'us central1',
+    'us-east1\nenv:',
+    '--evil',
+    '-r',
+    'us.east1',
+  ])('rejects invalid region %j', (region) => {
+    expectInputValidationError(
+      () =>
         createGkeDeploymentManifest({
           ...defaultManifestOptions,
           region,
         }),
-      ).toThrow(/Invalid region/);
-    },
-  );
+      /Invalid region/,
+    );
+  });
 
   it.each(['', '>=1.0.0', '1.0.0;id', '1.0.0\nkind: Pod'])(
     'rejects invalid adkVersion %j',
@@ -667,13 +733,19 @@ describe('deployToGke', () => {
     sessionServiceUri: 'memory://',
     artifactServiceUri: 'gs://gke-bucket',
     memoryServiceUri: 'rag://corpus-1',
-    allowUnauthenticated: true,
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers({toFake: ['Date']});
     vi.setSystemTime(new Date('2026-11-18T22:00:00Z'));
+
+    if (IS_WIN32) {
+      vi.stubEnv('PATH', path.join(FAKE_WIN_SDK_ROOT, 'bin'));
+      vi.stubEnv('CLOUDSDK_PYTHON', '');
+      vi.stubEnv('CLOUDSDK_PYTHON_ARGS', '');
+      vi.stubEnv('CLOUDSDK_PYTHON_SITEPACKAGES', '');
+    }
 
     vi.spyOn(AdkLogger.prototype, 'info').mockImplementation(() => {});
     vi.spyOn(AdkLogger.prototype, 'warn').mockImplementation(() => {});
@@ -685,9 +757,23 @@ describe('deployToGke', () => {
     (fs.lstat as Mock).mockRejectedValue(
       Object.assign(new Error('ENOENT'), {code: 'ENOENT'}),
     );
+    (fs.readlink as Mock).mockRejectedValue(
+      Object.assign(new Error('EINVAL'), {code: 'EINVAL'}),
+    );
     (fs.realpath as Mock).mockImplementation((targetPath: string) =>
       Promise.resolve(path.resolve(targetPath)),
     );
+    (fs.stat as Mock).mockImplementation(async (targetPath: string) => {
+      if (
+        IS_WIN32 &&
+        [FAKE_WIN_GCLOUD_CMD, FAKE_WIN_GCLOUD_PY, FAKE_WIN_PYTHON].includes(
+          String(targetPath),
+        )
+      ) {
+        return regularFileStat;
+      }
+      throw Object.assign(new Error('ENOENT'), {code: 'ENOENT'});
+    });
     (saveToFile as Mock).mockResolvedValue(undefined);
     (tryToFindFileRecursively as Mock).mockResolvedValue(
       '/workspace/agents/package.json',
@@ -709,20 +795,16 @@ describe('deployToGke', () => {
       };
     });
 
-    execMock.mockImplementation((cmd: string, callback: ExecCallback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(null, {stdout: 'gcloud-default-proj\n'});
-      } else {
-        callback(null, {stdout: ''});
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (
+        subArgs[0] === 'config' &&
+        subArgs[1] === 'get-value' &&
+        subArgs[2] === 'project'
+      ) {
+        return createSpawnChild({stdout: 'gcloud-default-proj\n'});
       }
-    });
-
-    spawnMock.mockReturnValue({
-      on: vi.fn((event: string, cb: (code: number) => void) => {
-        if (event === 'close') {
-          process.nextTick(() => cb(0));
-        }
-      }),
+      return createSpawnChild();
     });
   });
 
@@ -798,8 +880,8 @@ describe('deployToGke', () => {
 
       expect(spawnMock).toHaveBeenCalledTimes(3);
       expect(spawnMock.mock.calls[0]).toEqual([
-        'gcloud',
-        [
+        EXPECTED_GCLOUD_CMD,
+        toExpectedGcloudArgs([
           'builds',
           'submit',
           '--tag',
@@ -809,12 +891,12 @@ describe('deployToGke', () => {
           '--verbosity',
           'debug',
           resolvedDefaultTempFolder,
-        ],
-        expect.objectContaining({stdio: 'inherit'}),
+        ]),
+        expect.objectContaining({stdio: 'inherit', shell: false}),
       ]);
       expect(spawnMock.mock.calls[1]).toEqual([
-        'gcloud',
-        [
+        EXPECTED_GCLOUD_CMD,
+        toExpectedGcloudArgs([
           'container',
           'clusters',
           'get-credentials',
@@ -823,13 +905,13 @@ describe('deployToGke', () => {
           'us-east1',
           '--project',
           'gke-proj',
-        ],
-        expect.objectContaining({stdio: 'inherit'}),
+        ]),
+        expect.objectContaining({stdio: 'inherit', shell: false}),
       ]);
       expect(spawnMock.mock.calls[2]).toEqual([
         'kubectl',
         ['apply', '-f', deploymentYamlPath],
-        expect.objectContaining({stdio: 'inherit'}),
+        expect.objectContaining({stdio: 'inherit', shell: false}),
       ]);
 
       if (withUi) {
@@ -904,16 +986,16 @@ describe('deployToGke', () => {
     }
 
     expect(spawnMock.mock.calls[1]).toEqual([
-      'gcloud',
-      [
+      EXPECTED_GCLOUD_CMD,
+      toExpectedGcloudArgs([
         'container',
         'clusters',
         'get-credentials',
         'my-gke-cluster',
         '--project',
         'gke-proj',
-      ],
-      expect.objectContaining({stdio: 'inherit'}),
+      ]),
+      expect.objectContaining({stdio: 'inherit', shell: false}),
     ]);
 
     for (const [, args] of spawnMock.mock.calls) {
@@ -982,32 +1064,33 @@ describe('deployToGke', () => {
       project: undefined,
     });
 
-    expect(execMock).toHaveBeenCalledWith(
-      'gcloud config get-value project',
-      expect.any(Function),
+    expect(spawnMock).toHaveBeenCalledWith(
+      EXPECTED_GCLOUD_CMD,
+      toExpectedGcloudArgs(['config', 'get-value', 'project']),
+      expect.objectContaining({stdio: ['ignore', 'pipe', 'pipe']}),
     );
     expect(infoSpy).toHaveBeenCalledWith(
       expect.stringContaining('gcloud-default-proj'),
     );
-    expect(spawnMock.mock.calls[0]?.[1]).toContain(
-      'gcr.io/gcloud-default-proj/gke-svc:20261118-220000',
+    expect(
+      getGcloudSubcommandArgs(spawnMock.mock.calls[1]?.[1] ?? []),
+    ).toContain('gcr.io/gcloud-default-proj/gke-svc:20261118-220000');
+    expect(getGcloudSubcommandArgs(spawnMock.mock.calls[2]?.[1] ?? [])).toEqual(
+      [
+        'container',
+        'clusters',
+        'get-credentials',
+        'my-gke-cluster',
+        '--region',
+        'us-east1',
+        '--project',
+        'gcloud-default-proj',
+      ],
     );
-    expect(spawnMock.mock.calls[1]?.[1]).toEqual([
-      'container',
-      'clusters',
-      'get-credentials',
-      'my-gke-cluster',
-      '--region',
-      'us-east1',
-      '--project',
-      'gcloud-default-proj',
-    ]);
   });
 
   it('throws before creating tempFolder when gcloud config project is unset', async () => {
-    execMock.mockImplementation((_cmd: string, callback: ExecCallback) => {
-      callback(null, {stdout: '(unset)\n'});
-    });
+    spawnMock.mockImplementation(() => createSpawnChild({stdout: '(unset)\n'}));
 
     await expect(
       deployToGke({
@@ -1023,9 +1106,9 @@ describe('deployToGke', () => {
   });
 
   it('propagates gcloud config get-value project command failure without creating tempFolder', async () => {
-    execMock.mockImplementation((_cmd: string, callback: ExecCallback) => {
-      callback(new Error('gcloud unavailable'));
-    });
+    spawnMock.mockImplementation(() =>
+      createSpawnChild({emitError: new Error('gcloud unavailable')}),
+    );
 
     await expect(
       deployToGke({
@@ -1066,8 +1149,38 @@ describe('deployToGke', () => {
       expectedError: /Invalid project/,
     },
     {
+      label: 'flag-like project',
+      overrides: {project: '--project-flag'},
+      expectedError: /Invalid project/,
+    },
+    {
+      label: 'short-flag project',
+      overrides: {project: '-p'},
+      expectedError: /Invalid project/,
+    },
+    {
+      label: 'colon-scoped project',
+      overrides: {project: 'example.com:my-proj'},
+      expectedError: /Invalid project/,
+    },
+    {
       label: 'invalid region',
       overrides: {region: 'us-east1\nRUN id'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'flag-like region',
+      overrides: {region: '--region-flag'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'short-flag region',
+      overrides: {region: '-r'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'dotted region',
+      overrides: {region: 'us.east1'},
       expectedError: /Invalid region/,
     },
     {
@@ -1133,7 +1246,9 @@ describe('deployToGke', () => {
 
     expect(createTempDir).toHaveBeenCalledWith('gke_deploy_src');
     expect(isFolderExists).not.toHaveBeenCalled();
-    expect(spawnMock.mock.calls[0]?.[1]).toContain(generatedDir);
+    expect(
+      getGcloudSubcommandArgs(spawnMock.mock.calls[0]?.[1] ?? []),
+    ).toContain(generatedDir);
     expect(fs.rm).toHaveBeenCalledTimes(1);
     expect(fs.rm).toHaveBeenCalledWith(generatedDir, {
       recursive: true,
@@ -1167,15 +1282,9 @@ describe('deployToGke', () => {
       let callCount = 0;
       spawnMock.mockImplementation(() => {
         const currentIndex = callCount++;
-        return {
-          on: vi.fn((event: string, cb: (code: number) => void) => {
-            if (event === 'close') {
-              process.nextTick(() =>
-                cb(currentIndex === failCallIndex ? 1 : 0),
-              );
-            }
-          }),
-        };
+        return createSpawnChild({
+          exitCode: currentIndex === failCallIndex ? 1 : 0,
+        });
       });
 
       await expect(deployToGke(defaultDeployOptions)).rejects.toThrow(
@@ -1255,22 +1364,87 @@ describe('deployToGke', () => {
     },
   );
 
-  it('fails fast before gcloud config, staging, or building when no auth or allowUnauthenticated is configured', async () => {
-    await expect(
-      deployToGke({
+  it.each([
+    {label: 'flag-like', stdout: '--evil-flag\n'},
+    {label: 'colon-scoped', stdout: 'example.com:my-proj\n'},
+  ])(
+    'rejects $label gcloud config project before creating tempFolder or staging',
+    async ({stdout}) => {
+      spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+        const subArgs = getGcloudSubcommandArgs(args);
+        if (
+          subArgs[0] === 'config' &&
+          subArgs[1] === 'get-value' &&
+          subArgs[2] === 'project'
+        ) {
+          return createSpawnChild({stdout});
+        }
+        return createSpawnChild();
+      });
+
+      const rejection = deployToGke({
         ...defaultDeployOptions,
         project: undefined,
         tempFolder: undefined,
-        allowUnauthenticated: undefined,
-      }),
-    ).rejects.toThrow(/Refusing to deploy to GKE without API authentication/);
+      });
+      await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+      await expect(rejection).rejects.toThrow(/Invalid project/);
 
-    expect(execMock).not.toHaveBeenCalled();
-    expect(AgentLoader).not.toHaveBeenCalled();
-    expect(createTempDir).not.toHaveBeenCalled();
-    expect(fs.mkdir).not.toHaveBeenCalled();
-    expect(spawnMock).not.toHaveBeenCalled();
-  });
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(fs.mkdir).not.toHaveBeenCalled();
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    {serviceType: 'LoadBalancer' as const, shouldWarn: true},
+    {serviceType: 'NodePort' as const, shouldWarn: true},
+    {serviceType: 'ClusterIP' as const, shouldWarn: false},
+  ])(
+    'unauthenticated $serviceType deploy sets API warning=$shouldWarn',
+    async ({serviceType, shouldWarn}) => {
+      const warnSpy = vi.spyOn(AdkLogger.prototype, 'warn');
+
+      await deployToGke({
+        ...defaultDeployOptions,
+        serviceType,
+      });
+
+      if (shouldWarn) {
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('WITHOUT API authentication'),
+        );
+      } else {
+        expect(warnSpy).not.toHaveBeenCalledWith(
+          expect.stringContaining('WITHOUT API authentication'),
+        );
+      }
+    },
+  );
+
+  it.each([
+    {label: 'authToken', overrides: {authToken: 'gke-api-token'}},
+    {
+      label: 'authTokenSecretName',
+      overrides: {authTokenSecretName: 'existing-k8s-secret'},
+    },
+  ])(
+    'suppresses the exposed-service SECURITY WARNING on LoadBalancer when $label is set',
+    async ({overrides}) => {
+      const warnSpy = vi.spyOn(AdkLogger.prototype, 'warn');
+
+      await deployToGke({
+        ...defaultDeployOptions,
+        serviceType: 'LoadBalancer',
+        ...overrides,
+      });
+
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining('WITHOUT API authentication'),
+      );
+    },
+  );
 
   it.each([
     {
@@ -1340,14 +1514,13 @@ describe('deployToGke', () => {
       expectedReason: /printable non-whitespace ASCII/,
     },
   ])(
-    'rejects $label immediately without echoing the raw token even when allowUnauthenticated is true',
+    'rejects $label immediately without echoing the raw token',
     async ({overrides, expectedFlag, expectedReason}) => {
       let errorMessage = '';
       try {
         await deployToGke({
           ...defaultDeployOptions,
           tempFolder: undefined,
-          allowUnauthenticated: true,
           ...overrides,
         });
       } catch (error: unknown) {
@@ -1360,7 +1533,6 @@ describe('deployToGke', () => {
       expect(errorMessage).toMatch(expectedReason);
       expect(errorMessage).not.toContain('gke-tok');
 
-      expect(execMock).not.toHaveBeenCalled();
       expect(createTempDir).not.toHaveBeenCalled();
       expect(spawnMock).not.toHaveBeenCalled();
     },
@@ -1371,7 +1543,6 @@ describe('deployToGke', () => {
       deployToGke({
         ...defaultDeployOptions,
         tempFolder: undefined,
-        allowUnauthenticated: undefined,
         authToken: 'tok-1',
         authTokenSecretName: 'existing-secret',
       }),
@@ -1390,7 +1561,6 @@ describe('deployToGke', () => {
         deployToGke({
           ...defaultDeployOptions,
           tempFolder: undefined,
-          allowUnauthenticated: undefined,
           authTokenSecretName,
         }),
       ).rejects.toThrow(/Invalid authTokenSecretName/);
@@ -1406,7 +1576,6 @@ describe('deployToGke', () => {
 
     await deployToGke({
       ...defaultDeployOptions,
-      allowUnauthenticated: undefined,
       a2a: true,
       authToken: apiToken,
       enableDevRoutes: true,
@@ -1417,7 +1586,6 @@ describe('deployToGke', () => {
     );
     const dockerfile = String(dockerfileSaveCall?.[1] ?? '');
     expect(dockerfile).not.toContain(apiToken);
-    expect(dockerfile).not.toContain('--allow_unauthenticated_api');
     expect(dockerfile).toContain('--enable_dev_routes');
 
     const deploymentYamlPath = path.join(
@@ -1439,7 +1607,6 @@ describe('deployToGke', () => {
 
     await deployToGke({
       ...defaultDeployOptions,
-      allowUnauthenticated: undefined,
       a2a: true,
       authTokenSecretName: 'existing-k8s-secret',
     });
@@ -1468,38 +1635,11 @@ describe('deployToGke', () => {
     expect(warnSpy).toHaveBeenCalledWith(WITH_UI_WARNING_MESSAGE);
   });
 
-  it.each([
-    {label: 'authToken', overrides: {authToken: 'gke-api-token'}},
-    {
-      label: 'authTokenSecretName',
-      overrides: {authTokenSecretName: 'existing-k8s-secret'},
-    },
-  ])(
-    'rejects combining --allow_unauthenticated_api with $label before staging',
-    async ({overrides}) => {
-      await expect(
-        deployToGke({
-          ...defaultDeployOptions,
-          tempFolder: undefined,
-          allowUnauthenticated: true,
-          ...overrides,
-        }),
-      ).rejects.toThrow(
-        /Cannot combine --allow_unauthenticated_api with --auth_token or --auth_token_secret_name/,
-      );
-
-      expect(execMock).not.toHaveBeenCalled();
-      expect(createTempDir).not.toHaveBeenCalled();
-      expect(spawnMock).not.toHaveBeenCalled();
-    },
-  );
-
   it('creates tempFolder with 0o700 permissions and logs rollout restart guidance when auth Secrets are configured', async () => {
     const infoSpy = vi.spyOn(AdkLogger.prototype, 'info');
 
     await deployToGke({
       ...defaultDeployOptions,
-      allowUnauthenticated: undefined,
       authToken: 'gke-api-token',
     });
 
@@ -1580,11 +1720,44 @@ describe('deployToGke', () => {
       });
     });
 
-    it.each([
+    it('rejects a symlink --temp_folder target across all platforms before AgentLoader, isFolderExists, or fs.rm', async () => {
+      const symlinkStat = Object.assign(statSync(process.execPath), {
+        isDirectory: () => false,
+        isSymbolicLink: () => true,
+      });
+      const linkPath = path.resolve(
+        os.tmpdir(),
+        'adk-gke-symlink-guard',
+        'link',
+      );
+      (fs.lstat as Mock).mockImplementation(async (targetPath) => {
+        if (String(targetPath) === linkPath) {
+          return symlinkStat;
+        }
+        return statSync(os.tmpdir());
+      });
+
+      await expect(
+        deployToGke({
+          ...defaultDeployOptions,
+          agentPath: '/workspace/agents/my-agent',
+          appName: 'my-agent',
+          tempFolder: linkPath,
+        }),
+      ).rejects.toThrow(/existing non-directory file/);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(isFolderExists).not.toHaveBeenCalled();
+      expect(fs.rm).not.toHaveBeenCalled();
+      expect(fs.mkdir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === 'win32').each([
       {label: 'symlink/..', suffix: '..'},
       {label: 'symlink/../target', suffix: `..${path.sep}target`},
     ])(
-      'rejects $label before AgentLoader, isFolderExists, or fs.rm',
+      'rejects $label on POSIX before AgentLoader, isFolderExists, or fs.rm',
       async ({suffix}) => {
         const dirStat = statSync(os.tmpdir());
         const symlinkStat = Object.assign(statSync(process.execPath), {
@@ -1593,11 +1766,32 @@ describe('deployToGke', () => {
         });
         const stagingRoot = path.resolve(os.tmpdir(), 'adk-gke-symlink-guard');
         const linkPath = path.join(stagingRoot, 'link');
+        const victimRoot = path.resolve(os.tmpdir(), 'adk-gke-victim');
+        const victimProject = path.join(victimRoot, 'project');
         (fs.lstat as Mock).mockImplementation(async (targetPath) => {
           if (String(targetPath) === linkPath) {
             return symlinkStat;
           }
           return dirStat;
+        });
+        (fs.readlink as Mock).mockImplementation(async (targetPath) => {
+          if (String(targetPath) === linkPath) {
+            return victimProject;
+          }
+          throw Object.assign(new Error('EINVAL'), {code: 'EINVAL'});
+        });
+        (fs.realpath as Mock).mockImplementation(async (targetPath) => {
+          const str = String(targetPath);
+          if (str === `${linkPath}${path.sep}..`) {
+            return victimRoot;
+          }
+          if (str === `${linkPath}${path.sep}..${path.sep}target`) {
+            return path.join(victimRoot, 'target');
+          }
+          if (str === linkPath) {
+            return victimProject;
+          }
+          return path.resolve(str);
         });
 
         await expect(
@@ -1607,7 +1801,7 @@ describe('deployToGke', () => {
             appName: 'my-agent',
             tempFolder: `${linkPath}${path.sep}${suffix}`,
           }),
-        ).rejects.toThrow(/symlink/);
+        ).rejects.toThrow(/symbolic link/);
 
         expect(AgentLoader).not.toHaveBeenCalled();
         expect(isFolderExists).not.toHaveBeenCalled();
@@ -1641,7 +1835,9 @@ describe('deployToGke', () => {
         mode: 0o700,
       });
       expect(fs.chmod).toHaveBeenCalledWith(safeStaging, 0o700);
-      expect(spawnMock.mock.calls[0]?.[1]).toContain(safeStaging);
+      expect(
+        getGcloudSubcommandArgs(spawnMock.mock.calls[0]?.[1] ?? []),
+      ).toContain(safeStaging);
       expect(fs.rm).toHaveBeenNthCalledWith(2, safeStaging, {
         recursive: true,
         force: true,

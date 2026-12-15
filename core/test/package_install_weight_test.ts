@@ -22,12 +22,21 @@ import {describe, expect, it} from 'vitest';
 
 const CORE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+type ExportTarget = string | {[condition: string]: ExportTarget};
+
 interface CorePackageJson {
   dependencies: Record<string, string>;
   devDependencies: Record<string, string>;
   peerDependencies: Record<string, string>;
   peerDependenciesMeta?: Record<string, {optional?: boolean}>;
-  exports: Record<string, Record<string, string> | string>;
+  exports: Record<string, ExportTarget>;
+}
+
+function collectExportTargets(target: ExportTarget): string[] {
+  if (typeof target === 'string') {
+    return [target];
+  }
+  return Object.values(target).flatMap(collectExportTargets);
 }
 
 const pkg: CorePackageJson = JSON.parse(
@@ -104,6 +113,10 @@ describe('core/package.json install weight', () => {
       expect(spec).toMatch(/^[\^~><=]|x|\*/);
     },
   );
+
+  it('does not depend on orphaned jsonpath-plus', () => {
+    expect(pkg.dependencies).not.toHaveProperty('jsonpath-plus');
+  });
 });
 
 describe('core/package.json subpath exports', () => {
@@ -113,13 +126,15 @@ describe('core/package.json subpath exports', () => {
   const subpaths = Object.entries(pkg.exports).filter(
     ([subpath, target]) =>
       subpath !== '.' && !subpath.includes('*') && typeof target === 'object',
-  ) as Array<[string, Record<string, string>]>;
+  ) as Array<[string, Record<string, ExportTarget>]>;
 
   it('exports the situational subsystems as their own entry points', () => {
     expect(subpaths.map(([subpath]) => subpath).sort()).toEqual([
       './a2a',
       './agents/agent-engine',
       './artifacts/gcs',
+      './internal',
+      './labs/classifiers',
       './sessions/database',
       './telemetry/gcp',
       './tools/mcp',
@@ -130,12 +145,12 @@ describe('core/package.json subpath exports', () => {
   it.each(subpaths)(
     '%s maps every condition onto a module that exists in src',
     (_subpath, conditions) => {
-      for (const target of Object.values(conditions)) {
-        // `./dist/<esm|cjs|types>/a/b.<js|d.ts>` is emitted from
+      for (const target of collectExportTargets(conditions)) {
+        // `./dist/<esm|cjs|types|web>/a/b.<js|d.ts>` is emitted from
         // `./src/a/b.ts`, so the source is what has to exist here: `dist` is a
         // build artifact and is absent on a clean checkout.
         const source = target
-          .replace(/^\.\/dist\/(esm|cjs|types)\//, './src/')
+          .replace(/^\.\/dist\/(esm|cjs|types|web)\//, './src/')
           .replace(/\.d\.ts$|\.js$/, '.ts');
         expect(() =>
           readFileSync(join(CORE_DIR, source), 'utf8'),

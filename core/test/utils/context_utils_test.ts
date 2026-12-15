@@ -5,7 +5,6 @@
  */
 
 import {
-  Aclosing,
   BaseAgent,
   Event,
   InMemorySessionService,
@@ -13,7 +12,6 @@ import {
   PluginManager,
   createEvent,
   createRunConfig,
-  isAclosing,
 } from '@google/adk';
 import {context, trace} from '@opentelemetry/api';
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
@@ -32,6 +30,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import {Aclosing, isAclosing} from '../../src/utils/context_utils.js';
 import {logger} from '../../src/utils/logger.js';
 
 function asOptional<T>(value: T): T | undefined {

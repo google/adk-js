@@ -252,6 +252,23 @@ function bearerJwtScheme(): OpenAPIV3.HttpSecurityScheme {
   return {type: 'http', scheme: 'bearer', bearerFormat: 'JWT'};
 }
 
+/**
+ * Builds the OAuth2 client-credentials scheme for Google service-account
+ * credentials so `CredentialManager` treats them as a client-credentials flow
+ * and exchanges them via `ServiceAccountCredentialExchanger`.
+ */
+function serviceAccountAuthScheme(): OpenAPIV3.OAuth2SecurityScheme {
+  return {
+    type: 'oauth2',
+    flows: {
+      clientCredentials: {
+        tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+        scopes: {},
+      },
+    },
+  };
+}
+
 /** Builds the synthesized `Authorization: Bearer …` parameter and its value. */
 function bearerTokenParam(
   authScheme: AuthScheme,
@@ -329,8 +346,8 @@ export function tokenToSchemeCredential(
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from a raw Google
- * service-account JSON object.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from a raw Google service-account JSON object.
  *
  * @param config The parsed service-account key file.
  * @param scopes The scopes to request.
@@ -351,12 +368,12 @@ export function serviceAccountRecordToSchemeCredential(
       scopes,
     },
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from an already
- * built `ServiceAccount`.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from an already built `ServiceAccount`.
  *
  * @param config The service-account configuration.
  * @returns A `[scheme, credential]` pair.
@@ -368,7 +385,7 @@ export function serviceAccountSchemeCredential(
     authType: AuthCredentialTypes.SERVICE_ACCOUNT,
     serviceAccount: config,
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
@@ -439,7 +456,8 @@ export function openidRecordToSchemeCredential(
  * Fetches an OpenID Connect discovery document and pairs it with a client
  * secret.
  *
- * Validates `openidUrl` with {@link assertSafeOutboundUrl} requiring HTTPS and
+ * Validates `openidUrl` with `assertSafeOutboundUrl` (requiring HTTPS
+ * and opting in to unresolved non-IP hostnames in non-Node browsers) and
  * blocks HTTP redirects before issuing the request.
  *
  * @param openidUrl The OpenID Connect discovery URL.
@@ -457,6 +475,7 @@ export async function openidUrlToSchemeCredential(
 ): Promise<[OpenIdConnectWithConfig, AuthCredential]> {
   const validatedUrl = await assertSafeOutboundUrl(openidUrl, {
     requireHttps: true,
+    allowUnresolvedInBrowser: true,
   });
 
   let response: Response;

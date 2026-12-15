@@ -173,6 +173,77 @@ A callback can also change its input in place, for example add text to `llmReque
 
 Build a verdict with `toolResultClassification({status: 'ERROR' | 'OK', errorMessage?: string | null})`. Returning `'ERROR'` logs the call as `TOOL ERROR`, returning `'OK'` logs it as `TOOL COMPLETED` (overriding the built-in MCP `isError` check), and returning `null` or `undefined` leaves the result to the built-in rules.
 
+### `GlobalInstructionPlugin`
+
+`new GlobalInstructionPlugin(globalInstruction?, name?)` prepends one application-wide instruction to `llmRequest.config.systemInstruction` in `beforeModelCallback` across every agent on the runner:
+
+| Parameter           | Type                            | Default                | Description                                                                                                                                                               |
+| :------------------ | :------------------------------ | :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `globalInstruction` | `string \| InstructionProvider` | `undefined`            | Instruction prepended to every model request. String values expand `{stateKey}` placeholders with session state; functions receive `ReadonlyContext` and return a string. |
+| `name`              | `string`                        | `'global_instruction'` | The name of the plugin instance.                                                                                                                                          |
+
+```ts
+import type {ReadonlyContext} from '@google/adk';
+import {GlobalInstructionPlugin} from '@google/adk';
+
+const staticGlobalPlugin = new GlobalInstructionPlugin(
+  'Always answer in one concise paragraph.',
+);
+
+const dynamicGlobalPlugin = new GlobalInstructionPlugin(
+  (ctx: ReadonlyContext) =>
+    `You are assisting user ${ctx.invocationContext.userId}.`,
+  'dynamicGlobalInstruction',
+);
+```
+
+### `ReflectAndRetryToolPlugin`
+
+`new ReflectAndRetryToolPlugin(options?)` intercepts thrown tool errors (and errors extracted from normal tool responses via `extractErrorFromResult`) and returns structured guidance so the model can correct its arguments and retry up to `maxRetries` times. Built-in tool failure payloads use `snake_case` keys (`response_type`, `error_type`, `error_details`, `retry_count`, `reflection_guidance`) as the model-facing contract. The package also exports `TrackingScope`, `ToolReflectionContext`, `ToolReflectionGuidanceProvider`, `PerToolFailuresCounter`, `ToolFailureResponse`, and `REFLECT_AND_RETRY_RESPONSE_TYPE`.
+
+| Option                          | Type                                       | Default                       | Description                                                                                                                                                                      |
+| :------------------------------ | :----------------------------------------- | :---------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                          | `string`                                   | `'reflect_retry_tool_plugin'` | The name of the plugin instance.                                                                                                                                                 |
+| `maxRetries`                    | `number`                                   | `3`                           | Maximum consecutive failures per tool before giving up (`0` disables retries). Must be a non-negative integer; invalid values throw `RangeError`.                                |
+| `throwExceptionIfRetryExceeded` | `boolean`                                  | `true`                        | Rethrows the final error once retries are exhausted. When `false`, returns structured retry-exceeded guidance instead.                                                           |
+| `trackingScope`                 | `TrackingScope`                            | `TrackingScope.INVOCATION`    | Scope for failure counters: `TrackingScope.INVOCATION` (cleared when a run ends or fails) or `TrackingScope.GLOBAL` (shared across runs).                                        |
+| `reflectionGuidance`            | `string \| ToolReflectionGuidanceProvider` | `undefined`                   | Custom guidance text or sync/async provider receiving `ToolReflectionContext` on retry attempts. `undefined` uses the built-in guidance; `''` is preserved without falling back. |
+| `retryExceededGuidance`         | `string \| ToolReflectionGuidanceProvider` | `undefined`                   | Custom guidance text or sync/async provider once retries are exceeded and `throwExceptionIfRetryExceeded` is `false`. Not called when rethrowing.                                |
+
+```ts
+import type {BaseTool, Context, ToolReflectionContext} from '@google/adk';
+import {ReflectAndRetryToolPlugin, TrackingScope} from '@google/adk';
+
+const retryPlugin = new ReflectAndRetryToolPlugin({
+  maxRetries: 2,
+  throwExceptionIfRetryExceeded: false,
+  trackingScope: TrackingScope.INVOCATION,
+  reflectionGuidance: (ctx: ToolReflectionContext) =>
+    `${ctx.defaultGuidance}\nCheck required fields for ${ctx.toolName}.`,
+});
+
+class StatusErrorRetryPlugin extends ReflectAndRetryToolPlugin {
+  override async extractErrorFromResult({
+    result,
+  }: {
+    tool: BaseTool;
+    toolArgs: Record<string, unknown>;
+    toolContext: Context;
+    result: unknown;
+  }): Promise<unknown | undefined> {
+    if (
+      typeof result === 'object' &&
+      result !== null &&
+      'status' in result &&
+      result.status === 'error'
+    ) {
+      return result;
+    }
+    return undefined;
+  }
+}
+```
+
 ## Advanced applications
 
 ### Registering plugins on an `App`
@@ -252,8 +323,8 @@ countCall('beforeToolCallback');
 - `SaveFilesAsArtifactsPlugin` (`SaveFilesAsArtifactsPluginOptions`) - Saves `inlineData` uploads from user messages as artifacts, attaches optional `fileData` references, and flushes `actions.artifactDelta` on agent start (preferred over deprecated `RunConfig.saveInputBlobsAsArtifacts`).
 - `LoggingPlugin` (`LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`) - Logs the user message, the agent runs, the model requests and responses (including `finishReason`), the tool calls and tool result errors, and the events (including workflow `nodeInfo` paths, outputs and node errors).
 - `DebugLoggingPlugin` - Records the same interactions in detail for each invocation. It is in the Node.js entry point only.
-- `GlobalInstructionPlugin` - Adds one instruction to the model requests of every agent.
-- `ReflectAndRetryToolPlugin` and `ReflectAndRetryModelPlugin` - Make the model reflect on a failed tool call or a failed model response and try again, up to a limit.
+- `GlobalInstructionPlugin` - Adds one static or dynamic instruction to the model requests of every agent via `beforeModelCallback`.
+- `ReflectAndRetryToolPlugin` (`ReflectAndRetryToolPluginOptions`, `TrackingScope`, `ToolReflectionContext`, `ToolReflectionGuidanceProvider`, `PerToolFailuresCounter`) and `ReflectAndRetryModelPlugin` - Make the model reflect on a failed tool call or a failed model response and try again, up to a limit.
 - `SecurityPlugin` - Checks each tool call against a policy engine.
 - `ToolCallIntegrityPlugin` - Stamps function calls and rejects a function call in the session that fails its integrity check.
 
@@ -269,4 +340,4 @@ countCall('beforeToolCallback');
 
 ## Related samples
 
-- [`samples/plugins/`](../../../samples/plugins/README.md) - Runnable `hello_world` agent with a `CountInvocationPlugin` that counts agent runs, model requests and tool calls.
+- [`samples/plugins/`](../../../samples/plugins/README.md) - Runnable `hello_world` agent registering `CountInvocationPlugin`, `GlobalInstructionPlugin`, `ReflectAndRetryToolPlugin`, `ContextFilterPlugin`, and `SaveFilesAsArtifactsPlugin`.

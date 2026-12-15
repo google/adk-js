@@ -490,6 +490,181 @@ describe('Claude conversion helpers', () => {
         'toolu_fallback_1',
       );
     });
+
+    it('remaps an incoming literal toolu_fallback_0 consistently when an invalid ID minted it first', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize('bad id!', 'lookupTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'searchTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('bad id!', 'lookupTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'searchTool', false)).toBe(
+        'toolu_fallback_1',
+      );
+    });
+
+    it('remaps an incoming literal toolu_fallback_0 when missing IDs minted it first without corrupting unpaired queues', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize(undefined, 'lookupTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize('', 'searchTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'literalTool', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'literalTool', false)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(sanitizer.sanitize('', 'searchTool', false)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize(undefined, 'lookupTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+
+      const emptyFirst = new ToolUseIdSanitizer();
+      expect(emptyFirst.sanitize('', 'lookupTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(emptyFirst.sanitize('toolu_fallback_0', 'literalTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(
+        emptyFirst.sanitize('toolu_fallback_0', 'literalTool', false),
+      ).toBe('toolu_fallback_1');
+      expect(emptyFirst.sanitize('', 'lookupTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+    });
+
+    it('resolves chained fallback collisions and skips pre-existing valid fallback IDs', () => {
+      const chained = new ToolUseIdSanitizer();
+
+      expect(chained.sanitize('bad id!', 'toolA', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(chained.sanitize('toolu_fallback_0', 'toolB', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(chained.sanitize('toolu_fallback_1', 'toolC', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(chained.sanitize('toolu_fallback_0', 'toolB', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(chained.sanitize('toolu_fallback_0', 'toolB', false)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(chained.sanitize('toolu_fallback_1', 'toolC', false)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(chained.sanitize('bad id!', 'toolA', false)).toBe(
+        'toolu_fallback_0',
+      );
+
+      const mixed = new ToolUseIdSanitizer();
+      expect(mixed.sanitize('toolu_fallback_1', 'validTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(mixed.sanitize('bad id!', 'invalidTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(mixed.sanitize('toolu_fallback_0', 'literalTool', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(mixed.sanitize('toolu_fallback_1', 'validTool', false)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(mixed.sanitize('bad id!', 'invalidTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(mixed.sanitize('toolu_fallback_0', 'literalTool', false)).toBe(
+        'toolu_fallback_2',
+      );
+    });
+
+    it('produces unique tool_use IDs and matching tool_result IDs in contentToMessageParam across mixed fallback collisions', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const assistantMessage = contentToMessageParam(
+        {
+          role: 'model',
+          parts: [
+            {functionCall: {id: 'bad id!', name: 'toolAlpha', args: {}}},
+            {functionCall: {name: 'toolBeta', args: {}}},
+            {
+              functionCall: {
+                id: 'toolu_fallback_0',
+                name: 'toolGamma',
+                args: {},
+              },
+            },
+          ],
+        },
+        sanitizer,
+      );
+      const userMessage = contentToMessageParam(
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'toolu_fallback_0',
+                name: 'toolGamma',
+                response: {result: 'gamma'},
+              },
+            },
+            {
+              functionResponse: {
+                name: 'toolBeta',
+                response: {result: 'beta'},
+              },
+            },
+            {
+              functionResponse: {
+                id: 'bad id!',
+                name: 'toolAlpha',
+                response: {result: 'alpha'},
+              },
+            },
+          ],
+        },
+        sanitizer,
+      );
+
+      const assistantBlocks = Array.isArray(assistantMessage.content)
+        ? assistantMessage.content
+        : [];
+      const userBlocks = Array.isArray(userMessage.content)
+        ? userMessage.content
+        : [];
+      const toolUseIds = assistantBlocks.flatMap((block) =>
+        block.type === 'tool_use' ? [block.id] : [],
+      );
+      const toolResultIds = userBlocks.flatMap((block) =>
+        block.type === 'tool_result' ? [block.tool_use_id] : [],
+      );
+
+      expect(toolUseIds).toEqual([
+        'toolu_fallback_0',
+        'toolu_fallback_1',
+        'toolu_fallback_2',
+      ]);
+      expect(new Set(toolUseIds).size).toBe(3);
+      expect(toolResultIds).toEqual([
+        'toolu_fallback_2',
+        'toolu_fallback_1',
+        'toolu_fallback_0',
+      ]);
+      expect(new Set(toolResultIds)).toEqual(new Set(toolUseIds));
+    });
   });
 
   describe('partToMessageBlock', () => {

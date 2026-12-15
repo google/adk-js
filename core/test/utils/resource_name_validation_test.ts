@@ -7,24 +7,26 @@
 import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {inspect} from 'node:util';
 
+import {InputValidationError} from '@google/adk';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
-  InputValidationError,
-  SAFE_ARTIFACT_SEGMENT_RE,
+  assertSafeArtifactSegment,
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
+  assertSafeGcsBucketName,
   assertSafeOutboundUrl,
   assertSafeUrlSegment,
   buildGcpResourceName,
   buildGcsArtifactKey,
+  GCS_BUCKET_NAME_RE,
+  isSafeSessionArtifactFilename,
+  matchesConfiguredProject,
   parseReasoningEngineResourceName,
   parseSandboxResourceName,
+  SAFE_ARTIFACT_SEGMENT_RE,
   validateGcpResourcePath,
   validatePathSegment,
-} from '@google/adk';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import {
-  matchesConfiguredProject,
   validateScopedOperationName,
 } from '../../src/utils/resource_name_validation.js';
 
@@ -71,6 +73,46 @@ describe('validatePathSegment', () => {
     expect(() =>
       validatePathSegment(value as unknown as string, 'appName'),
     ).toThrow(InputValidationError);
+  });
+});
+
+describe('isSafeSessionArtifactFilename', () => {
+  it.each([
+    'chart1.png',
+    'chart.v2.png',
+    '.hidden',
+    '..child',
+    'my chart.png',
+    '__proto__',
+  ])('accepts valid session artifact filename %j', (value) => {
+    expect(isSafeSessionArtifactFilename(value)).toBe(true);
+  });
+
+  it.each([
+    undefined,
+    null,
+    123,
+    {},
+    '',
+    '   ',
+    ' chart.png',
+    'chart.png ',
+    'user:shared.png',
+    'USER:shared.png',
+    '../../escape.png',
+    '/abs.png',
+    'sub/dir.png',
+    'a\\b.png',
+    'C:chart.png',
+    '.',
+    '..',
+    '...',
+    'metadata.json',
+    'METADATA.JSON.',
+    'bad\x00name.png',
+    'bad\nname.png',
+  ])('rejects unsafe or non-session artifact filename %j', (value) => {
+    expect(isSafeSessionArtifactFilename(value)).toBe(false);
   });
 });
 
@@ -174,13 +216,25 @@ describe('assertSafeUrlSegment', () => {
 });
 
 describe('assertSafeGcpProjectId', () => {
-  it('accepts numeric, hyphenated, underscored, and dotted IDs up to 128 chars', () => {
+  it('accepts numeric, hyphenated, underscored, dotted, and legacy domain:project IDs up to 128 chars', () => {
     expect(assertSafeGcpProjectId('123456789012')).toBe('123456789012');
     expect(assertSafeGcpProjectId('test-project')).toBe('test-project');
     expect(assertSafeGcpProjectId('my_project.v1')).toBe('my_project.v1');
     expect(assertSafeGcpProjectId('a')).toBe('a');
+    expect(assertSafeGcpProjectId('example.com:my-proj')).toBe(
+      'example.com:my-proj',
+    );
+    expect(assertSafeGcpProjectId('google.com:my-proj')).toBe(
+      'google.com:my-proj',
+    );
+    expect(assertSafeGcpProjectId('sub.domain.co.uk:123456')).toBe(
+      'sub.domain.co.uk:123456',
+    );
     const maxLenId = 'p'.repeat(128);
     expect(assertSafeGcpProjectId(maxLenId)).toBe(maxLenId);
+    const maxDomainProjId = `example.com:${'p'.repeat(128 - 'example.com:'.length)}`;
+    expect(maxDomainProjId).toHaveLength(128);
+    expect(assertSafeGcpProjectId(maxDomainProjId)).toBe(maxDomainProjId);
   });
 
   it.each([
@@ -189,12 +243,26 @@ describe('assertSafeGcpProjectId', () => {
     123,
     '',
     'p'.repeat(129),
+    `example.com:${'p'.repeat(129 - 'example.com:'.length)}`,
     '-leading-dash',
     '.leading-dot',
     '_leading-underscore',
     '..',
     'proj..ect',
-    'example.com:my-proj',
+    'http:localhost',
+    'C:evil',
+    'my-proj:action',
+    'example.com:',
+    ':my-proj',
+    '.example.com:my-proj',
+    'example.com.:my-proj',
+    'example..com:my-proj',
+    '-.-:p',
+    '-example.com:my-proj',
+    'example-.com:my-proj',
+    'example.com-:my-proj',
+    'example.com:my..proj',
+    'example.com:my-proj:extra',
     'proj/sub',
     'proj?q=1',
     'proj#frag',
@@ -452,12 +520,45 @@ describe('buildGcpResourceName', () => {
 });
 
 describe('validateGcpResourcePath', () => {
-  it('accepts valid relative resource paths', () => {
+  it('accepts valid relative resource paths including domain-scoped projects', () => {
     const path = 'projects/test-project/locations/us-central1/endpoints/ep-1';
     expect(validateGcpResourcePath(path)).toBe(path);
     expect(
       validateGcpResourcePath(`${path}:predict`, {allowedTrailingAction: true}),
     ).toBe(`${path}:predict`);
+
+    for (const domainPath of [
+      'projects/google.com:my-proj',
+      'projects/google.com:123456',
+      'projects/google.com:my-proj/locations/us-central1/endpoints/ep-1',
+    ]) {
+      expect(validateGcpResourcePath(domainPath)).toBe(domainPath);
+      expect(
+        validateGcpResourcePath(domainPath, {allowedTrailingAction: true}),
+      ).toBe(domainPath);
+    }
+    expect(
+      validateGcpResourcePath(
+        'projects/google.com:my-proj/locations/us-central1/endpoints/ep-1:predict',
+        {allowedTrailingAction: true},
+      ),
+    ).toBe(
+      'projects/google.com:my-proj/locations/us-central1/endpoints/ep-1:predict',
+    );
+  });
+
+  it('treats dotted colon-containing second segments after projects as domain-scoped project IDs before trailing-action parsing', () => {
+    expect(validateGcpResourcePath('projects/my.proj:cancel')).toBe(
+      'projects/my.proj:cancel',
+    );
+    expect(() => validateGcpResourcePath('projects/my-proj:cancel')).toThrow(
+      InputValidationError,
+    );
+    expect(
+      validateGcpResourcePath('projects/my-proj:cancel', {
+        allowedTrailingAction: true,
+      }),
+    ).toBe('projects/my-proj:cancel');
   });
 
   it.each([
@@ -477,6 +578,7 @@ describe('validateGcpResourcePath', () => {
     'projects/p\x00',
     'projects\\p',
     'projects/p:action',
+    'projects/my-proj:action',
     'projects/p:action/sub',
     'projects/p with space',
     '@evil.com/projects/p',
@@ -541,6 +643,16 @@ describe('validateGcpResourcePath', () => {
       }),
     ).toThrow(InputValidationError);
     expect(() =>
+      validateGcpResourcePath('projects/C:evil/locations/l', {
+        allowedTrailingAction: true,
+      }),
+    ).toThrow(InputValidationError);
+    expect(() =>
+      validateGcpResourcePath('projects/google.com:my-proj:predict', {
+        allowedTrailingAction: true,
+      }),
+    ).toThrow(InputValidationError);
+    expect(() =>
       validateGcpResourcePath('projects/:predict', {
         allowedTrailingAction: true,
       }),
@@ -549,11 +661,49 @@ describe('validateGcpResourcePath', () => {
 });
 
 describe('SAFE_ARTIFACT_SEGMENT_RE and buildGcsArtifactKey', () => {
-  it('matches valid artifact segments up to 256 chars and rejects longer ones', () => {
-    expect(SAFE_ARTIFACT_SEGMENT_RE.test('user.name@org')).toBe(true);
-    expect(SAFE_ARTIFACT_SEGMENT_RE.test('a'.repeat(256))).toBe(true);
-    expect(SAFE_ARTIFACT_SEGMENT_RE.test('a'.repeat(257))).toBe(false);
-    expect(SAFE_ARTIFACT_SEGMENT_RE.test('../evil')).toBe(false);
+  it('matches valid artifact segments up to 256 chars including +, :, spaces, Unicode, and leading dots', () => {
+    for (const validSegment of [
+      'user.name@org',
+      'alice+work@example.com',
+      'tenant:user',
+      'app:v1+prod',
+      'José García',
+      'user😀name',
+      'user 1',
+      '.hidden',
+      '..notes',
+      'a..b',
+      'team%2Fproject',
+      'user',
+      'a'.repeat(256),
+    ]) {
+      expect(SAFE_ARTIFACT_SEGMENT_RE.test(validSegment)).toBe(true);
+      expect(assertSafeArtifactSegment(validSegment, 'segment')).toBe(
+        validSegment,
+      );
+    }
+  });
+
+  it.each([
+    '',
+    ' ',
+    '   ',
+    '\t',
+    '.',
+    '..',
+    '../evil',
+    'a/b',
+    'a\\b',
+    'C:evil',
+    'a\x00b',
+    'a\nb',
+    'a\x7fb',
+    'a'.repeat(257),
+  ])('rejects unsafe artifact segment %j', (invalidSegment) => {
+    expect(SAFE_ARTIFACT_SEGMENT_RE.test(invalidSegment)).toBe(false);
+    expect(() => assertSafeArtifactSegment(invalidSegment, 'segment')).toThrow(
+      InputValidationError,
+    );
   });
 
   it('builds session-scoped and user-scoped keys with optional versions', () => {
@@ -565,6 +715,15 @@ describe('SAFE_ARTIFACT_SEGMENT_RE and buildGcsArtifactKey', () => {
         filename: 'reports/summary.txt',
       }),
     ).toBe('my-app/user.name@org/sess-1/reports/summary.txt');
+
+    expect(
+      buildGcsArtifactKey({
+        appName: 'my-app',
+        userId: 'alice+work@example.com',
+        sessionId: 'tenant:session',
+        filename: 'reports/summary.txt',
+      }),
+    ).toBe('my-app/alice+work@example.com/tenant:session/reports/summary.txt');
 
     expect(
       buildGcsArtifactKey({
@@ -586,7 +745,10 @@ describe('SAFE_ARTIFACT_SEGMENT_RE and buildGcsArtifactKey', () => {
     ).toBe('my-app/user-1/user/..drafts/report.txt/2');
   });
 
-  it('rejects reserved sessionId user to prevent collision with user-scoped artifacts', () => {
+  it('rejects sessionId user for non-user-scoped keys while allowing it for user-scoped keys', () => {
+    const reservedError = new InputValidationError(
+      "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
+    );
     expect(() =>
       buildGcsArtifactKey({
         appName: 'app',
@@ -595,11 +757,7 @@ describe('SAFE_ARTIFACT_SEGMENT_RE and buildGcsArtifactKey', () => {
         filename: 'secret.txt',
         version: 0,
       }),
-    ).toThrow(
-      new InputValidationError(
-        "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
-      ),
-    );
+    ).toThrow(reservedError);
     expect(() =>
       buildGcsArtifactKey({
         appName: 'app',
@@ -607,11 +765,20 @@ describe('SAFE_ARTIFACT_SEGMENT_RE and buildGcsArtifactKey', () => {
         sessionId: 'user',
         filename: 'secret.txt',
       }),
-    ).toThrow(InputValidationError);
+    ).toThrow(reservedError);
     expect(
       buildGcsArtifactKey({
         appName: 'app',
         userId: 'u1',
+        filename: 'user:secret.txt',
+        version: 0,
+      }),
+    ).toBe('app/u1/user/secret.txt/0');
+    expect(
+      buildGcsArtifactKey({
+        appName: 'app',
+        userId: 'u1',
+        sessionId: 'user',
         filename: 'user:secret.txt',
         version: 0,
       }),
@@ -849,6 +1016,10 @@ describe('assertSafeOutboundUrl', () => {
     'https://localhost/',
     'https://localhost./',
     'https://sub.localhost./',
+    'https://service.local/',
+    'https://SUB.LOCAL./',
+    'https://intranet.internal/',
+    'https://intranet.internal./',
     'https://metadata.google.internal/',
     'https://metadata.google.internal./',
     'https://metadata.goog/',
@@ -982,54 +1153,95 @@ describe('assertSafeOutboundUrl', () => {
     }
   });
 
-  it('skips Node DNS lookup for hostnames in browser environments while keeping lexical, allowlist, metadata, and IP checks', async () => {
-    vi.stubGlobal('window', {});
+  it('requires explicit allowUnresolvedInBrowser in non-Node browsers and fails closed in Node SSR', async () => {
     lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
 
-    const allowed = await assertSafeOutboundUrl(
-      'https://auth.example.com/token',
-      {requireHttps: true},
-    );
-    expect(allowed.href).toBe('https://auth.example.com/token');
+    async function runWithBrowserGlobals<T>(
+      processStub: Record<string, unknown> | undefined,
+      fn: () => Promise<T>,
+    ): Promise<T> {
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', processStub);
+      try {
+        return await fn();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    await expect(
+      runWithBrowserGlobals(undefined, () =>
+        assertSafeOutboundUrl('https://auth.example.com/token', {
+          requireHttps: true,
+        }),
+      ),
+    ).rejects.toThrow(InputValidationError);
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+
+    lookupMock.mockClear();
+    vi.stubGlobal('window', {});
+    try {
+      await expect(
+        assertSafeOutboundUrl('https://auth.example.com/token', {
+          requireHttps: true,
+          allowUnresolvedInBrowser: true,
+        }),
+      ).rejects.toThrow(InputValidationError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+
+    lookupMock.mockClear();
+    for (const processStub of [undefined, {env: {}}]) {
+      const allowed = await runWithBrowserGlobals(processStub, () =>
+        assertSafeOutboundUrl('https://auth.example.com/token', {
+          requireHttps: true,
+          allowUnresolvedInBrowser: true,
+        }),
+      );
+      expect(allowed.href).toBe('https://auth.example.com/token');
+    }
     expect(lookupMock).not.toHaveBeenCalled();
 
-    const globalIp = await assertSafeOutboundUrl('https://8.8.8.8/token', {
-      requireHttps: true,
-    });
+    const globalIp = await runWithBrowserGlobals(undefined, () =>
+      assertSafeOutboundUrl('https://8.8.8.8/token', {
+        requireHttps: true,
+        allowUnresolvedInBrowser: true,
+      }),
+    );
     expect(globalIp.hostname).toBe('8.8.8.8');
     expect(lookupMock).not.toHaveBeenCalled();
 
+    for (const badUrl of [
+      'http://auth.example.com/token',
+      'https://localhost/token',
+      'https://metadata.google.internal/token',
+      'https://service.local/token',
+      'https://intranet.internal/token',
+      'https://169.254.169.254/token',
+      'https://127.0.0.1/token',
+      'https://[::1]/token',
+      'https://8.8.8.8../',
+    ]) {
+      await expect(
+        runWithBrowserGlobals(undefined, () =>
+          assertSafeOutboundUrl(badUrl, {
+            requireHttps: true,
+            allowUnresolvedInBrowser: true,
+          }),
+        ),
+      ).rejects.toThrow(InputValidationError);
+    }
     await expect(
-      assertSafeOutboundUrl('http://auth.example.com/token', {
-        requireHttps: true,
-      }),
+      runWithBrowserGlobals(undefined, () =>
+        assertSafeOutboundUrl('https://other.example.com/token', {
+          requireHttps: true,
+          allowedHosts: new Set(['auth.example.com']),
+          allowUnresolvedInBrowser: true,
+        }),
+      ),
     ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://other.example.com/token', {
-        requireHttps: true,
-        allowedHosts: new Set(['auth.example.com']),
-      }),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://localhost/token', {requireHttps: true}),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://metadata.google.internal/token', {
-        requireHttps: true,
-      }),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://169.254.169.254/token', {
-        requireHttps: true,
-      }),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://127.0.0.1/token', {requireHttps: true}),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://[::1]/token', {requireHttps: true}),
-    ).rejects.toThrow(InputValidationError);
-    expect(lookupMock).not.toHaveBeenCalled();
   });
 });
 
@@ -1077,17 +1289,17 @@ describe('validateScopedOperationName', () => {
       'projects/123456789/locations/us-central1/reasoningEngines/12345/operations/op-1',
     );
 
-    expect(
-      validateScopedOperationName({
-        rawName:
-          'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
-        configuredProjectId: 'my-project',
-        configuredLocation: 'us-central1',
-        configuredReasoningEngineId: '12345',
-      }),
-    ).toBe(
-      'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
-    );
+    for (const sessionId of ['s1', '_session-1', '-session_2']) {
+      const path = `projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/${sessionId}/operations/op-1`;
+      expect(
+        validateScopedOperationName({
+          rawName: path,
+          configuredProjectId: 'my-project',
+          configuredLocation: 'us-central1',
+          configuredReasoningEngineId: '12345',
+        }),
+      ).toBe(path);
+    }
   });
 
   it.each([
@@ -1103,6 +1315,12 @@ describe('validateScopedOperationName', () => {
     'projects/my-project/locations/us-central1/models/99999/operations/op-1',
     'projects/my-project/locations/us-central1/reasoningEngines/12345/extra/operations/op-1',
     'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1',
+    'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/../operations/op-1',
+    'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s.1/operations/op-1',
+    `projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/${'a'.repeat(257)}/operations/op-1`,
+    'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/_session-1/operations/_op-1',
+    'projects/other-project/locations/us-central1/reasoningEngines/12345/sessions/_session-1/operations/op-1',
+    'projects/my-project/locations/us-central1/reasoningEngines/sessions/_bad/operations/op-1',
   ])('rejects invalid or out-of-scope operation name %j', (rawName) => {
     expect(() =>
       validateScopedOperationName({
@@ -1122,5 +1340,30 @@ describe('validateScopedOperationName', () => {
         configuredLocation: 'us-central1',
       }),
     ).toThrow(InputValidationError);
+  });
+});
+
+describe('assertSafeGcsBucketName', () => {
+  it('accepts valid GCS bucket names and exposes GCS_BUCKET_NAME_RE', () => {
+    expect(GCS_BUCKET_NAME_RE.test('my-bucket')).toBe(true);
+    expect(assertSafeGcsBucketName('my-bucket', 'bucket')).toBe('my-bucket');
+    expect(assertSafeGcsBucketName('my.bucket_1-test', 'bucket')).toBe(
+      'my.bucket_1-test',
+    );
+  });
+
+  it.each([
+    '',
+    'ab',
+    'My-Bucket',
+    'my..bucket',
+    '-bad',
+    'bad-',
+    'a'.repeat(64),
+    `ok.${'b'.repeat(64)}.com`,
+  ])('rejects invalid GCS bucket name %j', (badBucket) => {
+    expect(() => assertSafeGcsBucketName(badBucket, 'bucket')).toThrow(
+      InputValidationError,
+    );
   });
 });

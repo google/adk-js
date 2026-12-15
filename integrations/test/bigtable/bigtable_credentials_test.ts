@@ -10,27 +10,29 @@ import {
   type GoogleAuthClient,
   GoogleCredentialsManager,
   type GoogleOAuthCredentials,
-  GoogleOAuthCredentialsImpl,
   InvocationContext,
   LlmAgent,
   PluginManager,
   type State,
   createSession,
-  internalStateKey,
   isBaseGoogleCredentialsConfig,
   isGoogleAuthClient,
-  isInternalStateKey,
-  publicState,
 } from '@google/adk';
 import {
   BIGTABLE_DEFAULT_SCOPE,
-  BIGTABLE_TOKEN_CACHE_KEY,
   BigtableCredentialsConfig,
   type BigtableCredentialsConfigOptions,
   isBigtableCredentialsConfig,
 } from '@google/adk-integrations';
+import {
+  GoogleOAuthCredentialsImpl,
+  internalStateKey,
+  isInternalStateKey,
+  publicState,
+} from '@google/adk/internal';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {BIGTABLE_TOKEN_CACHE_KEY} from '../../src/bigtable/bigtable_credentials.js';
 
 function createMockToolContext(initialState: Record<string, unknown> = {}): {
   context: Context;
