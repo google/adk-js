@@ -18,7 +18,7 @@ Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRe
 
 Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), validation helpers (`validateAgentName`, `validateGenerateContentConfig`), invocation contexts, and `RunConfig`.
 
-- [Agents](agents/index.md) - `BaseAgent`, `BaseAgentState`, `createBaseAgentState`, `validateAgentName`, `LlmAgent`, `validateGenerateContentConfig`, `SequentialAgent`, `SequentialAgentState`, `createSequentialAgentState`, `ParallelAgent`, `LoopAgent`, `LoopAgentState`, `createLoopAgentState`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `ContextCacheConfig`, `RunConfig`, and `LlmCallsLimitExceededError`.
+- [Agents](agents/index.md) - `BaseAgent`, `BaseAgentState`, `createBaseAgentState`, `validateAgentName`, `LlmAgent`, `InstructionProviderObject`, `isInstructionProviderObject`, `McpInstructionProvider`, `isMcpInstructionProvider`, `OnToolErrorCallback`, `SingleOnToolErrorCallback`, `validateGenerateContentConfig`, `SequentialAgent`, `SequentialAgentState`, `createSequentialAgentState`, `ParallelAgent`, `LoopAgent`, `LoopAgentState`, `createLoopAgentState`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `ContextCacheConfig`, `RunConfig` (with `customMetadata`), and `LlmCallsLimitExceededError`.
 
 ### Apps
 

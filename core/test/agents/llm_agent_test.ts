@@ -11090,3 +11090,109 @@ describe('LlmAgent model override hook', () => {
     expect(shortCircuitPlugin.beforeModelCallRequests).toHaveLength(0);
   });
 });
+
+function createTransferTriggerTool(targetAgentName: string): FunctionTool {
+  return new FunctionTool({
+    name: 'triggerTransfer',
+    description: 'Queues a transfer to a specified agent name.',
+    execute: (_args, toolContext) => {
+      if (!toolContext) {
+        throw new Error('toolContext is required.');
+      }
+      toolContext.actions.transferToAgent = targetAgentName;
+      return {queued: targetAgentName};
+    },
+  });
+}
+
+async function runTransferExpectingErrorEvent(
+  rootAgent: LlmAgent,
+): Promise<Event | undefined> {
+  const runner = new InMemoryRunner({
+    agent: rootAgent,
+    appName: 'agentNotFoundApp',
+  });
+  const session = await runner.sessionService.createSession({
+    appName: 'agentNotFoundApp',
+    userId: 'user-1',
+  });
+  const events: Event[] = [];
+  for await (const event of runner.runAsync({
+    userId: session.userId,
+    sessionId: session.id,
+    newMessage: {role: 'user', parts: [{text: 'transfer'}]},
+  })) {
+    events.push(event);
+  }
+  return events.find((event) => event.errorMessage !== undefined);
+}
+
+describe('LlmAgent agent-not-found error messages', () => {
+  it('includes missing agent name, available agents, possible causes, and suggested fixes', async () => {
+    const rootAgent = new LlmAgent({
+      name: 'root',
+      model: new CountingMockLlm([functionCallTurn('triggerTransfer', {})]),
+      tools: [createTransferTriggerTool('nonexistentAgent')],
+      subAgents: [
+        new LlmAgent({name: 'agentA', model: 'gemini-flash-latest'}),
+        new LlmAgent({name: 'agentB', model: 'gemini-flash-latest'}),
+      ],
+    });
+
+    const errorEvent = await runTransferExpectingErrorEvent(rootAgent);
+    const errorMessage = errorEvent?.errorMessage ?? '';
+
+    expect(errorMessage).toContain("Agent 'nonexistentAgent' not found.");
+    expect(errorMessage).toContain('Available agents: root, agentA, agentB');
+    expect(errorMessage).toContain('Possible causes:');
+    expect(errorMessage).toContain('Suggested fixes:');
+  });
+
+  it('lists all agents across nested levels in pre-order', async () => {
+    const rootAgent = new LlmAgent({
+      name: 'orchestrator',
+      model: new CountingMockLlm([functionCallTurn('triggerTransfer', {})]),
+      tools: [createTransferTriggerTool('missingAgent')],
+      subAgents: [
+        new LlmAgent({
+          name: 'parentAgent',
+          model: 'gemini-flash-latest',
+          subAgents: [
+            new LlmAgent({name: 'childAgent', model: 'gemini-flash-latest'}),
+          ],
+        }),
+        new LlmAgent({name: 'siblingAgent', model: 'gemini-flash-latest'}),
+      ],
+    });
+
+    const errorEvent = await runTransferExpectingErrorEvent(rootAgent);
+
+    expect(errorEvent?.errorMessage).toContain(
+      'Available agents: orchestrator, parentAgent, childAgent, siblingAgent',
+    );
+  });
+
+  it('shows all agents without truncation when more than 20 sub-agents exist', async () => {
+    const subAgents = Array.from(
+      {length: 100},
+      (_, index) =>
+        new LlmAgent({
+          name: `agent${index}`,
+          model: 'gemini-flash-latest',
+        }),
+    );
+    const rootAgent = new LlmAgent({
+      name: 'root',
+      model: new CountingMockLlm([functionCallTurn('triggerTransfer', {})]),
+      tools: [createTransferTriggerTool('nonexistent')],
+      subAgents,
+    });
+
+    const errorEvent = await runTransferExpectingErrorEvent(rootAgent);
+    const errorMessage = errorEvent?.errorMessage ?? '';
+
+    expect(errorMessage).toContain('agent0');
+    expect(errorMessage).toContain('agent99');
+    expect(errorMessage).not.toContain('showing first 20 of');
+  });
+});

@@ -77,6 +77,7 @@ export type {
 export {
   LlmAgent as Agent,
   LlmAgent,
+  isInstructionProviderObject,
   isLlmAgent,
   validateGenerateContentConfig,
 } from './agents/llm_agent.js';
@@ -86,6 +87,7 @@ export type {
   BeforeModelCallback,
   BeforeToolCallback,
   InstructionProvider,
+  InstructionProviderObject,
   LlmAgentConfig,
   LlmAgentSchema,
   OnToolErrorCallback,
