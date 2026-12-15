@@ -88,10 +88,12 @@ export type {
   InstructionProvider,
   LlmAgentConfig,
   LlmAgentSchema,
+  OnToolErrorCallback,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
+  SingleOnToolErrorCallback,
   ToolUnion,
 } from './agents/llm_agent.js';
 export {

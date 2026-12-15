@@ -85,15 +85,15 @@ export const agent = new LlmAgent({
    - `CONTEXT_CACHE_REQUEST_PROCESSOR`: When `invocationContext.contextCacheConfig` is set, populates `llmRequest.cacheConfig` and scans active visible session events in reverse—filtering by agent author, branch prefix, and isolation scope while skipping rewound (`actions.rewindBeforeInvocationId`) and compacted events—to clone the latest `cacheMetadata` (incrementing `invocationsUsed` for active caches across different invocations) and record `llmRequest.cacheableContentsTokenCount` from `initialPromptTokenCount ?? promptTokenCount`. Use `isContextCacheRequestProcessor` for safe cross-package detection. During streaming, `LlmAgent.postprocess` passes through content-less `{partial: false, cacheMetadata}` responses so session history records active caches for reuse on follow-up steps and turns.
    - `NL_PLANNING_REQUEST_PROCESSOR`: Applies `thinkingConfig` and leaves request contents and `thought` flags untouched for `BuiltInPlanner`; for `PlanReActPlanner` and other `BasePlanner` subclasses, appends `buildPlanningInstruction` and strips `thought` flags from historical request parts.
    - `INTERACTIONS_REQUEST_PROCESSOR`: Populates interaction metadata when configured.
-   - `CODE_EXECUTION_REQUEST_PROCESSOR`: Extracts inline data files, converts historical code blocks when using a client-side `BaseCodeExecutor`, or attaches `BuiltInCodeExecutor` to `llmRequest`.
+   - `CODE_EXECUTION_REQUEST_PROCESSOR`: Extracts inline data files, logs executed preprocessing code at `logger.debug`, converts historical code blocks when using a client-side `BaseCodeExecutor`, or attaches `BuiltInCodeExecutor` to `llmRequest`.
    - `TOOL_FILTER_REQUEST_PROCESSOR`: Populates `llmRequest.allowedTools` when tool filtering is active.
    - `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR`: Appended unless `disallowTransferToParent && disallowTransferToPeers && !subAgents.length`, adding transfer instructions (including the sorted backtick-quoted agent list in `**NOTE**` and parent-agent fallback) and registering the `transfer_to_agent` tool.
 2. **Default response processor chain**: When `config.responseProcessors` is omitted, `LlmAgent` runs:
    - `NL_PLANNING_RESPONSE_PROCESSOR`: Applies `agent.planner.processPlanningResponse` to split or mark thought parts, skipping `BuiltInPlanner` instances that do not override `processPlanningResponse`.
-   - `CODE_EXECUTION_RESPONSE_PROCESSOR`: Extracts fenced code blocks from model responses, executes them via `agent.codeExecutor`, saves generated files as artifacts, and yields execution result events; for `BuiltInCodeExecutor`, saves generated `image/*` inline data parts as session artifacts and emits an `artifactDelta` event only when images are saved.
+   - `CODE_EXECUTION_RESPONSE_PROCESSOR`: Extracts fenced code blocks from model responses, executes them via `agent.codeExecutor`, logs executed code blocks at `logger.debug`, saves generated files as artifacts, and yields execution result events; for `BuiltInCodeExecutor`, saves generated `image/*` inline data parts as session artifacts and emits an `artifactDelta` event only when images are saved.
 3. **Concurrent parallel function-call execution and `stateDelta` merging**:
    - When a model response contains multiple `functionCall` parts, both `LlmAgent` turn-by-turn execution and `handleFunctionCallsLive` dispatch all filtered calls concurrently via `Promise.allSettled` (awaiting all started calls before rethrowing any callback error) rather than awaiting each call sequentially. On JavaScript's single-threaded event loop, yielding `async` tools interleave across `await` points while synchronous or non-yielding `async` work runs to completion before yielding.
-   - Each call receives its own deep-cloned `functionCall.args` and `Context` (`toolContext`), runs plugin and canonical `beforeToolCallbacks`, invokes the tool (converting unhandled tool errors into `{error}` response payloads after `onToolErrorCallback`), and runs plugin and canonical `afterToolCallbacks`.
+   - Each call receives its own deep-cloned `functionCall.args` and `Context` (`toolContext`), runs plugin and canonical `beforeToolCallbacks`, invokes the tool (converting unhandled errors or unresolvable tool names into `{error}` payloads after running plugin `onToolErrorCallback` hooks and canonical `onToolErrorCallbacks`), and runs plugin and canonical `afterToolCallbacks`.
    - Regardless of completion order, `functionResponse` parts in the merged `Event` preserve the model's original `functionCall` order. The merged `Event` keeps the `invocationId`, `author` and `branch` of the first response event.
    - `EventActions` from parallel calls are merged in call order, and when multiple parallel calls read and write the same key through `toolContext.state` and finish out of call order, the latest value recorded on `session.state` (along with its write-order stamp) is re-applied so out-of-order scalar, array, or nested-array updates are never overwritten by an earlier stale snapshot. Direct writes to `toolContext.actions.stateDelta` that bypass `toolContext.state` keep call-order precedence.
    - Custom TypeScript tools, parameters, and agent names use `camelCase` or `kebab-case`, whereas ADK framework built-in control tools (`transfer_to_agent` with `{agent_name}`, `stop_streaming` with `{function_name}`, `adk_request_credential`, `adk_request_confirmation`, and `adk_request_input`) use `snake_case` wire schemas shared across ADK runtimes.
@@ -109,7 +109,7 @@ export const agent = new LlmAgent({
    - In `LlmAgent.callLlmAsync`, `supportCfc: true` increments the invocation LLM call counter, initializes `invocationContext.liveRequestQueue ??= new LiveRequestQueue()`, iterates `this.runLiveFlow(invocationContext)` inside a `try / finally` that guarantees `liveRequestQueue.close()`, runs `handleAfterModelCallback` on each event, yields partial events only when `runConfig.streamingMode === StreamingMode.SSE` while always yielding non-partial events, and closes `liveRequestQueue` when `turnComplete` is `true`. In `runOneStepAsync`, pre-processed `Event` items yielded under `supportCfc: true` are yielded directly without re-running `postprocess`.
 6. **Live tool execution with `handleFunctionCallsLive`**:
    - `LlmAgent.postprocessLive` calls `handleFunctionCallsLive` whenever a live model response contains `functionCall` parts, running multiple calls in the same turn concurrently.
-   - Regular synchronous and asynchronous tools execute via `tool.runAsync`, with `beforeToolCallbacks`, `afterToolCallbacks`, and plugin callbacks applied in the same order as turn-by-turn mode.
+   - Regular synchronous and asynchronous tools execute via `tool.runAsync`, with `beforeToolCallbacks`, `onToolErrorCallbacks`, `afterToolCallbacks`, and plugin callbacks applied in the same order as turn-by-turn mode.
    - Async-generator `FunctionTool` instances where `execute` is an `async function*` are launched in a background `Task` via `tool._callLive({args, toolContext, invocationContext})` and registered in `invocationContext.activeStreamingTools[tool.name]`. Each yielded value is pushed to `invocationContext.liveRequestQueue` as a user `Content` message formatted as `"Function <name> returned: <value>"`, while the initial function call immediately returns `{status: 'The function is running asynchronously and the results are pending.'}`.
    - During `runSendLoop`, every incoming `LiveRequest` on `invocationContext.liveRequestQueue` is also forwarded to `activeStreamingTool.stream.send(liveRequest)` for any active tool with an input `stream` queue.
    - A function call with `name: 'stop_streaming'` and `args: {function_name: '<toolName>'}` cancels the active `Task` for `toolName`, waits up to 1 second for it to finish, and clears the stored task reference only if a concurrent call has not already replaced it with a newer `Task`.
@@ -146,6 +146,7 @@ The `LlmAgentConfig` interface configures the request and response processor cha
 | `afterModelCallback`       | `AfterModelCallback`         | `undefined`   | Callback or array of callbacks invoked after receiving an `LlmResponse`; returning an `LlmResponse` replaces it.                    |
 | `beforeToolCallback`       | `BeforeToolCallback`         | `undefined`   | Callback or array of callbacks invoked before executing a tool; returning a response object skips the tool execution.               |
 | `afterToolCallback`        | `AfterToolCallback`          | `undefined`   | Callback or array of callbacks invoked after executing a tool; returning a response object replaces the tool response.              |
+| `onToolErrorCallback`      | `OnToolErrorCallback`        | `undefined`   | Callback or array of callbacks invoked after plugin `onToolErrorCallback` when a tool fails to resolve or throws an error.          |
 
 When `requestProcessors` or `responseProcessors` is omitted, `LlmAgent` constructs the default chain described in the previous section. Setting `disallowTransferToParent` and `disallowTransferToPeers` to `true` on an agent with no `subAgents` omits `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR`, keeping the agent in single-agent flow mode so the runner returns control to the parent on the next turn.
 
@@ -170,22 +171,23 @@ Passing `supportCfc: true` in `runConfig` switches turn-by-turn `callLlmAsync` e
 
 The `handleFunctionCallsLive` function accepts an options object describing the live function-call event and active tool registry.
 
-| Option                 | Type                               | Default     | Description                                                                                 |
-| :--------------------- | :--------------------------------- | :---------- | :------------------------------------------------------------------------------------------ |
-| `invocationContext`    | `InvocationContext`                | Required    | Current invocation context holding `liveRequestQueue`, `activeStreamingTools`, and plugins. |
-| `functionCallEvent`    | `Event`                            | Required    | Model event containing the `functionCall` parts to execute concurrently.                    |
-| `toolsDict`            | `Record<string, BaseTool>`         | Required    | Map of callable tool names to `BaseTool` instances.                                         |
-| `beforeToolCallbacks`  | `SingleBeforeToolCallback[]`       | Required    | Canonical before-tool callbacks to run after plugin callbacks.                              |
-| `afterToolCallbacks`   | `SingleAfterToolCallback[]`        | Required    | Canonical after-tool callbacks to run after plugin callbacks.                               |
-| `filters`              | `Set<string>`                      | `undefined` | Optional allowlist of `functionCall.id` values to execute.                                  |
-| `toolConfirmationDict` | `Record<string, ToolConfirmation>` | `undefined` | Per-call confirmation decisions keyed by `functionCall.id`.                                 |
-| `resumeInputsDict`     | `Record<string, ResumeInputs>`     | `undefined` | Per-call resume payloads keyed by `functionCall.id`.                                        |
+| Option                 | Type                                   | Default     | Description                                                                                 |
+| :--------------------- | :------------------------------------- | :---------- | :------------------------------------------------------------------------------------------ |
+| `invocationContext`    | `InvocationContext`                    | Required    | Current invocation context holding `liveRequestQueue`, `activeStreamingTools`, and plugins. |
+| `functionCallEvent`    | `Event`                                | Required    | Model event containing the `functionCall` parts to execute concurrently.                    |
+| `toolsDict`            | `Record<string, BaseTool>`             | Required    | Map of callable tool names to `BaseTool` instances.                                         |
+| `beforeToolCallbacks`  | `SingleBeforeToolCallback[]`           | Required    | Canonical before-tool callbacks to run after plugin callbacks.                              |
+| `afterToolCallbacks`   | `SingleAfterToolCallback[]`            | Required    | Canonical after-tool callbacks to run after plugin callbacks.                               |
+| `onToolErrorCallbacks` | `readonly SingleOnToolErrorCallback[]` | `[]`        | Optional canonical error callbacks invoked after plugin `onToolErrorCallback` hooks.        |
+| `filters`              | `Set<string>`                          | `undefined` | Optional allowlist of `functionCall.id` values to execute.                                  |
+| `toolConfirmationDict` | `Record<string, ToolConfirmation>`     | `undefined` | Per-call confirmation decisions keyed by `functionCall.id`.                                 |
+| `resumeInputsDict`     | `Record<string, ResumeInputs>`         | `undefined` | Per-call resume payloads keyed by `functionCall.id`.                                        |
 
 When `handleFunctionCallsLive` executes an async-generator `FunctionTool`, it registers the background `Task` under `invocationContext.activeStreamingTools[tool.name]` and preserves any `stream` queue already attached to that entry.
 
 ## Advanced applications
 
-The examples below show how to execute parallel tool calls that share `toolContext.state`, how to run streaming tools with `stop_streaming` in live mode, how to configure live session resumption, how to save the audio of a live session, how to run Compositional Function Calling (`supportCfc: true`) on `LlmAgent`, and how to combine context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`) with `staticInstruction`.
+The examples below show how to execute parallel tool calls that share `toolContext.state`, how to run streaming tools with `stop_streaming` in live mode, how to configure live session resumption, how to save the audio of a live session, how to run Compositional Function Calling (`supportCfc: true`) on `LlmAgent`, how to combine context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`) with `staticInstruction`, and how to handle tool errors with `onToolErrorCallback`.
 
 ### Concurrent parallel tool calls and `toolContext.state`
 
@@ -607,6 +609,43 @@ export function buildCachedInvocationContext(
     pluginManager: new PluginManager(),
   });
 }
+```
+
+### Handling tool errors with `onToolErrorCallback`
+
+Configure `onToolErrorCallback` on `LlmAgent` to recover from thrown tool errors or unresolvable tool names (detected with `isToolNotFound(tool)`) after plugin error hooks run:
+
+```ts
+import {
+  FunctionTool,
+  LlmAgent,
+  isToolNotFound,
+  type SingleOnToolErrorCallback,
+} from '@google/adk';
+import {z} from 'zod';
+
+const lookupAccount = new FunctionTool({
+  name: 'lookupAccount',
+  description: 'Fetches an account record by ID.',
+  parameters: z.object({accountId: z.string()}),
+  execute: async ({accountId}) => {
+    throw new Error(`Account service unavailable for ${accountId}`);
+  },
+});
+
+const recoverToolError: SingleOnToolErrorCallback = ({tool, error}) => {
+  if (isToolNotFound(tool)) {
+    return {error: `Unknown tool '${tool.name}'. Use lookupAccount.`};
+  }
+  return {status: 'fallback', reason: error.message};
+};
+
+export const resilientAgent = new LlmAgent({
+  name: 'resilientAgent',
+  model: 'gemini-flash-latest',
+  tools: [lookupAccount],
+  onToolErrorCallback: recoverToolError,
+});
 ```
 
 ## Limitations

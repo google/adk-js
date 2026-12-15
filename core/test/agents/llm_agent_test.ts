@@ -70,6 +70,8 @@ import {
   validateGenerateContentConfig,
   VertexAiSearchTool,
   type LiveRequest,
+  type OnToolErrorCallback,
+  type SingleOnToolErrorCallback,
 } from '@google/adk';
 import {
   Content,
@@ -4109,6 +4111,101 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
       {partial: false, ids: ['fc-lro'], final: true},
     ]);
   });
+
+  it('invokes agent onToolErrorCallback in runLive for unresolvable and throwing tools', async () => {
+    const failingLiveTool = new FunctionTool({
+      name: 'failingLiveTool',
+      description: 'Throws in live mode.',
+      parameters: z4.object({item: z4.string()}),
+      execute: async () => {
+        throw new Error('live tool boom');
+      },
+    });
+    const noopCb = vi.fn<SingleOnToolErrorCallback>(() => undefined);
+    const recoverCb = vi.fn<SingleOnToolErrorCallback>(({tool}) => ({
+      recoveredLive: tool.name,
+    }));
+    const connection = new ScriptedLiveConnection([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-missing',
+                name: 'missingLiveTool',
+                args: {},
+              },
+            },
+            {
+              functionCall: {
+                id: 'fc-live-fail',
+                name: 'failingLiveTool',
+                args: {item: 'widget'},
+              },
+            },
+          ],
+        },
+        partial: false,
+        turnComplete: true,
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'liveToolErrorAgent',
+      model: new ScriptedLiveLlm(connection),
+      tools: [failingLiveTool],
+      onToolErrorCallback: [noopCb, recoverCb],
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-tool-error',
+      session: createSession({
+        id: 'sess-live-tool-error',
+        appName: 'test-app',
+        userId: 'test-user',
+      }),
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+
+      expect(noopCb).toHaveBeenCalledTimes(2);
+      expect(recoverCb).toHaveBeenCalledTimes(2);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(events).toHaveLength(2);
+      expect(getFunctionCalls(events[0])).toEqual([
+        {id: 'fc-live-missing', name: 'missingLiveTool', args: {}},
+        {id: 'fc-live-fail', name: 'failingLiveTool', args: {item: 'widget'}},
+      ]);
+      const expectedResponses = [
+        {
+          id: 'fc-live-missing',
+          name: 'missingLiveTool',
+          response: {recoveredLive: 'missingLiveTool'},
+        },
+        {
+          id: 'fc-live-fail',
+          name: 'failingLiveTool',
+          response: {recoveredLive: 'failingLiveTool'},
+        },
+      ];
+      expect(getFunctionResponses(events[1])).toEqual(expectedResponses);
+      expect(connection.sentContents).toHaveLength(1);
+      expect(
+        connection.sentContents[0].parts?.map((p) => p.functionResponse),
+      ).toEqual(expectedResponses);
+    } finally {
+      warnSpy.mockRestore();
+      liveRequestQueue.close();
+    }
+  });
 });
 
 describe('LlmAgent live session resumption', () => {
@@ -5614,25 +5711,29 @@ describe('LlmAgent canonical fields and config validation', () => {
     expect(toolset.receivedContext).toBe(ctx);
   });
 
-  describe('canonicalBeforeToolCallbacks and canonicalAfterToolCallbacks', () => {
+  describe('canonicalBeforeToolCallbacks, canonicalAfterToolCallbacks, and canonicalOnToolErrorCallbacks', () => {
     it('returns empty arrays when no tool callbacks are configured', () => {
       const agent = new LlmAgent({name: 'test_agent'});
 
       expect(agent.canonicalBeforeToolCallbacks).toEqual([]);
       expect(agent.canonicalAfterToolCallbacks).toEqual([]);
+      expect(agent.canonicalOnToolErrorCallbacks).toEqual([]);
     });
 
     it('normalizes single tool callbacks into single-element arrays', () => {
       const beforeCb: SingleBeforeToolCallback = () => undefined;
       const afterCb: SingleAfterToolCallback = () => undefined;
+      const errorCb: SingleOnToolErrorCallback = () => undefined;
       const agent = new LlmAgent({
         name: 'test_agent',
         beforeToolCallback: beforeCb,
         afterToolCallback: afterCb,
+        onToolErrorCallback: errorCb,
       });
 
       expect(agent.canonicalBeforeToolCallbacks).toEqual([beforeCb]);
       expect(agent.canonicalAfterToolCallbacks).toEqual([afterCb]);
+      expect(agent.canonicalOnToolErrorCallbacks).toEqual([errorCb]);
     });
 
     it('preserves tool callback arrays in order', () => {
@@ -5640,10 +5741,14 @@ describe('LlmAgent canonical fields and config validation', () => {
       const beforeCb2: SingleBeforeToolCallback = async () => undefined;
       const afterCb1: SingleAfterToolCallback = () => undefined;
       const afterCb2: SingleAfterToolCallback = async () => undefined;
+      const errorCb1: SingleOnToolErrorCallback = () => undefined;
+      const errorCb2: SingleOnToolErrorCallback = async () => undefined;
+      const errorCallbacks: OnToolErrorCallback = [errorCb1, errorCb2];
       const agent = new LlmAgent({
         name: 'test_agent',
         beforeToolCallback: [beforeCb1, beforeCb2],
         afterToolCallback: [afterCb1, afterCb2],
+        onToolErrorCallback: errorCallbacks,
       });
 
       expect(agent.canonicalBeforeToolCallbacks).toEqual([
@@ -5651,7 +5756,71 @@ describe('LlmAgent canonical fields and config validation', () => {
         beforeCb2,
       ]);
       expect(agent.canonicalAfterToolCallbacks).toEqual([afterCb1, afterCb2]);
+      expect(agent.canonicalOnToolErrorCallbacks).toEqual([errorCb1, errorCb2]);
     });
+  });
+
+  it('wires onToolErrorCallback through InMemoryRunner for unresolvable and throwing tools', async () => {
+    const failingTool = new FunctionTool({
+      name: 'failingTool',
+      description: 'Throws an error.',
+      parameters: z4.object({}),
+      execute: async () => {
+        throw new Error('tool boom');
+      },
+    });
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(async ({tool}) => ({
+      recovered: tool.name,
+    }));
+    const llm = new CountingMockLlm([
+      functionCallTurn('missingTool', {input: 'v'}),
+      functionCallTurn('failingTool', {}),
+      [{content: {role: 'model', parts: [{text: 'done'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'toolErrorRunnerAgent',
+      model: llm,
+      tools: [failingTool],
+      onToolErrorCallback: onToolError,
+    });
+    const runner = new InMemoryRunner({
+      agent,
+      appName: 'tool-error-callback-app',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'tool-error-callback-app',
+      userId: 'user-1',
+    });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    try {
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run tools'}]},
+      })) {
+        events.push(event);
+      }
+
+      expect(onToolError).toHaveBeenCalledTimes(2);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(events).toHaveLength(5);
+      expect(
+        events.flatMap((e) =>
+          getFunctionResponses(e).map((r) => ({
+            name: r.name,
+            response: r.response,
+          })),
+        ),
+      ).toEqual([
+        {name: 'missingTool', response: {recovered: 'missingTool'}},
+        {name: 'failingTool', response: {recovered: 'failingTool'}},
+      ]);
+      expect(events[4].content?.parts?.[0]?.text).toBe('done');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 

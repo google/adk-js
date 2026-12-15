@@ -15,6 +15,7 @@ import {
   IntentMismatchReason,
   InvocationContext,
   LlmAgent,
+  type OnToolErrorCallback,
   PluginManager,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   RunConfig,
@@ -799,9 +800,14 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       plainText?: boolean;
       tools?: BaseTool[];
       runConfig?: RunConfig;
+      onToolErrorCallback?: OnToolErrorCallback;
     } = {},
   ): Promise<void> {
-    const agent = new LlmAgent({name: AGENT_NAME, model: 'gemini-2.5-flash'});
+    const agent = new LlmAgent({
+      name: AGENT_NAME,
+      model: 'gemini-2.5-flash',
+      onToolErrorCallback: options.onToolErrorCallback,
+    });
     vi.spyOn(agent, 'canonicalTools').mockResolvedValue(
       options.tools ?? [wireTransferTool],
     );
@@ -829,6 +835,20 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
     await run([...pausedCallEvents(), approvalEvent(['gate-1'])]);
 
     expect(resumedCalls).toEqual([wireTransferCall]);
+  });
+
+  it('forwards canonical onToolErrorCallbacks to handleFunctionCallList when resuming', async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const onToolError = vi.fn(() => ({recovered: true}));
+
+    await run([...pausedCallEvents(), approvalEvent(['gate-1'])], {
+      onToolErrorCallback: onToolError,
+    });
+
+    expect(vi.mocked(handleFunctionCallList)).toHaveBeenCalledWith(
+      expect.objectContaining({onToolErrorCallbacks: [onToolError]}),
+    );
   });
 
   it('resumes a confirmation the tool asked for at runtime', async () => {

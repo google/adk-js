@@ -351,6 +351,11 @@ print(json.dumps([crop('short'), crop('a' * 65), crop('abcd', 3), crop('abcd', 2
             contentEncoding: FileContentEncoding.BASE64,
             mimeType: 'image/png',
           },
+          {
+            name: 'implicit.png',
+            content: encoded,
+            mimeType: 'image/png',
+          },
         ],
       });
       const {ctx, artifactService} = createContextWithArtifacts(
@@ -358,14 +363,46 @@ print(json.dumps([crop('short'), crop('a' * 65), crop('abcd', 3), crop('abcd', 2
       );
       const saveSpy = vi.spyOn(artifactService, 'saveArtifact');
 
-      await collectEvents(
-        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, createCsvRequest()),
-      );
+      try {
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, createCsvRequest()),
+        );
 
-      expect(saveSpy).toHaveBeenCalledWith({
-        filename: 'chart.png',
-        artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
+        expect(saveSpy).toHaveBeenCalledTimes(2);
+        expect(saveSpy).toHaveBeenNthCalledWith(1, {
+          filename: 'chart.png',
+          artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
+        });
+        expect(saveSpy).toHaveBeenNthCalledWith(2, {
+          filename: 'implicit.png',
+          artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
+        });
+      } finally {
+        saveSpy.mockRestore();
+      }
+    });
+
+    it('logs executed preprocessing code at debug level', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'explored',
+        stderr: '',
+        outputFiles: [],
       });
+      const {ctx} = createContextWithArtifacts(createAgent(executor));
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      try {
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, createCsvRequest()),
+        );
+
+        expect(executor.inputs).toHaveLength(1);
+        expect(debugSpy).toHaveBeenCalledWith(
+          `Executed code:\n\`\`\`\n${executor.inputs[0].code}\n\`\`\``,
+        );
+      } finally {
+        debugSpy.mockRestore();
+      }
     });
 
     it.each(['constructor', 'toString', '__proto__'])(
@@ -1002,6 +1039,43 @@ describe('CodeExecutionResponseProcessor', () => {
       );
       expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
       expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+
+    it('logs executed code block at debug level', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'hello',
+        stderr: '',
+        outputFiles: [],
+      });
+      const agent = new LlmAgent({
+        name: 'debugLogAgent',
+        model: 'gemini-flash-latest',
+        codeExecutor: executor,
+      });
+      const {ctx} = createContextWithArtifacts(agent);
+      const llmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'Here is some code:'},
+            {text: '```python\nprint("hello")\n```'},
+          ],
+        },
+      };
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      try {
+        await collectEvents(responseProcessor.runAsync(ctx, llmResponse));
+
+        expect(executor.inputs).toHaveLength(1);
+        expect(debugSpy).toHaveBeenCalledTimes(1);
+        expect(debugSpy).toHaveBeenCalledWith(
+          'Executed code:\n```\nprint("hello")\n```',
+        );
+      } finally {
+        debugSpy.mockRestore();
+      }
     });
   });
 
