@@ -697,7 +697,7 @@ export class AdkApiServer {
         const agentFile = await this.agentLoader.getAgentFile(appName);
         await using _bundleLease = agentFile.retain();
         const loaded = await agentFile.load();
-        const agent = isApp(loaded) ? loaded.rootAgent : loaded;
+        const agent = extractRootAgent(loaded);
         const adkApp = isApp(loaded) ? loaded : undefined;
         const runner = await this.getRunner(adkApp ?? agent, appName);
         if (!hadCachedRunner) {
@@ -1144,7 +1144,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
 
             const workflowHighlights = getWorkflowHighlights(
               sessionEvents,
@@ -1383,12 +1383,12 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions/:sessionId',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          // Session services trim the ID they store, so the existence check
-          // must use the trimmed ID too.
-          const sessionId = req.params['sessionId'].trim();
+          // Session services trim the ID they store, so preserve trimmed ID.
+          sessionId = req.params['sessionId'].trim();
           if (!sessionId) {
             throw new InputValidationError('Session ID cannot be empty.');
           }
@@ -1398,47 +1398,16 @@ export class AdkApiServer {
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
 
-          const existingSession = await this.sessionService.getSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
             sessionId,
-          });
-
-          if (existingSession) {
-            res
-              .status(400)
-              .json({error: `Session already exists: ${sessionId}`});
-            return;
-          }
-
-          const createdSession = await this.sessionService.createSession({
-            appName,
-            userId,
             state,
-            sessionId,
+            events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          if (e instanceof AlreadyExistsError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1446,57 +1415,30 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          const {state, sessionId, events} = parseCreateSessionBody(
+          const parsedBody = parseCreateSessionBody(
             req.body,
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
+          sessionId = parsedBody.sessionId;
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
-            const existingSession = await this.sessionService.getSession({
-              appName,
-              userId,
-              sessionId,
-            });
-            if (existingSession) {
-              res
-                .status(400)
-                .json({error: `Session already exists: ${sessionId}`});
-              return;
-            }
           }
 
-          const createdSession = await this.sessionService.createSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
-            state,
-            ...(sessionId ? {sessionId} : {}),
+            sessionId,
+            state: parsedBody.state,
+            events: parsedBody.events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          if (e instanceof AlreadyExistsError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1943,7 +1885,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
             const initialSessionState = createEmptyState(
               rootAgent,
               filterCallerAllowedState(session.state),
@@ -3635,7 +3577,61 @@ export class AdkApiServer {
     await using _bundleLease = agentFile.retain();
     const loaded = await agentFile.load();
 
-    return isApp(loaded) ? loaded.rootAgent : loaded;
+    return extractRootAgent(loaded);
+  }
+
+  private async createSession({
+    appName,
+    userId,
+    sessionId,
+    state,
+    events,
+  }: {
+    appName: string;
+    userId: string;
+    sessionId?: string;
+    state: Record<string, unknown>;
+    events: Event[];
+  }): Promise<Session> {
+    const createdSession = await this.sessionService.createSession({
+      appName,
+      userId,
+      state,
+      ...(sessionId !== undefined ? {sessionId} : {}),
+    });
+    this.logger.debug(`New session created: ${createdSession.id}`);
+
+    for (const event of events) {
+      await this.sessionService.appendEvent({
+        session: createdSession,
+        event: markRestored(event),
+      });
+    }
+
+    return publicSession(createdSession);
+  }
+
+  private handleCreateSessionError(
+    res: Response,
+    e: unknown,
+    sessionId?: string,
+  ): void {
+    if (e instanceof InputValidationError) {
+      res.status(400).json({error: e.message});
+      return;
+    }
+    if (e instanceof AlreadyExistsError) {
+      res.status(409).json({
+        error:
+          sessionId !== undefined
+            ? `Session already exists: ${sessionId}`
+            : getErrorMessage(e),
+      });
+      return;
+    }
+    const error = `Failed to create session: ${getErrorMessage(e)}`;
+    res.status(500).json({error});
+    this.logger.error(error);
   }
 
   /**
@@ -3810,7 +3806,7 @@ export class AdkApiServer {
       this.loadAgentDotenv(appName);
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
-      const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+      const rootAgent = extractRootAgent(loaded);
       if (!('subAgents' in rootAgent)) {
         res.status(400).json({
           error: 'Evaluation requires a BaseAgent rootAgent.',
@@ -3919,6 +3915,13 @@ export class AdkApiServer {
       await this.endRunnerRun(runner);
     }
   }
+}
+
+/**
+ * Extracts the root agent or workflow node from a loaded agent or {@link App}.
+ */
+function extractRootAgent(loaded: RunnableRoot | App): RunnableRoot {
+  return isApp(loaded) ? loaded.rootAgent : loaded;
 }
 
 /**

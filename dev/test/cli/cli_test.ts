@@ -10,13 +10,16 @@ import {
   type DatabaseSessionServiceOptions,
   type EvalResult,
   GcsArtifactService,
+  InMemoryArtifactService,
   InMemoryMemoryService,
   InMemorySessionService,
+  InputValidationError,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
   logger,
   LogLevel,
   logToTmpFolder,
+  NotFoundError,
   setLogLevel,
   setupAdkLogger,
   StreamingMode,
@@ -24,23 +27,28 @@ import {
   VertexAiRagMemoryService,
   VertexAiSessionService,
 } from '@google/adk';
+import {ADK_EVAL_STORAGE_URI_ENV} from '@google/adk/internal';
 import {Command, CommanderError} from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {
   adkServicesOptions,
   createProgram,
+  evalOptions,
   getMemoryServiceFromOptions,
   getSessionServiceFromOptions,
   webOptions,
 } from '../../src/cli/cli.js';
 import {createAgent} from '../../src/cli/cli_create.js';
+import {addEvalCase, createEvalSet} from '../../src/cli/cli_eval_set.js';
 import {runAgent} from '../../src/cli/cli_run.js';
 import {deployToAgentEngine} from '../../src/cli/deploy/cli_deploy_agent_engine.js';
 import {deployToCloudRun} from '../../src/cli/deploy/cli_deploy_cloud_run.js';
 import {deployToGke} from '../../src/cli/deploy/cli_deploy_gke.js';
+import {getServiceRegistry} from '../../src/cli/service_registry.js';
 import {runConformanceRecord} from '../../src/conformance/cli_record.js';
 import {runConformanceTest} from '../../src/conformance/cli_test.js';
 import {runIntegrationTests} from '../../src/integration/run_integration_tests.js';
@@ -96,7 +104,10 @@ vi.mock('../../src/version', () => ({
 const {
   vertexAiSessionServiceOptions,
   vertexAiMemoryBankServiceOptions,
-  createGcsEvalManagersFromUriMock,
+  createEvalManagersCalls,
+  createEvalManagersOverride,
+  getEvalSetsManagerCalls,
+  getEvalSetsManagerOverride,
   getSessionServiceFromUriCalls,
   getEvaluationCriteriaOrDefaultCalls,
   runEvalsCalls,
@@ -110,7 +121,27 @@ const {
 } = vi.hoisted(() => ({
   vertexAiSessionServiceOptions: vi.fn(),
   vertexAiMemoryBankServiceOptions: vi.fn(),
-  createGcsEvalManagersFromUriMock: vi.fn(),
+  createEvalManagersCalls: vi.fn(),
+  createEvalManagersOverride: {
+    current: undefined as
+      | ((
+          options: Parameters<
+            typeof import('@google/adk/internal').createEvalManagers
+          >[0],
+          actualCreate: typeof import('@google/adk/internal').createEvalManagers,
+        ) => ReturnType<
+          typeof import('@google/adk/internal').createEvalManagers
+        >)
+      | undefined,
+  },
+  getEvalSetsManagerCalls: vi.fn(),
+  getEvalSetsManagerOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<typeof import('@google/adk').getEvalSetsManager>
+        ) => ReturnType<typeof import('@google/adk').getEvalSetsManager>)
+      | undefined,
+  },
   getSessionServiceFromUriCalls: vi.fn(),
   getEvaluationCriteriaOrDefaultCalls: vi.fn(),
   runEvalsCalls: vi.fn(),
@@ -241,7 +272,15 @@ vi.mock('@google/adk', async (importOriginal) => {
     ...actual,
     VertexAiSessionService: RecordingVertexAiSessionService,
     VertexAiMemoryBankService: RecordingVertexAiMemoryBankService,
-    createGcsEvalManagersFromUri: createGcsEvalManagersFromUriMock,
+    getEvalSetsManager: (
+      ...args: Parameters<typeof actual.getEvalSetsManager>
+    ) => {
+      getEvalSetsManagerCalls(...args);
+      if (getEvalSetsManagerOverride.current) {
+        return getEvalSetsManagerOverride.current(...args);
+      }
+      return actual.getEvalSetsManager(...args);
+    },
     getSessionServiceFromUri: (
       ...args: Parameters<typeof actual.getSessionServiceFromUri>
     ) => {
@@ -266,6 +305,25 @@ vi.mock('@google/adk', async (importOriginal) => {
   };
 });
 
+vi.mock('@google/adk/internal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@google/adk/internal')>();
+  return {
+    ...actual,
+    createEvalManagers: (
+      ...args: Parameters<typeof actual.createEvalManagers>
+    ) => {
+      createEvalManagersCalls(...args);
+      if (createEvalManagersOverride.current) {
+        return createEvalManagersOverride.current(
+          args[0],
+          actual.createEvalManagers,
+        );
+      }
+      return actual.createEvalManagers(...args);
+    },
+  };
+});
+
 /**
  * Under `exitOverride()` commander reports every termination by throwing a
  * `CommanderError`, the only error out of `parseAsync` that carries an
@@ -287,6 +345,9 @@ describe('CLI Entrypoint', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, undefined);
+    createEvalManagersOverride.current = undefined;
+    getEvalSetsManagerOverride.current = undefined;
     runEvalsOverride.current = undefined;
     conformanceRecordOverride.current = undefined;
     conformanceTestOverride.current = undefined;
@@ -2628,12 +2689,25 @@ describe('CLI Entrypoint', () => {
       listEvalSetResults: vi.fn(),
     };
 
+    const gcsEvalManagersMock = vi.fn();
+
     beforeEach(() => {
       process.exitCode = undefined;
-      createGcsEvalManagersFromUriMock.mockResolvedValue({
+      gcsEvalManagersMock.mockReset();
+      gcsEvalManagersMock.mockResolvedValue({
         evalSetsManager,
         evalSetResultsManager,
       });
+      createEvalManagersOverride.current = (options, actualCreate) => {
+        const effectiveUri =
+          options.evalStorageUri?.trim() ||
+          process.env[ADK_EVAL_STORAGE_URI_ENV]?.trim() ||
+          '';
+        if (effectiveUri.toLowerCase().startsWith('gs:')) {
+          return gcsEvalManagersMock(options);
+        }
+        return actualCreate(options);
+      };
     });
 
     it.each([['web'], ['api_server']])(
@@ -2641,9 +2715,10 @@ describe('CLI Entrypoint', () => {
       async (command) => {
         await parse([command, '--eval_storage_uri', 'gs://eval-bucket']);
 
-        expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-          'gs://eval-bucket',
-        );
+        expect(gcsEvalManagersMock).toHaveBeenCalledWith({
+          evalStorageUri: 'gs://eval-bucket',
+          agentsDir: process.cwd(),
+        });
         const args = (AdkApiServer as unknown as Mock).mock.calls[0][0];
         expect(args.evalSetsManager).toBe(evalSetsManager);
         expect(args.evalSetResultsManager).toBe(evalSetResultsManager);
@@ -2653,11 +2728,65 @@ describe('CLI Entrypoint', () => {
     it('passes no eval managers to AdkApiServer when the option is absent', async () => {
       await parse(['web']);
 
-      expect(createGcsEvalManagersFromUriMock).not.toHaveBeenCalled();
+      expect(createEvalManagersCalls).not.toHaveBeenCalled();
       const args = (AdkApiServer as unknown as Mock).mock.calls[0][0];
       expect(args.evalSetsManager).toBeUndefined();
       expect(args.evalSetResultsManager).toBeUndefined();
     });
+
+    it.each([['web'], ['api_server']])(
+      '%s resolves file:// --eval_storage_uri and ADK_EVAL_STORAGE_URI into local managers',
+      async (command) => {
+        const tempDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'adk-cli-server-file-eval-'),
+        );
+        const agentsDir = path.join(tempDir, 'agents');
+        const storeDir = path.join(tempDir, 'eval-store');
+        fs.mkdirSync(agentsDir, {recursive: true});
+
+        try {
+          await parse([
+            command,
+            agentsDir,
+            '--eval_storage_uri',
+            pathToFileURL(storeDir).href,
+          ]);
+
+          expect(gcsEvalManagersMock).not.toHaveBeenCalled();
+          const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+          expect(args?.evalSetsManager).toBeInstanceOf(LocalEvalSetsManager);
+          expect(args?.evalSetResultsManager).toBeInstanceOf(
+            LocalEvalSetResultsManager,
+          );
+          await args?.evalSetsManager?.createEvalSet('appOne', 'setOne');
+          expect(
+            fs.existsSync(path.join(storeDir, 'appOne', 'setOne.evalset.json')),
+          ).toBe(true);
+          expect(fs.existsSync(path.join(agentsDir, 'appOne'))).toBe(false);
+
+          vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, 'gs://env-eval-bucket');
+          await parse([command, agentsDir]);
+          expect(gcsEvalManagersMock).toHaveBeenCalledWith({
+            evalStorageUri: 'gs://env-eval-bucket',
+            agentsDir,
+          });
+
+          const envFileDir = path.join(tempDir, 'env-file-store');
+          vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, pathToFileURL(envFileDir).href);
+          await parse([command, agentsDir]);
+          const envArgs = vi.mocked(AdkApiServer).mock.calls[2]?.[0];
+          expect(envArgs?.evalSetsManager).toBeInstanceOf(LocalEvalSetsManager);
+          await envArgs?.evalSetsManager?.createEvalSet('appOne', 'envSet');
+          expect(
+            fs.existsSync(
+              path.join(envFileDir, 'appOne', 'envSet.evalset.json'),
+            ),
+          ).toBe(true);
+        } finally {
+          fs.rmSync(tempDir, {recursive: true, force: true});
+        }
+      },
+    );
 
     describe('command: eval', () => {
       let tempDir: string;
@@ -2808,7 +2937,7 @@ describe('CLI Entrypoint', () => {
       });
 
       it('fails when the eval managers cannot be created', async () => {
-        createGcsEvalManagersFromUriMock.mockRejectedValueOnce(
+        gcsEvalManagersMock.mockRejectedValueOnce(
           new Error('Unsupported eval storage URI scheme'),
         );
 
@@ -2817,11 +2946,102 @@ describe('CLI Entrypoint', () => {
           agentDir,
           'remote_set',
           '--eval_storage_uri',
-          's3://eval-bucket',
+          'gs://eval-bucket',
         ]);
 
         expect(process.exitCode).toBe(1);
         expect(evalSetsManager.getEvalSet).not.toHaveBeenCalled();
+      });
+
+      it('supports file:// --eval_storage_uri and ADK_EVAL_STORAGE_URI for eval command', async () => {
+        const fileStoreDir = path.join(tempDir, 'file-eval-store');
+        const fileStoreUri = pathToFileURL(fileStoreDir).href;
+        const seededSets = new LocalEvalSetsManager(fileStoreDir);
+        fs.mkdirSync(fileStoreDir, {recursive: true});
+        seededSets.createEvalSet('my_eval_app', 'file_set');
+        seededSets.addEvalCase('my_eval_app', 'file_set', {
+          evalId: 'case_1',
+          conversation: [
+            {
+              invocationId: 'inv-1',
+              userContent: {role: 'user', parts: [{text: 'ping'}]},
+              finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+              creationTimestamp: 1,
+            },
+          ],
+        });
+
+        await parse([
+          'eval',
+          agentDir,
+          'file_set:case_1',
+          '--eval_storage_uri',
+          fileStoreUri,
+        ]);
+
+        expect(process.exitCode).toBeUndefined();
+        const fileResultsManager = new LocalEvalSetResultsManager(fileStoreDir);
+        expect(
+          fileResultsManager.listEvalSetResults('my_eval_app'),
+        ).toHaveLength(1);
+        expect(fs.existsSync(path.join(agentDir, '.adk'))).toBe(false);
+
+        const envStoreDir = path.join(tempDir, 'env-file-eval-store');
+        fs.mkdirSync(envStoreDir, {recursive: true});
+        const envSeededSets = new LocalEvalSetsManager(envStoreDir);
+        envSeededSets.createEvalSet('my_eval_app', 'env_file_set');
+        envSeededSets.addEvalCase('my_eval_app', 'env_file_set', {
+          evalId: 'case_env',
+          conversation: [
+            {
+              invocationId: 'inv-env',
+              userContent: {role: 'user', parts: [{text: 'ping'}]},
+              finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+              creationTimestamp: 1,
+            },
+          ],
+        });
+        vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, pathToFileURL(envStoreDir).href);
+
+        await parse(['eval', agentDir, 'env_file_set:case_env']);
+        expect(process.exitCode).toBeUndefined();
+        expect(
+          new LocalEvalSetResultsManager(envStoreDir).listEvalSetResults(
+            'my_eval_app',
+          ),
+        ).toHaveLength(1);
+
+        evalSetsManager.getEvalSet.mockResolvedValue({
+          evalSetId: 'env_gs_set',
+          evalCases: [
+            {
+              evalId: 'case_gs',
+              conversation: [
+                {
+                  invocationId: 'inv-gs',
+                  userContent: {role: 'user', parts: [{text: 'ping'}]},
+                  finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+                  creationTimestamp: 1,
+                },
+              ],
+            },
+          ],
+        });
+        vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, 'gs://env-gs-bucket');
+        await parse(['eval', agentDir, 'env_gs_set:case_gs']);
+        expect(gcsEvalManagersMock).toHaveBeenCalledWith({
+          evalStorageUri: undefined,
+          agentsDir: tempDir,
+        });
+
+        await parse([
+          'eval',
+          agentDir,
+          'file_set:case_1',
+          '--eval_storage_uri',
+          fileStoreUri,
+        ]);
+        expect(gcsEvalManagersMock).toHaveBeenCalledTimes(1);
       });
 
       it('closes the runEvals generator via return when evaluation rejects', async () => {
@@ -4085,7 +4305,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -4127,9 +4347,10 @@ describe('CLI Entrypoint', () => {
         expect(getEvaluationCriteriaOrDefaultCalls).toHaveBeenCalledWith(
           configFile,
         );
-        expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-          'gs://eval-align-bucket',
-        );
+        expect(createEvalManagersCalls).toHaveBeenCalledWith({
+          evalStorageUri: 'gs://eval-align-bucket',
+          agentsDir: tempDir,
+        });
         expect(setLogLevelSpy).toHaveBeenCalledWith(LogLevel.WARN);
         expect(runEvalsCalls).toHaveBeenCalledWith(
           expect.objectContaining({remoteSet: expect.any(Array)}),
@@ -4186,7 +4407,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -4233,9 +4454,10 @@ describe('CLI Entrypoint', () => {
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.WARN);
-      expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-        'gs://web-evals',
-      );
+      expect(createEvalManagersCalls).toHaveBeenCalledWith({
+        evalStorageUri: 'gs://web-evals',
+        agentsDir: path.resolve('agents-web'),
+      });
       expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith({
         logLevel: LogLevel.WARN,
         agentsDir: path.resolve('agents-web'),
@@ -4307,7 +4529,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -4351,9 +4573,10 @@ describe('CLI Entrypoint', () => {
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.ERROR);
-      expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-        'gs://api-evals',
-      );
+      expect(createEvalManagersCalls).toHaveBeenCalledWith({
+        evalStorageUri: 'gs://api-evals',
+        agentsDir: path.resolve('agents-api'),
+      });
       expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith({
         logLevel: LogLevel.ERROR,
         agentsDir: path.resolve('agents-api'),
@@ -4799,7 +5022,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -4825,6 +5048,607 @@ describe('CLI Entrypoint', () => {
       } finally {
         stdoutSpy.mockRestore();
         fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('aligns registered options for eval_set create and add_eval_case', () => {
+      const evalSetCmd = program.commands.find((c) => c.name() === 'eval_set');
+      expect(evalSetCmd?.aliases()).toContain('eval-set');
+
+      const createCmd = evalSetCmd?.commands.find((c) => c.name() === 'create');
+      expect(getOptionAttributes(createCmd)).toEqual([
+        'eval_storage_uri',
+        'log_level',
+        'verbose',
+      ]);
+
+      const addCaseCmd = evalSetCmd?.commands.find(
+        (c) => c.name() === 'add_eval_case',
+      );
+      expect(addCaseCmd?.aliases()).toContain('add-eval-case');
+      expect(getOptionAttributes(addCaseCmd)).toEqual([
+        'eval_storage_uri',
+        'log_level',
+        'scenarios_file',
+        'session_input_file',
+        'verbose',
+      ]);
+    });
+  });
+
+  describe('command: eval_set', () => {
+    let tempDir: string;
+    let agentDir: string;
+    let stdoutChunks: string[];
+    let stdoutSpy: ReturnType<typeof vi.spyOn>;
+
+    function writeJsonFixture(filename: string, payload: unknown): string {
+      const filePath = path.join(tempDir, filename);
+      fs.writeFileSync(filePath, JSON.stringify(payload), 'utf-8');
+      return filePath;
+    }
+
+    function readStoredEvalSet(evalSetId: string, baseDir = tempDir) {
+      return new LocalEvalSetsManager(baseDir).getEvalSet('testApp', evalSetId);
+    }
+
+    beforeEach(() => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-eval-set-'));
+      agentDir = path.join(tempDir, 'testApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+      stdoutChunks = [];
+      stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+      vi.stubEnv('ADK_EVAL_STORAGE_URI', undefined);
+    });
+
+    afterEach(() => {
+      stdoutSpy.mockRestore();
+      vi.unstubAllEnvs();
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    });
+
+    it('creates an empty eval set file via eval_set create and eval-set alias', async () => {
+      await parse(['eval_set', 'create', agentDir, 'testEvalSet']);
+      expect(process.exitCode).toBeUndefined();
+
+      const evalSetFile = path.join(agentDir, 'testEvalSet.evalset.json');
+      expect(fs.existsSync(evalSetFile)).toBe(true);
+      const parsed = readStoredEvalSet('testEvalSet');
+      expect(parsed?.evalSetId).toBe('testEvalSet');
+      expect(parsed?.evalCases).toEqual([]);
+      expect(stdoutChunks.join('')).toContain(
+        "Eval set 'testEvalSet' created for app 'testApp'.",
+      );
+
+      await parse(['eval-set', 'create', agentDir, 'aliasEvalSet']);
+      expect(process.exitCode).toBeUndefined();
+      expect(
+        fs.existsSync(path.join(agentDir, 'aliasEvalSet.evalset.json')),
+      ).toBe(true);
+    });
+
+    it('forwards --eval_storage_uri from eval_set create to getEvalSetsManager', async () => {
+      const gcsEvalSetsManager = {
+        getEvalSet: vi.fn(),
+        createEvalSet: vi.fn().mockResolvedValue({
+          evalSetId: 'remoteSet',
+          evalCases: [],
+        }),
+        listEvalSets: vi.fn(),
+        getEvalCase: vi.fn(),
+        addEvalCase: vi.fn(),
+        updateEvalCase: vi.fn(),
+        deleteEvalCase: vi.fn(),
+      };
+      getEvalSetsManagerOverride.current = vi
+        .fn()
+        .mockResolvedValueOnce(gcsEvalSetsManager);
+
+      await parse([
+        'eval_set',
+        'create',
+        agentDir,
+        'remoteSet',
+        '--eval_storage_uri',
+        'gs://cli-eval-bucket',
+      ]);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(getEvalSetsManagerCalls).toHaveBeenCalledWith({
+        evalStorageUri: 'gs://cli-eval-bucket',
+        agentsDir: tempDir,
+      });
+      expect(gcsEvalSetsManager.createEvalSet).toHaveBeenCalledWith(
+        'testApp',
+        'remoteSet',
+      );
+    });
+
+    it('sets exitCode 1 when agent_module_file_path is missing, is a file, or eval set already exists', async () => {
+      await parse([
+        'eval_set',
+        'create',
+        path.join(tempDir, 'missingDir'),
+        'testEvalSet',
+      ]);
+      expect(process.exitCode).toBe(1);
+
+      process.exitCode = undefined;
+      const filePath = path.join(tempDir, 'notADir.ts');
+      fs.writeFileSync(filePath, 'export const x = 1;', 'utf-8');
+      await parse(['eval_set', 'create', filePath, 'testEvalSet']);
+      expect(process.exitCode).toBe(1);
+
+      process.exitCode = undefined;
+      await parse(['eval_set', 'create', agentDir, 'dupEvalSet']);
+      expect(process.exitCode).toBeUndefined();
+
+      await parse(['eval_set', 'create', agentDir, 'dupEvalSet']);
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('adds a scenario-based eval case with sessionInput via add_eval_case and kebab-case flags', async () => {
+      const scenariosFile = writeJsonFixture('scenarios.json', {
+        scenarios: [{starting_prompt: 'hello', conversation_plan: 'world'}],
+      });
+      const sessionFile = writeJsonFixture('session.json', {
+        app_name: 'testApp',
+        user_id: 'testUser',
+        state: {locale: 'en-US'},
+      });
+
+      await parse(['eval_set', 'create', agentDir, 'scenarioSet']);
+      await parse([
+        'eval-set',
+        'add-eval-case',
+        agentDir,
+        'scenarioSet',
+        '--scenarios-file',
+        scenariosFile,
+        '--session-input-file',
+        sessionFile,
+      ]);
+
+      expect(process.exitCode).toBeUndefined();
+      const rawJson = fs.readFileSync(
+        path.join(agentDir, 'scenarioSet.evalset.json'),
+        'utf-8',
+      );
+      expect(rawJson).not.toContain('"conversation"');
+      const evalSetData = readStoredEvalSet('scenarioSet');
+      expect(evalSetData?.evalCases).toHaveLength(1);
+      const evalCase = evalSetData?.evalCases[0];
+      expect(evalCase?.evalId).toBe('0a1a5048');
+      expect('conversation' in (evalCase ?? {})).toBe(false);
+      expect(evalCase?.conversationScenario).toEqual({
+        startingPrompt: 'hello',
+        conversationPlan: 'world',
+      });
+      expect(evalCase?.sessionInput).toEqual({
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {locale: 'en-US'},
+      });
+    });
+
+    it('skips adding duplicate scenario eval cases when invoked twice', async () => {
+      const scenariosFile = writeJsonFixture('scenariosDup.json', {
+        scenarios: [{startingPrompt: 'hello', conversationPlan: 'world'}],
+      });
+      const sessionFile = writeJsonFixture('sessionDup.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      await parse(['eval_set', 'create', agentDir, 'dupCaseSet']);
+      await parse([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'dupCaseSet',
+        '--scenarios_file',
+        scenariosFile,
+        '--session_input_file',
+        sessionFile,
+      ]);
+      const firstRead = readStoredEvalSet('dupCaseSet');
+
+      await parse([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'dupCaseSet',
+        '--scenarios_file',
+        scenariosFile,
+        '--session_input_file',
+        sessionFile,
+      ]);
+      const secondRead = readStoredEvalSet('dupCaseSet');
+
+      expect(firstRead?.evalCases).toHaveLength(1);
+      expect(secondRead?.evalCases).toHaveLength(1);
+      expect(stdoutChunks.join('')).toContain('skipped adding.');
+    });
+
+    it('requires --session_input_file both via Commander and direct addEvalCase call', async () => {
+      const scenariosFile = writeJsonFixture('scenariosNoSession.json', {
+        scenarios: [{startingPrompt: 'hello', conversationPlan: 'world'}],
+      });
+
+      const {stderr, error} = await parseWithCapturedErrors([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'missingSessionSet',
+        '--scenarios_file',
+        scenariosFile,
+      ]);
+      expect(error).toBeInstanceOf(CommanderError);
+      expect(stderr).toContain('--session-input-file');
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'missingSessionSet',
+          scenariosFile,
+        }),
+      ).rejects.toThrow(
+        new InputValidationError('--session_input_file is required.'),
+      );
+    });
+
+    it('loads ADK_EVAL_STORAGE_URI from agent .env for create and add_eval_case', async () => {
+      const storageDir = path.join(tempDir, 'env-storage');
+      const otherCwd = path.join(tempDir, 'unrelated-cwd');
+      fs.mkdirSync(otherCwd, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, '.env'),
+        `ADK_EVAL_STORAGE_URI=${pathToFileURL(storageDir).href}\n`,
+        'utf-8',
+      );
+
+      const scenariosFile = writeJsonFixture('envScenarios.json', {
+        scenarios: [{startingPrompt: 'hello', conversationPlan: 'world'}],
+      });
+      const sessionFile = writeJsonFixture('envSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      const originalCwd = process.cwd();
+      try {
+        process.chdir(otherCwd);
+        await parse(['eval_set', 'create', agentDir, 'envEvalSet']);
+        expect(process.exitCode).toBeUndefined();
+
+        await parse([
+          'eval_set',
+          'add_eval_case',
+          agentDir,
+          'envEvalSet',
+          '--scenarios_file',
+          scenariosFile,
+          '--session_input_file',
+          sessionFile,
+        ]);
+        expect(process.exitCode).toBeUndefined();
+      } finally {
+        process.chdir(originalCwd);
+      }
+
+      const storedSetPath = path.join(
+        storageDir,
+        'testApp',
+        'envEvalSet.evalset.json',
+      );
+      expect(fs.existsSync(storedSetPath)).toBe(true);
+      expect(
+        fs.existsSync(path.join(agentDir, 'envEvalSet.evalset.json')),
+      ).toBe(false);
+      expect(
+        readStoredEvalSet('envEvalSet', storageDir)?.evalCases,
+      ).toHaveLength(1);
+    });
+
+    it('validates evalSetId existence and format even when scenariosFile has no scenarios', async () => {
+      const emptyScenariosFile = writeJsonFixture('emptyScenarios.json', {
+        scenarios: [],
+      });
+      const sessionFile = writeJsonFixture('emptySession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'nonexistentSet',
+          scenariosFile: emptyScenariosFile,
+          sessionInputFile: sessionFile,
+        }),
+      ).rejects.toThrow(NotFoundError);
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'bad-eval-set',
+          scenariosFile: emptyScenariosFile,
+          sessionInputFile: sessionFile,
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      await parse([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'nonexistentSet',
+        '--scenarios_file',
+        emptyScenariosFile,
+        '--session_input_file',
+        sessionFile,
+      ]);
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('rejects empty or whitespace-only paths in createEvalSet and addEvalCase instead of resolving cwd', async () => {
+      const workDir = path.join(tempDir, 'empty-path-cwd');
+      fs.mkdirSync(workDir, {recursive: true});
+      const scenariosFile = writeJsonFixture('emptyPathScenarios.json', {
+        scenarios: [],
+      });
+      const sessionFile = writeJsonFixture('emptyPathSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      const originalCwd = process.cwd();
+      process.chdir(workDir);
+      try {
+        await expect(
+          createEvalSet({agentModuleFilePath: '', evalSetId: 'cwdSet'}),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          createEvalSet({agentModuleFilePath: '   ', evalSetId: 'cwdSet'}),
+        ).rejects.toThrow(InputValidationError);
+
+        await parse(['eval_set', 'create', '', 'cwdSet']);
+        expect(process.exitCode).toBe(1);
+        expect(fs.existsSync(path.join(workDir, 'cwdSet.evalset.json'))).toBe(
+          false,
+        );
+        expect(
+          fs.existsSync(
+            path.join(tempDir, 'empty-path-cwd', 'cwdSet.evalset.json'),
+          ),
+        ).toBe(false);
+
+        await expect(
+          addEvalCase({
+            agentModuleFilePath: '',
+            evalSetId: 'cwdSet',
+            scenariosFile,
+            sessionInputFile: sessionFile,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          addEvalCase({
+            agentModuleFilePath: agentDir,
+            evalSetId: 'cwdSet',
+            scenariosFile: '   ',
+            sessionInputFile: sessionFile,
+          }),
+        ).rejects.toThrow(InputValidationError);
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+
+    it('computes cross-CLI canonical ASCII-escaped scenario evalIds', async () => {
+      const scenariosFile = writeJsonFixture('canonicalScenarios.json', {
+        scenarios: [
+          {
+            startingPrompt: 'I need help with my order.',
+            conversationPlan: 'Ask for order status.',
+          },
+          {
+            startingPrompt: 'caf\u00e9 \u{1f600} \u007f \u0080 \u2028 \u2029',
+            conversationPlan: 'line1\nline2\t"q"\\b\x08\x0c\r\x00\x1f',
+          },
+        ],
+      });
+      const sessionFile = writeJsonFixture('canonicalSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      await createEvalSet({
+        agentModuleFilePath: agentDir,
+        evalSetId: 'canonicalSet',
+      });
+      await addEvalCase({
+        agentModuleFilePath: agentDir,
+        evalSetId: 'canonicalSet',
+        scenariosFile,
+        sessionInputFile: sessionFile,
+      });
+
+      const evalSetData = readStoredEvalSet('canonicalSet');
+      expect(evalSetData?.evalCases.map((c) => c.evalId)).toEqual([
+        '92ec0f26',
+        'cac2cf03',
+      ]);
+    });
+
+    it('validates local scenarios and session JSON before calling getEvalSetsManager or creating storage dirs', async () => {
+      const nonExistentStoreDir = path.join(tempDir, 'uncreated-eval-store');
+      const storeUri = pathToFileURL(nonExistentStoreDir).href;
+
+      const validScenariosFile = writeJsonFixture('validScenarios.json', {
+        scenarios: [],
+      });
+      const badSessionFile = path.join(tempDir, 'badSession.json');
+      fs.writeFileSync(badSessionFile, '{not-valid-json', 'utf-8');
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'anySet',
+          scenariosFile: validScenariosFile,
+          sessionInputFile: badSessionFile,
+          evalStorageUri: storeUri,
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(getEvalSetsManagerCalls).not.toHaveBeenCalled();
+      expect(fs.existsSync(nonExistentStoreDir)).toBe(false);
+
+      const validSessionFile = writeJsonFixture('validSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+      const badScenariosFile = path.join(tempDir, 'badScenarios.json');
+      fs.writeFileSync(badScenariosFile, '{not-valid-json', 'utf-8');
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'anySet',
+          scenariosFile: badScenariosFile,
+          sessionInputFile: validSessionFile,
+          evalStorageUri: storeUri,
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(getEvalSetsManagerCalls).not.toHaveBeenCalled();
+      expect(fs.existsSync(nonExistentStoreDir)).toBe(false);
+    });
+  });
+
+  describe('custom ServiceRegistry wiring across CLI commands', () => {
+    afterEach(() => {
+      Reflect.deleteProperty(
+        globalThis,
+        Symbol.for('google.adk.globalServiceRegistry'),
+      );
+    });
+
+    it('routes web, api_server, and run through custom ServiceRegistry schemes', async () => {
+      const customSession = new InMemorySessionService();
+      const customArtifact = new InMemoryArtifactService();
+      const customMemory = new InMemoryMemoryService();
+      const sessionSpy = vi.fn(() => customSession);
+      const artifactSpy = vi.fn(() => customArtifact);
+      const memorySpy = vi.fn(() => customMemory);
+
+      const registry = getServiceRegistry();
+      registry.registerSessionService('custom-cli-sess', sessionSpy);
+      registry.registerArtifactService('custom-cli-art', artifactSpy);
+      registry.registerMemoryService('custom-cli-mem', memorySpy);
+
+      await parse([
+        'web',
+        './agents-dir',
+        '--session_service_uri',
+        'custom-cli-sess://host/db',
+        '--artifact_service_uri',
+        'custom-cli-art://bucket',
+        '--memory_service_uri',
+        'custom-cli-mem://corpus',
+      ]);
+
+      expect(sessionSpy).toHaveBeenCalledWith('custom-cli-sess://host/db', {
+        agentsDir: path.resolve('./agents-dir'),
+      });
+      expect(artifactSpy).toHaveBeenCalledWith('custom-cli-art://bucket', {
+        agentsDir: path.resolve('./agents-dir'),
+      });
+      expect(memorySpy).toHaveBeenCalledWith('custom-cli-mem://corpus', {
+        agentsDir: path.resolve('./agents-dir'),
+      });
+      const webServerArgs = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(webServerArgs?.sessionService).toBe(customSession);
+      expect(webServerArgs?.artifactService).toBe(customArtifact);
+      expect(webServerArgs?.memoryService).toBe(customMemory);
+
+      sessionSpy.mockClear();
+      artifactSpy.mockClear();
+      memorySpy.mockClear();
+
+      await parse([
+        'api_server',
+        './api-agents-dir',
+        '--session_service_uri',
+        'custom-cli-sess://host/db2',
+        '--artifact_service_uri',
+        'custom-cli-art://bucket2',
+        '--memory_service_uri',
+        'custom-cli-mem://corpus2',
+      ]);
+
+      const apiServerArgs = vi.mocked(AdkApiServer).mock.calls[1]?.[0];
+      expect(apiServerArgs?.sessionService).toBe(customSession);
+      expect(apiServerArgs?.artifactService).toBe(customArtifact);
+      expect(apiServerArgs?.memoryService).toBe(customMemory);
+
+      sessionSpy.mockClear();
+      artifactSpy.mockClear();
+      memorySpy.mockClear();
+
+      await parse([
+        'run',
+        'agents/myAgent.ts',
+        '--session_service_uri',
+        'custom-cli-sess://host/run',
+        '--artifact_service_uri',
+        'custom-cli-art://run',
+        '--memory_service_uri',
+        'custom-cli-mem://run',
+      ]);
+
+      expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionService: customSession,
+          artifactService: customArtifact,
+          memoryService: customMemory,
+        }),
+      );
+    });
+
+    it('surfaces InputValidationError for malformed gs:// artifact_service_uri on run', async () => {
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation(() => {});
+
+      try {
+        process.exitCode = undefined;
+        await parse([
+          'run',
+          'agents/myAgent.ts',
+          '--artifact_service_uri',
+          'gs://my bucket',
+        ]);
+
+        expect(process.exitCode).toBe(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Error running agent:',
+          expect.stringContaining('GCS bucket name'),
+        );
+      } finally {
+        process.exitCode = undefined;
+        errorSpy.mockRestore();
       }
     });
   });
@@ -5350,12 +6174,30 @@ describe('adkServicesOptions', () => {
   });
 });
 
+describe('evalOptions', () => {
+  it('attaches eval_storage_uri, verbose, and log_level options to a command', () => {
+    const cmd = new Command('test');
+    evalOptions(cmd);
+
+    const optionFlags = cmd.options.map((opt) => opt.flags);
+    expect(optionFlags).toContain(
+      '--eval-storage-uri, --eval_storage_uri <string>',
+    );
+    expect(optionFlags).toContain('-v, --verbose');
+    expect(optionFlags).toContain('--log-level, --log_level <string>');
+  });
+});
+
 describe('getMemoryServiceFromOptions', () => {
   beforeEach(() => {
     vertexAiMemoryBankServiceOptions.mockClear();
   });
 
   afterEach(() => {
+    Reflect.deleteProperty(
+      globalThis,
+      Symbol.for('google.adk.globalServiceRegistry'),
+    );
     vi.unstubAllEnvs();
   });
 
@@ -5495,6 +6337,19 @@ describe('getMemoryServiceFromOptions', () => {
       'Unsupported memory service URI: unsupported://host/db?access_token=***',
     );
   });
+
+  it('resolves custom memory schemes registered on getServiceRegistry()', () => {
+    const customMemory = new InMemoryMemoryService();
+    getServiceRegistry().registerMemoryService(
+      'custom-opt-mem',
+      () => customMemory,
+    );
+    expect(
+      getMemoryServiceFromOptions({
+        memoryServiceUri: 'custom-opt-mem://store',
+      }),
+    ).toBe(customMemory);
+  });
 });
 
 describe('getSessionServiceFromOptions', () => {
@@ -5504,6 +6359,10 @@ describe('getSessionServiceFromOptions', () => {
   });
 
   afterEach(() => {
+    Reflect.deleteProperty(
+      globalThis,
+      Symbol.for('google.adk.globalServiceRegistry'),
+    );
     vi.unstubAllEnvs();
   });
 
@@ -5645,5 +6504,18 @@ describe('getSessionServiceFromOptions', () => {
         event: createEvent({timestamp: Date.now() + 20}),
       }),
     ).resolves.toBeDefined();
+  });
+
+  it('resolves custom session schemes registered on getServiceRegistry()', () => {
+    const customSession = new InMemorySessionService();
+    getServiceRegistry().registerSessionService(
+      'custom-opt-sess',
+      () => customSession,
+    );
+    expect(
+      getSessionServiceFromOptions({
+        sessionServiceUri: 'custom-opt-sess://store',
+      }),
+    ).toBe(customSession);
   });
 });
