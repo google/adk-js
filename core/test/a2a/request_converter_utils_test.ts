@@ -9,6 +9,7 @@ import {RequestContext, ServerCallContext, User} from '@a2a-js/sdk/server';
 import {
   type A2APartToGenAIPartConverter,
   type A2ARequestToAgentRunRequestConverter,
+  A2A_METADATA_KEY,
   type AgentRunRequest,
   convertA2ARequestToAgentRunRequest,
   toGenAIPart,
@@ -96,8 +97,13 @@ describe('request_converter_utils', () => {
         },
         runConfig: {
           a2aMetadata: {traceId: 'trace-1'},
+          customMetadata: {[A2A_METADATA_KEY]: {traceId: 'trace-1'}},
         },
       });
+      expect(A2A_METADATA_KEY).toBe('a2a_metadata');
+      expect(result.runConfig?.customMetadata?.[A2A_METADATA_KEY]).not.toBe(
+        result.runConfig?.a2aMetadata,
+      );
       expect(customPartConverter).toHaveBeenCalledTimes(3);
     });
 

@@ -164,12 +164,22 @@ export class A2AAgentExecutor implements AgentExecutor {
         ...(runRequest.sessionId ? {sessionId: runRequest.sessionId} : {}),
       });
       const sessionId = session.id;
-      // Marked remote so the run knows this message came from a peer rather
-      // than from the operator: a human-in-the-loop gate is not answerable
-      // over A2A unless the deployment opts in.
+      const configCustomMetadata = this.config.runConfig?.customMetadata;
+      const requestCustomMetadata = runRequest.runConfig?.customMetadata;
       const runConfig: RunConfig = {
         ...this.config.runConfig,
         ...runRequest.runConfig,
+        ...(configCustomMetadata || requestCustomMetadata
+          ? {
+              customMetadata: {
+                ...configCustomMetadata,
+                ...requestCustomMetadata,
+              },
+            }
+          : {}),
+        // Marked remote so the run knows this message came from a peer rather
+        // than from the operator: a human-in-the-loop gate is not answerable
+        // over A2A unless the deployment opts in.
         remoteDelivered: true,
       };
       const a2aMetadata = runConfig.a2aMetadata;

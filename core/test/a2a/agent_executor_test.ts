@@ -20,6 +20,7 @@ import {
   User,
 } from '@a2a-js/sdk/server';
 import {
+  A2A_METADATA_KEY,
   A2AAgentExecutor,
   type A2AEvent,
   type A2APartToGenAIPartConverter,
@@ -1707,6 +1708,95 @@ describe('A2AAgentExecutor', () => {
         expect(runAsyncSpy.mock.calls[0][0].runConfig?.a2aMetadata).toEqual(
           expected,
         );
+      },
+    );
+
+    it('merges config.runConfig.customMetadata with incoming a2a request metadata and preserves config metadata when request metadata is absent', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'test-context',
+          userId: 'A2A_USER_test-context',
+          appName: 'test-app',
+        }),
+      );
+      const {runner, runAsyncSpy} = await createTestRunner();
+
+      const executor = new A2AAgentExecutor({
+        runner,
+        runConfig: {
+          customMetadata: {
+            serviceTag: 'billing',
+            [A2A_METADATA_KEY]: {fromConfig: true},
+          },
+        },
+      });
+
+      await executor.execute(
+        createRequestContext({request: {metadata: {traceId: 'req-trace-1'}}}),
+        mockEventBus,
+      );
+
+      expect(runAsyncSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          runConfig: expect.objectContaining({
+            customMetadata: {
+              serviceTag: 'billing',
+              [A2A_METADATA_KEY]: {traceId: 'req-trace-1'},
+            },
+          }),
+        }),
+      );
+
+      await executor.execute(createRequestContext(), mockEventBus);
+
+      expect(runAsyncSpy).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          runConfig: expect.objectContaining({
+            customMetadata: {
+              serviceTag: 'billing',
+              [A2A_METADATA_KEY]: {fromConfig: true},
+            },
+          }),
+        }),
+      );
+    });
+
+    it.each([
+      {label: 'an empty object', customMetadata: {}},
+      {label: 'undefined', customMetadata: undefined},
+    ])(
+      'preserves config.runConfig.customMetadata when custom requestConverter returns $label',
+      async ({customMetadata}) => {
+        mockSessionService.getSession.mockResolvedValue(
+          createSession({
+            id: 'test-context',
+            userId: 'user-merge',
+            appName: 'test-app',
+          }),
+        );
+        const {runner, runAsyncSpy} = await createTestRunner();
+
+        const executor = new A2AAgentExecutor({
+          runner,
+          runConfig: {customMetadata: {serviceTag: 'billing'}},
+          requestConverter: () => ({
+            userId: 'user-merge',
+            sessionId: 'test-context',
+            newMessage: {role: 'user', parts: [{text: 'hi'}]},
+            runConfig: {customMetadata},
+          }),
+        });
+
+        await executor.execute(
+          createRequestContext({request: {metadata: {untrusted: 'peer'}}}),
+          mockEventBus,
+        );
+
+        expect(
+          runAsyncSpy.mock.calls[0]?.[0].runConfig?.customMetadata,
+        ).toEqual({serviceTag: 'billing'});
       },
     );
 

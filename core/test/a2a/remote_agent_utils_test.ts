@@ -379,6 +379,39 @@ describe('remote_agent_utils', () => {
       );
     });
 
+    it('preserves chronological order across multi-part user and reframed other-agent events', () => {
+      const userEvent = createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: 'User question'}, {text: 'More details'}],
+        },
+      });
+      const otherAgentEvent = createEvent({
+        author: 'otherAgent',
+        content: {
+          role: 'model',
+          parts: [{text: 'First reply'}, {text: 'Second reply'}],
+        },
+      });
+      const session = createSession({
+        id: 'session-order',
+        appName: 'test-app',
+        events: [userEvent, otherAgentEvent],
+      });
+
+      const result = toMissingRemoteSessionParts(mockCtx, session);
+
+      expect(result.contextId).toBeUndefined();
+      expect(result.parts).toEqual([
+        {kind: 'text', text: 'User question'},
+        {kind: 'text', text: 'More details'},
+        {kind: 'text', text: 'For context:'},
+        {kind: 'text', text: '[otherAgent] said: First reply'},
+        {kind: 'text', text: '[otherAgent] said: Second reply'},
+      ]);
+    });
+
     it('drops a credential request function_call this agent raised', () => {
       // An adk_request_credential call this LOCAL agent (author != peer
       // name) raised carries a serialized AuthConfig in its arguments,

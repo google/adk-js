@@ -7,6 +7,7 @@
 import {
   Content,
   createPartFromText,
+  createUserContent,
   type FunctionResponse,
   Modality,
   Part,
@@ -61,6 +62,7 @@ import {
   BuiltInCodeExecutor,
   isBuiltInCodeExecutor,
 } from '../code_executors/built_in_code_executor.js';
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {InvocationNotFoundError} from '../errors/invocation_not_found_error.js';
 import {SessionNotFoundError} from '../errors/session_not_found_error.js';
 import {buildAbortEvents, isAbortEvent} from '../events/abort_events.js';
@@ -90,6 +92,7 @@ import {isStaleSessionError} from '../sessions/stale_session_error.js';
 import {recordInvocation} from '../telemetry/api/instrumentation.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
 import {Aclosing} from '../utils/context_utils.js';
+import {printEvent} from '../utils/debug_output.js';
 import {
   formatError,
   isInvocationCancellation,
@@ -125,6 +128,9 @@ const TOOLSET_CLEANUP_TIMEOUT_MS = 10_000;
 const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
   'google.adk.runner.toolsetCleanupTimeout',
 );
+
+const DEFAULT_DEBUG_USER_ID = 'debug_user_id';
+const DEFAULT_DEBUG_SESSION_ID = 'debug_session_id';
 
 /**
  * The configuration parameters for the Runner.
@@ -216,6 +222,24 @@ export interface RewindAsyncParams {
   readonly sessionId: string;
   /** The invocation ID to rewind the session to before. */
   readonly rewindBeforeInvocationId: string;
+}
+
+/**
+ * Options for {@link Runner.runDebug}.
+ */
+export interface RunDebugOptions {
+  /** User identifier for the debug session. Defaults to `'debug_user_id'`. */
+  readonly userId?: string;
+  /** Session identifier for conversation persistence. Defaults to `'debug_session_id'`. */
+  readonly sessionId?: string;
+  /** Optional {@link RunConfig} forwarded to each {@link Runner.runAsync} call. */
+  readonly runConfig?: RunConfig;
+  /** When `true`, suppresses printed session status, prompt, and event output. Defaults to `false`. */
+  readonly quiet?: boolean;
+  /** When `true`, prints tool calls, tool responses, thoughts, and non-text parts. Defaults to `false`. */
+  readonly verbose?: boolean;
+  /** Optional signal to abort the debug run between messages and inside each turn. */
+  readonly abortSignal?: AbortSignal;
 }
 
 /**
@@ -493,6 +517,107 @@ export class Runner implements AsyncDisposable {
     );
 
     await this.sessionService.appendEvent({session, event: rewindEvent});
+  }
+
+  /**
+   * Debug helper for quick agent experimentation and multi-turn testing.
+   *
+   * Reuses or creates the target debug session, sends each user message in
+   * sequence through {@link Runner.runAsync}, optionally prints streamed
+   * {@link Event} output, and returns all collected events. Intended for local
+   * debugging and experimentation; use {@link Runner.runAsync} directly in
+   * production applications.
+   *
+   * @param userMessages A single prompt or an array of prompts to send in order.
+   * @param options Optional session identifiers, output flags, run config, and
+   *     abort signal.
+   * @returns All {@link Event} values emitted across the debug turns.
+   * @throws {Error} If `appName` is missing or session lookup/creation fails.
+   */
+  async runDebug(
+    userMessages: string | readonly string[],
+    options: RunDebugOptions = {},
+  ): Promise<Event[]> {
+    if (!this.appName) {
+      throw new Error(
+        'Session lookup failed: appName must be provided in runner constructor (or via app.name)',
+      );
+    }
+
+    const messages =
+      typeof userMessages === 'string' ? [userMessages] : [...userMessages];
+
+    const userId = options.userId ?? DEFAULT_DEBUG_USER_ID;
+    const sessionId = options.sessionId ?? DEFAULT_DEBUG_SESSION_ID;
+    const quiet = options.quiet ?? false;
+    const verbose = options.verbose ?? false;
+    const {runConfig, abortSignal} = options;
+    const collectedEvents: Event[] = [];
+
+    let session = await this.sessionService.getSession({
+      appName: this.appName,
+      userId,
+      sessionId,
+    });
+
+    let createdNewSession = false;
+    if (!session) {
+      try {
+        session = await this.sessionService.createSession({
+          appName: this.appName,
+          userId,
+          sessionId,
+        });
+        createdNewSession = true;
+      } catch (error: unknown) {
+        if (!(error instanceof AlreadyExistsError)) {
+          throw error;
+        }
+        session = await this.sessionService.getSession({
+          appName: this.appName,
+          userId,
+          sessionId,
+        });
+        if (!session) {
+          throw error;
+        }
+      }
+    }
+
+    if (!quiet) {
+      console.log(
+        createdNewSession
+          ? `Created new session: ${session.id}`
+          : `Continue session: ${session.id}`,
+      );
+    }
+
+    for (const message of messages) {
+      if (abortSignal?.aborted) {
+        break;
+      }
+
+      if (!quiet) {
+        console.log(`User > ${message}`);
+      }
+
+      for await (const event of new Aclosing(
+        this.runAsync({
+          userId,
+          sessionId: session.id,
+          newMessage: createUserContent(createPartFromText(message)),
+          ...(runConfig !== undefined ? {runConfig} : {}),
+          ...(abortSignal !== undefined ? {abortSignal} : {}),
+        }),
+      )) {
+        if (!quiet) {
+          printEvent(event, {verbose});
+        }
+        collectedEvents.push(event);
+      }
+    }
+
+    return collectedEvents;
   }
 
   private async *runAsyncInternal(

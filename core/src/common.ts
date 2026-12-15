@@ -452,7 +452,11 @@ export {
   isRoutableLlmAgent,
   isRunner,
 } from './runner/runner.js';
-export type {RewindAsyncParams, RunnerConfig} from './runner/runner.js';
+export type {
+  RewindAsyncParams,
+  RunDebugOptions,
+  RunnerConfig,
+} from './runner/runner.js';
 export {BaseSessionService} from './sessions/base_session_service.js';
 export type {
   AppendEventRequest,
