@@ -59,6 +59,7 @@ export {
   type GenAIPartToA2APartConverter,
 } from './part_converter_utils.js';
 export {
+  A2A_METADATA_KEY,
   convertA2ARequestToAgentRunRequest,
   type A2ARequestToAgentRunRequestConverter,
   type AgentRunRequest,

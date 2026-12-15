@@ -173,6 +173,7 @@ Each method answers a different question about where the conversation lives.
 | Method                                                       | Use it when                                                                        |
 | :----------------------------------------------------------- | :--------------------------------------------------------------------------------- |
 | `runAsync({userId, sessionId, newMessage?, invocationId?})`  | The conversation has a session, and you want to run a turn or resume a paused one. |
+| `runDebug(userMessages, options?)`                           | You are prototyping locally and want multi-turn output printed and collected.      |
 | `runEphemeral({userId, newMessage})`                         | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
 | `runLive({userId, sessionId, liveRequestQueue})`             | The conversation is bidirectional streaming audio or text. Experimental.           |
 | `rewindAsync({userId, sessionId, rewindBeforeInvocationId})` | You want to roll session state and artifacts back before a target invocation.      |
@@ -276,6 +277,34 @@ agent runs, the runner reads the session and picks, in order:
 
 The same logic is exported as `determineAgentForResumption` and
 `isRoutableLlmAgent`, for a caller that needs to predict the choice.
+
+### Quick experimentation with `runDebug`
+
+`await runner.runDebug(userMessages, options?)` (`RunDebugOptions`) runs one
+prompt or a `readonly string[]` of prompts sequentially for quick local
+experimentation, creates or reuses a debug session (`userId: 'debug_user_id'`,
+`sessionId: 'debug_session_id'` by default), and returns all collected `Event`
+objects as `Promise<Event[]>`.
+
+```ts
+const events = await runner.runDebug(['Hello!', 'What can you help me with?'], {
+  verbose: true,
+});
+```
+
+- **Session reuse and concurrency:** `runDebug` checks
+  `sessionService.getSession` and creates the session if missing, recovering
+  from a concurrent `AlreadyExistsError` by reading the existing session back.
+- **Output:** Unless `quiet: true` is set, session status
+  (`Created new session: <id>` or `Continue session: <id>`), each prompt
+  (`User > <message>`), and each streamed `Event` are written to `console.log`
+  (`verbose: true` includes tool calls, tool responses, code execution, media
+  parts, and thoughts).
+- **Forwarding and cleanup:** `runConfig` and `abortSignal` are forwarded to
+  each `runAsync` call, `abortSignal` is checked before each turn, and each
+  `runAsync` async generator is closed deterministically on normal completion or
+  error. Use `runAsync` directly for production workloads that require
+  incremental streaming or custom error handling.
 
 ### Rewinding a session
 
@@ -443,7 +472,8 @@ false`). A caller that has not created one yet calls `createSession` or
 `autoCreateSession: true` on the runner to have `runAsync` create it.
 
 There is no synchronous `run`. A JavaScript function cannot block on a promise,
-so every entry point is an async generator.
+so streaming entry points (`runAsync`, `runEphemeral`, `runLive`) are async
+generators, while `runDebug` and `rewindAsync` return promises.
 
 `runEphemeral` cannot be paired with archiving. It deletes the session when the
 generator finishes and never exposes the identifier, so there is no point at

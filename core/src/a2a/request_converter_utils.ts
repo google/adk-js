@@ -15,6 +15,9 @@ import {
 } from './part_converter_utils.js';
 import {getA2aRequestMetadata} from './request_metadata.js';
 
+/** Key under `RunConfig.customMetadata` holding incoming A2A request metadata. */
+export const A2A_METADATA_KEY = 'a2a_metadata';
+
 /**
  * Structured arguments produced from an A2A request for running an ADK agent.
  */
@@ -98,6 +101,11 @@ export function convertA2ARequestToAgentRunRequest(
     userId: resolveA2aUserId(request),
     sessionId: request.contextId,
     newMessage: toGenAIContent(request.userMessage, partConverter),
-    runConfig: a2aMetadata ? {a2aMetadata} : {},
+    runConfig: a2aMetadata
+      ? {
+          a2aMetadata,
+          customMetadata: {[A2A_METADATA_KEY]: {...a2aMetadata}},
+        }
+      : {},
   };
 }
