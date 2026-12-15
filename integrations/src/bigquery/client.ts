@@ -28,6 +28,7 @@ export const BIGQUERY_USER_AGENT = `adk-bigquery-tool google-adk/${version}`;
 
 const BIGQUERY_MODULE_SPECIFIER = '@google-cloud/bigquery';
 const BIGQUERY_DATASET_ID_RE = /^[a-zA-Z0-9_]{1,1024}$/;
+const BIGQUERY_JOB_ID_RE = /^[A-Za-z0-9_-]{1,1024}$/;
 const MAX_BIGQUERY_TABLE_ID_LENGTH = 1024;
 
 function hasControlChar(value: string): boolean {
@@ -94,6 +95,27 @@ export function assertSafeBigQueryTableId(
   ) {
     throw new InputValidationError(
       `Invalid ${label}: contains disallowed control, path, or URL delimiter characters.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validates a BigQuery job identifier.
+ *
+ * @throws {InputValidationError} If `value` is not 1 to 1024 ASCII letters,
+ *     digits, underscores, or hyphens.
+ */
+export function assertSafeBigQueryJobId(
+  value: unknown,
+  label = 'jobId',
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InputValidationError(`${label} must be a non-empty string.`);
+  }
+  if (!BIGQUERY_JOB_ID_RE.test(value)) {
+    throw new InputValidationError(
+      `Invalid ${label}: must be 1 to 1024 alphanumeric, underscore, or hyphen characters.`,
     );
   }
   return value;
@@ -199,6 +221,27 @@ export interface BigQueryTableReference {
 }
 
 /**
+ * Reference identifying a BigQuery job within a Google Cloud project.
+ */
+export interface BigQueryJobReference {
+  /**
+   * Google Cloud project ID containing the job. Defaults to the client's
+   * project.
+   */
+  projectId?: string;
+
+  /**
+   * BigQuery job ID.
+   */
+  jobId: string;
+
+  /**
+   * Geographic location of the job. Defaults to the client's location.
+   */
+  location?: string;
+}
+
+/**
  * Connection property passed to a BigQuery query job (for example, to bind a
  * query to an existing BigQuery session).
  */
@@ -263,13 +306,7 @@ export interface BigQuerySdkJob {
   id?: string;
   metadata?: {
     configuration?: {
-      dryRun?: boolean;
-      jobType?: string;
       query?: {
-        query?: string;
-        priority?: string;
-        useLegacySql?: boolean;
-        writeDisposition?: string;
         destinationTable?: {
           projectId?: string;
           datasetId?: string;
@@ -277,20 +314,12 @@ export interface BigQuerySdkJob {
         };
       };
     };
-    jobReference?: {
-      projectId?: string;
-      jobId?: string;
-      location?: string;
-    };
     statistics?: {
-      totalBytesProcessed?: string;
       sessionInfo?: {
         sessionId?: string;
       };
       query?: {
         statementType?: string;
-        totalBytesProcessed?: string;
-        totalBytesBilled?: string;
         ddlTargetTable?: {
           projectId?: string;
           datasetId?: string;
@@ -298,7 +327,20 @@ export interface BigQuerySdkJob {
         };
       };
     };
+    [key: string]: unknown;
   };
+  /**
+   * Resolves `[job, apiResponse]` where `apiResponse` is the parsed job
+   * resource.
+   */
+  get?: () => Promise<[BigQuerySdkJob, Record<string, unknown>?]>;
+  /**
+   * Resolves `[metadata, httpResponse]` where `metadata` is the parsed job
+   * resource and `httpResponse` is the raw HTTP response.
+   */
+  getMetadata?: () => Promise<
+    [Record<string, unknown>, Record<string, unknown>?]
+  >;
 }
 
 /**
@@ -344,6 +386,7 @@ export interface BigQuerySdkClient {
   createQueryJob(
     options: Record<string, unknown>,
   ): Promise<[BigQuerySdkJob, Record<string, unknown>?]>;
+  job?: (jobId: string, options?: {location?: string}) => BigQuerySdkJob;
 }
 
 /**
@@ -588,6 +631,43 @@ export class BigQueryClient {
       return apiResponse ?? resolved.metadata ?? {};
     }
     return table.metadata ?? {};
+  }
+
+  /**
+   * Fetches the metadata representation of a BigQuery job.
+   */
+  async getJob(jobRef: BigQueryJobReference): Promise<Record<string, unknown>> {
+    const effectiveProjectId = resolveValidatedProjectId(
+      jobRef.projectId,
+      this.projectId,
+    );
+    const effectiveLocation = resolveValidatedLocation(
+      jobRef.location,
+      this.location,
+      'location',
+    );
+    const jobId = assertSafeBigQueryJobId(jobRef.jobId);
+    const sdk = await this.getSdkClient(effectiveProjectId);
+    if (typeof sdk.job !== 'function') {
+      throw new Error('BigQuery SDK client does not support job().');
+    }
+    const job = sdk.job(
+      jobId,
+      effectiveLocation !== undefined
+        ? {location: effectiveLocation}
+        : undefined,
+    );
+    if (typeof job.get === 'function') {
+      const response = await job.get();
+      const resolved = response[0];
+      const apiResponse = response[1];
+      return apiResponse ?? resolved?.metadata ?? {};
+    }
+    if (typeof job.getMetadata === 'function') {
+      const response = await job.getMetadata();
+      return response[0] ?? {};
+    }
+    return job.metadata ?? {};
   }
 
   /**
