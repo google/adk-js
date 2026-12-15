@@ -368,7 +368,14 @@ export class AgentTool extends BaseTool {
           return part.text;
         }
         const output = part.codeExecutionResult?.output;
-        return output ? output.replace(/\n+$/, '') : part.executableCode?.code;
+        if (!output) {
+          return part.executableCode?.code;
+        }
+        let end = output.length;
+        while (end > 0 && output[end - 1] === '\n') {
+          end--;
+        }
+        return output.slice(0, end);
       })
       .filter((text) => text)
       .join('\n');
