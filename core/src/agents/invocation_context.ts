@@ -44,6 +44,7 @@ import {
   REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from './framework_function_calls.js';
 import {LiveRequestQueue} from './live_request_queue.js';
+import {filterRewoundEvents} from './processors/content_processor_utils.js';
 import {RunConfig} from './run_config.js';
 import {TranscriptionEntry} from './transcription_entry.js';
 
@@ -638,8 +639,8 @@ export class InvocationContext {
   }
 
   /**
-   * Returns events from the current session, optionally filtered by the
-   * current invocation and/or branch.
+   * Returns active (non-rewound) events from the current session, optionally
+   * filtered by the current invocation and/or branch.
    *
    * @internal
    */
@@ -647,7 +648,10 @@ export class InvocationContext {
     currentInvocation?: boolean;
     currentBranch?: boolean;
   }): Event[] {
-    let results = this.session?.events ? [...this.session.events] : [];
+    const activeEvents = this.session?.events
+      ? filterRewoundEvents(this.session.events)
+      : [];
+    let results = activeEvents;
     if (options?.currentInvocation) {
       results = results.filter(
         (event) => event.invocationId === this.invocationId,
@@ -658,7 +662,7 @@ export class InvocationContext {
       const getBranchFcIds = () => {
         if (cachedBranchFcIds === undefined) {
           cachedBranchFcIds = collectBranchFunctionCallIds(
-            this.session?.events ?? [],
+            activeEvents,
             this.branch,
           );
         }
@@ -714,7 +718,7 @@ export class InvocationContext {
       return [];
     }
 
-    const events = this.session?.events ?? [];
+    const events = this.getEvents();
     let eventIndex = -1;
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].id === event.id) {

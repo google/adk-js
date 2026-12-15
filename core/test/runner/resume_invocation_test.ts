@@ -3173,4 +3173,117 @@ describe('Runner invocation resumption', () => {
     );
     expect(selected).toBe(subAgent);
   });
+
+  it('resumes a paused invocation that started on a sub-agent and no-ops once that sub-agent finishes', async () => {
+    const subModel = new ScriptedLlm([
+      'first response from subAgent',
+      'second response from subAgent',
+      'third response from subAgent',
+    ]);
+    const rootModel = new ScriptedLlm([
+      {
+        functionCall: {
+          name: 'transfer_to_agent',
+          args: {agent_name: 'subAgent'},
+        },
+      },
+    ]);
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: subModel,
+    });
+    const rootAgent = new LlmAgent({
+      name: 'rootAgent',
+      model: rootModel,
+      subAgents: [subAgent],
+    });
+    await using runner = new InMemoryRunner({
+      app: createResumableApp(rootAgent),
+    });
+    const session = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+    });
+
+    const invocation1Events = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'test user query'}]},
+    });
+    expect(rootModel.callCount).toBe(1);
+    expect(subModel.callCount).toBe(1);
+    expect(invocation1Events).toHaveLength(5);
+    expect(invocation1Events[0]?.author).toBe('rootAgent');
+    expect(invocation1Events[1]?.author).toBe('rootAgent');
+    expect(invocation1Events[2]?.author).toBe('subAgent');
+    expect(invocation1Events[2]?.content?.parts?.[0]?.text).toBe(
+      'first response from subAgent',
+    );
+    expect(invocation1Events[3]?.author).toBe('subAgent');
+    expect(invocation1Events[3]?.actions.endOfAgent).toBe(true);
+    expect(invocation1Events[4]?.author).toBe('rootAgent');
+    expect(invocation1Events[4]?.actions.endOfAgent).toBe(true);
+
+    const invocation2Events = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'test user query 2'}]},
+    });
+    const invocation2Id = invocation2Events[0]?.invocationId;
+    expect(typeof invocation2Id).toBe('string');
+    expect(rootModel.callCount).toBe(1);
+    expect(subModel.callCount).toBe(2);
+    expect(invocation2Events).toHaveLength(2);
+    expect(invocation2Events[0]?.author).toBe('subAgent');
+    expect(invocation2Events[0]?.content?.parts?.[0]?.text).toBe(
+      'second response from subAgent',
+    );
+    expect(invocation2Events[1]?.author).toBe('subAgent');
+    expect(invocation2Events[1]?.actions.endOfAgent).toBe(true);
+
+    const noopEvents = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      invocationId: invocation2Id,
+    });
+    expect(noopEvents).toEqual([]);
+    expect(rootModel.callCount).toBe(1);
+    expect(subModel.callCount).toBe(2);
+
+    const persistedSession = await runner.sessionService.getSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+    });
+    expect(persistedSession).toBeDefined();
+    if (!persistedSession) {
+      return;
+    }
+
+    const pausedSession = await runner.sessionService.createSession({
+      appName: persistedSession.appName,
+      userId: persistedSession.userId,
+    });
+    for (const event of persistedSession.events.slice(0, -1)) {
+      await runner.sessionService.appendEvent({
+        session: pausedSession,
+        event,
+      });
+    }
+
+    const resumedEvents = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: pausedSession.id,
+      invocationId: invocation2Id,
+    });
+    expect(rootModel.callCount).toBe(1);
+    expect(subModel.callCount).toBe(3);
+    expect(resumedEvents).toHaveLength(2);
+    expect(resumedEvents[0]?.author).toBe('subAgent');
+    expect(resumedEvents[0]?.content?.parts?.[0]?.text).toBe(
+      'third response from subAgent',
+    );
+    expect(resumedEvents[1]?.author).toBe('subAgent');
+    expect(resumedEvents[1]?.actions.endOfAgent).toBe(true);
+  });
 });
