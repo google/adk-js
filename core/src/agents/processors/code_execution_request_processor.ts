@@ -339,6 +339,7 @@ async function* runPreProcessor(
         executionId,
       },
     });
+    logger.debug(`Executed code:\n\`\`\`\n${codeStr}\n\`\`\``);
 
     // Update the processing results to code executor context
     activeContext.updateCodeExecutionResult({
@@ -580,6 +581,7 @@ async function* runPostProcessor(
       executionId,
     },
   });
+  logger.debug(`Executed code:\n\`\`\`\n${codeStr}\n\`\`\``);
 
   activeContext.updateCodeExecutionResult({
     invocationId: invocationContext.invocationId,

@@ -624,6 +624,34 @@ export type SingleAfterToolCallback = (params: {
 export type AfterToolCallback =
   SingleAfterToolCallback | SingleAfterToolCallback[];
 
+/**
+ * A callback that runs when a tool call fails or cannot be resolved.
+ *
+ * @param params.tool The tool that failed or could not be resolved.
+ * @param params.args The arguments passed to the tool.
+ * @param params.context Context for the tool call.
+ * @param params.error The error thrown during tool resolution or execution.
+ * @returns When present, the returned record replaces the tool error response.
+ */
+export type SingleOnToolErrorCallback = (params: {
+  tool: BaseTool;
+  args: Record<string, unknown>;
+  context: Context;
+  error: Error;
+}) =>
+  | Record<string, unknown>
+  | undefined
+  | Promise<Record<string, unknown> | undefined>;
+
+/**
+ * A single callback or an array of callbacks invoked when a tool call fails.
+ *
+ * When an array is provided, the callbacks run in order until one returns a
+ * non-nullish value.
+ */
+export type OnToolErrorCallback =
+  SingleOnToolErrorCallback | SingleOnToolErrorCallback[];
+
 /** A list of examples or an example provider. */
 export type ExamplesUnion = Example[] | BaseExampleProvider;
 
@@ -683,10 +711,10 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * Disallows LLM-controlled transferring to the parent agent.
    *
-   * NOTE: Setting this to `true` also prevents this agent to continue reply to
-   * the end-user. This behavior prevents one-way transfer, in which end-user
-   * may be stuck with one agent that cannot transfer to other agents in the
-   * agent tree.
+   * NOTE: Setting this to `true` also prevents this agent from continuing to reply
+   * to the end-user, and will transfer control back to the parent agent in the
+   * next turn. This behavior prevents one-way transfer, in which end-user may be
+   * stuck with one agent that cannot transfer to other agents in the agent tree.
    */
   disallowTransferToParent?: boolean;
 
@@ -758,6 +786,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    * Callbacks to be called after calling the tool.
    */
   afterToolCallback?: AfterToolCallback;
+
+  /**
+   * Callback or array of callbacks invoked when a tool fails to resolve or
+   * throws an error.
+   */
+  onToolErrorCallback?: OnToolErrorCallback;
 
   /**
    * Processors to run before the LLM request is sent.
@@ -1132,6 +1166,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   afterModelCallback?: AfterModelCallback;
   beforeToolCallback?: BeforeToolCallback;
   afterToolCallback?: AfterToolCallback;
+  onToolErrorCallback?: OnToolErrorCallback;
   requestProcessors: BaseLlmRequestProcessor[];
   responseProcessors: BaseLlmResponseProcessor[];
   codeExecutor?: BaseCodeExecutor;
@@ -1176,6 +1211,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     this.afterModelCallback = config.afterModelCallback;
     this.beforeToolCallback = config.beforeToolCallback;
     this.afterToolCallback = config.afterToolCallback;
+    this.onToolErrorCallback = config.onToolErrorCallback;
     this.codeExecutor = config.codeExecutor;
     this.planner = config.planner;
 
@@ -1470,6 +1506,16 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    */
   get canonicalAfterToolCallbacks(): SingleAfterToolCallback[] {
     return LlmAgent.normalizeCallbackArray(this.afterToolCallback);
+  }
+
+  /**
+   * The resolved onToolErrorCallback field as an array of
+   * {@link SingleOnToolErrorCallback}.
+   *
+   * This method is only for use by Agent Development Kit.
+   */
+  get canonicalOnToolErrorCallbacks(): SingleOnToolErrorCallback[] {
+    return LlmAgent.normalizeCallbackArray(this.onToolErrorCallback);
   }
 
   /**
@@ -2456,6 +2502,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       toolsDict: llmRequest.toolsDict,
       beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
       afterToolCallbacks: this.canonicalAfterToolCallbacks,
+      onToolErrorCallbacks: this.canonicalOnToolErrorCallbacks,
     });
     if (!functionResponseEvent) {
       return;
@@ -2912,6 +2959,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           toolsDict: llmRequest.toolsDict,
           beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
           afterToolCallbacks: this.canonicalAfterToolCallbacks,
+          onToolErrorCallbacks: this.canonicalOnToolErrorCallbacks,
         });
         return {event};
       } catch (error) {
