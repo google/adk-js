@@ -60,7 +60,7 @@ The `CrewaiToolConfig` interface configures `new CrewaiTool(config)` or `new Cre
 
 1. **Name normalization**: When `name` is omitted or empty, `CrewaiTool` normalizes `tool.name`. It replaces spaces with underscores and lowercases characters. When `tool.name` is missing, it falls back to `tool.run.name` or `'crewai_tool'`.
 2. **Schema translation**: `CrewaiTool` translates `tool.argsSchema` into a `@google/genai` `FunctionDeclaration`. It accepts Zod schemas, JSON Schema objects, or objects with `toJsonSchema()`, `jsonSchema()`, or `modelJsonSchema()` methods.
-3. **Tool execution**: When the model calls the tool, `runAsync` forwards arguments and the optional `toolContext` to `tool.run`.
+3. **Tool execution**: When `argsSchema` is a Zod object schema, `runAsync` validates arguments: plain Zod object schemas strip unrecognized keys by default (use `.passthrough()` to forward extra keys). For any other schema (including non-object Zod schemas) or when `argsSchema` is omitted, `runAsync` forwards all arguments unchanged alongside the optional `toolContext` to `tool.run`.
 
 ## Related samples
 

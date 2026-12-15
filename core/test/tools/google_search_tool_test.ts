@@ -74,7 +74,7 @@ describe('GoogleSearchTool', () => {
           toolContext: {} as never,
         }),
       ).rejects.toThrow(
-        'Google search tool can not be used with other tools in Gemini 1.x.',
+        'Google search tool cannot be used with other tools in Gemini 1.x.',
       );
     });
 
@@ -96,7 +96,7 @@ describe('GoogleSearchTool', () => {
           toolContext: {} as never,
         }),
       ).rejects.toThrow(
-        'Google search tool can not be used with other tools in Gemini 1.x.',
+        'Google search tool cannot be used with other tools in Gemini 1.x.',
       );
     });
 
