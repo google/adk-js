@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {describe, expect, it} from 'vitest';
+import {describe, expect, expectTypeOf, it} from 'vitest';
 import {z} from 'zod';
 import {State, StateSchemaError} from '../../src/sessions/state.js';
+import {
+  getDeltaWriteStamp,
+  getStateWriteStamp,
+} from '../../src/sessions/state_write_order.js';
 
 describe('State', () => {
   describe('update', () => {
@@ -218,6 +222,141 @@ describe('State', () => {
       expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
       expect('polluted' in record).toBe(false);
       expect(Object.hasOwn(record, '__proto__')).toBe(true);
+    });
+  });
+
+  describe('setDefault', () => {
+    it('returns an existing stored value without recording a delta or a write stamp', () => {
+      const value: Record<string, unknown> = {color: 'blue'};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+
+      expect(state.setDefault('color', 'red')).toBe('blue');
+
+      expect(state.hasDelta()).toBe(false);
+      expect(delta).toEqual({});
+      expect(value).toEqual({color: 'blue'});
+      expect(getStateWriteStamp(value, 'color')).toBeUndefined();
+      expect(getDeltaWriteStamp(delta, 'color')).toBeUndefined();
+    });
+
+    it('prefers a pending delta value over the stored value and records no stamp', () => {
+      const value: Record<string, unknown> = {color: 'stored'};
+      const delta: Record<string, unknown> = {color: 'pending'};
+      const state = new State(value, delta);
+
+      expect(state.setDefault('color', 'red')).toBe('pending');
+
+      expect(value).toEqual({color: 'stored'});
+      expect(delta).toEqual({color: 'pending'});
+      expect(getStateWriteStamp(value, 'color')).toBeUndefined();
+      expect(getDeltaWriteStamp(delta, 'color')).toBeUndefined();
+    });
+
+    it.each([undefined, null, 0, false, ''])(
+      'returns an own key that holds %j without overwriting it',
+      (held) => {
+        const value: Record<string, unknown> = {flag: held};
+        const delta: Record<string, unknown> = {};
+        const state = new State(value, delta);
+
+        const result = state.setDefault('flag', 'replacement');
+
+        expectTypeOf(result).toEqualTypeOf<string | undefined>();
+        expect(result).toBe(held);
+        expect(value['flag']).toBe(held);
+        expect(state.hasDelta()).toBe(false);
+        expect(delta).toEqual({});
+      },
+    );
+
+    it('stores the default for a missing key in the value and the delta with equal stamps', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+
+      expect(state.setDefault('color', 'red')).toBe('red');
+
+      expect(value).toEqual({color: 'red'});
+      expect(delta).toEqual({color: 'red'});
+      expect(state.hasDelta()).toBe(true);
+      const stateStamp = getStateWriteStamp(value, 'color');
+      expect(stateStamp).toEqual(expect.any(Number));
+      expect(getDeltaWriteStamp(delta, 'color')).toBe(stateStamp);
+    });
+
+    it('stores undefined as an own key when the default is omitted', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+
+      expect(state.setDefault('color')).toBeUndefined();
+
+      expect(Object.hasOwn(value, 'color')).toBe(true);
+      expect(Object.hasOwn(delta, 'color')).toBe(true);
+      expect(state.has('color')).toBe(true);
+      expect(state.setDefault('color', 'red')).toBeUndefined();
+    });
+
+    it.each(['toString', 'constructor', 'hasOwnProperty', '__proto__'])(
+      'stores the default for the inherited name %s once and then returns it',
+      (name) => {
+        const state = new State();
+
+        expect(state.has(name)).toBe(false);
+        expect(state.setDefault(name, 'first')).toBe('first');
+        expect(state.has(name)).toBe(true);
+        expect(state.setDefault(name, 'second')).toBe('first');
+        expect(state.get(name)).toBe('first');
+      },
+    );
+
+    it('stores an object default under __proto__ as an own property without mutating prototypes', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+
+      expect(state.setDefault('__proto__', {polluted: true})).toEqual({
+        polluted: true,
+      });
+
+      expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+      expect(Object.hasOwn(value, '__proto__')).toBe(true);
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect('polluted' in value).toBe(false);
+      expect('polluted' in delta).toBe(false);
+      expect(state.setDefault('__proto__', 'second')).toEqual({polluted: true});
+    });
+
+    describe('with a schema', () => {
+      const schema = z.object({
+        counter: z.number().positive(),
+        label: z.string(),
+      });
+
+      it('throws StateSchemaError for a default that violates the schema and writes nothing', () => {
+        const value: Record<string, unknown> = {};
+        const delta: Record<string, unknown> = {};
+        const state = new State(value, delta, schema);
+
+        expect(() => state.setDefault('undeclared', 'x')).toThrow(
+          StateSchemaError,
+        );
+        expect(() => state.setDefault('label', 123)).toThrow(StateSchemaError);
+
+        expect(state.has('undeclared')).toBe(false);
+        expect(state.has('label')).toBe(false);
+        expect(value).toEqual({});
+        expect(delta).toEqual({});
+      });
+
+      it('returns an existing value without validating the unused default', () => {
+        const state = new State({counter: 5}, {}, schema);
+
+        expect(state.setDefault('counter', -10)).toBe(5);
+        expect(state.hasDelta()).toBe(false);
+      });
     });
   });
 });

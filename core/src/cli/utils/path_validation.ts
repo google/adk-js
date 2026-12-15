@@ -5,45 +5,100 @@
  */
 
 import * as path from 'node:path';
+import {fileURLToPath} from 'node:url';
 
 import {InputValidationError} from '../../errors/input_validation_error.js';
+import {
+  hasControlChar,
+  validatePathSegment,
+} from '../../utils/resource_name_validation.js';
 
-const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+export {validatePathSegment};
+
+const FILE_URI_PREFIX_RE = /^file:\/\//i;
+const ENCODED_BACKSLASH_RE = /%5c/i;
 
 /**
- * Validates that a caller-supplied identifier is a safe single path segment and
- * cannot traverse directories.
+ * Validates that `uri` is a local `file://` URI without credentials, ports,
+ * query strings, fragments, backslashes, or control characters and returns its
+ * local filesystem path.
  *
- * This is a lexical check on the string only. It does not resolve symlinks and
- * is not a sandbox.
- *
- * @param value The caller-supplied identifier. Non-string values are rejected.
- * @param fieldName Human-readable field name used in error messages.
- * @throws {InputValidationError} If `value` is not a non-empty string, or if it
- *     contains a null byte, a path separator, a drive prefix, or is `.` or `..`.
+ * @throws {InputValidationError} If `uri` is not an absolute local `file://`
+ *     URI or contains disallowed components.
  */
-export function validatePathSegment(value: string, fieldName: string): void {
-  if (typeof value !== 'string' || !value) {
-    throw new InputValidationError(`${fieldName} must not be empty.`);
-  }
-  if (value.includes('\x00')) {
-    throw new InputValidationError(`${fieldName} must not contain null bytes.`);
-  }
-  if (value.includes('/') || value.includes('\\')) {
+export function parseLocalFileUri(uri: string, label = 'file URI'): string {
+  if (!FILE_URI_PREFIX_RE.test(uri)) {
     throw new InputValidationError(
-      `${fieldName} '${value}' must not contain path separators.`,
+      `Invalid ${label}: file:// URIs must use an absolute path (for example, file:///abs/path).`,
     );
   }
-  if (WINDOWS_DRIVE_RE.test(value)) {
+  if (
+    uri.includes('?') ||
+    uri.includes('#') ||
+    uri.includes('\\') ||
+    ENCODED_BACKSLASH_RE.test(uri) ||
+    hasControlChar(uri)
+  ) {
     throw new InputValidationError(
-      `${fieldName} '${value}' must not be drive-qualified.`,
+      `Invalid ${label}: file:// URIs must not contain query strings, fragments, backslashes, or control characters.`,
     );
   }
-  if (value === '.' || value === '..') {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch (err: unknown) {
     throw new InputValidationError(
-      `${fieldName} '${value}' must not contain traversal segments.`,
+      `Invalid ${label}: use an absolute local path (for example, file:///abs/path).`,
+      {cause: err},
     );
   }
+  const authorityAndPath = uri.slice('file://'.length);
+  const firstSlash = authorityAndPath.indexOf('/');
+  const authority =
+    firstSlash === -1
+      ? authorityAndPath
+      : authorityAndPath.slice(0, firstSlash);
+  if (
+    url.username !== '' ||
+    url.password !== '' ||
+    url.port !== '' ||
+    authority.includes('@') ||
+    authority.includes(':')
+  ) {
+    throw new InputValidationError(
+      `Invalid ${label}: file:// URIs must not include credentials or a port.`,
+    );
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== '' && host !== 'localhost') {
+    throw new InputValidationError(
+      `Invalid ${label}: file:// URIs must target the local filesystem with an absolute path (for example, file:///abs/path).`,
+    );
+  }
+  if (
+    firstSlash === -1 ||
+    !url.pathname.startsWith('/') ||
+    url.pathname.startsWith('//')
+  ) {
+    throw new InputValidationError(
+      `Invalid ${label}: file:// URIs must target the local filesystem with an absolute path (for example, file:///abs/path).`,
+    );
+  }
+  let localPath: string;
+  try {
+    localPath = fileURLToPath(url);
+  } catch (err: unknown) {
+    throw new InputValidationError(
+      `Invalid ${label}: file:// URI path is not a valid local filesystem path.`,
+      {cause: err},
+    );
+  }
+  if (hasControlChar(localPath)) {
+    throw new InputValidationError(
+      `Invalid ${label}: file:// URIs must not contain control characters.`,
+    );
+  }
+  return localPath;
 }
 
 /**

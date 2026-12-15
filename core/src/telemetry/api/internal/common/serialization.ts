@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getEnvVar} from '../../../../utils/env_aware_utils.js';
+import {resolveTelemetryConfig, type TelemetryConfig} from './config.js';
 
 /**
  * Convert any JavaScript object to a JSON-serializable string.
@@ -25,9 +25,12 @@ export function safeJsonSerialize(obj: unknown): string {
 /**
  * Determines whether to add live request content to the `send_data` span.
  *
- * @returns false only when ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS is explicitly set to 'false' or '0'
+ * Defaults to `true` unless `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` trims and
+ * lowercases to `'false'` or `'0'`, or `overrides.captureMessageContent` is
+ * set when `ADK_TELEMETRY_IGNORE_RUN_CONFIG` is not enabled.
  */
-export function shouldAddRequestResponseToSpans(): boolean {
-  const envValue = getEnvVar('ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS') || 'true';
-  return envValue === 'true' || envValue === '1';
+export function shouldAddRequestResponseToSpans(
+  overrides?: TelemetryConfig,
+): boolean {
+  return resolveTelemetryConfig(overrides).addContentToLegacySpans;
 }

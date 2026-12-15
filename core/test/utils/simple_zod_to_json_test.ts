@@ -221,6 +221,34 @@ describe('zodObjectToSchema', () => {
       });
     });
 
+    it('handles enums and native enums with default values', () => {
+      enum InputEnum {
+        AGENT = 'agent',
+        TOOL = 'tool',
+      }
+
+      const enumSchema = z.object({
+        input: z.enum(['agent', 'tool']).default('agent'),
+      });
+      const nativeEnumSchema = z.object({
+        input: z.nativeEnum(InputEnum).default(InputEnum.AGENT),
+      });
+
+      const expected = {
+        type: Type.OBJECT,
+        properties: {
+          input: {
+            type: Type.STRING,
+            enum: ['agent', 'tool'],
+            default: 'agent',
+          },
+        },
+      };
+
+      expect(zodObjectToSchema(enumSchema)).toEqual(expected);
+      expect(zodObjectToSchema(nativeEnumSchema)).toEqual(expected);
+    });
+
     it('handles literals', () => {
       const schema = z.object({
         version: z.literal('1.0'),

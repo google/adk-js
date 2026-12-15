@@ -5,6 +5,7 @@
  */
 
 import {Event} from '../../events/event.js';
+import {isBaseLlm} from '../../models/base_llm.js';
 import {isGemini} from '../../models/google_llm.js';
 import {LlmRequest} from '../../models/llm_request.js';
 import {InvocationContext} from '../invocation_context.js';
@@ -26,7 +27,13 @@ export class InteractionsRequestProcessor implements BaseLlmRequestProcessor {
       return;
     }
 
-    const model = agent.canonicalModel;
+    const configured = agent.configuredModel;
+    const model = isBaseLlm(configured)
+      ? configured
+      : await agent.resolveLlm(invocationContext);
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
     if (isGemini(model) && model.useInteractionsApi) {
       const events = invocationContext.session.events;
       for (let i = events.length - 1; i >= 0; i--) {

@@ -129,6 +129,42 @@ describe('GoogleApiToolset', () => {
     expect(toolset.scopes).toBeUndefined();
   });
 
+  it('stores toolNamePrefix and prefixes tools via getToolsWithPrefix without mutating getTools', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => MOCK_DISCOVERY_SPEC,
+    } as Response);
+
+    const toolset = new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      toolNamePrefix: 'work',
+      toolFilter: ['calendar_calendars_get'],
+    });
+
+    expect(toolset.toolNamePrefix).toBe('work');
+    expect(toolset.toolFilter).toEqual(['calendar_calendars_get']);
+
+    const coldPrefixedTools = await toolset.getToolsWithPrefix();
+    const repeatedPrefixedTools = await toolset.getToolsWithPrefix();
+    const tools = await toolset.getTools();
+
+    for (const prefixedTools of [coldPrefixedTools, repeatedPrefixedTools]) {
+      expect(prefixedTools.map((t) => t.name)).toEqual([
+        'work_calendar_calendars_get',
+      ]);
+      expect(prefixedTools.map((t) => t._getDeclaration()?.name)).toEqual([
+        'work_calendar_calendars_get',
+      ]);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(tools.map((t) => t.name)).toEqual(['calendar_calendars_get']);
+    expect(tools.map((t) => t._getDeclaration()?.name)).toEqual([
+      'calendar_calendars_get',
+    ]);
+  });
+
   it('throws when apiName or apiVersion is missing', async () => {
     await expect(new GoogleApiToolset().getTools()).rejects.toThrow(
       'Both apiName and apiVersion are required to load a GoogleApiToolset.',
@@ -717,5 +753,92 @@ describe('GoogleApiToolset', () => {
     const tools = await toolset.getTools();
     expect(tools.length).toBe(2);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  async function runCalendarGetWithAdditionalHeaders(
+    additionalHeaders: Record<string, string>,
+    onCreated?: () => void,
+  ) {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify(MOCK_DISCOVERY_SPEC)))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary', summary: 'Primary'})),
+      );
+    vi.spyOn(
+      ServiceAccountCredentialExchanger.prototype,
+      'exchange',
+    ).mockResolvedValue({
+      credential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'bearer',
+          credentials: {token: 'sa-access-token'},
+        },
+      },
+      wasExchanged: true,
+    });
+
+    const toolset = new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+      additionalHeaders,
+    });
+    onCreated?.();
+
+    const tools = await toolset.getTools();
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-additional-headers',
+        agent: new LlmAgent({name: 'testAgent'}),
+        session: createSession({id: 'sess-additional-headers', appName: 'app'}),
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId: 'call-additional-headers',
+    });
+
+    await tools[0].runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    return {fetchSpy};
+  }
+
+  it('forwards additionalHeaders from constructor options to created tools and sends them on runAsync', async () => {
+    const {fetchSpy} = await runCalendarGetWithAdditionalHeaders({
+      'developer-token': 'token-1',
+    });
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'https://www.googleapis.com/calendar/v3/calendars/primary',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer sa-access-token',
+          'developer-token': 'token-1',
+        }),
+      }),
+    );
+  });
+
+  it('defensively copies additionalHeaders before fetching Discovery', async () => {
+    const headers: Record<string, string> = {'developer-token': 'original'};
+    const {fetchSpy} = await runCalendarGetWithAdditionalHeaders(
+      headers,
+      () => {
+        headers['developer-token'] = 'mutated';
+      },
+    );
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'https://www.googleapis.com/calendar/v3/calendars/primary',
+      expect.objectContaining({
+        headers: expect.objectContaining({'developer-token': 'original'}),
+      }),
+    );
   });
 });

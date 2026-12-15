@@ -11,24 +11,51 @@ import type {
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 
+import type {Context} from '../../agents/context.js';
+import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
 import {base64Encode} from '../../utils/env_aware_utils.js';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
+import {
+  assertSafeHeaderName,
+  mergeHeadersCaseInsensitive,
+} from '../../utils/http_header_utils.js';
 import {logger} from '../../utils/logger.js';
 import {
   BaseAuthenticatedTool,
   RunAsyncAuthenticatedToolRequest,
 } from '../base_authenticated_tool.js';
+import type {RunAsyncToolRequest} from '../base_tool.js';
+import {evaluateToolConfirmation} from '../tool_confirmation.js';
 
 import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
 import {MCPSessionManager} from './mcp_session_manager.js';
 
 /**
- * Options for the {@link MCPTool} constructor.
+ * Callback that supplies dynamic per-request HTTP headers for an MCP session
+ * from the current invocation's {@link ReadonlyContext}.
  */
-export interface MCPToolOptions {
+export type McpHeaderProvider = (
+  readonlyContext: ReadonlyContext,
+) => Record<string, string> | Promise<Record<string, string>>;
+
+/**
+ * Whether an {@link McpTool} requires user confirmation before it runs: a
+ * boolean, or a predicate over the call arguments and tool context.
+ */
+export type McpRequireConfirmation =
+  | boolean
+  | ((
+      args: Record<string, unknown>,
+      toolContext?: Context,
+    ) => boolean | Promise<boolean>);
+
+/**
+ * Options for the {@link McpTool} constructor.
+ */
+export interface McpToolOptions {
   /** The tool definition received from the MCP server. */
   mcpTool: Tool;
   /** The session manager used to reach the MCP server. */
@@ -57,6 +84,17 @@ export interface MCPToolOptions {
    * `authCredential`.
    */
   credentialKey?: string;
+  /**
+   * Whether this tool requires user confirmation before it runs: a boolean, or
+   * a predicate over the call arguments and tool context. Defaults to `false`.
+   */
+  requireConfirmation?: McpRequireConfirmation;
+  /**
+   * Callback that supplies dynamic per-request HTTP headers from the current
+   * invocation's {@link ReadonlyContext}. Explicit authentication headers take
+   * precedence over conflicting provider headers (matched case-insensitively).
+   */
+  headerProvider?: McpHeaderProvider;
 }
 
 /**
@@ -130,7 +168,8 @@ function getAuthHeaders(
         'MCPTool needs a header name in the apiKey auth scheme to send an API key credential.',
       );
     }
-    return {[authScheme.name]: credential.apiKey};
+    assertSafeHeaderName(authScheme.name);
+    return mergeHeadersCaseInsensitive({[authScheme.name]: credential.apiKey});
   }
 
   if (credential.serviceAccount) {
@@ -164,18 +203,25 @@ function getAuthHeaders(
  * first resolves a credential, asking the client for one if none is available
  * yet. The credential is sent as HTTP headers on the session opened for that
  * call; stdio connections ignore them. API keys are supported only in a
- * header.
+ * header. Dynamic headers from `headerProvider` are merged before explicit
+ * authentication headers so auth headers always take precedence.
+ *
+ * When `requireConfirmation` is `true` (or a predicate returning `true`),
+ * `runAsync` pauses and requests human approval before resolving credentials
+ * or calling the MCP server.
  */
-export class MCPTool extends BaseAuthenticatedTool {
+export class McpTool extends BaseAuthenticatedTool {
   private readonly mcpTool: Tool;
   private readonly mcpSessionManager: MCPSessionManager;
   private readonly originalName: string;
+  private readonly requireConfirmation: McpRequireConfirmation;
+  private readonly headerProvider?: McpHeaderProvider;
 
   /**
-   * @param options The tool definition, session manager and optional
-   *     authentication configuration.
+   * @param options The tool definition, session manager, and optional
+   *     authentication, confirmation, and header-provider configuration.
    */
-  constructor(options: MCPToolOptions);
+  constructor(options: McpToolOptions);
   /**
    * @param mcpTool The tool definition received from the MCP server.
    * @param mcpSessionManager The session manager used to reach the server.
@@ -188,11 +234,11 @@ export class MCPTool extends BaseAuthenticatedTool {
     originalName?: string,
   );
   constructor(
-    toolOrOptions: Tool | MCPToolOptions,
+    toolOrOptions: Tool | McpToolOptions,
     mcpSessionManager?: MCPSessionManager,
     originalName?: string,
   ) {
-    const options = toMCPToolOptions(
+    const options = toMcpToolOptions(
       toolOrOptions,
       mcpSessionManager,
       originalName,
@@ -205,6 +251,16 @@ export class MCPTool extends BaseAuthenticatedTool {
     this.mcpTool = options.mcpTool;
     this.mcpSessionManager = options.mcpSessionManager;
     this.originalName = options.originalName || options.mcpTool.name;
+    this.requireConfirmation = options.requireConfirmation ?? false;
+    this.headerProvider = options.headerProvider;
+  }
+
+  /**
+   * Returns the MCP tool definition this tool was constructed with (renamed
+   * when the toolset uses `prefix`).
+   */
+  get rawMcpTool(): Tool {
+    return this.mcpTool;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -218,12 +274,52 @@ export class MCPTool extends BaseAuthenticatedTool {
     };
   }
 
+  /**
+   * Whether this call is gated on human approval — the static flag, or the
+   * predicate evaluated against the call arguments and optional tool context.
+   *
+   * @param args The arguments the tool would run with.
+   * @param toolContext The context of the call, when there is one.
+   * @return Whether the call requires confirmation.
+   */
+  override async checkRequireConfirmation(
+    args: Record<string, unknown>,
+    toolContext?: Context,
+  ): Promise<boolean> {
+    return typeof this.requireConfirmation === 'function'
+      ? this.requireConfirmation(args, toolContext)
+      : this.requireConfirmation;
+  }
+
+  override async runAsync(request: RunAsyncToolRequest): Promise<unknown> {
+    if (
+      await this.checkRequireConfirmation(request.args, request.toolContext)
+    ) {
+      const pending = evaluateToolConfirmation({
+        toolName: this.name,
+        toolContext: request.toolContext,
+      });
+      if (pending !== undefined) {
+        return pending;
+      }
+    }
+    return super.runAsync(request);
+  }
+
   protected override async runAsyncImpl({
     args,
     toolContext,
     credential,
   }: RunAsyncAuthenticatedToolRequest): Promise<unknown> {
-    const headers = getAuthHeaders(credential, this.authConfig?.authScheme);
+    const authHeaders = getAuthHeaders(credential, this.authConfig?.authScheme);
+    const dynamicHeaders = this.headerProvider
+      ? await this.headerProvider(
+          new ReadonlyContext(toolContext.invocationContext),
+        )
+      : undefined;
+    const mergedHeaders = mergeHeaders(dynamicHeaders, authHeaders);
+    const headers =
+      Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined;
     const session = await this.mcpSessionManager.createSession(headers);
 
     try {
@@ -245,10 +341,10 @@ export class MCPTool extends BaseAuthenticatedTool {
  * Reports whether the constructor got the options form: one object argument
  * that carries `mcpTool`, with no positional session manager after it.
  */
-function isMCPToolOptions(
-  toolOrOptions: Tool | MCPToolOptions,
+function isMcpToolOptions(
+  toolOrOptions: Tool | McpToolOptions,
   mcpSessionManager: MCPSessionManager | undefined,
-): toolOrOptions is MCPToolOptions {
+): toolOrOptions is McpToolOptions {
   return (
     mcpSessionManager === undefined &&
     typeof toolOrOptions === 'object' &&
@@ -258,15 +354,15 @@ function isMCPToolOptions(
 }
 
 /**
- * Normalizes the two constructor forms of {@link MCPTool} into one options
+ * Normalizes the two constructor forms of {@link McpTool} into one options
  * object, and checks that the required fields are present in either form.
  */
-function toMCPToolOptions(
-  toolOrOptions: Tool | MCPToolOptions,
+function toMcpToolOptions(
+  toolOrOptions: Tool | McpToolOptions,
   mcpSessionManager: MCPSessionManager | undefined,
   originalName: string | undefined,
-): MCPToolOptions {
-  const options: Partial<MCPToolOptions> = isMCPToolOptions(
+): McpToolOptions {
+  const options: Partial<McpToolOptions> = isMcpToolOptions(
     toolOrOptions,
     mcpSessionManager,
   )
@@ -286,3 +382,12 @@ function toMCPToolOptions(
     mcpSessionManager: options.mcpSessionManager,
   };
 }
+
+/** @deprecated Use {@link McpToolOptions} instead. */
+export type MCPToolOptions = McpToolOptions;
+
+/** @deprecated Use {@link McpTool} instead. */
+export const MCPTool = McpTool;
+
+/** @deprecated Use {@link McpTool} instead. */
+export type MCPTool = McpTool; // eslint-disable-line no-redeclare -- TypeScript companion type for deprecated value alias; js/recommended enables JS no-redeclare.

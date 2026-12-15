@@ -6,7 +6,7 @@
 
 import {
   LlmAgent,
-  MCPToolset,
+  McpToolset,
   type StreamableHTTPConnectionParams,
 } from '@google/adk';
 
@@ -148,7 +148,7 @@ function createInMemoryMcpFetch(): typeof fetch {
 }
 
 /**
- * Builds `some_root_agent` equipped with an in-memory HTTP {@link MCPToolset}.
+ * Builds `some_root_agent` equipped with an in-memory HTTP {@link McpToolset}.
  */
 export function createMcpAgent(): LlmAgent {
   const model = new ScriptedModel(buildToolCallingTurns());
@@ -166,6 +166,6 @@ export function createMcpAgent(): LlmAgent {
     description: AGENT_DESCRIPTION,
     instruction: BASE_INSTRUCTION,
     model,
-    tools: [new MCPToolset(connectionParams)],
+    tools: [new McpToolset(connectionParams)],
   });
 }

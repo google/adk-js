@@ -4,22 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {timingSafeEqual} from 'node:crypto';
-import {A2aUserBuilder} from './agent_to_a2a.js';
+import {
+  bearerTokenAuthenticator,
+  toA2aUserBuilder,
+} from '../auth/server_auth.js';
+import type {A2aUserBuilder} from './agent_to_a2a.js';
 
 /** A shared secret identifies a deployment, not an individual principal. */
 const AUTHENTICATED_USER_NAME = 'a2a-bearer-token';
-
-const BEARER_SCHEME_PREFIX = 'bearer ';
-
-/** Compares two secrets without leaking their contents through timing. */
-function timingSafeEqualStrings(a: string, b: string): boolean {
-  const left = Buffer.from(a, 'utf8');
-  const right = Buffer.from(b, 'utf8');
-  // `timingSafeEqual` throws on a length mismatch, so the lengths must be
-  // compared first. The length of a rejected credential is not a secret.
-  return left.length === right.length && timingSafeEqual(left, right);
-}
 
 /**
  * Builds an {@link A2aUserBuilder} that authenticates A2A requests against a
@@ -46,7 +38,8 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
  *
  * @param token The shared secret callers must present; surrounding whitespace
  *   is trimmed, because HTTP strips it from header values anyway.
- * @throws If `token` is empty or contains only whitespace.
+ * @throws If `token` is empty, contains only whitespace, or contains
+ *   non-printable, whitespace, or non-ASCII characters.
  */
 export function bearerTokenUserBuilder(token: string): A2aUserBuilder {
   const expected = token.trim();
@@ -58,18 +51,7 @@ export function bearerTokenUserBuilder(token: string): A2aUserBuilder {
     );
   }
 
-  return async (req) => {
-    const header = req.headers.authorization ?? '';
-    // RFC 6750 makes the bearer scheme case-insensitive.
-    const credential = header.toLowerCase().startsWith(BEARER_SCHEME_PREFIX)
-      ? header.slice(BEARER_SCHEME_PREFIX.length)
-      : '';
-    if (!timingSafeEqualStrings(credential, expected)) {
-      throw new Error(
-        'A2A request rejected: missing or invalid `Authorization: Bearer` ' +
-          'credential.',
-      );
-    }
-    return {isAuthenticated: true, userName: AUTHENTICATED_USER_NAME};
-  };
+  return toA2aUserBuilder(
+    bearerTokenAuthenticator(expected, {userId: AUTHENTICATED_USER_NAME}),
+  );
 }

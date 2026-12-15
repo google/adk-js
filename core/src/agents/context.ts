@@ -139,7 +139,7 @@ export class Context extends ReadonlyContext {
    *
    * @param filename The filename of the artifact.
    * @param artifact The artifact to save.
-   * @param customMetadata Metadata associated with this artifact version.
+   * @param customMetadata Optional custom metadata for this artifact version.
    * @return A promise that resolves to the version of the saved artifact.
    */
   async saveArtifact(
@@ -254,7 +254,10 @@ export class Context extends ReadonlyContext {
   /**
    * Requests confirmation for the current tool call.
    */
-  requestConfirmation({hint, payload}: {hint?: string; payload?: unknown}) {
+  requestConfirmation({
+    hint,
+    payload,
+  }: {hint?: string; payload?: unknown} = {}) {
     if (!this.functionCallId) {
       throw new Error('functionCallId is not set.');
     }

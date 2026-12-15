@@ -485,6 +485,7 @@ function parseGcsBucketName(evalStorageUri: string): string {
     url.port !== '' ||
     url.search !== '' ||
     url.hash !== '' ||
+    url.hostname.includes('..') ||
     !GCS_BUCKET_NAME_PATTERN.test(url.hostname)
   ) {
     throw new InputValidationError(

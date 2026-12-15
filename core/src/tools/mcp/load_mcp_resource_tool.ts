@@ -18,7 +18,7 @@ import {
   ToolProcessLlmRequest,
 } from '../base_tool.js';
 
-import {MCPToolset} from './mcp_toolset.js';
+import {McpToolset} from './mcp_toolset.js';
 
 /**
  * A tool that loads MCP server resources and adds them to the session.
@@ -30,9 +30,9 @@ import {MCPToolset} from './mcp_toolset.js';
  * context.
  */
 export class LoadMcpResourceTool extends BaseTool {
-  private readonly mcpToolset: MCPToolset;
+  private readonly mcpToolset: McpToolset;
 
-  constructor(mcpToolset: MCPToolset) {
+  constructor(mcpToolset: McpToolset) {
     super({
       name: 'load_mcp_resource',
       description: `Loads resources from the MCP server.\n\nNOTE: Call when you need access to resources.`,

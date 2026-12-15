@@ -4,11 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  type ContextCacheConfig,
+  createContextCacheConfig,
+  type ResolvedContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {BasePlugin} from '../plugins/base_plugin.js';
 import {
   asRunnableRoot,
   RunnableRoot,
 } from '../workflow/run_node_as_invocation.js';
+import {
+  createEventsCompactionConfig,
+  type EventsCompactionConfig,
+} from './events_compaction_config.js';
 import {ResumabilityConfig} from './resumability_config.js';
 
 const VALID_APP_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
@@ -60,6 +69,10 @@ export interface AppOptions {
   rootAgent: RunnableRoot;
   plugins?: BasePlugin[];
   resumabilityConfig?: ResumabilityConfig;
+  /** Context cache configuration that applies to all LLM agents in the app. */
+  contextCacheConfig?: ContextCacheConfig;
+  /** Sliding-window event compaction configuration for the app. */
+  eventsCompactionConfig?: EventsCompactionConfig;
 }
 
 /**
@@ -80,6 +93,8 @@ export class App {
   readonly rootAgent: RunnableRoot;
   readonly plugins: BasePlugin[];
   readonly resumabilityConfig?: ResumabilityConfig;
+  readonly contextCacheConfig?: ResolvedContextCacheConfig;
+  readonly eventsCompactionConfig?: EventsCompactionConfig;
 
   constructor(options: AppOptions) {
     validateAppName(options.name);
@@ -94,5 +109,13 @@ export class App {
     this.rootAgent = asRunnableRoot(options.rootAgent);
     this.plugins = options.plugins ?? [];
     this.resumabilityConfig = options.resumabilityConfig;
+    this.contextCacheConfig =
+      options.contextCacheConfig !== undefined
+        ? createContextCacheConfig(options.contextCacheConfig)
+        : undefined;
+    this.eventsCompactionConfig =
+      options.eventsCompactionConfig !== undefined
+        ? createEventsCompactionConfig(options.eventsCompactionConfig)
+        : undefined;
   }
 }

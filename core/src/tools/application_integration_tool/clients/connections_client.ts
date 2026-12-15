@@ -11,6 +11,12 @@ import {
   JsonObject,
   toJsonObject,
 } from '../../../utils/json_utils.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  validateGcpResourcePath,
+} from '../../../utils/resource_name_validation.js';
 import {CloudPlatformTokenSource, sendCloudRequest} from './cloud_request.js';
 
 /** Base URL of the Integration Connectors API. */
@@ -319,7 +325,12 @@ export function connectorPayload(jsonSchema: JsonObject): JsonObject {
     for (const [name, schema] of Object.entries(
       toJsonObject(jsonSchema['properties']),
     )) {
-      properties[name] = connectorPayload(toJsonObject(schema));
+      Object.defineProperty(properties, name, {
+        value: connectorPayload(toJsonObject(schema)),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     openApiSchema['properties'] = properties;
   } else if (openApiSchema['type'] === 'array' && 'items' in jsonSchema) {
@@ -750,9 +761,9 @@ export class ConnectionsClient {
   private readonly tokenSource: CloudPlatformTokenSource;
 
   constructor(options: ConnectionsClientOptions) {
-    this.project = options.project;
-    this.location = options.location;
-    this.connection = options.connection;
+    this.project = assertSafeGcpProjectId(options.project, 'project');
+    this.location = assertSafeGcpLocation(options.location, 'location');
+    this.connection = assertSafeGcpResourceId(options.connection, 'connection');
     this.tokenSource = new CloudPlatformTokenSource(options.serviceAccountJson);
   }
 
@@ -782,7 +793,7 @@ export class ConnectionsClient {
   async getEntitySchemaAndOperations(
     entity: string,
   ): Promise<EntitySchemaAndOperations> {
-    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getEntityType?entityId=${entity}`;
+    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getEntityType?entityId=${encodeURIComponent(entity)}`;
     const operationId = toStringValue(
       toJsonObject(await this.executeApiCall(url))['name'],
     );
@@ -812,7 +823,7 @@ export class ConnectionsClient {
    *   operation fails or times out.
    */
   async getActionSchema(action: string): Promise<ActionSchema> {
-    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getAction?actionId=${action}`;
+    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getAction?actionId=${encodeURIComponent(action)}`;
     const operationId = toStringValue(
       toJsonObject(await this.executeApiCall(url))['name'],
     );
@@ -855,7 +866,8 @@ export class ConnectionsClient {
    *   within `MAX_OPERATION_POLL_ATTEMPTS` polls.
    */
   private async pollOperation(operationId: string): Promise<JsonObject> {
-    const url = `${CONNECTOR_URL}/v1/${operationId}`;
+    const safeOperationId = validateGcpResourcePath(operationId);
+    const url = `${CONNECTOR_URL}/v1/${safeOperationId}`;
     for (let attempt = 0; attempt < MAX_OPERATION_POLL_ATTEMPTS; attempt++) {
       if (attempt > 0) {
         await sleep(OPERATION_POLL_INTERVAL_MS);

@@ -4,20 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {VertexRagApiClient} from '../../src/memory/vertex_ai_rag_api.js';
 
 const CORPUS = 'projects/test-project/locations/us-central1/ragCorpora/1';
 const HOST = 'https://us-central1-aiplatform.googleapis.com';
 
+const getClientMock = vi.hoisted(() => vi.fn());
+const googleAuthConstructor = vi.hoisted(() => vi.fn());
+
 vi.mock('google-auth-library', () => ({
-  GoogleAuth: vi.fn(function () {
+  GoogleAuth: vi.fn(function (options: unknown) {
+    googleAuthConstructor(options);
     return {
-      getClient: vi.fn().mockResolvedValue({
-        getRequestHeaders: vi
-          .fn()
-          .mockResolvedValue(new Headers({Authorization: 'Bearer fake-token'})),
-      }),
+      getClient: getClientMock,
     };
   }),
 }));
@@ -43,6 +44,13 @@ function client(): VertexRagApiClient {
 describe('VertexRagApiClient', () => {
   beforeEach(() => {
     fetchMock.mockReset();
+    googleAuthConstructor.mockClear();
+    getClientMock.mockReset();
+    getClientMock.mockResolvedValue({
+      getRequestHeaders: vi
+        .fn()
+        .mockResolvedValue(new Headers({Authorization: 'Bearer fake-token'})),
+    });
     vi.stubGlobal('fetch', fetchMock);
   });
 
@@ -169,6 +177,88 @@ describe('VertexRagApiClient', () => {
       client().listRagFiles({ragCorpus: CORPUS, pageSize: 100}),
     ).rejects.toThrow(
       'Vertex AI RAG request failed with status 403: caller lacks aiplatform.ragFiles.list',
+    );
+  });
+
+  describe('location and resource path validation', () => {
+    it.each([
+      'evil.example#',
+      'us-central1/foo',
+      'us-central1?a=1',
+      'us-central1:443',
+      'us-central1\\evil',
+      '',
+    ])(
+      'rejects hostname-injection location %j in constructor without constructing GoogleAuth',
+      (badLocation) => {
+        expect(() => new VertexRagApiClient({location: badLocation})).toThrow(
+          InputValidationError,
+        );
+        expect(googleAuthConstructor).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '../other',
+      'corpus-1',
+      'projects/test-project/locations/us-central1',
+      'projects/test-project/locations/us-central1/models/1',
+      'projects/test-project/locations/us-central1/ragCorpora/1/ragFiles/2',
+      'projects/test-project/locations/europe-west4/ragCorpora/1',
+      'projects/p/locations/us-central1/ragCorpora/1?x=1',
+      'projects/p/locations/us-central1/ragCorpora/1#frag',
+      'projects/p/locations/us-central1/ragCorpora/1:action',
+      'projects/p/locations/us-central1/ragCorpora/%2e%2e',
+      'projects/p/locations/us-central1/ragCorpora/a\\b',
+      '',
+    ])(
+      'rejects invalid or out-of-scope ragCorpus %j across listRagFiles and uploadRagFile without calling auth or fetch',
+      async (badCorpus) => {
+        const ragClient = client();
+
+        await expect(
+          ragClient.listRagFiles({ragCorpus: badCorpus, pageSize: 10}),
+        ).rejects.toThrow(InputValidationError);
+
+        await expect(
+          ragClient.uploadRagFile({
+            ragCorpus: badCorpus,
+            displayName: 'name',
+            content: 'text',
+          }),
+        ).rejects.toThrow(InputValidationError);
+
+        expect(getClientMock).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '../other',
+      'projects/test-project',
+      'projects/test-project/locations/us-central1/reasoningEngines/999',
+      'projects/test-project/locations/us-central1/ragCorpora/1',
+      'projects/test-project/locations/europe-west4',
+      'projects/test-project/locations/us-central1?x=1',
+      'projects/test-project/locations/us-central1#frag',
+      'projects/test-project/locations/us-central1:action',
+      '',
+    ])(
+      'rejects invalid or out-of-scope parent %j in retrieveContexts without calling auth or fetch',
+      async (badParent) => {
+        const ragClient = client();
+
+        await expect(
+          ragClient.retrieveContexts({
+            parent: badParent,
+            vertexRagStore: {ragResources: [{ragCorpus: CORPUS}]},
+            query: {text: 'hello'},
+          }),
+        ).rejects.toThrow(InputValidationError);
+
+        expect(getClientMock).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
     );
   });
 });

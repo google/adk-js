@@ -4,26 +4,102 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {BaseArtifactService, CompositeSessionKey} from '@google/adk';
-import {Part} from '@google/genai';
+import {
+  getArtifactUri,
+  InputValidationError,
+  type BaseArtifactService,
+  type CompositeSessionKey,
+} from '@google/adk';
+import type {Part} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {MAX_ARTIFACT_REFERENCE_DEPTH} from '../../src/artifacts/artifact_util.js';
+
+/** Capability flags controlling backend-specific shared test assertions. */
+export interface ArtifactServiceTestOptions {
+  /** Whether backend storage coerces custom metadata values to strings. */
+  stringifiesCustomMetadata?: boolean;
+  /** How `loadArtifact` and `getArtifactVersion` handle negative or non-integer versions. */
+  invalidVersionBehavior?: 'undefined' | 'reject';
+}
+
+interface ExpectRejectedSavePreservesCatalogParams {
+  service: BaseArtifactService;
+  scope: {appName: string; userId: string; sessionId: string};
+  filename: string;
+  existing: boolean;
+  invalidArtifact: Part;
+  match: string;
+}
+
+async function expectRejectedSavePreservesCatalog({
+  service,
+  scope,
+  filename,
+  existing,
+  invalidArtifact,
+  match,
+}: ExpectRejectedSavePreservesCatalogParams): Promise<void> {
+  const previous: Part = {text: 'previous'};
+  if (existing) {
+    expect(
+      await service.saveArtifact({
+        ...scope,
+        filename,
+        artifact: previous,
+      }),
+    ).toBe(0);
+  }
+
+  const failure = service.saveArtifact({
+    ...scope,
+    filename,
+    artifact: invalidArtifact,
+  });
+  await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+  await expect(failure).rejects.toThrow(match);
+
+  expect(await service.listArtifactKeys(scope)).toEqual(
+    existing ? [filename] : [],
+  );
+  expect(await service.listVersions({...scope, filename})).toEqual(
+    existing ? [0] : [],
+  );
+  expect(await service.loadArtifact({...scope, filename})).toEqual(
+    existing ? previous : undefined,
+  );
+
+  const replacement: Part = {text: 'replacement'};
+  expect(
+    await service.saveArtifact({
+      ...scope,
+      filename,
+      artifact: replacement,
+    }),
+  ).toBe(existing ? 1 : 0);
+  expect(await service.loadArtifact({...scope, filename})).toEqual(replacement);
+}
 
 /**
  * Runs the shared artifact service tests.
  *
  * @param createService A function that returns a promise that resolves to the artifact service.
  * @param cleanup A function that returns a promise that cleans up the artifact service.
- * @param stringifiesCustomMetadata Set for backends whose storage accepts only string metadata values (e.g. GCS).
+ * @param options Optional capability flags for backend-specific assertions.
  */
 export function runArtifactServiceTests(
   createService: () => Promise<BaseArtifactService>,
   cleanup: () => Promise<void>,
-  stringifiesCustomMetadata = false,
+  options: ArtifactServiceTestOptions = {},
 ) {
+  const {
+    stringifiesCustomMetadata = false,
+    invalidVersionBehavior = 'undefined',
+  } = options;
   let service: BaseArtifactService;
   const appName = 'test-app';
   const userId = 'test-user';
   const sessionId = 'test-session';
+  const scope = {appName, userId, sessionId};
   const expectMeta = (m: Record<string, unknown>) =>
     stringifiesCustomMetadata
       ? Object.fromEntries(Object.entries(m).map(([k, v]) => [k, String(v)]))
@@ -113,7 +189,7 @@ export function runArtifactServiceTests(
           userId,
           sessionId,
           filename: 'test.txt',
-          artifact: {} as unknown as Part,
+          artifact: {},
         }),
       ).rejects.toThrow('Artifact must have either inlineData or text');
     });
@@ -267,6 +343,46 @@ export function runArtifactServiceTests(
         sessionId,
       });
       expect(keys).toEqual(['doc', 'doc/nested', 'doc/nested/deep']);
+    });
+
+    it('lists only user-scoped artifacts with user: prefix when sessionId is omitted and includes them with sessionId', async () => {
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'session-only.txt',
+        artifact: {text: 'session-data'},
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        filename: 'user:document.pdf',
+        artifact: {text: 'user-doc'},
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'user:image.png',
+        artifact: {text: 'user-img'},
+      });
+
+      const userOnlyKeys = await service.listArtifactKeys({
+        appName,
+        userId,
+      });
+      expect(userOnlyKeys).toEqual(['user:document.pdf', 'user:image.png']);
+
+      const sessionAndUserKeys = await service.listArtifactKeys({
+        appName,
+        userId,
+        sessionId,
+      });
+      expect(sessionAndUserKeys).toEqual([
+        'session-only.txt',
+        'user:document.pdf',
+        'user:image.png',
+      ]);
     });
   });
 
@@ -630,6 +746,108 @@ export function runArtifactServiceTests(
       });
       expect(versionMetadata?.mimeType).not.toBe('image/png');
     });
+
+    it('ignores a stray artifact:// fileData sibling (in-scope and out-of-scope) when text or inlineData is present', async () => {
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'other.txt',
+        artifact: {text: 'other target'},
+      });
+      const inScopeUri = getArtifactUri({
+        appName,
+        userId,
+        sessionId,
+        filename: 'other.txt',
+        version: 0,
+      });
+      const outOfScopeUri = getArtifactUri({
+        appName: 'other-app',
+        userId: 'other-user',
+        sessionId: 'other-session',
+        filename: 'secret.txt',
+        version: 0,
+      });
+
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'text-in-scope.txt',
+        artifact: {
+          text: 'hello',
+          fileData: {fileUri: inScopeUri, mimeType: 'application/pdf'},
+        },
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'text-out-of-scope.txt',
+        artifact: {
+          text: 'hello',
+          fileData: {fileUri: outOfScopeUri, mimeType: 'application/pdf'},
+        },
+      });
+
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'text-in-scope.txt',
+        }),
+      ).toEqual({text: 'hello'});
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'text-out-of-scope.txt',
+        }),
+      ).toEqual({text: 'hello'});
+
+      const data =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNiAAAABgDNjd8qAAAAAElFTkSuQmCC';
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'inline-in-scope.png',
+        artifact: {
+          inlineData: {data, mimeType: 'image/png'},
+          fileData: {fileUri: inScopeUri},
+        },
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'inline-out-of-scope.png',
+        artifact: {
+          inlineData: {data, mimeType: 'image/png'},
+          fileData: {fileUri: outOfScopeUri},
+        },
+      });
+
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'inline-in-scope.png',
+        }),
+      ).toEqual({inlineData: {data, mimeType: 'image/png'}});
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'inline-out-of-scope.png',
+        }),
+      ).toEqual({inlineData: {data, mimeType: 'image/png'}});
+    });
   });
 
   describe('CompositeSessionKey compatibility', () => {
@@ -671,6 +889,502 @@ export function runArtifactServiceTests(
       });
       const keysAfterDelete = await service.listArtifactKeys(sessionKey);
       expect(keysAfterDelete).not.toContain(filename);
+    });
+  });
+
+  describe('optional sessionId for user-scoped artifacts', () => {
+    it('supports save, load, listVersions, listArtifactVersions, getArtifactVersion, and delete without sessionId', async () => {
+      const filename = 'user:shared-prefs.json';
+
+      const v0 = await service.saveArtifact({
+        appName,
+        userId,
+        filename,
+        artifact: {text: '{"theme":"light"}'},
+        customMetadata: {step: 'first'},
+      });
+      const v1 = await service.saveArtifact({
+        appName,
+        userId,
+        filename,
+        artifact: {text: '{"theme":"dark"}'},
+        customMetadata: {step: 'second'},
+      });
+      expect(v0).toBe(0);
+      expect(v1).toBe(1);
+
+      const loadedLatest = await service.loadArtifact({
+        appName,
+        userId,
+        filename,
+      });
+      expect(loadedLatest?.text).toBe('{"theme":"dark"}');
+
+      const loadedV0 = await service.loadArtifact({
+        appName,
+        userId,
+        filename,
+        version: 0,
+      });
+      expect(loadedV0?.text).toBe('{"theme":"light"}');
+
+      expect(await service.listVersions({appName, userId, filename})).toEqual([
+        0, 1,
+      ]);
+
+      const artifactVersions = await service.listArtifactVersions({
+        appName,
+        userId,
+        filename,
+      });
+      expect(artifactVersions).toHaveLength(2);
+      expect(artifactVersions[0].version).toBe(0);
+      expect(artifactVersions[0].customMetadata).toMatchObject(
+        expectMeta({step: 'first'}),
+      );
+      expect(artifactVersions[1].version).toBe(1);
+      expect(artifactVersions[1].customMetadata).toMatchObject(
+        expectMeta({step: 'second'}),
+      );
+
+      const v0Meta = await service.getArtifactVersion({
+        appName,
+        userId,
+        filename,
+        version: 0,
+      });
+      expect(v0Meta?.version).toBe(0);
+      expect(v0Meta?.customMetadata).toMatchObject(expectMeta({step: 'first'}));
+
+      const latestMeta = await service.getArtifactVersion({
+        appName,
+        userId,
+        filename,
+      });
+      expect(latestMeta?.version).toBe(1);
+
+      const loadedFromSession = await service.loadArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename,
+      });
+      expect(loadedFromSession?.text).toBe('{"theme":"dark"}');
+
+      await service.deleteArtifact({appName, userId, filename});
+      expect(
+        await service.loadArtifact({appName, userId, filename}),
+      ).toBeUndefined();
+      expect(await service.listVersions({appName, userId, filename})).toEqual(
+        [],
+      );
+    });
+  });
+
+  describe('negative and non-integer versions', () => {
+    it('handles negative and non-integer versions on loadArtifact and getArtifactVersion', async () => {
+      await service.saveArtifact({
+        ...scope,
+        filename: 'report.txt',
+        artifact: {text: 'v0'},
+      });
+      await service.saveArtifact({
+        ...scope,
+        filename: 'report.txt',
+        artifact: {text: 'v1'},
+      });
+
+      for (const badVersion of [-1, 1.5]) {
+        const loadPromise = service.loadArtifact({
+          ...scope,
+          filename: 'report.txt',
+          version: badVersion,
+        });
+        const versionPromise = service.getArtifactVersion({
+          ...scope,
+          filename: 'report.txt',
+          version: badVersion,
+        });
+
+        if (invalidVersionBehavior === 'reject') {
+          await expect(loadPromise).rejects.toBeInstanceOf(
+            InputValidationError,
+          );
+          await expect(versionPromise).rejects.toBeInstanceOf(
+            InputValidationError,
+          );
+        } else {
+          expect(await loadPromise).toBeUndefined();
+          expect(await versionPromise).toBeUndefined();
+        }
+      }
+    });
+  });
+
+  describe('empty inlineData payloads', () => {
+    it.each(['empty.bin', 'user:empty.bin'])(
+      'round-trips explicitly empty non-tombstone inlineData for %s',
+      async (filename) => {
+        const emptyPdf: Part = {
+          inlineData: {data: '', mimeType: 'application/pdf'},
+        };
+        await service.saveArtifact({
+          ...scope,
+          filename,
+          artifact: emptyPdf,
+        });
+
+        expect(await service.loadArtifact({...scope, filename})).toEqual(
+          emptyPdf,
+        );
+      },
+    );
+  });
+}
+
+/**
+ * Runs shared artifact reference resolution, rewind tombstone, empty text, and
+ * strict payload validation tests for backends that enforce them.
+ *
+ * @param createService A function that resolves to the artifact service.
+ * @param cleanup A function that cleans up the artifact service after each test.
+ */
+export function runArtifactReferenceAndValidationTests(
+  createService: () => Promise<BaseArtifactService>,
+  cleanup: () => Promise<void>,
+) {
+  describe('artifact reference and validation contract', () => {
+    let service: BaseArtifactService;
+    const appName = 'test-app';
+    const userId = 'test-user';
+    const sessionId = 'test-session';
+    const scope = {appName, userId, sessionId};
+
+    beforeEach(async () => {
+      service = await createService();
+    });
+
+    afterEach(async () => {
+      await cleanup();
+    });
+
+    describe('empty text and rewind tombstones', () => {
+      it.each(['empty.txt', 'user:empty.txt'])(
+        'round-trips empty text artifact for %s',
+        async (filename) => {
+          await service.saveArtifact({
+            ...scope,
+            filename,
+            artifact: {text: ''},
+          });
+
+          expect(await service.loadArtifact({...scope, filename})).toEqual({
+            text: '',
+          });
+          expect(
+            await service.loadArtifact({...scope, filename, version: 0}),
+          ).toEqual({text: ''});
+        },
+      );
+
+      it('returns undefined for rewind tombstones while preserving earlier versions', async () => {
+        const initial: Part = {
+          inlineData: {
+            data: Buffer.from('v0').toString('base64'),
+            mimeType: 'application/pdf',
+          },
+        };
+        await service.saveArtifact({
+          ...scope,
+          filename: 'doc.pdf',
+          artifact: initial,
+        });
+        await service.saveArtifact({
+          ...scope,
+          filename: 'doc.pdf',
+          artifact: {
+            inlineData: {mimeType: 'application/octet-stream', data: ''},
+          },
+        });
+
+        expect(
+          await service.loadArtifact({...scope, filename: 'doc.pdf'}),
+        ).toBeUndefined();
+        expect(
+          await service.loadArtifact({
+            ...scope,
+            filename: 'doc.pdf',
+            version: 1,
+          }),
+        ).toBeUndefined();
+        expect(
+          await service.loadArtifact({
+            ...scope,
+            filename: 'doc.pdf',
+            version: 0,
+          }),
+        ).toEqual(initial);
+      });
+    });
+
+    describe('rejected saves preserve catalog', () => {
+      it.each<
+        [
+          filename: string,
+          existing: boolean,
+          invalidArtifact: Part,
+          match: string,
+        ]
+      >([
+        [
+          'report.txt',
+          false,
+          {},
+          'Artifact must have either inlineData or text',
+        ],
+        [
+          'report.txt',
+          true,
+          {},
+          'Artifact must have either inlineData or text',
+        ],
+        [
+          'report.txt',
+          false,
+          {inlineData: {mimeType: 'image/png'}},
+          'Artifact inlineData must contain data',
+        ],
+        [
+          'report.txt',
+          false,
+          {fileData: {}},
+          'Artifact fileData must have a fileUri',
+        ],
+      ])(
+        'preserves catalog when %s (existing=%s) rejects invalid payload (%j)',
+        async (filename, existing, invalidArtifact, match) => {
+          await expectRejectedSavePreservesCatalog({
+            service,
+            scope,
+            filename,
+            existing,
+            invalidArtifact,
+            match,
+          });
+        },
+      );
+    });
+
+    describe('artifact:// reference resolution', () => {
+      it.each<
+        [
+          filename: string,
+          existing: boolean,
+          invalidArtifact: Part,
+          match: string,
+        ]
+      >([
+        [
+          'report.txt',
+          false,
+          {fileData: {fileUri: 'artifact://invalid', mimeType: 'text/plain'}},
+          'Invalid artifact reference URI',
+        ],
+        [
+          'user:report.txt',
+          false,
+          {
+            fileData: {
+              fileUri: `artifact://apps/other-app/users/${userId}/artifacts/target/versions/0`,
+              mimeType: 'text/plain',
+            },
+          },
+          'same app and user scope',
+        ],
+        [
+          'report.txt',
+          true,
+          {
+            fileData: {
+              fileUri: `artifact://apps/${appName}/users/other-user/artifacts/target/versions/0`,
+              mimeType: 'text/plain',
+            },
+          },
+          'same app and user scope',
+        ],
+        [
+          'report.txt',
+          true,
+          {
+            fileData: {
+              fileUri: `artifact://apps/${appName}/users/${userId}/sessions/other-session/artifacts/target/versions/0`,
+              mimeType: 'text/plain',
+            },
+          },
+          'same session scope',
+        ],
+      ])(
+        'preserves catalog when %s (existing=%s) rejects invalid artifact:// reference (%j)',
+        async (filename, existing, invalidArtifact, match) => {
+          await expectRejectedSavePreservesCatalog({
+            service,
+            scope,
+            filename,
+            existing,
+            invalidArtifact,
+            match,
+          });
+        },
+      );
+
+      it('resolves same-session, nested-filename, and user-scoped references', async () => {
+        await service.saveArtifact({
+          ...scope,
+          filename: 'folder/file456',
+          artifact: {text: 'nested-target'},
+        });
+        await service.saveArtifact({
+          appName,
+          userId,
+          filename: 'user:profile.txt',
+          artifact: {text: 'user-target'},
+        });
+
+        await service.saveArtifact({
+          ...scope,
+          filename: 'nested-ref',
+          artifact: {
+            fileData: {
+              fileUri: getArtifactUri({
+                ...scope,
+                filename: 'folder/file456',
+                version: 0,
+              }),
+              mimeType: 'text/plain',
+            },
+          },
+        });
+        await service.saveArtifact({
+          appName,
+          userId,
+          sessionId: 'other-session',
+          filename: 'user-ref',
+          artifact: {
+            fileData: {
+              fileUri: getArtifactUri({
+                appName,
+                userId,
+                filename: 'user:profile.txt',
+                version: 0,
+              }),
+              mimeType: 'text/plain',
+            },
+          },
+        });
+
+        expect(
+          await service.loadArtifact({...scope, filename: 'nested-ref'}),
+        ).toEqual({text: 'nested-target'});
+        expect(
+          await service.loadArtifact({
+            appName,
+            userId,
+            sessionId: 'other-session',
+            filename: 'user-ref',
+          }),
+        ).toEqual({text: 'user-target'});
+      });
+
+      it('rejects a user-namespaced reference pointing to another session on load', async () => {
+        await service.saveArtifact({
+          appName,
+          userId,
+          sessionId: 'sess0',
+          filename: 'secret.txt',
+          artifact: {text: 'private'},
+        });
+        await service.saveArtifact({
+          appName,
+          userId,
+          sessionId: 'sess0',
+          filename: 'user:sharedRef',
+          artifact: {
+            fileData: {
+              fileUri: getArtifactUri({
+                appName,
+                userId,
+                sessionId: 'sess0',
+                filename: 'secret.txt',
+                version: 0,
+              }),
+            },
+          },
+        });
+
+        const loadFailure = service.loadArtifact({
+          appName,
+          userId,
+          sessionId: 'sess1',
+          filename: 'user:sharedRef',
+        });
+        await expect(loadFailure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(loadFailure).rejects.toThrow('same session scope');
+      });
+
+      it('rejects self-referential references and chains exceeding MAX_ARTIFACT_REFERENCE_DEPTH', async () => {
+        await service.saveArtifact({
+          ...scope,
+          filename: 'loop',
+          artifact: {
+            fileData: {
+              fileUri: getArtifactUri({
+                ...scope,
+                filename: 'loop',
+                version: 0,
+              }),
+            },
+          },
+        });
+        const loopFailure = service.loadArtifact({...scope, filename: 'loop'});
+        await expect(loopFailure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(loopFailure).rejects.toThrow('maximum recursion depth');
+
+        await service.saveArtifact({
+          ...scope,
+          filename: 'link0',
+          artifact: {text: 'target'},
+        });
+        const chainLength = MAX_ARTIFACT_REFERENCE_DEPTH + 1;
+        for (let i = 1; i <= chainLength; i++) {
+          await service.saveArtifact({
+            ...scope,
+            filename: `link${i}`,
+            artifact: {
+              fileData: {
+                fileUri: getArtifactUri({
+                  ...scope,
+                  filename: `link${i - 1}`,
+                  version: 0,
+                }),
+              },
+            },
+          });
+        }
+
+        expect(
+          await service.loadArtifact({
+            ...scope,
+            filename: `link${MAX_ARTIFACT_REFERENCE_DEPTH}`,
+          }),
+        ).toEqual({text: 'target'});
+
+        const deepFailure = service.loadArtifact({
+          ...scope,
+          filename: `link${chainLength}`,
+        });
+        await expect(deepFailure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(deepFailure).rejects.toThrow('maximum recursion depth');
+      });
     });
   });
 }

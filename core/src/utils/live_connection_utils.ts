@@ -6,12 +6,40 @@
 
 import {
   Content,
+  type GenerateContentResponseUsageMetadata,
   GroundingMetadata,
   LiveServerMessage,
   Part,
+  type UsageMetadata,
 } from '@google/genai';
 import {LlmResponse} from '../models/llm_response.js';
 import {isGemini3xLive} from './model_name.js';
+
+type LiveUsageMetadata = UsageMetadata &
+  Pick<
+    GenerateContentResponseUsageMetadata,
+    'candidatesTokenCount' | 'candidatesTokensDetails'
+  >;
+
+/**
+ * Converts Live API `UsageMetadata` into `GenerateContentResponseUsageMetadata`,
+ * mapping `responseTokenCount` and `responseTokensDetails` to
+ * `candidatesTokenCount` and `candidatesTokensDetails` while preserving
+ * pre-populated candidate token fields when response token fields are absent.
+ */
+function toGenerateContentUsageMetadata(
+  usageMetadata: LiveUsageMetadata,
+): GenerateContentResponseUsageMetadata {
+  const {responseTokenCount, responseTokensDetails, ...rest} = usageMetadata;
+  const candidatesTokenCount = responseTokenCount ?? rest.candidatesTokenCount;
+  const candidatesTokensDetails =
+    responseTokensDetails ?? rest.candidatesTokensDetails;
+  return {
+    ...rest,
+    ...(candidatesTokenCount !== undefined ? {candidatesTokenCount} : {}),
+    ...(candidatesTokensDetails !== undefined ? {candidatesTokensDetails} : {}),
+  };
+}
 
 /**
  * Aggregator and mapper for Gemini Live WebSocket server messages.
@@ -35,7 +63,7 @@ export class LiveResponseAggregator {
   ): Generator<LlmResponse, void, void> {
     if (message.usageMetadata) {
       yield {
-        usageMetadata: message.usageMetadata,
+        usageMetadata: toGenerateContentUsageMetadata(message.usageMetadata),
         ...(this.modelVersion ? {modelVersion: this.modelVersion} : {}),
       };
     }
@@ -64,41 +92,42 @@ export class LiveResponseAggregator {
       }
 
       if (content && content.parts) {
-        const llmResponse: LlmResponse = {
-          content: content as Content,
-          ...(serverContent.interrupted !== undefined
-            ? {interrupted: serverContent.interrupted}
-            : {}),
-          ...(this.modelVersion ? {modelVersion: this.modelVersion} : {}),
-        };
+        const hasText = content.parts.some((p) => Boolean(p.text));
+        const hasInlineData = content.parts.some((p) => Boolean(p.inlineData));
+        const functionCallParts = content.parts.filter((p) =>
+          Boolean(p.functionCall),
+        );
+        const partialGroundingMetadata = !serverContent.turnComplete
+          ? serverContent.groundingMetadata
+          : undefined;
 
-        if (!serverContent.turnComplete && serverContent.groundingMetadata) {
-          llmResponse.groundingMetadata = serverContent.groundingMetadata;
-        }
-
-        const hasInlineData = content.parts.some((p) => p.inlineData);
-        for (const part of content.parts) {
-          if (part.text) {
-            const currentIsThought = !!part.thought;
-            if (this.text && currentIsThought !== this.isThought) {
-              yield this.buildFullTextResponse(this.text, this.isThought);
-              this.text = '';
-              this.isThought = false;
-            }
-            this.text += part.text;
-            this.isThought = currentIsThought;
-            llmResponse.partial = true;
+        if (hasText && functionCallParts.length > 0) {
+          const primaryParts = content.parts.filter((p) => !p.functionCall);
+          yield* this.accumulateTextParts(primaryParts);
+          yield this.buildModelTurnResponse({
+            content: {...content, parts: primaryParts},
+            interrupted: serverContent.interrupted,
+            groundingMetadata: partialGroundingMetadata,
+            partial: true,
+          });
+          yield* this.flushPendingText();
+          yield this.buildModelTurnResponse({
+            content: {...content, parts: functionCallParts},
+            interrupted: serverContent.interrupted,
+          });
+        } else {
+          yield* this.accumulateTextParts(content.parts);
+          // Don't yield the merged text event when receiving audio data.
+          if (this.text && !hasText && !hasInlineData) {
+            yield* this.flushPendingText();
           }
+          yield this.buildModelTurnResponse({
+            content,
+            interrupted: serverContent.interrupted,
+            groundingMetadata: partialGroundingMetadata,
+            partial: hasText ? true : undefined,
+          });
         }
-
-        // don't yield the merged text event when receiving audio data
-        if (this.text && !content.parts.some((p) => p.text) && !hasInlineData) {
-          yield this.buildFullTextResponse(this.text, this.isThought);
-          this.text = '';
-          this.isThought = false;
-        }
-
-        yield llmResponse;
       }
 
       if (serverContent.inputTranscription) {
@@ -185,17 +214,7 @@ export class LiveResponseAggregator {
       }
 
       if (serverContent.turnComplete) {
-        let gMetadataToYield = this.pendingGroundingMetadata;
-        if (this.text) {
-          yield this.buildFullTextResponse(
-            this.text,
-            this.isThought,
-            gMetadataToYield,
-          );
-          this.text = '';
-          this.isThought = false;
-          gMetadataToYield = undefined;
-        }
+        yield* this.flushPendingText();
         if (this.toolCallParts.length > 0) {
           yield {
             content: {role: 'model', parts: this.toolCallParts},
@@ -211,19 +230,16 @@ export class LiveResponseAggregator {
           finalResponse.interrupted = serverContent.interrupted;
         }
         const finalGrounding =
-          serverContent.groundingMetadata || gMetadataToYield;
+          serverContent.groundingMetadata || this.pendingGroundingMetadata;
         if (finalGrounding !== undefined && finalGrounding !== null) {
           finalResponse.groundingMetadata = finalGrounding;
         }
+        this.pendingGroundingMetadata = undefined;
         yield finalResponse;
       }
 
       if (serverContent.interrupted) {
-        if (this.text) {
-          yield this.buildFullTextResponse(this.text, this.isThought);
-          this.text = '';
-          this.isThought = false;
-        }
+        yield* this.flushPendingText();
         yield {
           interrupted: serverContent.interrupted,
           ...(this.modelVersion ? {modelVersion: this.modelVersion} : {}),
@@ -232,11 +248,7 @@ export class LiveResponseAggregator {
     }
 
     if (message.toolCall) {
-      if (this.text) {
-        yield this.buildFullTextResponse(this.text, this.isThought);
-        this.text = '';
-        this.isThought = false;
-      }
+      yield* this.flushPendingText();
       if (message.toolCall.functionCalls) {
         this.toolCallParts.push(
           ...message.toolCall.functionCalls.map((fc) => ({
@@ -281,6 +293,59 @@ export class LiveResponseAggregator {
       };
       this.toolCallParts = [];
     }
+  }
+
+  private *accumulateTextParts(
+    parts: Part[],
+  ): Generator<LlmResponse, void, void> {
+    for (const part of parts) {
+      if (part.text) {
+        const currentIsThought = !!part.thought;
+        if (this.text && currentIsThought !== this.isThought) {
+          yield this.buildFullTextResponse(this.text, this.isThought);
+          this.text = '';
+          this.isThought = false;
+        }
+        this.text += part.text;
+        this.isThought = currentIsThought;
+      }
+    }
+  }
+
+  private *flushPendingText(): Generator<LlmResponse, void, void> {
+    if (!this.text) {
+      return;
+    }
+    yield this.buildFullTextResponse(
+      this.text,
+      this.isThought,
+      this.pendingGroundingMetadata,
+    );
+    this.text = '';
+    this.isThought = false;
+    this.pendingGroundingMetadata = undefined;
+  }
+
+  private buildModelTurnResponse({
+    content,
+    interrupted,
+    groundingMetadata,
+    partial,
+  }: {
+    content: Content;
+    interrupted?: boolean;
+    groundingMetadata?: GroundingMetadata;
+    partial?: boolean;
+  }): LlmResponse {
+    return {
+      content,
+      ...(partial !== undefined ? {partial} : {}),
+      ...(interrupted !== undefined ? {interrupted} : {}),
+      ...(groundingMetadata !== undefined && groundingMetadata !== null
+        ? {groundingMetadata}
+        : {}),
+      ...(this.modelVersion ? {modelVersion: this.modelVersion} : {}),
+    };
   }
 
   private buildFullTextResponse(

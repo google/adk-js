@@ -110,6 +110,24 @@ describe('ForwardingArtifactService', () => {
       );
       expect(version).toBe(0);
     });
+
+    it('forwards customMetadata to toolContext.saveArtifact', async () => {
+      const toolContext = makeToolContext();
+      toolContext.saveArtifact.mockResolvedValue(1);
+      const service = new ForwardingArtifactService(toolContext);
+
+      const version = await service.saveArtifact({
+        filename: 'file.txt',
+        artifact: {text: 'hello'},
+        customMetadata: {source: 'child'},
+      });
+      expect(toolContext.saveArtifact).toHaveBeenCalledWith(
+        'file.txt',
+        {text: 'hello'},
+        {source: 'child'},
+      );
+      expect(version).toBe(1);
+    });
   });
 
   describe('loadArtifact', () => {

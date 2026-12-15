@@ -20,7 +20,7 @@ Reach for it when the API you want the agent to call has a spec. Write a
 `FunctionTool` when there is no spec, when the call is not HTTP, or when you
 want the model to see an operation that does not map to one endpoint. For a
 tool server speaking the Model Context Protocol rather than plain HTTP, use
-`MCPToolset`.
+`McpToolset`.
 
 Most callers touch two classes. The rest are the stages `OpenAPIToolset` runs
 for you, exported because you sometimes want one on its own.
@@ -150,12 +150,16 @@ filter later hides. Every tool is logged at `info` as `Parsed tool: <name>`,
 which is how you check a spec produced the names you expected.
 
 **4. On each call, the tool assembles a request.** `RestApiTool` prepares the
-credential through `ToolAuthHandler`, places each argument according to the
-`in` value of the parameter it came from — path arguments percent-encoded and
-substituted, query arguments appended, header arguments set, cookie arguments
-serialized into one `Cookie` header, body arguments assembled using the first
-media type the request body declares — sends it, and parses the response as
-JSON when the server says it is JSON.
+credential through `ToolAuthHandler`, initializes a default
+`User-Agent: google-adk/<version> (tool: <name>)` header, places each argument
+according to the `in` value of the parameter it came from — path arguments
+percent-encoded and substituted, query arguments appended, header arguments set,
+cookie arguments serialized into one `Cookie` header, body arguments assembled
+using the first media type the request body declares — applies the credential,
+merges any headers set with `setDefaultHeaders` that are not already present
+(matched case-insensitively), applies `headerProvider` (replacing matching header
+names case-insensitively), sends the request, and parses the response as JSON
+when the server says it is JSON.
 
 ### Names the model sees
 
@@ -508,9 +512,11 @@ would have merged them. `originalName` is kept either way and is what goes on
 the wire, so the conversion never changes the request.
 
 `headerProvider` is called on every invocation and its result is merged over the
-headers built from the operation, so it wins a conflict. Use it for a header
-whose value depends on the run rather than the operation — a tenant identifier
-from session state, a trace id — which a static credential cannot express.
+headers built from the operation (including the default `User-Agent` header),
+replacing matching header names case-insensitively so it wins a conflict
+without sending duplicate headers. Use it for a header whose value depends on the
+run rather than the operation — a tenant identifier from session state, a trace
+id — which a static credential cannot express.
 
 ### RestApiTool
 
@@ -530,6 +536,18 @@ operation, auth scheme and auth credential. The seventh is options.
 `OpenAPIToolset` reaches that path for every tool it builds, so an operation the
 spec parser walked is not walked twice. The supplied parser stays authoritative,
 so a parameter it renamed is not renamed back.
+
+Call `tool.setDefaultHeaders(headers)` on a `RestApiTool` to attach fallback HTTP
+headers sent on every invocation when no higher-precedence header sets the same
+name (case-insensitively). Calling `setDefaultHeaders` replaces any previously
+configured defaults, copies the input object, and validates header names and
+values, throwing `InputValidationError` on invalid characters or non-string
+values. Default headers sit below the default `User-Agent`, OpenAPI `in: 'header'`
+and `in: 'cookie'` parameters, `Content-Type`, credential headers, and
+`headerProvider` headers. Default `Content-Type` headers are skipped for
+`FormData` and `URLSearchParams` bodies (`multipart/form-data` and
+`application/x-www-form-urlencoded`) so `fetch` sets the form content type and
+multipart boundary.
 
 ## Advanced applications
 
@@ -599,6 +617,17 @@ the toolset applies one credential to every tool it built:
 ```ts
 tool.configureAuthScheme({type: 'apiKey', name: 'X-Api-Key', in: 'header'});
 tool.configureAuthCredential({authType: AuthCredentialTypes.API_KEY, apiKey});
+```
+
+### Setting default headers on a tool
+
+Use `setDefaultHeaders` on a `RestApiTool` when every call needs static fallback
+headers that never overwrite `Content-Type`, OpenAPI header or cookie
+parameters, credentials, or `headerProvider` headers:
+
+```ts
+const getPet = toolset.getTool('get_pet');
+getPet?.setDefaultHeaders({'X-Client-Name': 'petstore-cli'});
 ```
 
 ### Reading one operation on its own
