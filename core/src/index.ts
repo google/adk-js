@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {registerDefaultServiceAccountExchanger} from './auth/credential_manager.js';
 import {DiscoveryEngineSearchTool} from './tools/discovery_engine_search_tool.js';
 import {
   createGoogleSearchAgent,
   GoogleSearchAgentTool,
 } from './tools/google_search_agent_tool.js';
 import {registerGoogleSearchAgentToolFactory} from './tools/google_search_tool.js';
+import {ServiceAccountCredentialExchanger} from './tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
 import {registerDiscoveryEngineSearchTool} from './tools/vertex_ai_search_tool.js';
 import {installNodeLogger} from './utils/logger_node.js';
 
@@ -20,9 +22,13 @@ import {installNodeLogger} from './utils/logger_node.js';
 // must log through the `logger` facade instead of holding the result of
 // `getLogger()`.
 installNodeLogger();
-// Register search wrapper factories so bundled runtimes resolve them without
-// dynamic imports (keeping `index_web.ts` free of `google-auth-library` and
-// avoiding a static `LlmAgent` <-> `AgentTool` cycle).
+// Register Node-only and search wrapper factories so bundled runtimes
+// resolve them without dynamic imports (keeping `index_web.ts` free of
+// `node:crypto` and `google-auth-library` and avoiding a static
+// `LlmAgent` <-> `AgentTool` cycle).
+registerDefaultServiceAccountExchanger(
+  () => new ServiceAccountCredentialExchanger(),
+);
 registerDiscoveryEngineSearchTool(DiscoveryEngineSearchTool);
 registerGoogleSearchAgentToolFactory(
   (model) =>
