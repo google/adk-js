@@ -10,10 +10,16 @@ import {z} from 'zod';
 import type {BigQueryCredentials} from './bigquery_credentials.js';
 import {
   assertSafeBigQueryDatasetId,
+  assertSafeBigQueryJobId,
   assertSafeBigQueryTableId,
   getBigQueryClient,
   resolveValidatedProjectId,
 } from './client.js';
+import {
+  type BigQueryToolConfig,
+  type BigQueryToolConfigOptions,
+  resolveValidatedBigQueryConfig,
+} from './config.js';
 import {
   type BigQueryToolErrorResult,
   throwIfAborted,
@@ -41,6 +47,19 @@ export interface ListDatasetIdsArgs {
    * Credentials injected by `GoogleTool`.
    */
   credentials?: BigQueryCredentials;
+
+  /**
+   * Tool settings specifying options such as `applicationName` and `location`.
+   */
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
+   * Tool configuration specifying options such as `applicationName` and
+   * `location`.
+   *
+   * @deprecated Use {@link settings} instead.
+   */
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
 }
 
 /**
@@ -101,6 +120,26 @@ export interface GetTableInfoArgs extends GetDatasetInfoArgs {
   table_id: string;
 }
 
+/**
+ * Zod parameter schema for {@link getJobInfo}.
+ */
+export const getJobInfoParameters = z.object({
+  project_id: z
+    .string()
+    .describe('The Google Cloud project id containing the job.'),
+  job_id: z.string().describe('The BigQuery job id.'),
+});
+
+/**
+ * Arguments accepted by {@link getJobInfo}.
+ */
+export interface GetJobInfoArgs extends ListDatasetIdsArgs {
+  /**
+   * BigQuery job ID.
+   */
+  job_id: string;
+}
+
 async function executeMetadataCall<T>(
   toolContext: Context | undefined,
   operation: () => Promise<T>,
@@ -124,6 +163,7 @@ export async function listDatasetIds(
   toolContext?: Context,
 ): Promise<string[] | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const settings = resolveValidatedBigQueryConfig(args);
     const projectId = resolveValidatedProjectId(
       args.project_id,
       process.env['GOOGLE_CLOUD_PROJECT'],
@@ -132,7 +172,8 @@ export async function listDatasetIds(
     const bqClient = getBigQueryClient({
       projectId,
       credentials: args.credentials,
-      userAgent: 'list_dataset_ids',
+      location: settings?.location,
+      userAgent: [settings?.applicationName, 'list_dataset_ids'],
     });
     const datasets = await bqClient.listDatasets(bqClient.projectId);
     return datasets.map((dataset) => dataset.datasetId);
@@ -147,6 +188,7 @@ export async function getDatasetInfo(
   toolContext?: Context,
 ): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const settings = resolveValidatedBigQueryConfig(args);
     const projectId = resolveValidatedProjectId(
       args.project_id,
       process.env['GOOGLE_CLOUD_PROJECT'],
@@ -159,7 +201,8 @@ export async function getDatasetInfo(
     const bqClient = getBigQueryClient({
       projectId,
       credentials: args.credentials,
-      userAgent: 'get_dataset_info',
+      location: settings?.location,
+      userAgent: [settings?.applicationName, 'get_dataset_info'],
     });
     return await bqClient.getDataset({
       projectId: bqClient.projectId,
@@ -176,6 +219,7 @@ export async function listTableIds(
   toolContext?: Context,
 ): Promise<string[] | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const settings = resolveValidatedBigQueryConfig(args);
     const projectId = resolveValidatedProjectId(
       args.project_id,
       process.env['GOOGLE_CLOUD_PROJECT'],
@@ -188,7 +232,8 @@ export async function listTableIds(
     const bqClient = getBigQueryClient({
       projectId,
       credentials: args.credentials,
-      userAgent: 'list_table_ids',
+      location: settings?.location,
+      userAgent: [settings?.applicationName, 'list_table_ids'],
     });
     const tables = await bqClient.listTables({
       projectId: bqClient.projectId,
@@ -206,6 +251,7 @@ export async function getTableInfo(
   toolContext?: Context,
 ): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const settings = resolveValidatedBigQueryConfig(args);
     const projectId = resolveValidatedProjectId(
       args.project_id,
       process.env['GOOGLE_CLOUD_PROJECT'],
@@ -219,12 +265,41 @@ export async function getTableInfo(
     const bqClient = getBigQueryClient({
       projectId,
       credentials: args.credentials,
-      userAgent: 'get_table_info',
+      location: settings?.location,
+      userAgent: [settings?.applicationName, 'get_table_info'],
     });
     return await bqClient.getTable({
       projectId: bqClient.projectId,
       datasetId,
       tableId,
+    });
+  });
+}
+
+/**
+ * Fetches metadata information about a BigQuery job.
+ */
+export async function getJobInfo(
+  args: GetJobInfoArgs,
+  toolContext?: Context,
+): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
+  return executeMetadataCall(toolContext, async () => {
+    const settings = resolveValidatedBigQueryConfig(args);
+    const projectId = resolveValidatedProjectId(
+      args.project_id,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'project_id',
+    );
+    const jobId = assertSafeBigQueryJobId(args.job_id, 'job_id');
+    const bqClient = getBigQueryClient({
+      projectId,
+      credentials: args.credentials,
+      location: settings?.location,
+      userAgent: [settings?.applicationName, 'get_job_info'],
+    });
+    return await bqClient.getJob({
+      projectId: bqClient.projectId,
+      jobId,
     });
   });
 }

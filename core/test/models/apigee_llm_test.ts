@@ -5,7 +5,12 @@
  */
 import {afterAll, afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 
-import {GoogleGenAI, HttpOptions} from '@google/genai';
+import {
+  GoogleGenAI,
+  HttpOptions,
+  Session,
+  type SpeechConfig,
+} from '@google/genai';
 
 import {
   ApigeeLlm,
@@ -23,6 +28,8 @@ const defaultProxyUrl = 'https://proxy.example.com';
 
 describe('ApigeeLlm', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     delete process.env['APIGEE_PROXY_URL'];
     delete process.env['GOOGLE_GENAI_API_KEY'];
     delete process.env['GOOGLE_GENAI_USE_VERTEXAI'];
@@ -319,6 +326,56 @@ describe('ApigeeLlm', () => {
       expect(connectSpy).toHaveBeenCalledTimes(1);
       const calledRequest = connectSpy.mock.lastCall![0];
       expect(calledRequest.model).toBe('other-model-connect');
+    });
+
+    it('stores speechConfig and applies it to liveApiClient.live.connect', async () => {
+      const speechConfig: SpeechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: 'Puck',
+          },
+        },
+      };
+      const llm = new ApigeeLlm({
+        model: geminiModelString,
+        proxyUrl: defaultProxyUrl,
+        speechConfig,
+      });
+      expect(llm.speechConfig).toEqual(speechConfig);
+
+      const fakeSession: Session = Object.create(Session.prototype);
+      const liveConnectSpy = vi
+        .spyOn(llm.liveApiClient.live, 'connect')
+        .mockResolvedValue(fakeSession);
+
+      const request: LlmRequest = {
+        contents: [{parts: [{text: 'Hello'}]}],
+        liveConnectConfig: {
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: 'Zephyr',
+              },
+            },
+          },
+        },
+        toolsDict: {},
+      };
+
+      const connection = await llm.connect(request);
+
+      expect(connection).toBeDefined();
+      expect(liveConnectSpy).toHaveBeenCalledTimes(1);
+      const connectParams = liveConnectSpy.mock.lastCall?.[0];
+      expect(connectParams?.model).toBe('gemini-1.5-flash');
+      expect(
+        connectParams?.config?.speechConfig?.voiceConfig?.prebuiltVoiceConfig
+          ?.voiceName,
+      ).toBe('Puck');
+      expect(
+        request.liveConnectConfig.speechConfig?.voiceConfig?.prebuiltVoiceConfig
+          ?.voiceName,
+      ).toBe('Zephyr');
     });
   });
 
@@ -670,6 +727,115 @@ describe('ApigeeLlm', () => {
         });
       },
     );
+  });
+
+  describe('API version routing and provider precedence', () => {
+    it('routes non-streaming Gemini calls with explicit version and custom headers', async () => {
+      const llm = new ApigeeLlm({
+        model: 'apigee/gemini/v1/gemini-flash-latest',
+        proxyUrl: defaultProxyUrl,
+        headers: {'X-Custom-Header': 'custom-value'},
+      });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [{content: {role: 'model', parts: [{text: 'ok'}]}}],
+          }),
+          {status: 200},
+        ),
+      );
+
+      const responses = [];
+      for await (const resp of llm.generateContentAsync({
+        model: 'apigee/gemini/v1/gemini-flash-latest',
+        contents: [{role: 'user', parts: [{text: 'Test prompt'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      })) {
+        responses.push(resp);
+      }
+
+      expect(llm.apiClient.vertexai).toBe(false);
+      expect(responses).toHaveLength(1);
+      expect(responses[0]?.content).toEqual({
+        role: 'model',
+        parts: [{text: 'ok'}],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [input, init] = fetchSpy.mock.lastCall ?? [];
+      expect(input).toBe(
+        'https://proxy.example.com/v1/models/gemini-flash-latest:generateContent',
+      );
+      expect(new Headers(init?.headers).get('X-Custom-Header')).toBe(
+        'custom-value',
+      );
+    });
+
+    const ent = 'GOOGLE_GENAI_USE_ENTERPRISE';
+    const vtx = 'GOOGLE_GENAI_USE_VERTEXAI';
+
+    it.each([
+      ['apigee/gemini-flash-latest', {}, false, 'v1beta'],
+      ['apigee/gemini-flash-latest', {[ent]: 'true'}, true, 'v1beta1'],
+      ['apigee/gemini-flash-latest', {[vtx]: '1'}, true, 'v1beta1'],
+      ['apigee/gemini-flash-latest', {[ent]: 'false'}, false, 'v1beta'],
+      ['apigee/gemini-flash-latest', {[vtx]: '0'}, false, 'v1beta'],
+      ['apigee/v1/gemini-flash-latest', {}, false, 'v1'],
+      ['apigee/v1/gemini-flash-latest', {[ent]: 'true'}, true, 'v1'],
+      ['apigee/vertex_ai/gemini-flash-latest', {}, true, 'v1beta1'],
+      [
+        'apigee/vertex_ai/gemini-flash-latest',
+        {[vtx]: 'false'},
+        true,
+        'v1beta1',
+      ],
+      ['apigee/gemini/v1/gemini-flash-latest', {[ent]: 'true'}, false, 'v1'],
+      ['apigee/gemini/v1/gemini-flash-latest', {[vtx]: 'true'}, false, 'v1'],
+      [
+        'apigee/vertex_ai/v1beta/gemini-flash-latest',
+        {[ent]: 'false'},
+        true,
+        'v1beta',
+      ],
+    ] as Array<[string, Record<string, string>, boolean, string]>)(
+      'resolves %s (env %j) to vertexai=%s and apiVersion=%s',
+      (model, env, expectedVertexai, expectedApiVersion) => {
+        vi.stubEnv(ent, undefined);
+        vi.stubEnv(vtx, undefined);
+        for (const [key, value] of Object.entries(env)) {
+          vi.stubEnv(key, value);
+        }
+        vi.stubEnv(
+          'GOOGLE_CLOUD_PROJECT',
+          expectedVertexai ? 'test-project' : undefined,
+        );
+        vi.stubEnv(
+          'GOOGLE_CLOUD_LOCATION',
+          expectedVertexai ? 'us-central1' : undefined,
+        );
+
+        const llm = new ApigeeLlm({model, proxyUrl: defaultProxyUrl});
+        const httpOptions: HttpOptions | undefined =
+          llm.apiClient['apiClient']['clientOptions']['httpOptions'];
+        expect(llm.apiClient.vertexai).toBe(expectedVertexai);
+        expect(httpOptions?.apiVersion).toBe(expectedApiVersion);
+      },
+    );
+
+    it('lets explicit apigee/gemini/ override vertexai option and env vars without Vertex credentials', () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', 'true');
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', 'true');
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', undefined);
+
+      const llm = new ApigeeLlm({
+        model: 'apigee/gemini/v1/gemini-flash-latest',
+        proxyUrl: defaultProxyUrl,
+        vertexai: true,
+      });
+
+      expect(llm.apiClient.vertexai).toBe(false);
+    });
   });
 });
 

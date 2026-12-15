@@ -14,7 +14,13 @@ import {
 import {AuthScheme} from '../../../auth/auth_schemes.js';
 import {AuthConfig} from '../../../auth/auth_tool.js';
 import {
+  discardUntrustedServiceAccountCredential,
+  getUnsafeServiceAccountResultReason,
+  isServiceAccountCredential,
+} from '../../../auth/credential_manager.js';
+import {
   BaseCredentialExchanger,
+  CredentialExchangeError,
   ExchangeResult,
 } from '../../../auth/exchanger/base_credential_exchanger.js';
 import {OAuth2CredentialRefresher} from '../../../auth/oauth2/oauth2_credential_refresher.js';
@@ -131,14 +137,25 @@ export class ToolContextCredentialStore {
     return stored;
   }
 
+  /**
+   * Persists a deep clone of `credential` into session state under `key`,
+   * omitting `oauth2.clientSecret` so client secrets are not written to
+   * session state.
+   */
   storeCredential(key: string, credential: AuthCredential) {
     // Use State.set so the credential is recorded in the state delta and
     // persisted to the session. A plain assignment (`state[key] = ...`) sets
     // an own property on the State instance that is never committed, so the
     // exchanged credential would be re-created on every tool invocation.
     // The JSON round trip drops `undefined` members and detaches the stored
-    // value from the caller's object.
-    this.context.state.set(key, JSON.parse(JSON.stringify(credential)));
+    // value from the caller's object. Strip `oauth2.clientSecret` so client
+    // secrets are not persisted into session state; refresh rehydrates it from
+    // the tool's configured credential.
+    const sanitized = JSON.parse(JSON.stringify(credential)) as AuthCredential;
+    if (sanitized.oauth2) {
+      delete sanitized.oauth2.clientSecret;
+    }
+    this.context.state.set(key, sanitized);
   }
 
   /**
@@ -226,7 +243,11 @@ export class ToolAuthHandler {
     // configured with: schemes such as `apiKey`, `http` and `serviceAccount`
     // need no user interaction, so requesting one would strand the tool in
     // `pending` forever.
-    const authResponseCredential = this.context.getAuthResponse(authConfig);
+    const authResponseCredential = discardUntrustedServiceAccountCredential(
+      this.context.getAuthResponse(authConfig),
+      'auth response',
+      this.authScheme.type,
+    );
     const credential = authResponseCredential ?? this.authCredential;
 
     const exchanged = credential
@@ -279,9 +300,10 @@ export class ToolAuthHandler {
    * persisting it when it carries an expired OAuth2 token.
    */
   private async getExistingCredential(): Promise<AuthCredential | undefined> {
-    let existingCredential = this.credentialStore.getCredential(
-      this.authScheme,
-      this.authCredential,
+    let existingCredential = discardUntrustedServiceAccountCredential(
+      this.credentialStore.getCredential(this.authScheme, this.authCredential),
+      'credential store',
+      this.authScheme?.type,
     );
     if (!existingCredential?.oauth2) {
       return existingCredential;
@@ -354,12 +376,12 @@ export class ToolAuthHandler {
   }
 
   /**
-   * Exchanges `credential`, or returns `undefined` when the exchange failed or
-   * produced an interactive credential that still holds no token.
+   * Exchanges `credential`, or returns `undefined` when an interactive or
+   * simple credential exchange fails or still holds no token.
    *
-   * An exchange failure is transient far more often than it is fatal, so it
-   * becomes a `pending` result the client can resume from rather than an
-   * exception that fails the whole tool call.
+   * Service-account exchange errors and unexchanged or key-bearing service
+   * account results are rethrown/rejected rather than falling back to an
+   * interactive credential request.
    */
   private async tryExchange(
     credential: AuthCredential,
@@ -368,18 +390,44 @@ export class ToolAuthHandler {
     // caller which replaces the module's export sees the replacement.
     const exchanger =
       this.credentialExchanger ?? new AutoAuthCredentialExchanger();
+    const isServiceAccount = isServiceAccountCredential(credential);
+    let result: ExchangeResult | null;
     try {
-      const result = await exchanger.exchange({
+      result = await exchanger.exchange({
         authScheme: this.authScheme,
         authCredential: credential,
       });
-      return isMissingInteractiveToken(result) ? undefined : result;
     } catch (e: unknown) {
-      logger.error(
-        `Failed to exchange credential: ${e instanceof Error ? e.message : e}`,
-      );
+      logger.error(`Failed to exchange credential: ${formatError(e)}`);
+      if (isServiceAccount) {
+        throw e;
+      }
       return undefined;
     }
+
+    if (!result) {
+      if (isServiceAccount) {
+        throw new CredentialExchangeError(
+          'Failed to exchange service account credential: exchanger returned no result.',
+        );
+      }
+      return undefined;
+    }
+
+    const unsafeServiceAccountReason = getUnsafeServiceAccountResultReason(
+      result.credential,
+      {
+        wasProcessed: result.wasExchanged,
+        wasServiceAccountInput: isServiceAccount,
+      },
+    );
+    if (unsafeServiceAccountReason) {
+      throw new CredentialExchangeError(
+        `Failed to exchange service account credential: ${unsafeServiceAccountReason}.`,
+      );
+    }
+
+    return isMissingInteractiveToken(result) ? undefined : result;
   }
 
   /**

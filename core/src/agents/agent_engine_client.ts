@@ -13,12 +13,13 @@ import {
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
   isCloudMetadataHostname,
-  stripTrailingDots,
 } from '../utils/resource_name_validation.js';
 import {
+  isInternalDomainHostname,
   isIpAddress,
   isLocalhostHostname,
   isNonGlobalAddress,
+  stripTrailingDots,
 } from '../utils/ssrf_guard.js';
 
 const MAX_API_ENDPOINT_LENGTH = 253;
@@ -48,16 +49,24 @@ function assertSafeApiEndpoint(value: unknown): string {
   const normalizedHost = stripTrailingDots(parsedHostname.toLowerCase());
   if (
     isLocalhostHostname(normalizedHost) ||
-    isCloudMetadataHostname(normalizedHost)
+    isCloudMetadataHostname(normalizedHost) ||
+    isInternalDomainHostname(normalizedHost)
   ) {
     throw new InputValidationError(
       `Invalid apiEndpoint: host '${normalizedHost}' is not allowed.`,
     );
   }
-  if (isIpAddress(normalizedHost) && isNonGlobalAddress(normalizedHost)) {
-    throw new InputValidationError(
-      `Invalid apiEndpoint: non-global IP address '${normalizedHost}' is not allowed.`,
-    );
+  if (isIpAddress(normalizedHost)) {
+    if (normalizedHost !== value.toLowerCase()) {
+      throw new InputValidationError(
+        `Invalid apiEndpoint: non-canonical IP address '${value}' is not allowed.`,
+      );
+    }
+    if (isNonGlobalAddress(normalizedHost)) {
+      throw new InputValidationError(
+        `Invalid apiEndpoint: non-global IP address '${normalizedHost}' is not allowed.`,
+      );
+    }
   }
   return value;
 }

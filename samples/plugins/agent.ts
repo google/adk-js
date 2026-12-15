@@ -36,9 +36,13 @@ import type {
 import {
   App,
   BasePlugin,
+  ContextFilterPlugin,
   FunctionTool,
+  GlobalInstructionPlugin,
   InMemoryRunner,
   LlmAgent,
+  ReflectAndRetryToolPlugin,
+  SaveFilesAsArtifactsPlugin,
 } from '@google/adk';
 import type {Content} from '@google/genai';
 import {fileURLToPath} from 'node:url';
@@ -107,7 +111,18 @@ export const rootAgent = new LlmAgent({
 export const app = new App({
   name: 'plugins_sample_app',
   rootAgent,
-  plugins: [new CountInvocationPlugin()],
+  plugins: [
+    new CountInvocationPlugin(),
+    new GlobalInstructionPlugin(
+      'Always answer concisely after running any requested tools.',
+    ),
+    new ReflectAndRetryToolPlugin({
+      maxRetries: 2,
+      throwExceptionIfRetryExceeded: false,
+    }),
+    new ContextFilterPlugin({numInvocationsToKeep: 5}),
+    new SaveFilesAsArtifactsPlugin(),
+  ],
 });
 
 async function main() {
@@ -116,7 +131,18 @@ async function main() {
   const runner = new InMemoryRunner({
     agent: rootAgent,
     appName,
-    plugins: [new CountInvocationPlugin()],
+    plugins: [
+      new CountInvocationPlugin(),
+      new GlobalInstructionPlugin(
+        'Always answer concisely after running any requested tools.',
+      ),
+      new ReflectAndRetryToolPlugin({
+        maxRetries: 2,
+        throwExceptionIfRetryExceeded: false,
+      }),
+      new ContextFilterPlugin({numInvocationsToKeep: 5}),
+      new SaveFilesAsArtifactsPlugin(),
+    ],
   });
   const session = await runner.sessionService.createSession({appName, userId});
 

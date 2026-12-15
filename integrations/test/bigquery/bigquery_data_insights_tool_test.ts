@@ -13,22 +13,22 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
-  ASK_DATA_INSIGHTS_DESCRIPTION,
   askDataInsights,
   type AskDataInsightsArgs,
-  askDataInsightsParameters,
   type AskDataInsightsResult,
   type AskDataInsightsSuccessResult,
   type BigQueryAuthClient,
   BigQueryCredentialsConfig,
   BigQueryToolConfig,
-  type GoogleAuthLibraryCredentials,
   type GoogleOAuthCredentials,
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {type GoogleAuthLibraryCredentials} from '../../src/bigquery/bigquery_credentials.js';
 
 import {
+  ASK_DATA_INSIGHTS_DESCRIPTION,
+  askDataInsightsParameters,
   extractDataResult,
   formatDataRetrieved,
   getStream,
@@ -419,7 +419,7 @@ describe('askDataInsights and GDA stream helpers', () => {
     {invalidProjectId: '-leading-hyphen', expected: /^Invalid project_id:/},
     {invalidProjectId: 'bad/project#id', expected: /^Invalid project_id:/},
     {
-      invalidProjectId: 'domain.com:test-project',
+      invalidProjectId: 'domain.com:test-project:extra',
       expected: /^Invalid project_id:/,
     },
     {invalidProjectId: 'proj:customAction', expected: /^Invalid project_id:/},
@@ -500,6 +500,30 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(fetchSpy).toHaveBeenCalledOnce();
     expect(fetchSpy.mock.calls[0]?.[0]).toBe(
       `https://geminidataanalytics.googleapis.com/v1/projects/${maxLenProjectId}/locations/global:chat`,
+    );
+  });
+
+  it('accepts a legacy domain-scoped project_id and encodes it in the request URL', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+        status: 200,
+      }),
+    );
+
+    const result = await askDataInsights({
+      project_id: 'domain.com:test-project',
+      user_query_with_context: 'test query',
+      table_references: [],
+      credentials: {token: 'fake-token', valid: true},
+    });
+
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      response: [{text: {parts: ['ok']}}],
+    });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      'https://geminidataanalytics.googleapis.com/v1/projects/domain.com%3Atest-project/locations/global:chat',
     );
   });
 
@@ -627,6 +651,12 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(ASK_DATA_INSIGHTS_DESCRIPTION).toContain(
       'Answers questions about structured data in BigQuery tables using natural language.',
     );
+    expect(
+      askDataInsightsParameters.shape.user_query_with_context.description,
+    ).toContain("The user's original request");
+    expect(
+      askDataInsightsParameters.shape.user_query_with_context.description,
+    ).toContain('core intent');
     const parsed = askDataInsightsParameters.parse({
       project_id: 'my-project',
       user_query_with_context: 'How many orders were placed?',
@@ -637,6 +667,47 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(parsed.project_id).toBe('my-project');
     expect(parsed.table_references).toHaveLength(1);
   });
+
+  it.each([
+    {
+      label: 'applicationName with spaces',
+      settings: {applicationName: 'my agent'},
+      expected: 'Application name should not contain spaces.',
+    },
+    {
+      label: 'invalid computeProjectId',
+      settings: {computeProjectId: 'bad:proj'},
+      expected: /Invalid computeProjectId/,
+    },
+    {
+      label: 'invalid location',
+      settings: {location: 'bad loc'},
+      expected: /Invalid location/,
+    },
+  ])(
+    'returns ERROR before auth or fetch when plain settings has $label',
+    async ({settings, expected}) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
+
+      const result = await askDataInsights({
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+        settings,
+      });
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
 
   describe('extractDataResult', () => {
     it('extracts systemMessage.data.result when it contains a data array', () => {

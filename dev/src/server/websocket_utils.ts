@@ -4,17 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type LiveRequest, LiveRequestQueue} from '@google/adk';
+import type {LiveRequest} from '@google/adk';
 import type {Modality} from '@google/genai';
-import {createHash} from 'node:crypto';
 import type * as http from 'node:http';
 import type {Duplex} from 'node:stream';
+import {type RawData, WebSocket} from 'ws';
 
 /** Maximum payload size accepted for a single or reassembled WebSocket message (16 MiB). */
 export const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
-
-/** Maximum buffered bytes held by the WebSocket frame parser before rejecting with 1009. */
-export const MAX_WS_BUFFER_BYTES = MAX_WS_PAYLOAD_BYTES + 64 * 1024;
 
 /** Maximum queued outbound bytes on a WebSocket socket before rejecting on backpressure (16 MiB). */
 export const MAX_WS_OUTBOUND_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -34,19 +31,8 @@ export const WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES = 64;
 /** Maximum milliseconds to wait for an ending WebSocket or upgrade rejection socket to flush before force-destroying it. */
 export const WS_CLOSE_FLUSH_TIMEOUT_MS = 2_000;
 
-/** Maximum payload length allowed on RFC 6455 control frames (Close, Ping, Pong). */
-export const MAX_WS_CONTROL_PAYLOAD_BYTES = 125;
-
 /** Maximum UTF-8 byte length of a WebSocket Close frame reason (125 minus 2-byte status code). */
 export const MAX_WS_CLOSE_REASON_BYTES = 123;
-
-const WS_BUFFER_COMPACT_OFFSET_BYTES = 64 * 1024;
-const WS_COALESCE_CHUNK_BYTES = 4 * 1024;
-const WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const WS_KEY_REGEX = /^[A-Za-z0-9+/]{21}[AQgw]==$/;
-const WS_MAX_64BIT_MSB_MASK = 1n << 63n;
-const EMPTY_BUFFER = Buffer.alloc(0);
-const UTF8_FATAL_DECODER = new TextDecoder('utf-8', {fatal: true});
 
 const ALLOWED_LIVE_MODALITIES: ReadonlySet<string> = new Set<`${Modality}`>([
   'TEXT',
@@ -55,9 +41,46 @@ const ALLOWED_LIVE_MODALITIES: ReadonlySet<string> = new Set<`${Modality}`>([
   'VIDEO',
 ]);
 
-const KNOWN_WS_OPCODES: ReadonlySet<number> = new Set([
-  0x00, 0x01, 0x02, 0x08, 0x09, 0x0a,
-]);
+function assertPositiveIntegerOption(
+  value: number,
+  optionName: string,
+): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new RangeError(`${optionName} must be a positive integer.`);
+  }
+  return value;
+}
+
+function assertPositiveTimeout(timeoutMs: number): number {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError('timeoutMs must be a positive finite number.');
+  }
+  return timeoutMs;
+}
+
+function armWebSocketCloseTimeout(
+  ws: WebSocket,
+  timeoutMs: number,
+): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cleanup = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    ws.off('close', cleanup);
+  };
+  ws.once('close', cleanup);
+  timer = setTimeout(() => {
+    timer = undefined;
+    ws.off('close', cleanup);
+    if (ws.readyState !== WebSocket.CLOSED) {
+      ws.terminate();
+    }
+  }, timeoutMs);
+  timer.unref?.();
+  return cleanup;
+}
 
 /** Options for gracefully ending a socket with a bounded flush timeout. */
 export interface EndSocketWithTimeoutOptions {
@@ -90,9 +113,7 @@ export function endSocketWithTimeout(
     timeoutMs = WS_CLOSE_FLUSH_TIMEOUT_MS,
   } = options;
   assertPositiveIntegerOption(maxBufferedBytes, 'maxBufferedBytes');
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new RangeError('timeoutMs must be a positive finite number.');
-  }
+  assertPositiveTimeout(timeoutMs);
   if (socket.destroyed) {
     return;
   }
@@ -246,56 +267,6 @@ export function parseUpgradeRequestUrl(
 }
 
 /**
- * Validates required RFC 6455 client opening handshake headers (`Connection`,
- * `Upgrade`, `Sec-WebSocket-Version`, and a canonical 16-byte base64
- * `Sec-WebSocket-Key`) and returns the trimmed key, or `null` when any
- * required header is invalid.
- */
-export function validateWebSocketHandshakeHeaders(
-  headers: http.IncomingHttpHeaders,
-): string | null {
-  const connection = headers.connection;
-  if (
-    typeof connection !== 'string' ||
-    !connection
-      .split(',')
-      .some((token) => token.trim().toLowerCase() === 'upgrade')
-  ) {
-    return null;
-  }
-  const upgrade = headers.upgrade;
-  if (
-    typeof upgrade !== 'string' ||
-    upgrade.trim().toLowerCase() !== 'websocket'
-  ) {
-    return null;
-  }
-  const version = headers['sec-websocket-version'];
-  if (typeof version !== 'string' || version.trim() !== '13') {
-    return null;
-  }
-  const rawKey = headers['sec-websocket-key'];
-  if (typeof rawKey !== 'string' || /[\r\n]/.test(rawKey)) {
-    return null;
-  }
-  const key = rawKey.trim();
-  if (!WS_KEY_REGEX.test(key)) {
-    return null;
-  }
-  return key;
-}
-
-/**
- * Computes the RFC 6455 `Sec-WebSocket-Accept` header value for a validated
- * client `Sec-WebSocket-Key`.
- */
-export function computeWebSocketAcceptKey(wsKey: string): string {
-  return createHash('sha1')
-    .update(`${wsKey}${WS_ACCEPT_GUID}`)
-    .digest('base64');
-}
-
-/**
  * Returns `true` when `value` is a supported live response `Modality` enum
  * member (excluding `MODALITY_UNSPECIFIED`).
  */
@@ -329,126 +300,6 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
 }
 
 /**
- * Encodes an unmasked server-to-client RFC 6455 UTF-8 text frame (`0x81`).
- */
-export function encodeWsTextFrame(text: string): Buffer {
-  const payload = Buffer.from(text, 'utf-8');
-  const len = payload.length;
-  let header: Buffer;
-  if (len < 126) {
-    header = Buffer.from([0x81, len]);
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x81;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payload]);
-}
-
-/**
- * Encodes an unmasked server-to-client RFC 6455 Pong control frame (`0x8a`).
- */
-export function encodeWsPongFrame(payload: Buffer): Buffer {
-  if (payload.length > MAX_WS_CONTROL_PAYLOAD_BYTES) {
-    throw new RangeError(
-      `WebSocket Pong payload exceeds ${MAX_WS_CONTROL_PAYLOAD_BYTES} bytes.`,
-    );
-  }
-  return Buffer.concat([Buffer.from([0x8a, payload.length]), payload]);
-}
-
-/**
- * Encodes an unmasked server-to-client RFC 6455 Close control frame (`0x88`),
- * truncating `reason` to at most 123 valid UTF-8 bytes so the control payload
- * never exceeds 125 bytes.
- */
-export function encodeWsCloseFrame(code = 1000, reason = ''): Buffer {
-  const reasonBuf = truncateUtf8Bytes(reason, MAX_WS_CLOSE_REASON_BYTES);
-  const payload = Buffer.alloc(2 + reasonBuf.length);
-  payload.writeUInt16BE(code, 0);
-  reasonBuf.copy(payload, 2);
-  return Buffer.concat([Buffer.from([0x88, payload.length]), payload]);
-}
-
-/** Options for bounded outbound WebSocket Pong writes. */
-export interface TryWriteWsPongOptions {
-  /** Underlying connection socket. */
-  readonly socket: Duplex;
-  /** Ping payload to echo back in the Pong frame (at most 125 bytes). */
-  readonly payload: Buffer;
-  /**
-   * Additional hard ceiling on queued outbound bytes before skipping Pong
-   * writes; sockets already backpressured (`socket.writableNeedDrain`) also
-   * skip Pong writes regardless of this value.
-   */
-  readonly maxOutboundBytes?: number;
-}
-
-/**
- * Writes an unmasked Pong frame only when the socket is writable and not
- * backpressured (RFC 6455 §5.5.3 permits skipping redundant Pongs).
- */
-export function tryWriteWsPong(options: TryWriteWsPongOptions): boolean {
-  const {
-    socket,
-    payload,
-    maxOutboundBytes = MAX_WS_OUTBOUND_BUFFER_BYTES,
-  } = options;
-  if (
-    socket.destroyed ||
-    !socket.writable ||
-    socket.writableNeedDrain ||
-    socket.writableLength + payload.length + 2 > maxOutboundBytes
-  ) {
-    return false;
-  }
-  socket.write(encodeWsPongFrame(payload));
-  return true;
-}
-
-/** Options for bounded outbound WebSocket text writes. */
-export interface TryWriteWsTextOptions {
-  /** Underlying connection socket. */
-  readonly socket: Duplex;
-  /** UTF-8 text payload to frame and write. */
-  readonly text: string;
-  /** Maximum queued outbound bytes allowed before refusing the write. */
-  readonly maxOutboundBytes?: number;
-}
-
-/**
- * Writes an unmasked text frame when the socket has no queued outbound bytes
- * or when queued plus new frame bytes remain within `maxOutboundBytes`;
- * returns `false` when the write would exceed the limit on an already
- * backpressured socket so the caller can close the stalled connection.
- */
-export function tryWriteWsText(options: TryWriteWsTextOptions): boolean {
-  const {
-    socket,
-    text,
-    maxOutboundBytes = MAX_WS_OUTBOUND_BUFFER_BYTES,
-  } = options;
-  if (socket.destroyed || !socket.writable) {
-    return false;
-  }
-  const frame = encodeWsTextFrame(text);
-  if (
-    socket.writableLength > 0 &&
-    socket.writableLength + frame.length > maxOutboundBytes
-  ) {
-    return false;
-  }
-  socket.write(frame);
-  return true;
-}
-
-/**
  * Returns `true` when `value` is a plain non-null object suitable for passing
  * to `LiveRequestQueue.send`.
  */
@@ -460,733 +311,203 @@ export function isLiveRequestObject(value: unknown): value is LiveRequest {
   return proto === null || proto === Object.prototype;
 }
 
-/** Configuration limits for {@link WebSocketFrameParser}. */
-export interface WebSocketFrameParserOptions {
-  /** Maximum accepted frame or reassembled message payload length in bytes. */
-  readonly maxPayloadBytes?: number;
-  /** Maximum buffered incoming bytes before rejecting with close code `1009`. */
-  readonly maxBufferBytes?: number;
+/** Normalizes a `ws` message payload (`RawData`) into a single `Buffer`. */
+export function rawDataToBuffer(data: RawData): Buffer {
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data);
+  }
+  return Buffer.from(data);
 }
 
-/** Discriminated union of events emitted by {@link WebSocketFrameParser.push}. */
-export type WebSocketParsedEvent =
-  | {
-      readonly type: 'message';
-      readonly opcode: 0x01 | 0x02;
-      readonly payload: Buffer;
-    }
-  | {readonly type: 'ping'; readonly payload: Buffer}
-  | {readonly type: 'pong'; readonly payload: Buffer}
-  | {readonly type: 'close'; readonly code?: number; readonly reason: string}
-  | {
-      readonly type: 'error';
-      readonly code: 1002 | 1007 | 1009;
-      readonly reason: string;
-    };
-
-function isValidWsCloseCode(code: number): boolean {
-  return (
-    (code >= 1000 &&
-      code <= 1014 &&
-      code !== 1004 &&
-      code !== 1005 &&
-      code !== 1006) ||
-    (code >= 3000 && code <= 4999)
-  );
+/** Options for bounded outbound WebSocket text sends. */
+export interface SendWebSocketTextOptions {
+  /** Open WebSocket connection. */
+  readonly ws: WebSocket;
+  /** UTF-8 text payload to send. */
+  readonly text: string;
+  /** Maximum queued outbound bytes allowed before refusing the send. */
+  readonly maxOutboundBytes?: number;
 }
 
-function isValidUtf8(bytes: Buffer): boolean {
-  try {
-    UTF8_FATAL_DECODER.decode(bytes);
-    return true;
-  } catch {
+/**
+ * Sends a text message when `ws` is open and has no queued outbound bytes or
+ * when queued plus new message bytes remain within `maxOutboundBytes`.
+ */
+export function sendWebSocketText(options: SendWebSocketTextOptions): boolean {
+  const {ws, text, maxOutboundBytes = MAX_WS_OUTBOUND_BUFFER_BYTES} = options;
+  assertPositiveIntegerOption(maxOutboundBytes, 'maxOutboundBytes');
+  if (ws.readyState !== WebSocket.OPEN) {
     return false;
   }
-}
-
-function assertPositiveIntegerOption(
-  value: number,
-  optionName: string,
-): number {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${optionName} must be a positive integer.`);
+  const byteLength = Buffer.byteLength(text, 'utf-8');
+  const headerLength = byteLength < 126 ? 2 : byteLength < 65536 ? 4 : 10;
+  if (
+    ws.bufferedAmount > 0 &&
+    ws.bufferedAmount + byteLength + headerLength > maxOutboundBytes
+  ) {
+    return false;
   }
-  return value;
+  ws.send(text);
+  return true;
 }
 
-/** Configuration options for {@link BoundedLiveRequestQueue}. */
-export interface BoundedLiveRequestQueueOptions {
-  /** Hard cap on total queued inbound payload bytes before rejecting with `1009`. */
-  readonly maxBytes?: number;
-  /** Hard cap on queued inbound messages before rejecting with `1009`. */
-  readonly maxMessages?: number;
-  /** Queued byte threshold at which `onPause` is called for backpressure. */
-  readonly highWaterBytes?: number;
-  /** Queued message count threshold at which `onPause` is called for backpressure. */
-  readonly highWaterMessages?: number;
-  /** Callback invoked when queued bytes or messages reach the high-water mark. */
-  readonly onPause?: () => void;
-  /** Callback invoked when queued bytes and messages drain back to or below the low-water mark. */
-  readonly onResume?: () => void;
-}
-
-/** Result returned by {@link BoundedLiveRequestQueue.tryEnqueue}. */
-export type BoundedQueueEnqueueResult = 'enqueued' | 'overflow' | 'closed';
-
-interface QueuedLiveRequestEntry {
-  readonly request: LiveRequest;
-  readonly bytes: number;
+/** Options for bounded outbound WebSocket Pong sends. */
+export interface SendWebSocketPongOptions {
+  /** Open WebSocket connection. */
+  readonly ws: WebSocket;
+  /** Ping payload to echo in the Pong frame. */
+  readonly data: Buffer;
+  /** Maximum queued outbound bytes allowed before refusing the send. */
+  readonly maxOutboundBytes?: number;
 }
 
 /**
- * Bounded {@link LiveRequestQueue} subclass that applies socket backpressure
- * via pause/resume callbacks and enforces hard queued byte and message caps.
+ * Sends a Pong frame when `ws` is open and queued plus frame bytes remain
+ * within `maxOutboundBytes`; returns `false` when the write is rejected.
  */
-export class BoundedLiveRequestQueue extends LiveRequestQueue {
-  private readonly maxBytes: number;
-  private readonly maxMessages: number;
-  private readonly highWaterBytes: number;
-  private readonly highWaterMessages: number;
-  private readonly lowWaterBytes: number;
-  private readonly lowWaterMessages: number;
-  private readonly onPause?: () => void;
-  private readonly onResume?: () => void;
-
-  private entries: Array<QueuedLiveRequestEntry | undefined> = [];
-  private headIndex = 0;
-  private queuedCount = 0;
-  private queuedBytes = 0;
-  private readonly waiters: Array<(req: LiveRequest) => void> = [];
-  private closed = false;
-  private paused = false;
-
-  constructor(options: BoundedLiveRequestQueueOptions = {}) {
-    super();
-    this.maxBytes = assertPositiveIntegerOption(
-      options.maxBytes ?? MAX_WS_INBOUND_QUEUE_BYTES,
-      'maxBytes',
-    );
-    this.maxMessages = assertPositiveIntegerOption(
-      options.maxMessages ?? MAX_WS_INBOUND_QUEUE_MESSAGES,
-      'maxMessages',
-    );
-    this.highWaterBytes = assertPositiveIntegerOption(
-      options.highWaterBytes ??
-        Math.min(WS_INBOUND_QUEUE_HIGH_WATER_BYTES, this.maxBytes),
-      'highWaterBytes',
-    );
-    this.highWaterMessages = assertPositiveIntegerOption(
-      options.highWaterMessages ??
-        Math.min(WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES, this.maxMessages),
-      'highWaterMessages',
-    );
-    if (this.highWaterBytes > this.maxBytes) {
-      throw new RangeError('highWaterBytes must not exceed maxBytes.');
-    }
-    if (this.highWaterMessages > this.maxMessages) {
-      throw new RangeError('highWaterMessages must not exceed maxMessages.');
-    }
-    this.lowWaterBytes = Math.floor(this.highWaterBytes / 2);
-    this.lowWaterMessages = Math.floor(this.highWaterMessages / 2);
-    this.onPause = options.onPause;
-    this.onResume = options.onResume;
+export function sendWebSocketPong(options: SendWebSocketPongOptions): boolean {
+  const {ws, data, maxOutboundBytes = MAX_WS_OUTBOUND_BUFFER_BYTES} = options;
+  assertPositiveIntegerOption(maxOutboundBytes, 'maxOutboundBytes');
+  if (ws.readyState !== WebSocket.OPEN) {
+    return false;
   }
-
-  /**
-   * Attempts to enqueue an inbound request with its serialized byte cost,
-   * invoking `onPause` at the high-water mark or returning `'overflow'` when
-   * the hard byte or message cap would be exceeded.
-   */
-  tryEnqueue(req: LiveRequest, byteLength: number): BoundedQueueEnqueueResult {
-    if (!Number.isInteger(byteLength) || byteLength < 0) {
-      throw new RangeError('byteLength must be a non-negative integer.');
-    }
-    if (this.closed) {
-      return 'closed';
-    }
-    if (this.waiters.length > 0) {
-      const resolve = this.waiters.shift();
-      if (resolve) {
-        resolve(req);
-        return 'enqueued';
-      }
-    }
-
-    if (
-      this.queuedCount + 1 > this.maxMessages ||
-      this.queuedBytes + byteLength > this.maxBytes
-    ) {
-      return 'overflow';
-    }
-
-    this.entries.push({request: req, bytes: byteLength});
-    this.queuedCount++;
-    this.queuedBytes += byteLength;
-    this.maybePause();
-    return 'enqueued';
+  if (ws.bufferedAmount + data.length + 2 > maxOutboundBytes) {
+    return false;
   }
+  ws.pong(data);
+  return true;
+}
 
-  /**
-   * Enqueues a server-internal request (such as streaming tool responses via
-   * `sendContent`), preserving base {@link LiveRequestQueue.send} non-throwing
-   * capacity semantics while still applying socket backpressure at the
-   * high-water mark.
-   */
-  override send(req: LiveRequest): void {
-    if (this.closed) {
-      throw new Error('Cannot send to a closed queue.');
-    }
-    if (this.waiters.length > 0) {
-      const resolve = this.waiters.shift();
-      if (resolve) {
-        resolve(req);
-        return;
-      }
-    }
+/** Options for closing a WebSocket with a bounded teardown timeout. */
+export interface CloseWebSocketWithTimeoutOptions {
+  /** WebSocket connection to close. */
+  readonly ws: WebSocket;
+  /** RFC 6455 close status code. */
+  readonly code: number;
+  /** Optional UTF-8 close reason (truncated to at most 123 bytes). */
+  readonly reason?: string;
+  /** Maximum milliseconds to wait for the close handshake before terminating `ws`. */
+  readonly timeoutMs?: number;
+}
 
-    this.entries.push({request: req, bytes: 0});
-    this.queuedCount++;
-    this.maybePause();
+/**
+ * Closes a WebSocket with a UTF-8 byte-bounded reason, resumes it if paused so
+ * the peer's Close reply or FIN can complete the closing handshake, and arms an
+ * `.unref()`'d timeout that calls `ws.terminate()` if the peer does not finish.
+ */
+export function closeWebSocketWithTimeout(
+  options: CloseWebSocketWithTimeoutOptions,
+): void {
+  const {
+    ws,
+    code,
+    reason = '',
+    timeoutMs = WS_CLOSE_FLUSH_TIMEOUT_MS,
+  } = options;
+  assertPositiveTimeout(timeoutMs);
+  if (ws.readyState === WebSocket.CLOSED) {
+    return;
   }
-
-  override async get(abortSignal?: AbortSignal): Promise<LiveRequest> {
-    if (this.queuedCount > 0) {
-      const entry = this.shiftEntry();
-      if (entry !== undefined) {
-        this.maybeResume();
-        return entry.request;
-      }
-    }
-    if (this.closed) {
-      return {close: true};
-    }
-    if (abortSignal?.aborted) {
-      throw new Error('LiveRequestQueue.get() was aborted.');
-    }
-    return new Promise<LiveRequest>((resolve, reject) => {
-      const onAbort = () => {
-        const index = this.waiters.indexOf(resolveFn);
-        if (index !== -1) {
-          this.waiters.splice(index, 1);
-        }
-        reject(new Error('LiveRequestQueue.get() was aborted.'));
-      };
-      const resolveFn = (req: LiveRequest) => {
-        abortSignal?.removeEventListener('abort', onAbort);
-        resolve(req);
-      };
-      this.waiters.push(resolveFn);
-      abortSignal?.addEventListener('abort', onAbort, {once: true});
-    });
-  }
-
-  override close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-
-    while (this.waiters.length > 0 && this.queuedCount > 0) {
-      const resolve = this.waiters.shift();
-      const entry = this.shiftEntry();
-      if (resolve && entry !== undefined) {
-        resolve(entry.request);
-      }
-    }
-
-    const closeRequest: LiveRequest = {close: true};
-    while (this.waiters.length > 0) {
-      const resolve = this.waiters.shift();
-      resolve?.(closeRequest);
+  const cleanup = armWebSocketCloseTimeout(ws, timeoutMs);
+  if (ws.readyState === WebSocket.OPEN) {
+    const truncatedReason = truncateUtf8Bytes(
+      reason,
+      MAX_WS_CLOSE_REASON_BYTES,
+    ).toString('utf-8');
+    try {
+      ws.close(code, truncatedReason);
+    } catch (error: unknown) {
+      cleanup();
+      throw error;
     }
   }
-
-  /**
-   * Discards all buffered inbound requests to release memory immediately and
-   * closes the queue.
-   */
-  clearAndClose(): void {
-    this.entries = [];
-    this.headIndex = 0;
-    this.queuedCount = 0;
-    this.queuedBytes = 0;
-    this.paused = false;
-    this.close();
-  }
-
-  private shiftEntry(): QueuedLiveRequestEntry | undefined {
-    while (this.headIndex < this.entries.length) {
-      const entry = this.entries[this.headIndex];
-      this.entries[this.headIndex] = undefined;
-      this.headIndex++;
-      if (entry !== undefined) {
-        this.queuedCount--;
-        this.queuedBytes -= entry.bytes;
-        if (this.queuedCount === 0) {
-          this.entries = [];
-          this.headIndex = 0;
-        } else if (this.headIndex * 2 >= this.entries.length) {
-          this.entries = this.entries.slice(this.headIndex);
-          this.headIndex = 0;
-        }
-        return entry;
-      }
-    }
-    return undefined;
-  }
-
-  private maybePause(): void {
-    if (
-      !this.paused &&
-      (this.queuedBytes >= this.highWaterBytes ||
-        this.queuedCount >= this.highWaterMessages)
-    ) {
-      this.paused = true;
-      this.onPause?.();
-    }
-  }
-
-  private maybeResume(): void {
-    if (
-      this.paused &&
-      !this.closed &&
-      this.queuedBytes <= this.lowWaterBytes &&
-      this.queuedCount <= this.lowWaterMessages
-    ) {
-      this.paused = false;
-      this.onResume?.();
-    }
+  if (ws.isPaused) {
+    ws.resume();
   }
 }
 
 /**
- * Stateful RFC 6455 client-to-server WebSocket frame parser with bounded
- * buffering, mandatory client masking enforcement, control-frame validation,
- * and fragmented message reassembly.
+ * `WebSocket` subclass that defers `ws`-initiated Close frame replies until
+ * request-scoped telemetry finishes flushing.
+ *
+ * Passed via `WebSocketServer`'s `WebSocket` option; `ws`'s `Receiver` invokes
+ * the public `close()` method on peer Close or frame error, which allows the
+ * server to abort `runLive()`, flush telemetry, and then emit the Close frame.
+ *
+ * If a non-RFC-6455 peer sends a TCP FIN immediately after its Close or
+ * malformed frame before `flushDeferredClose()` runs, `ws`'s internal
+ * `socketOnEnd` transitions `readyState` to `CLOSING` and ends the socket, so
+ * `flushDeferredClose()` skips emitting a Close frame (standard RFC 6455
+ * clients wait for the server's Close frame before closing TCP).
  */
-export class WebSocketFrameParser {
-  private readonly maxPayloadBytes: number;
-  private readonly maxBufferBytes: number;
-  private chunks: Buffer[] = [];
-  private chunkIndex = 0;
-  private bufferedBytes = 0;
-  private tailBuffer: Buffer | null = null;
-  private tailUsed = 0;
-  private fragmentOpcode: 0x01 | 0x02 | null = null;
-  private fragmentBuffer: Buffer | null = null;
-  private fragmentBytes = 0;
-  private halted = false;
+export class DeferredCloseWebSocket extends WebSocket {
+  private deferClose = false;
+  private pendingClose?: {
+    readonly code?: number;
+    readonly data?: string | Buffer;
+  };
+  private onCloseInitiated?: () => void;
 
-  constructor(options: WebSocketFrameParserOptions = {}) {
-    this.maxPayloadBytes = assertPositiveIntegerOption(
-      options.maxPayloadBytes ?? MAX_WS_PAYLOAD_BYTES,
-      'maxPayloadBytes',
-    );
-    this.maxBufferBytes = assertPositiveIntegerOption(
-      options.maxBufferBytes ??
-        Math.max(MAX_WS_BUFFER_BYTES, this.maxPayloadBytes + 64 * 1024),
-      'maxBufferBytes',
-    );
+  /**
+   * Arms the close gate so `ws`-internal closes trigger `onCloseInitiated`
+   * immediately while deferring the Close frame until `flushDeferredClose`.
+   */
+  setCloseHooks(onCloseInitiated: () => void): void {
+    this.deferClose = true;
+    this.onCloseInitiated = onCloseInitiated;
   }
 
-  /** Halts frame parsing and releases any buffered chunks and fragments. */
-  close(): void {
-    this.halted = true;
-    this.resetBuffers();
+  /** Whether `ws` intercepted a close frame while the close gate was armed. */
+  get hasDeferredClose(): boolean {
+    return this.pendingClose !== undefined;
+  }
+
+  /** Disarms the close gate and discards any pending deferred close frame. */
+  releaseCloseGate(): void {
+    this.deferClose = false;
+    this.pendingClose = undefined;
+    this.onCloseInitiated = undefined;
   }
 
   /**
-   * Feeds a raw TCP chunk into the parser and returns any parsed frames or a
-   * terminal protocol/size error event.
-   *
-   * The parser may retain `chunk` (or subarrays of it) across calls; callers
-   * must not mutate `chunk` after passing it to `push()`.
+   * Disarms the close gate and writes any deferred Close frame with a bounded
+   * teardown timeout; returns `true` when a deferred close was flushed.
    */
-  push(chunk: Buffer): WebSocketParsedEvent[] {
-    if (this.halted || chunk.length === 0) {
-      return [];
+  flushDeferredClose(timeoutMs = WS_CLOSE_FLUSH_TIMEOUT_MS): boolean {
+    assertPositiveTimeout(timeoutMs);
+    const pending = this.pendingClose;
+    this.releaseCloseGate();
+    if (pending === undefined) {
+      return false;
     }
-
-    const events: WebSocketParsedEvent[] = [];
-    let offset = 0;
-    while (!this.halted && offset < chunk.length) {
-      const available = this.maxBufferBytes - this.bufferedBytes;
-      if (available <= 0) {
-        events.push(this.fail(1009, 'WebSocket buffer limit exceeded'));
-        return events;
+    if (this.readyState !== WebSocket.CLOSED) {
+      const cleanup = armWebSocketCloseTimeout(this, timeoutMs);
+      if (this.readyState === WebSocket.OPEN) {
+        try {
+          super.close(pending.code, pending.data);
+        } catch (error: unknown) {
+          cleanup();
+          throw error;
+        }
       }
-      const sliceLen = Math.min(chunk.length - offset, available);
-      const slice =
-        offset === 0 && sliceLen === chunk.length
-          ? chunk
-          : chunk.subarray(offset, offset + sliceLen);
-      offset += sliceLen;
-      this.appendChunk(slice);
-
-      this.drainFrames(events);
-    }
-
-    if (
-      !this.halted &&
-      this.bufferedBytes > 0 &&
-      this.tailBuffer === null &&
-      this.chunks.length > this.chunkIndex
-    ) {
-      const lastIdx = this.chunks.length - 1;
-      const last = this.chunks[lastIdx];
-      if (
-        last.byteOffset > last.length ||
-        last.byteOffset >= WS_BUFFER_COMPACT_OFFSET_BYTES
-      ) {
-        this.chunks[lastIdx] = Buffer.from(last);
+      if (this.isPaused) {
+        this.resume();
       }
     }
-
-    return events;
+    return true;
   }
 
-  private appendChunk(slice: Buffer): void {
-    const tailBlockSize = Math.min(
-      WS_COALESCE_CHUNK_BYTES,
-      this.maxBufferBytes,
-    );
-    if (this.tailBuffer !== null) {
-      const space = this.tailBuffer.length - this.tailUsed;
-      if (slice.length <= space) {
-        slice.copy(this.tailBuffer, this.tailUsed);
-        this.tailUsed += slice.length;
-        this.chunks[this.chunks.length - 1] = this.tailBuffer.subarray(
-          0,
-          this.tailUsed,
-        );
-        this.bufferedBytes += slice.length;
-        if (this.tailUsed === this.tailBuffer.length) {
-          this.tailBuffer = null;
-          this.tailUsed = 0;
-        }
-        return;
+  override close(code?: number, data?: string | Buffer): void {
+    if (this.deferClose) {
+      if (this.pendingClose === undefined) {
+        this.pendingClose = {code, data};
+        this.onCloseInitiated?.();
       }
-      if (slice.length < tailBlockSize) {
-        slice.copy(this.tailBuffer, this.tailUsed, 0, space);
-        this.chunks[this.chunks.length - 1] = this.tailBuffer;
-        const remainderLen = slice.length - space;
-        this.tailBuffer = Buffer.allocUnsafe(tailBlockSize);
-        slice.copy(this.tailBuffer, 0, space);
-        this.tailUsed = remainderLen;
-        this.chunks.push(this.tailBuffer.subarray(0, this.tailUsed));
-        this.bufferedBytes += slice.length;
-        return;
-      }
-      this.chunks[this.chunks.length - 1] = Buffer.from(
-        this.tailBuffer.subarray(0, this.tailUsed),
-      );
-      this.tailBuffer = null;
-      this.tailUsed = 0;
-    }
-
-    if (slice.length < tailBlockSize) {
-      this.tailBuffer = Buffer.allocUnsafe(tailBlockSize);
-      slice.copy(this.tailBuffer, 0);
-      this.tailUsed = slice.length;
-      this.chunks.push(this.tailBuffer.subarray(0, this.tailUsed));
-    } else {
-      this.chunks.push(slice);
-    }
-    this.bufferedBytes += slice.length;
-  }
-
-  private drainFrames(events: WebSocketParsedEvent[]): void {
-    while (!this.halted && this.bufferedBytes >= 2) {
-      const prefix = this.peekBytes(2);
-      const firstByte = prefix[0];
-      const secondByte = prefix[1];
-      const fin = (firstByte & 0x80) !== 0;
-      const rsv = firstByte & 0x70;
-      const opcode = firstByte & 0x0f;
-      const isMasked = (secondByte & 0x80) !== 0;
-      const rawLen = secondByte & 0x7f;
-
-      if (rsv !== 0) {
-        events.push(this.fail(1002, 'Unsupported WebSocket RSV bits'));
-        return;
-      }
-      if (!KNOWN_WS_OPCODES.has(opcode)) {
-        events.push(this.fail(1002, 'Unsupported WebSocket opcode'));
-        return;
-      }
-      if (!isMasked) {
-        events.push(this.fail(1002, 'Unmasked client frame'));
-        return;
-      }
-
-      const isControl = (opcode & 0x08) !== 0;
-      if (isControl) {
-        if (!fin) {
-          events.push(this.fail(1002, 'Fragmented control frame'));
-          return;
-        }
-        if (rawLen > MAX_WS_CONTROL_PAYLOAD_BYTES) {
-          events.push(this.fail(1002, 'Control frame payload too large'));
-          return;
-        }
-      }
-
-      let headerLen = 2;
-      let payloadLength = rawLen;
-      if (rawLen === 126) {
-        if (this.bufferedBytes < 4) {
-          break;
-        }
-        payloadLength = this.peekBytes(4).readUInt16BE(2);
-        if (payloadLength < 126) {
-          events.push(
-            this.fail(1002, 'Non-minimal 16-bit WebSocket payload length'),
-          );
-          return;
-        }
-        headerLen = 4;
-      } else if (rawLen === 127) {
-        if (this.bufferedBytes < 10) {
-          break;
-        }
-        const len64 = this.peekBytes(10).readBigUInt64BE(2);
-        if ((len64 & WS_MAX_64BIT_MSB_MASK) !== 0n) {
-          events.push(
-            this.fail(1002, 'Invalid 64-bit WebSocket payload length'),
-          );
-          return;
-        }
-        if (len64 < 65536n) {
-          events.push(
-            this.fail(1002, 'Non-minimal 64-bit WebSocket payload length'),
-          );
-          return;
-        }
-        if (len64 > BigInt(this.maxPayloadBytes)) {
-          events.push(this.fail(1009, 'WebSocket frame payload too large'));
-          return;
-        }
-        payloadLength = Number(len64);
-        headerLen = 10;
-      }
-
-      if (payloadLength > this.maxPayloadBytes) {
-        events.push(this.fail(1009, 'WebSocket frame payload too large'));
-        return;
-      }
-
-      if (opcode === 0x00) {
-        if (this.fragmentOpcode === null) {
-          events.push(this.fail(1002, 'Unexpected continuation frame'));
-          return;
-        }
-        if (this.fragmentBytes + payloadLength > this.maxPayloadBytes) {
-          events.push(
-            this.fail(1009, 'Fragmented WebSocket message too large'),
-          );
-          return;
-        }
-      } else if (opcode === 0x01 || opcode === 0x02) {
-        if (this.fragmentOpcode !== null) {
-          events.push(
-            this.fail(1002, 'Unexpected data frame during fragmented message'),
-          );
-          return;
-        }
-      }
-
-      const totalFrameBytes = headerLen + 4 + payloadLength;
-      if (totalFrameBytes > this.maxBufferBytes) {
-        events.push(this.fail(1009, 'WebSocket frame exceeds buffer limit'));
-        return;
-      }
-      if (this.bufferedBytes < totalFrameBytes) {
-        break;
-      }
-
-      this.consumeBytes(headerLen);
-      const mask = this.consumeBytes(4);
-      const payload = this.consumeBytes(payloadLength);
-      for (let i = 0; i < payload.length; i++) {
-        payload[i] ^= mask[i & 3];
-      }
-
-      if (opcode === 0x08) {
-        if (payload.length === 1) {
-          events.push(this.fail(1002, 'Invalid close frame payload'));
-          return;
-        }
-        const code = payload.length >= 2 ? payload.readUInt16BE(0) : undefined;
-        if (code !== undefined && !isValidWsCloseCode(code)) {
-          events.push(this.fail(1002, 'Invalid close frame status code'));
-          return;
-        }
-        let reason = '';
-        if (payload.length > 2) {
-          try {
-            reason = UTF8_FATAL_DECODER.decode(payload.subarray(2));
-          } catch {
-            events.push(this.fail(1007, 'Invalid UTF-8 in close frame reason'));
-            return;
-          }
-        }
-        this.halted = true;
-        this.resetBuffers();
-        events.push({type: 'close', code, reason});
-        return;
-      }
-
-      if (opcode === 0x09) {
-        events.push({type: 'ping', payload});
-        continue;
-      }
-
-      if (opcode === 0x0a) {
-        events.push({type: 'pong', payload});
-        continue;
-      }
-
-      if (opcode === 0x01 || opcode === 0x02) {
-        if (fin) {
-          if (opcode === 0x01 && !isValidUtf8(payload)) {
-            events.push(this.fail(1007, 'Invalid UTF-8 in text message'));
-            return;
-          }
-          events.push({type: 'message', opcode, payload});
-        } else {
-          this.fragmentOpcode = opcode;
-          this.fragmentBuffer = null;
-          this.fragmentBytes = 0;
-          this.appendFragmentPayload(payload);
-        }
-        continue;
-      }
-
-      // Continuation frame (0x00) with an active fragmented message.
-      this.appendFragmentPayload(payload);
-      if (fin && this.fragmentOpcode !== null) {
-        const messageOpcode = this.fragmentOpcode;
-        const fullPayload =
-          this.fragmentBuffer === null || this.fragmentBytes === 0
-            ? Buffer.alloc(0)
-            : this.fragmentBuffer.length === this.fragmentBytes
-              ? this.fragmentBuffer
-              : Buffer.from(
-                  this.fragmentBuffer.subarray(0, this.fragmentBytes),
-                );
-        this.fragmentOpcode = null;
-        this.fragmentBuffer = null;
-        this.fragmentBytes = 0;
-        if (messageOpcode === 0x01 && !isValidUtf8(fullPayload)) {
-          events.push(this.fail(1007, 'Invalid UTF-8 in text message'));
-          return;
-        }
-        events.push({
-          type: 'message',
-          opcode: messageOpcode,
-          payload: fullPayload,
-        });
-      }
-    }
-  }
-
-  private appendFragmentPayload(payload: Buffer): void {
-    if (payload.length === 0) {
       return;
     }
-    const needed = this.fragmentBytes + payload.length;
-    if (this.fragmentBuffer === null || needed > this.fragmentBuffer.length) {
-      let nextCapacity =
-        this.fragmentBuffer === null
-          ? WS_COALESCE_CHUNK_BYTES
-          : this.fragmentBuffer.length * 2;
-      while (nextCapacity < needed) {
-        nextCapacity *= 2;
-      }
-      nextCapacity = Math.min(nextCapacity, this.maxPayloadBytes);
-      const nextBuffer = Buffer.allocUnsafe(nextCapacity);
-      if (this.fragmentBuffer !== null && this.fragmentBytes > 0) {
-        this.fragmentBuffer.copy(nextBuffer, 0, 0, this.fragmentBytes);
-      }
-      this.fragmentBuffer = nextBuffer;
-    }
-    payload.copy(this.fragmentBuffer, this.fragmentBytes);
-    this.fragmentBytes = needed;
-  }
-
-  private resetBuffers(): void {
-    this.chunks = [];
-    this.chunkIndex = 0;
-    this.bufferedBytes = 0;
-    this.tailBuffer = null;
-    this.tailUsed = 0;
-    this.fragmentOpcode = null;
-    this.fragmentBuffer = null;
-    this.fragmentBytes = 0;
-  }
-
-  private fail(code: 1002 | 1007 | 1009, reason: string): WebSocketParsedEvent {
-    this.halted = true;
-    this.resetBuffers();
-    return {type: 'error', code, reason};
-  }
-
-  private peekBytes(count: number): Buffer {
-    const first = this.chunks[this.chunkIndex];
-    if (first !== undefined && first.length >= count) {
-      return first.subarray(0, count);
-    }
-    const out = Buffer.allocUnsafe(count);
-    let copied = 0;
-    for (let i = this.chunkIndex; i < this.chunks.length; i++) {
-      const chunk = this.chunks[i];
-      const toCopy = Math.min(chunk.length, count - copied);
-      chunk.copy(out, copied, 0, toCopy);
-      copied += toCopy;
-      if (copied >= count) {
-        break;
-      }
-    }
-    return out;
-  }
-
-  private consumeBytes(count: number): Buffer {
-    if (count === 0) {
-      return EMPTY_BUFFER;
-    }
-    const out = Buffer.allocUnsafe(count);
-    let written = 0;
-    while (written < count && this.chunkIndex < this.chunks.length) {
-      if (this.chunkIndex === this.chunks.length - 1) {
-        this.tailBuffer = null;
-        this.tailUsed = 0;
-      }
-      const head = this.chunks[this.chunkIndex];
-      const needed = count - written;
-      if (head.length <= needed) {
-        head.copy(out, written, 0, head.length);
-        written += head.length;
-        this.chunks[this.chunkIndex] = EMPTY_BUFFER;
-        this.chunkIndex++;
-      } else {
-        head.copy(out, written, 0, needed);
-        written += needed;
-        const remaining = head.subarray(needed);
-        this.chunks[this.chunkIndex] =
-          remaining.byteOffset > remaining.length ||
-          remaining.byteOffset >= WS_BUFFER_COMPACT_OFFSET_BYTES
-            ? Buffer.from(remaining)
-            : remaining;
-      }
-    }
-    this.bufferedBytes -= written;
-    if (this.bufferedBytes === 0) {
-      this.chunks = [];
-      this.chunkIndex = 0;
-    } else if (this.chunkIndex * 2 >= this.chunks.length) {
-      this.chunks = this.chunks.slice(this.chunkIndex);
-      this.chunkIndex = 0;
-    }
-    return out;
+    super.close(code, data);
   }
 }

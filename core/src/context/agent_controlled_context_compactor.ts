@@ -15,7 +15,10 @@ import {
   CONSOLIDATE_CONTEXT_TOOL_NAME,
 } from '../tools/consolidate_context_tool.js';
 import {BaseContextCompactor} from './base_context_compactor.js';
-import {getActiveEvents} from './compaction_utils.js';
+import {
+  applyCompactionRanges,
+  getCompactionEndTimestamp,
+} from './compaction_utils.js';
 import {BaseSummarizer} from './summarizers/base_summarizer.js';
 
 /**
@@ -51,7 +54,7 @@ export class AgentControlledContextCompactor implements BaseContextCompactor {
     }
 
     const events = invocationContext.session.events;
-    const activeEvents = getActiveEvents(
+    const activeEvents = applyCompactionRanges(
       events,
       invocationContext.isolationScope,
     );
@@ -104,10 +107,12 @@ export class AgentControlledContextCompactor implements BaseContextCompactor {
     const detail = typeof rawDetail === 'string' ? rawDetail : undefined;
 
     if (detail) {
+      const lastEvent = eventsToCompact[eventsToCompact.length - 1];
       eventsToCompact.push(
         createEvent({
           author: 'system',
-          timestamp: eventsToCompact[eventsToCompact.length - 1].timestamp,
+          timestamp:
+            getCompactionEndTimestamp(lastEvent) ?? lastEvent.timestamp,
           content: {
             role: 'user',
             parts: [

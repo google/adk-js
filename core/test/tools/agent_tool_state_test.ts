@@ -7,31 +7,40 @@
 import type {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
   AgentTool,
+  type AppendEventRequest,
   type AuthConfig,
   AuthCredentialTypes,
   BaseCodeExecutor,
   BaseLlm,
   type BaseLlmConnection,
+  BasePlugin,
+  BaseSessionService,
   type CodeExecutionResult,
   Context,
   createEvent,
   createEventActions,
-  createSession,
+  type CreateSessionRequest,
+  type DeleteSessionRequest,
+  type Event,
   type ExecuteCodeParams,
   FunctionTool,
+  type GetSessionRequest,
   InMemoryArtifactService,
   InMemoryCredentialService,
   InMemoryMemoryService,
   InMemoryRunner,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
+  type ListSessionsRequest,
+  type ListSessionsResponse,
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
   logger,
   PluginManager,
   Runner,
+  SequentialAgent,
+  type Session,
   State,
   VertexAiSessionService,
 } from '@google/adk';
@@ -41,11 +50,7 @@ import {
   CodeExecutorContext,
   CONTEXT_KEY,
 } from '../../src/code_executors/code_executor_context.js';
-import {
-  deriveChildAppName,
-  MAX_ISOLATED_CHILD_SESSIONS,
-  resolveChildSessionService,
-} from '../../src/tools/agent_tool.js';
+import {internalStateKey} from '../../src/sessions/internal_state.js';
 
 /** Parent model: on each user turn, call the child tool once, then answer. */
 class ParentLlm extends BaseLlm {
@@ -344,6 +349,7 @@ describe('AgentTool state', () => {
     const parentSecretKey = internalStateKey('cred_parent-api');
     const childSecretKey = internalStateKey('cred_child-api');
     const childObservedParentKeys: unknown[] = [];
+    const childObservedChildKeys: unknown[] = [];
 
     class ChildToolCallingLlm extends BaseLlm {
       constructor() {
@@ -374,6 +380,7 @@ describe('AgentTool state', () => {
       description: 'Inspects child state and writes child state keys.',
       execute: (_args, toolContext?: Context) => {
         childObservedParentKeys.push(toolContext?.state.get(parentSecretKey));
+        childObservedChildKeys.push(toolContext?.state.get(childSecretKey));
         toolContext?.state.set(childSecretKey, {token: 'child-secret-token'});
         toolContext?.state.set('childPublic', 'shared-upward');
         return {ok: true};
@@ -408,8 +415,6 @@ describe('AgentTool state', () => {
       }),
     });
 
-    // Run twice to cover both initial getOrCreateSession and reused-session
-    // stateDelta propagation.
     for (const turn of ['one', 'two']) {
       for await (const _ of runner.runAsync({
         userId: 'u',
@@ -421,6 +426,7 @@ describe('AgentTool state', () => {
     }
 
     expect(childObservedParentKeys).toEqual([undefined, undefined]);
+    expect(childObservedChildKeys).toEqual([undefined, undefined]);
     const finalParent = await runner.sessionService.getSession({
       appName: 'parentApp',
       userId: 'u',
@@ -432,15 +438,11 @@ describe('AgentTool state', () => {
     expect(finalParent?.state['childPublic']).toBe('shared-upward');
     expect(finalParent?.state[childSecretKey]).toBeUndefined();
 
-    const childSession = await runner.sessionService.getSession({
-      appName: deriveChildAppName('parentApp', 'child'),
+    const parentSessions = await runner.sessionService.listSessions({
+      appName: 'parentApp',
       userId: 'u',
-      sessionId: session.id,
     });
-    expect(childSession?.state[parentSecretKey]).toBeUndefined();
-    expect(childSession?.state[childSecretKey]).toEqual({
-      token: 'child-secret-token',
-    });
+    expect(parentSessions.sessions.map((s) => s.id)).toEqual([session.id]);
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
@@ -450,7 +452,11 @@ describe('AgentTool state', () => {
     const parentSecretKey = internalStateKey('cred_parent-api');
     const parentUserSecretKey = `user:${internalStateKey('cred_parent-user')}`;
     const childSecretKey = internalStateKey('cred_child-api');
-    const childObservedSecrets: Array<{session: unknown; user: unknown}> = [];
+    const childObservedSecrets: Array<{
+      session: unknown;
+      user: unknown;
+      childOwn: unknown;
+    }> = [];
 
     class ParentCallingSharedChildLlm extends BaseLlm {
       constructor() {
@@ -507,6 +513,7 @@ describe('AgentTool state', () => {
         childObservedSecrets.push({
           session: toolContext?.state.get(parentSecretKey),
           user: toolContext?.state.get(parentUserSecretKey),
+          childOwn: toolContext?.state.get(childSecretKey),
         });
         toolContext?.state.set(childSecretKey, {token: 'child-secret-token'});
         toolContext?.state.set('childPublic', 'shared-upward');
@@ -554,8 +561,8 @@ describe('AgentTool state', () => {
     }
 
     expect(childObservedSecrets).toEqual([
-      {session: undefined, user: undefined},
-      {session: undefined, user: undefined},
+      {session: undefined, user: undefined, childOwn: undefined},
+      {session: undefined, user: undefined, childOwn: undefined},
     ]);
 
     const finalParent = await runner.sessionService.getSession({
@@ -572,38 +579,30 @@ describe('AgentTool state', () => {
     expect(finalParent?.state['childPublic']).toBe('shared-upward');
     expect(finalParent?.state[childSecretKey]).toBeUndefined();
 
-    const childSession = await runner.sessionService.getSession({
-      appName: deriveChildAppName(sharedName, sharedName),
+    const parentSessions = await runner.sessionService.listSessions({
+      appName: sharedName,
       userId: 'u',
-      sessionId: session.id,
     });
-    expect(childSession).toBeDefined();
-    expect(childSession?.state[parentSecretKey]).toBeUndefined();
-    expect(childSession?.state[parentUserSecretKey]).toBeUndefined();
-    expect(childSession?.state[childSecretKey]).toEqual({
-      token: 'child-secret-token',
-    });
+    expect(parentSessions.sessions.map((s) => s.id)).toEqual([session.id]);
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('isolates internal state and credentials across multi-hop A -> B -> A cycles', async () => {
+  it('isolates internal state with distinct ephemeral sessions across multi-hop A -> B -> A cycles', async () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const sessionService = new InMemorySessionService();
-    const credentialService = new InMemoryCredentialService();
     const sessionSecretKey = internalStateKey('cred_root_session');
     const userSecretKey = `user:${internalStateKey('cred_root_user')}`;
+    const bSecretKey = internalStateKey('cred_b_session');
     const innerSecretKey = internalStateKey('cred_inner_session');
     const innerUserSecretKey = `user:${internalStateKey('cred_inner_user')}`;
-    const authConfig: AuthConfig = {
-      credentialKey: 'sharedCycleKey',
-      authScheme: {type: 'apiKey', in: 'header', name: 'X-Cycle-Key'},
-    };
 
+    const capturedSessionIds: string[] = [];
+    const capturedAppNames: string[] = [];
     const innerObserved: Array<{
       appName: string;
       sessionSecret: unknown;
       userSecret: unknown;
-      credential: unknown;
+      bSecret: unknown;
     }> = [];
 
     class DelegatingCycleLlm extends BaseLlm {
@@ -640,18 +639,11 @@ describe('AgentTool state', () => {
           appName: toolContext?.invocationContext.session.appName ?? '',
           sessionSecret: toolContext?.state.get(sessionSecretKey),
           userSecret: toolContext?.state.get(userSecretKey),
-          credential: await toolContext?.loadCredential(authConfig),
+          bSecret: toolContext?.state.get(bSecretKey),
         });
         toolContext?.state.set(innerSecretKey, 'inner-session-secret');
         toolContext?.state.set(innerUserSecretKey, 'inner-user-secret');
         toolContext?.state.set('innerPublic', 'visible');
-        await toolContext?.saveCredential({
-          ...authConfig,
-          exchangedAuthCredential: {
-            authType: AuthCredentialTypes.API_KEY,
-            apiKey: 'inner-token',
-          },
-        });
         return {ok: true};
       },
     });
@@ -660,26 +652,32 @@ describe('AgentTool state', () => {
       name: 'A',
       model: new DelegatingCycleLlm('innerProbe'),
       tools: [innerProbe],
+      beforeAgentCallback: (context) => {
+        capturedAppNames.push(context.invocationContext.session.appName);
+        capturedSessionIds.push(context.invocationContext.session.id);
+        return undefined;
+      },
     });
     const agentB = new LlmAgent({
       name: 'B',
       model: new DelegatingCycleLlm('A'),
       tools: [new AgentTool({agent: innerA})],
+      beforeAgentCallback: (context) => {
+        capturedAppNames.push(context.invocationContext.session.appName);
+        capturedSessionIds.push(context.invocationContext.session.id);
+        context.state.set(bSecretKey, 'b-session-secret');
+        return undefined;
+      },
     });
     const rootA = new LlmAgent({
       name: 'A',
       model: new DelegatingCycleLlm('B'),
       tools: [new AgentTool({agent: agentB})],
-      beforeAgentCallback: async (context) => {
+      beforeAgentCallback: (context) => {
+        capturedAppNames.push(context.invocationContext.session.appName);
+        capturedSessionIds.push(context.invocationContext.session.id);
         context.state.set(sessionSecretKey, 'root-session-secret');
         context.state.set(userSecretKey, 'root-user-secret');
-        await context.saveCredential({
-          ...authConfig,
-          exchangedAuthCredential: {
-            authType: AuthCredentialTypes.API_KEY,
-            apiKey: 'root-token',
-          },
-        });
         return undefined;
       },
     });
@@ -688,7 +686,6 @@ describe('AgentTool state', () => {
       appName: 'A',
       agent: rootA,
       sessionService,
-      credentialService,
       memoryService: new InMemoryMemoryService(),
       artifactService: new InMemoryArtifactService(),
     });
@@ -705,16 +702,15 @@ describe('AgentTool state', () => {
       // drain
     }
 
-    const bAppName = deriveChildAppName('A', 'B');
-    const innerAppName = deriveChildAppName(bAppName, 'A');
-    expect(innerAppName).not.toBe('A');
-    expect(innerAppName).not.toBe(bAppName);
+    expect(capturedAppNames).toEqual(['A', 'A', 'A']);
+    expect(capturedSessionIds).toHaveLength(3);
+    expect(new Set(capturedSessionIds).size).toBe(3);
     expect(innerObserved).toEqual([
       {
-        appName: innerAppName,
+        appName: 'A',
         sessionSecret: undefined,
         userSecret: undefined,
-        credential: undefined,
+        bSecret: undefined,
       },
     ]);
 
@@ -726,54 +722,34 @@ describe('AgentTool state', () => {
     expect(rootSession?.state[sessionSecretKey]).toBe('root-session-secret');
     expect(rootSession?.state[userSecretKey]).toBe('root-user-secret');
     expect(rootSession?.state['innerPublic']).toBe('visible');
+    expect(rootSession?.state[bSecretKey]).toBeUndefined();
     expect(rootSession?.state[innerSecretKey]).toBeUndefined();
     expect(rootSession?.state[innerUserSecretKey]).toBeUndefined();
 
-    const bSession = await sessionService.getSession({
-      appName: bAppName,
+    const parentSessions = await sessionService.listSessions({
+      appName: 'A',
       userId: 'cycle-user',
-      sessionId: session.id,
     });
-    expect(bSession?.state[sessionSecretKey]).toBeUndefined();
-    expect(bSession?.state[userSecretKey]).toBeUndefined();
-    expect(bSession?.state[innerSecretKey]).toBeUndefined();
-    expect(bSession?.state[innerUserSecretKey]).toBeUndefined();
-
-    const rootCredential = await credentialService.loadCredential(
-      authConfig,
-      new Context({
-        invocationContext: new InvocationContext({
-          invocationId: 'verify-root-cred',
-          session: createSession({
-            id: session.id,
-            appName: 'A',
-            userId: 'cycle-user',
-          }),
-          pluginManager: new PluginManager([]),
-          credentialService,
-        }),
-      }),
-    );
-    expect(rootCredential?.apiKey).toBe('root-token');
+    expect(parentSessions.sessions.map((s) => s.id)).toEqual([session.id]);
+    const bSessions = await sessionService.listSessions({
+      appName: 'B',
+      userId: 'cycle-user',
+    });
+    expect(bSessions.sessions).toHaveLength(0);
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('assigns distinct appNames and isolates credentials across A -> A -> A self-nesting', async () => {
+  it('uses distinct ephemeral sessions with inherited appName and isolates internal state across A -> A -> A self-nesting', async () => {
     const sessionService = new InMemorySessionService();
-    const credentialService = new InMemoryCredentialService();
     const outerSecretKey = internalStateKey('cred_outer');
     const midSecretKey = internalStateKey('cred_mid');
     const leafSecretKey = internalStateKey('cred_leaf');
-    const authConfig: AuthConfig = {
-      credentialKey: 'selfNestKey',
-      authScheme: {type: 'apiKey', in: 'header', name: 'X-Nest-Key'},
-    };
 
     const capturedAppNames: string[] = [];
+    const capturedSessionIds: string[] = [];
     const leafObserved: Array<{
       outer: unknown;
       mid: unknown;
-      credential: unknown;
     }> = [];
 
     class SelfNestLlm extends BaseLlm {
@@ -809,16 +785,9 @@ describe('AgentTool state', () => {
         leafObserved.push({
           outer: toolContext?.state.get(outerSecretKey),
           mid: toolContext?.state.get(midSecretKey),
-          credential: await toolContext?.loadCredential(authConfig),
         });
         toolContext?.state.set(leafSecretKey, 'leaf-secret');
-        await toolContext?.saveCredential({
-          ...authConfig,
-          exchangedAuthCredential: {
-            authType: AuthCredentialTypes.API_KEY,
-            apiKey: 'leaf-token',
-          },
-        });
+        toolContext?.state.set('leafPublic', 'shared');
         return {ok: true};
       },
     });
@@ -829,6 +798,7 @@ describe('AgentTool state', () => {
       tools: [leafProbe],
       beforeAgentCallback: (context) => {
         capturedAppNames.push(context.invocationContext.session.appName);
+        capturedSessionIds.push(context.invocationContext.session.id);
         return undefined;
       },
     });
@@ -836,16 +806,10 @@ describe('AgentTool state', () => {
       name: 'A',
       model: new SelfNestLlm('A'),
       tools: [new AgentTool({agent: leafA})],
-      beforeAgentCallback: async (context) => {
+      beforeAgentCallback: (context) => {
         capturedAppNames.push(context.invocationContext.session.appName);
+        capturedSessionIds.push(context.invocationContext.session.id);
         context.state.set(midSecretKey, 'mid-secret');
-        await context.saveCredential({
-          ...authConfig,
-          exchangedAuthCredential: {
-            authType: AuthCredentialTypes.API_KEY,
-            apiKey: 'mid-token',
-          },
-        });
         return undefined;
       },
     });
@@ -853,16 +817,10 @@ describe('AgentTool state', () => {
       name: 'A',
       model: new SelfNestLlm('A'),
       tools: [new AgentTool({agent: midA})],
-      beforeAgentCallback: async (context) => {
+      beforeAgentCallback: (context) => {
         capturedAppNames.push(context.invocationContext.session.appName);
+        capturedSessionIds.push(context.invocationContext.session.id);
         context.state.set(outerSecretKey, 'outer-secret');
-        await context.saveCredential({
-          ...authConfig,
-          exchangedAuthCredential: {
-            authType: AuthCredentialTypes.API_KEY,
-            apiKey: 'outer-token',
-          },
-        });
         return undefined;
       },
     });
@@ -871,7 +829,6 @@ describe('AgentTool state', () => {
       appName: 'A',
       agent: outerA,
       sessionService,
-      credentialService,
       memoryService: new InMemoryMemoryService(),
       artifactService: new InMemoryArtifactService(),
     });
@@ -888,21 +845,26 @@ describe('AgentTool state', () => {
       // drain
     }
 
-    const expectedMidApp = deriveChildAppName('A', 'A');
-    const expectedLeafApp = deriveChildAppName(expectedMidApp, 'A');
-    expect(capturedAppNames).toEqual(['A', expectedMidApp, expectedLeafApp]);
-    expect(new Set(capturedAppNames).size).toBe(3);
-    expect(leafObserved).toEqual([
-      {outer: undefined, mid: undefined, credential: undefined},
-    ]);
+    expect(capturedAppNames).toEqual(['A', 'A', 'A']);
+    expect(capturedSessionIds).toHaveLength(3);
+    expect(new Set(capturedSessionIds).size).toBe(3);
+    expect(leafObserved).toEqual([{outer: undefined, mid: undefined}]);
 
-    const midSession = await sessionService.getSession({
-      appName: expectedMidApp,
+    const outerSession = await sessionService.getSession({
+      appName: 'A',
       userId: 'nest-user',
       sessionId: session.id,
     });
-    expect(midSession?.state[leafSecretKey]).toBeUndefined();
-    expect(midSession?.state[midSecretKey]).toBe('mid-secret');
+    expect(outerSession?.state[outerSecretKey]).toBe('outer-secret');
+    expect(outerSession?.state[midSecretKey]).toBeUndefined();
+    expect(outerSession?.state[leafSecretKey]).toBeUndefined();
+    expect(outerSession?.state['leafPublic']).toBe('shared');
+
+    const listedSessions = await sessionService.listSessions({
+      appName: 'A',
+      userId: 'nest-user',
+    });
+    expect(listedSessions.sessions.map((s) => s.id)).toEqual([session.id]);
   });
 
   it('isolates cross-app helper sessions and InMemoryCredentialService buckets sharing userId and sessionId', async () => {
@@ -1047,7 +1009,7 @@ describe('AgentTool state', () => {
       credential: undefined,
     });
     expect(app1Observed[1]).toEqual({
-      userState: 'app1-secret',
+      userState: undefined,
       credential: {
         authType: AuthCredentialTypes.API_KEY,
         apiKey: 'app1-secret',
@@ -1058,23 +1020,7 @@ describe('AgentTool state', () => {
     ]);
   });
 
-  it('prevents delimiter collisions and bounds derived child appName length', () => {
-    expect(deriveChildAppName('A', 'B__agent_tool__C')).not.toBe(
-      deriveChildAppName('A__agent_tool__B', 'C'),
-    );
-    expect(deriveChildAppName(deriveChildAppName('A', 'B'), 'C')).not.toBe(
-      deriveChildAppName('A', 'B__agent_tool__C'),
-    );
-
-    let current = 'root'.repeat(50);
-    for (let depth = 0; depth < 5; depth++) {
-      current = deriveChildAppName(current, `agent/${'x'.repeat(200)}`);
-      expect(current.length).toBeLessThanOrEqual(191);
-      expect(current.length).toBeLessThanOrEqual(125);
-    }
-  });
-
-  it('propagates updated app: public state across reused AgentTool child sessions', async () => {
+  it('propagates updated app: public state across consecutive ephemeral AgentTool child sessions', async () => {
     const observedThemes: unknown[] = [];
     const probe = new FunctionTool({
       name: 'readTheme',
@@ -1137,7 +1083,6 @@ describe('AgentTool state', () => {
       sessionId: session.id,
       newMessage: {role: 'user', parts: [{text: 'turn 2'}]},
       stateDelta: {'app:theme': 'dark'},
-      allowAppStateDelta: true,
     })) {
       // drain
     }
@@ -1216,6 +1161,7 @@ describe('AgentTool state', () => {
 
       const childObserved: Array<{
         parentSecret: unknown;
+        childSecret: unknown;
         childCounter: unknown;
         parentPublic: unknown;
       }> = [];
@@ -1253,6 +1199,7 @@ describe('AgentTool state', () => {
             (toolContext?.state.get<number>('childTurnCount') ?? 0) + 1;
           childObserved.push({
             parentSecret: toolContext?.state.get(parentSecretKey),
+            childSecret: toolContext?.state.get(childSecretKey),
             childCounter: prevCount,
             parentPublic: toolContext?.state.get('parentPublic'),
           });
@@ -1293,8 +1240,18 @@ describe('AgentTool state', () => {
       }
 
       expect(childObserved).toEqual([
-        {parentSecret: undefined, childCounter: 1, parentPublic: 'visible'},
-        {parentSecret: undefined, childCounter: 2, parentPublic: 'visible'},
+        {
+          parentSecret: undefined,
+          childSecret: undefined,
+          childCounter: 1,
+          parentPublic: 'visible',
+        },
+        {
+          parentSecret: undefined,
+          childSecret: undefined,
+          childCounter: 2,
+          parentPublic: 'visible',
+        },
       ]);
       // Only the two parent turns call sessions.get; child runs never touch
       // VertexAiSessionService.
@@ -1315,31 +1272,419 @@ describe('AgentTool state', () => {
     },
   );
 
-  it('evicts least-recently-used child sessions from the VertexAiSessionService child store', async () => {
-    const childSecretKey = internalStateKey('cred_child-lru');
+  it('filters _adk-prefixed parent state keys from ephemeral child sessions across turns', async () => {
+    const childObserved: Array<{
+      parentPublic: unknown;
+      recordingsConfig: unknown;
+      replayConfig: unknown;
+      customAdk: unknown;
+      tempAdk: unknown;
+    }> = [];
+
+    class ChildProbeLlm extends BaseLlm {
+      constructor() {
+        super({model: 'child-adk-filter-llm'});
+      }
+
+      override async *generateContentAsync(
+        request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        const last = request.contents[request.contents.length - 1];
+        if (last.parts?.some((p) => p.functionResponse)) {
+          yield {content: {role: 'model', parts: [{text: 'child done'}]}};
+          return;
+        }
+        yield {
+          content: {
+            role: 'model',
+            parts: [{functionCall: {name: 'childProbe', args: {}}}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('connect is not used in this test.');
+      }
+    }
+
+    const childProbe = new FunctionTool({
+      name: 'childProbe',
+      description: 'Captures parent state visibility inside the child session.',
+      execute: (_args, toolContext?: Context) => {
+        childObserved.push({
+          parentPublic: toolContext?.state.get('parentPublic'),
+          recordingsConfig: toolContext?.state.get('_adk_recordings_config'),
+          replayConfig: toolContext?.state.get('_adk_replay_config'),
+          customAdk: toolContext?.state.get('_adkCustom'),
+          tempAdk: toolContext?.state.get(`${State.TEMP_PREFIX}_adkTemp`),
+        });
+        return {ok: true};
+      },
+    });
+
+    const child = new LlmAgent({
+      name: 'child',
+      model: new ChildProbeLlm(),
+      tools: [childProbe],
+    });
+    const parent = new LlmAgent({
+      name: 'parent',
+      model: new ParentLlm(),
+      tools: [new AgentTool({agent: child})],
+      beforeAgentCallback: async (callbackContext) => {
+        callbackContext.state.set(
+          `${State.TEMP_PREFIX}_adkTemp`,
+          'temp-adk-value',
+        );
+        return undefined;
+      },
+    });
+
+    const runner = new InMemoryRunner({agent: parent, appName: 'parentApp'});
+    const session = await runner.sessionService.createSession({
+      appName: 'parentApp',
+      userId: 'user-1',
+      state: {
+        parentPublic: 'visible',
+        _adk_recordings_config: {mode: 'record-v1'},
+        _adk_replay_config: {mode: 'replay-v1'},
+        _adkCustom: 'framework-only',
+        [`${State.TEMP_PREFIX}_adkTemp`]: 'seed-temp-adk',
+      },
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'turn one'}]},
+    })) {
+      // drain
+    }
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'turn two'}]},
+      stateDelta: {
+        parentPublic: 'updated',
+        _adk_recordings_config: {mode: 'record-v2'},
+      },
+    })) {
+      // drain
+    }
+
+    expect(childObserved).toEqual([
+      {
+        parentPublic: 'visible',
+        recordingsConfig: undefined,
+        replayConfig: undefined,
+        customAdk: undefined,
+        tempAdk: undefined,
+      },
+      {
+        parentPublic: 'updated',
+        recordingsConfig: undefined,
+        replayConfig: undefined,
+        customAdk: undefined,
+        tempAdk: undefined,
+      },
+    ]);
+
+    const parentSessions = await runner.sessionService.listSessions({
+      appName: 'parentApp',
+      userId: 'user-1',
+    });
+    expect(parentSessions.sessions.map((s) => s.id)).toEqual([session.id]);
+
+    const finalParent = await runner.sessionService.getSession({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(finalParent?.state['parentPublic']).toBe('updated');
+    expect(finalParent?.state['_adk_recordings_config']).toEqual({
+      mode: 'record-v2',
+    });
+    expect(finalParent?.state['_adk_replay_config']).toEqual({
+      mode: 'replay-v1',
+    });
+    expect(finalParent?.state['_adkCustom']).toBe('framework-only');
+  });
+
+  it('allows a wrapped child agent to read parent artifacts and save artifacts back to the parent session', async () => {
+    let childKeys: string[] | undefined;
+    const child = new SequentialAgent({
+      name: 'child',
+      beforeAgentCallback: async (callbackContext) => {
+        const artifact1 = await callbackContext.loadArtifact('artifact1');
+        await callbackContext.saveArtifact(
+          'artifact2',
+          {text: `${artifact1?.text ?? ''} 2`},
+          {origin: 'childAgent'},
+        );
+        childKeys = await callbackContext.listArtifacts();
+        return undefined;
+      },
+    });
+
+    const parent = new LlmAgent({
+      name: 'parent',
+      model: new ParentLlm(),
+      beforeAgentCallback: async (callbackContext) => {
+        await callbackContext.saveArtifact('artifact1', {text: 'test'});
+        return undefined;
+      },
+      afterAgentCallback: async (callbackContext) => {
+        const artifact2 = await callbackContext.loadArtifact('artifact2');
+        await callbackContext.saveArtifact('artifact3', {
+          text: `${artifact2?.text ?? ''} 3`,
+        });
+        return undefined;
+      },
+      tools: [new AgentTool({agent: child})],
+    });
+
+    const runner = new InMemoryRunner({agent: parent, appName: 'parentApp'});
+    const session = await runner.sessionService.createSession({
+      appName: 'parentApp',
+      userId: 'user-1',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'run artifacts'}]},
+    })) {
+      // drain
+    }
+
+    const loaded1 = await runner.artifactService?.loadArtifact({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact1',
+    });
+    const loaded2 = await runner.artifactService?.loadArtifact({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact2',
+    });
+    const loaded3 = await runner.artifactService?.loadArtifact({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact3',
+    });
+
+    expect(loaded1).toEqual({text: 'test'});
+    expect(loaded2).toEqual({text: 'test 2'});
+    expect(loaded3).toEqual({text: 'test 2 3'});
+    expect(childKeys).toEqual(['artifact1', 'artifact2']);
+    expect(
+      await runner.artifactService?.listArtifactKeys({
+        appName: 'parentApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      }),
+    ).toEqual(['artifact1', 'artifact2', 'artifact3']);
+    const version2 = await runner.artifactService?.getArtifactVersion({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact2',
+      version: 0,
+    });
+    expect(version2?.customMetadata).toEqual({origin: 'childAgent'});
+  });
+
+  describe('plugin propagation', () => {
+    class ModelResponseCapturePlugin extends BasePlugin {
+      readonly modelResponses: Record<string, string[]> = {};
+
+      constructor() {
+        super('modelResponseCapture');
+      }
+
+      override async afterModelCallback({
+        callbackContext,
+        llmResponse,
+      }: {
+        callbackContext: Context;
+        llmResponse: LlmResponse;
+      }): Promise<LlmResponse | undefined> {
+        const text = (llmResponse.content?.parts ?? [])
+          .map((part) => part.text ?? '')
+          .join('');
+        if (text) {
+          this.modelResponses[callbackContext.agentName] ??= [];
+          this.modelResponses[callbackContext.agentName].push(text);
+        }
+        return undefined;
+      }
+    }
+
+    it('captures model responses from both the wrapped child agent and root agent by default', async () => {
+      const child = new LlmAgent({
+        name: 'child',
+        model: new ChildLlm(),
+      });
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model: new ParentLlm(),
+        tools: [new AgentTool({agent: child})],
+      });
+      const capturePlugin = new ModelResponseCapturePlugin();
+      const runner = new InMemoryRunner({
+        agent: rootAgent,
+        appName: 'plugin-app',
+        plugins: [capturePlugin],
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'plugin-app',
+        userId: 'user-1',
+      });
+
+      const finalTexts: string[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run child'}]},
+      })) {
+        const text = (event.content?.parts ?? [])
+          .map((part) => part.text ?? '')
+          .join('');
+        if (text) {
+          finalTexts.push(text);
+        }
+      }
+
+      expect(finalTexts).toEqual(['done']);
+      expect(capturePlugin.modelResponses).toEqual({
+        child: ['child answer'],
+        rootAgent: ['done'],
+      });
+    });
+
+    it('captures only root agent model responses when includePlugins is false', async () => {
+      const child = new LlmAgent({
+        name: 'child',
+        model: new ChildLlm(),
+      });
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model: new ParentLlm(),
+        tools: [new AgentTool({agent: child, includePlugins: false})],
+      });
+      const capturePlugin = new ModelResponseCapturePlugin();
+      const runner = new InMemoryRunner({
+        agent: rootAgent,
+        appName: 'plugin-isolated-app',
+        plugins: [capturePlugin],
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'plugin-isolated-app',
+        userId: 'user-1',
+      });
+
+      for await (const _ of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run child'}]},
+      })) {
+        // drain
+      }
+
+      expect(capturePlugin.modelResponses).toEqual({
+        rootAgent: ['done'],
+      });
+    });
+  });
+
+  it('never touches a custom parent BaseSessionService wrapper during child execution', async () => {
+    class DelegatingSessionServiceWrapper extends BaseSessionService {
+      constructor(private readonly delegate: BaseSessionService) {
+        super();
+      }
+      override createSession(request: CreateSessionRequest): Promise<Session> {
+        return this.delegate.createSession(request);
+      }
+      override getSession(
+        request: GetSessionRequest,
+      ): Promise<Session | undefined> {
+        return this.delegate.getSession(request);
+      }
+      override listSessions(
+        request: ListSessionsRequest,
+      ): Promise<ListSessionsResponse> {
+        return this.delegate.listSessions(request);
+      }
+      override deleteSession(request: DeleteSessionRequest): Promise<void> {
+        return this.delegate.deleteSession(request);
+      }
+      override appendEvent(request: AppendEventRequest): Promise<Event> {
+        return this.delegate.appendEvent(request);
+      }
+    }
+
+    const parentSecretKey = internalStateKey('cred_wrapper-parent');
+    const childSecretKey = internalStateKey('cred_wrapper-child');
+    const parentSessionId = 'wrapper-session-1';
+    const sessionStateStore: Record<string, Record<string, unknown>> = {
+      [parentSessionId]: {
+        [parentSecretKey]: 'parent-vertex-secret',
+        parentPublic: 'visible',
+      },
+    };
+    const sessionGetSpy = vi.fn(async (req: {name: string}) => {
+      const id = req.name.split('/').pop() ?? '';
+      return {
+        name: req.name,
+        userId: 'vertex-user',
+        sessionState: {...(sessionStateStore[id] ?? {})},
+        updateTime: new Date().toISOString(),
+      };
+    });
     const mockSessions = {
       createInternal: vi.fn(),
       getSessionOperationInternal: vi.fn(),
-      get: vi.fn(async () => ({
-        userId: 'vertex-user',
-        sessionState: {},
-        updateTime: new Date().toISOString(),
-      })),
+      get: sessionGetSpy,
       events: {
         listInternal: vi.fn(async () => ({sessionEvents: []})),
-        append: vi.fn(async () => ({})),
+        append: vi.fn(
+          async (req: {
+            name: string;
+            config?: {actions?: {stateDelta?: Record<string, unknown>}};
+          }) => {
+            const id = req.name.split('/').pop() ?? '';
+            if (req.config?.actions?.stateDelta) {
+              sessionStateStore[id] = {
+                ...sessionStateStore[id],
+                ...req.config.actions.stateDelta,
+              };
+            }
+            return {};
+          },
+        ),
       },
     };
-    const vertexSessionService = new VertexAiSessionService({
+    const vertexService = new VertexAiSessionService({
       projectId: 'test-project',
       location: 'us-central1',
       agentEngineId: '123456',
       sessions: mockSessions as unknown as Sessions,
     });
+    const wrapper = new DelegatingSessionServiceWrapper(vertexService);
 
-    class ChildSecretLlm extends BaseLlm {
+    const childObserved: Array<{
+      parentSecret: unknown;
+      childSecret: unknown;
+      parentPublic: unknown;
+    }> = [];
+
+    class ChildProbeLlm extends BaseLlm {
       constructor() {
-        super({model: 'child-lru-llm'});
+        super({model: 'child-wrapper-probe'});
       }
       override async *generateContentAsync(
         request: LlmRequest,
@@ -1352,7 +1697,7 @@ describe('AgentTool state', () => {
         yield {
           content: {
             role: 'model',
-            parts: [{functionCall: {name: 'writeChildSecret', args: {}}}],
+            parts: [{functionCall: {name: 'wrapperProbe', args: {}}}],
           },
         };
       }
@@ -1361,21 +1706,25 @@ describe('AgentTool state', () => {
       }
     }
 
-    const writeChildSecret = new FunctionTool({
-      name: 'writeChildSecret',
-      description: 'Stores a session-scoped secret in child state.',
+    const wrapperProbe = new FunctionTool({
+      name: 'wrapperProbe',
+      description: 'Verifies child isolation on custom BaseSessionService.',
       execute: (_args, toolContext?: Context) => {
-        toolContext?.state.set(
-          childSecretKey,
-          `secret-${toolContext.invocationContext.session.id}`,
-        );
+        childObserved.push({
+          parentSecret: toolContext?.state.get(parentSecretKey),
+          childSecret: toolContext?.state.get(childSecretKey),
+          parentPublic: toolContext?.state.get('parentPublic'),
+        });
+        toolContext?.state.set(childSecretKey, 'child-wrapper-secret');
+        toolContext?.state.set('childPublic', 'shared-upward');
         return {ok: true};
       },
     });
+
     const child = new LlmAgent({
       name: 'child',
-      model: new ChildSecretLlm(),
-      tools: [writeChildSecret],
+      model: new ChildProbeLlm(),
+      tools: [wrapperProbe],
     });
     const parent = new LlmAgent({
       name: 'parent',
@@ -1383,92 +1732,42 @@ describe('AgentTool state', () => {
       tools: [new AgentTool({agent: child})],
     });
     const runner = new Runner({
-      appName: 'vertex-lru-app',
+      appName: 'wrapper-app',
       agent: parent,
-      sessionService: vertexSessionService,
+      sessionService: wrapper,
       memoryService: new InMemoryMemoryService(),
       artifactService: new InMemoryArtifactService(),
     });
 
-    const runParentTurn = async (sessionId: string) => {
+    for (const turn of ['turn-1', 'turn-2']) {
       for await (const _ of runner.runAsync({
         userId: 'vertex-user',
-        sessionId,
-        newMessage: {role: 'user', parts: [{text: 'go'}]},
+        sessionId: parentSessionId,
+        newMessage: {role: 'user', parts: [{text: turn}]},
       })) {
         // drain
       }
-    };
-
-    // Create two child sessions, then re-touch session-a so session-b becomes
-    // the least-recently-used entry.
-    await runParentTurn('session-a');
-    await runParentTurn('session-b');
-    await runParentTurn('session-a');
-
-    const childStore = resolveChildSessionService(vertexSessionService);
-    const childAppName = deriveChildAppName('vertex-lru-app', 'child');
-
-    // Filling the remaining capacity keeps session-a (MRU) and evicts
-    // session-b (LRU) once total child sessions exceed the bound.
-    for (let index = 0; index < MAX_ISOLATED_CHILD_SESSIONS - 1; index += 1) {
-      await childStore.createSession({
-        appName: childAppName,
-        userId: 'vertex-user',
-        sessionId: `filler-${index}`,
-      });
     }
 
-    const evictedSession = await childStore.getSession({
-      appName: childAppName,
-      userId: 'vertex-user',
-      sessionId: 'session-b',
-    });
-    const retainedSession = await childStore.getSession({
-      appName: childAppName,
-      userId: 'vertex-user',
-      sessionId: 'session-a',
-    });
-    expect(evictedSession).toBeUndefined();
-    expect(retainedSession?.state[childSecretKey]).toBe('secret-session-a');
-
-    // Appending to an already-evicted session object must not re-insert its
-    // key into the LRU index and cause a later live session to be evicted.
-    const evictedRef = await childStore.createSession({
-      appName: childAppName,
-      userId: 'vertex-user',
-      sessionId: 'evicted-probe',
-    });
-    for (let index = 0; index < MAX_ISOLATED_CHILD_SESSIONS; index += 1) {
-      await childStore.createSession({
-        appName: childAppName,
-        userId: 'vertex-user',
-        sessionId: `probe-filler-${index}`,
-      });
-    }
+    expect(childObserved).toEqual([
+      {
+        parentSecret: undefined,
+        childSecret: undefined,
+        parentPublic: 'visible',
+      },
+      {
+        parentSecret: undefined,
+        childSecret: undefined,
+        parentPublic: 'visible',
+      },
+    ]);
+    expect(sessionGetSpy).toHaveBeenCalledTimes(2);
+    expect(mockSessions.createInternal).not.toHaveBeenCalled();
+    expect(sessionStateStore[parentSessionId]?.['childPublic']).toBe(
+      'shared-upward',
+    );
     expect(
-      await childStore.getSession({
-        appName: childAppName,
-        userId: 'vertex-user',
-        sessionId: 'evicted-probe',
-      }),
+      sessionStateStore[parentSessionId]?.[childSecretKey],
     ).toBeUndefined();
-
-    await childStore.appendEvent({
-      session: evictedRef,
-      event: createEvent({author: 'child'}),
-    });
-    await childStore.createSession({
-      appName: childAppName,
-      userId: 'vertex-user',
-      sessionId: 'probe-filler-next',
-    });
-    expect(
-      await childStore.getSession({
-        appName: childAppName,
-        userId: 'vertex-user',
-        sessionId: 'probe-filler-1',
-      }),
-    ).toBeDefined();
   });
 });

@@ -266,6 +266,21 @@ describe('VertexAiMemoryBankService', () => {
 
       expect(clientConstructor).not.toHaveBeenCalled();
     });
+
+    it('throws when projectId, location, and expressModeApiKey are specified together', () => {
+      expect(
+        () =>
+          new VertexAiMemoryBankService({
+            agentEngineId: 'test-engine-id',
+            projectId: TEST_PROJECT,
+            location: TEST_LOCATION,
+            expressModeApiKey: 'test-api-key',
+          }),
+      ).toThrow(
+        'Cannot specify project or location and expressModeApiKey. Either use project and location, or just the expressModeApiKey.',
+      );
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
   });
 
   describe('addSessionToMemory', () => {
@@ -971,6 +986,37 @@ describe('VertexAiMemoryBankService', () => {
       expect(response.memories[0].content.parts?.[0].text).toBe(
         'user likes blue',
       );
+    });
+
+    it('returns empty memories when retrieveInternal returns no results', async () => {
+      mockMemories.retrieveInternal.mockResolvedValueOnce({
+        retrievedMemories: [],
+      });
+
+      const emptyArrayResponse = await service.searchMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        query: 'query',
+      });
+
+      expect(mockMemories.retrieveInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'reasoningEngines/test-engine-id',
+          scope: {app_name: 'test-app', user_id: 'test-user'},
+          similaritySearchParams: {searchQuery: 'query'},
+        }),
+      );
+      expect(emptyArrayResponse.memories).toEqual([]);
+
+      mockMemories.retrieveInternal.mockResolvedValueOnce({});
+
+      const omittedResponse = await service.searchMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        query: 'query',
+      });
+
+      expect(omittedResponse.memories).toEqual([]);
     });
   });
 

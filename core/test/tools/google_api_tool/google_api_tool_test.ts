@@ -142,7 +142,7 @@ describe('GoogleApiTool', () => {
     });
   });
 
-  it('configures service account credentials and bearer auth scheme on the wrapped RestApiTool', () => {
+  it('configures service account credentials and OAuth2 clientCredentials scheme on the wrapped RestApiTool', () => {
     const restApiTool = createTestRestApiTool();
     const schemeSpy = vi.spyOn(restApiTool, 'configureAuthScheme');
     const credentialSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
@@ -153,9 +153,13 @@ describe('GoogleApiTool', () => {
 
     expect(schemeSpy).toHaveBeenCalledTimes(1);
     expect(schemeSpy).toHaveBeenCalledWith({
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT',
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
     });
     expect(credentialSpy).toHaveBeenCalledTimes(1);
     expect(credentialSpy).toHaveBeenCalledWith({
@@ -231,9 +235,13 @@ describe('GoogleApiTool constructor options', () => {
     expect(isGoogleApiTool(googleApiTool)).toBe(true);
     expect(schemeSpy).toHaveBeenCalledTimes(1);
     expect(schemeSpy).toHaveBeenCalledWith({
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT',
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
     });
     expect(credentialSpy).toHaveBeenCalledTimes(1);
     expect(credentialSpy).toHaveBeenCalledWith({
@@ -256,9 +264,13 @@ describe('GoogleApiTool constructor options', () => {
 
     expect(schemeSpy).toHaveBeenCalledTimes(1);
     expect(schemeSpy).toHaveBeenCalledWith({
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT',
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
     });
     expect(credentialSpy).toHaveBeenCalledTimes(1);
     expect(credentialSpy).toHaveBeenCalledWith({
@@ -275,5 +287,49 @@ describe('GoogleApiTool constructor options', () => {
     new GoogleApiTool(restApiTool, {});
 
     expect(configureSpy).not.toHaveBeenCalled();
+  });
+
+  it('calls setDefaultHeaders when additionalHeaders is provided and sends them on runAsync', async () => {
+    const restApiTool = createTestRestApiTool();
+    const setDefaultHeadersSpy = vi.spyOn(restApiTool, 'setDefaultHeaders');
+    const configureSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
+    const additionalHeaders = {'developer-token': 'test-token'};
+
+    const googleApiTool = new GoogleApiTool(restApiTool, {additionalHeaders});
+
+    expect(setDefaultHeadersSpy).toHaveBeenCalledTimes(1);
+    expect(setDefaultHeadersSpy).toHaveBeenCalledWith(additionalHeaders);
+    expect(configureSpy).not.toHaveBeenCalled();
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary', summary: 'Primary'})),
+      );
+
+    const result = await googleApiTool.runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({id: 'primary', summary: 'Primary'});
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://www.googleapis.com/calendar/v3/calendars/primary',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({'developer-token': 'test-token'}),
+      }),
+    );
+  });
+
+  it('does not call setDefaultHeaders when additionalHeaders is omitted or empty', () => {
+    const restApiTool = createTestRestApiTool();
+    const setDefaultHeadersSpy = vi.spyOn(restApiTool, 'setDefaultHeaders');
+
+    new GoogleApiTool(restApiTool);
+    new GoogleApiTool(restApiTool, {});
+    new GoogleApiTool(restApiTool, {additionalHeaders: {}});
+
+    expect(setDefaultHeadersSpy).not.toHaveBeenCalled();
   });
 });

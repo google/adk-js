@@ -4,18 +4,36 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GenerateContentConfig, Modality, Schema} from '@google/genai';
+import {
+  GenerateContentConfig,
+  Modality,
+  Schema,
+  type ContentUnion,
+  type FunctionCall,
+  type GroundingMetadata,
+  type Part,
+} from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
+import {
+  getRegisteredGoogleSearchAgentToolFactory,
+  isGoogleSearchTool,
+  type GoogleSearchAgentToolFactory,
+} from '../tools/google_search_tool.js';
 import {
   isSetModelResponseTool,
   SET_MODEL_RESPONSE_TOOL_NAME,
   SetModelResponseTool,
 } from '../tools/set_model_response_tool.js';
+import {
+  getRegisteredDiscoveryEngineSearchTool,
+  isVertexAiSearchTool,
+  type DiscoveryEngineSearchToolConstructor,
+} from '../tools/vertex_ai_search_tool.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {isBaseNode, type BaseNode} from '../workflow/base_node.js';
 import {NodeContext} from '../workflow/node_context.js';
-import {NodeTool} from '../workflow/nodes/node_tool.js';
+import {isNodeTool, NodeTool} from '../workflow/nodes/node_tool.js';
 import {runLlmAgentAsNode} from '../workflow/run_llm_agent_as_node.js';
 
 import {z as z3} from 'zod/v3';
@@ -30,6 +48,7 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  isContentlessUserEvent,
   isEvent,
   isFinalResponse,
   populateClientFunctionCallId,
@@ -61,7 +80,6 @@ import {
   isInternalStateKey,
 } from '../sessions/internal_state.js';
 import {logger} from '../utils/logger.js';
-import {canUseOutputSchemaWithTools} from '../utils/output_schema_utils.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
 import {Context} from './context.js';
 
@@ -78,6 +96,7 @@ import {
 } from './processors/base_llm_processor.js';
 
 import {
+  findMatchingFunctionCall,
   generateAuthEvent,
   generateRequestConfirmationEvent,
   getLongRunningFunctionCalls,
@@ -87,18 +106,29 @@ import {
 
 import {AUTH_PREPROCESSOR} from '../auth/auth_preprocessor.js';
 import {BaseContextCompactor} from '../context/base_context_compactor.js';
-import {InvocationContext, requireAgent} from './invocation_context.js';
+import {
+  getTrailingCallPauseState,
+  hasPausedTrailingEvent,
+  InvocationContext,
+  isLastBranchEventPaused,
+  PauseTracker,
+  requireAgent,
+} from './invocation_context.js';
 import {LiveRequest, LiveRequestQueue} from './live_request_queue.js';
-import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from './processors/agent_transfer_llm_request_processor.js';
+import {
+  AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+  getTransferTargets,
+} from './processors/agent_transfer_llm_request_processor.js';
 import {
   BASIC_LLM_REQUEST_PROCESSOR,
-  hasFunctionTools,
+  resolveShouldUseSetModelResponseTool,
 } from './processors/basic_llm_request_processor.js';
 import {
   CODE_EXECUTION_REQUEST_PROCESSOR,
   responseProcessor as CODE_EXECUTION_RESPONSE_PROCESSOR,
 } from './processors/code_execution_request_processor.js';
 import {CONTENT_REQUEST_PROCESSOR} from './processors/content_request_processor.js';
+import {CONTEXT_CACHE_REQUEST_PROCESSOR} from './processors/context_cache_request_processor.js';
 import {ContextCompactorRequestProcessor} from './processors/context_compactor_request_processor.js';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from './processors/identity_llm_request_processor.js';
 import {
@@ -118,7 +148,11 @@ import {
   cacheRealtimeAudio,
   flushRealtimeCachesOnControlEvent,
 } from './realtime_cache_manager.js';
-import {StreamingMode} from './run_config.js';
+import {
+  isDefaultOutputAudioTranscription,
+  shouldIncludeOutputAudioTranscription,
+  StreamingMode,
+} from './run_config.js';
 
 /**
  * Maximum number of reconnect attempts on transient live connection failure
@@ -176,6 +210,198 @@ async function* closeableStream<T>(
   }
 }
 
+const TEMP_GROUNDING_METADATA_KEY = 'temp:_adk_grounding_metadata';
+
+const RESUME_REQUEST_PROCESSORS = new Set<BaseLlmRequestProcessor>([
+  AUTH_PREPROCESSOR,
+  REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR,
+  REQUEST_INPUT_LLM_REQUEST_PROCESSOR,
+]);
+
+function propagatesGroundingMetadata(tool: BaseTool): boolean {
+  return (
+    'propagateGroundingMetadata' in tool &&
+    tool.propagateGroundingMetadata === true
+  );
+}
+
+function isGroundingMetadata(value: unknown): value is GroundingMetadata {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return (
+    (proto === null || proto === Object.prototype) &&
+    Object.keys(value).length > 0
+  );
+}
+
+function readTempGroundingMetadata(
+  state: Record<string, unknown> | undefined,
+): GroundingMetadata | undefined {
+  if (state == null || !Object.hasOwn(state, TEMP_GROUNDING_METADATA_KEY)) {
+    return undefined;
+  }
+  const value = state[TEMP_GROUNDING_METADATA_KEY];
+  return isGroundingMetadata(value) ? value : undefined;
+}
+
+function isCallAnsweredByLaterEvents({
+  fc,
+  answeredCallsById,
+  answeredNameCounts,
+}: {
+  fc: FunctionCall;
+  answeredCallsById: ReadonlyMap<string, ReadonlySet<string | undefined>>;
+  answeredNameCounts: Map<string, number>;
+}): boolean {
+  if (fc.id !== undefined) {
+    const names = answeredCallsById.get(fc.id);
+    if (!names) {
+      return false;
+    }
+    return fc.name === undefined || names.has(fc.name) || names.has(undefined);
+  }
+  if (fc.name !== undefined) {
+    const count = answeredNameCounts.get(fc.name) ?? 0;
+    if (count > 0) {
+      answeredNameCounts.set(fc.name, count - 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the unexecuted non-long-running calls from the current turn's
+ * latest non-partial `functionCall` event authored by `agentName` when
+ * resumability is enabled and the agent has not yet emitted a subsequent
+ * content event on this branch (for example, a trailing call event or a mixed
+ * `[fast, lro]` turn recovering from a crash after the `lro` response arrives).
+ */
+function getUnexecutedAgentFunctionCallEvent(
+  invocationContext: InvocationContext,
+  agentName: string,
+): {sourceEvent: Event; replayEvent: Event} | undefined {
+  if (!invocationContext.isResumable) {
+    return undefined;
+  }
+  const branchEvents = invocationContext.getEvents({
+    currentInvocation: true,
+    currentBranch: true,
+  });
+  if (
+    branchEvents.length === 0 ||
+    branchEvents[branchEvents.length - 1].partial
+  ) {
+    return undefined;
+  }
+
+  const answeredCallsById = new Map<string, Set<string | undefined>>();
+  const answeredNameCounts = new Map<string, number>();
+
+  for (let i = branchEvents.length - 1; i >= 0; i--) {
+    const event = branchEvents[i];
+    if (event.partial) {
+      continue;
+    }
+
+    if (event.author === 'user') {
+      if (isContentlessUserEvent(event)) {
+        continue;
+      }
+      const responses = getFunctionResponses(event);
+      if (responses.length === 0) {
+        return undefined;
+      }
+      for (const fr of responses) {
+        if (fr.id !== undefined) {
+          let names = answeredCallsById.get(fr.id);
+          if (!names) {
+            names = new Set<string | undefined>();
+            answeredCallsById.set(fr.id, names);
+          }
+          names.add(fr.name);
+        } else if (fr.name !== undefined) {
+          answeredNameCounts.set(
+            fr.name,
+            (answeredNameCounts.get(fr.name) ?? 0) + 1,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (getFunctionCalls(event).length > 0) {
+      if (event.author !== agentName) {
+        return undefined;
+      }
+      const lroIds = new Set(event.longRunningToolIds ?? []);
+      const originalParts = event.content?.parts ?? [];
+      const remainingParts: Part[] = [];
+      let hasUnexecutedCall = false;
+      for (const part of originalParts) {
+        const fc = part.functionCall;
+        if (!fc) {
+          remainingParts.push(part);
+          continue;
+        }
+        if (
+          (fc.id !== undefined && lroIds.has(fc.id)) ||
+          isCallAnsweredByLaterEvents({
+            fc,
+            answeredCallsById,
+            answeredNameCounts,
+          })
+        ) {
+          continue;
+        }
+        remainingParts.push(part);
+        hasUnexecutedCall = true;
+      }
+      if (!hasUnexecutedCall) {
+        return undefined;
+      }
+      if (remainingParts.length === originalParts.length) {
+        return {sourceEvent: event, replayEvent: event};
+      }
+      const remainingCallIds = new Set(
+        remainingParts
+          .map((p) => p.functionCall?.id)
+          .filter((id): id is string => id !== undefined),
+      );
+      const filteredLongRunningToolIds = event.longRunningToolIds?.filter(
+        (id) => remainingCallIds.has(id),
+      );
+      const replayEvent = createEvent({
+        ...event,
+        content: {
+          ...event.content,
+          parts: remainingParts,
+        },
+        longRunningToolIds: filteredLongRunningToolIds ?? [],
+      });
+      return {sourceEvent: event, replayEvent};
+    }
+
+    if (getFunctionResponses(event).length > 0) {
+      if (
+        event.author === agentName &&
+        event.branch === invocationContext.branch &&
+        event.content != null
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+
+    if ((event.content?.parts?.length ?? 0) > 0) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Whether a function response event answers a call that is not waiting for
  * confirmation, i.e. a parallel call that already ran.
@@ -187,11 +413,33 @@ function hasSettledResponses(functionResponseEvent: Event): boolean {
   );
 }
 
+const INHERITED_MODEL_RESPONSE_FIELDS = [
+  'partial',
+  'turnComplete',
+  'usageMetadata',
+  'modelVersion',
+  'cacheCreationTokenCount',
+  'cacheMetadata',
+] as const satisfies readonly (keyof LlmResponse)[];
+
+function copyIfUnset<K extends keyof LlmResponse>(
+  original: LlmResponse,
+  replacement: LlmResponse,
+  updates: Partial<LlmResponse>,
+  field: K,
+): void {
+  if (replacement[field] === undefined && original[field] !== undefined) {
+    updates[field] = original[field];
+  }
+}
+
 /**
  * Fills the model fields an after-model callback's replacement leaves unset
  * from the response it replaces. Without `partial`, every streamed chunk would
- * look final and be saved to the session; without `usageMetadata`, the call
- * would drop out of token accounting. Values the replacement sets are kept.
+ * look final and be saved to the session; without `usageMetadata`,
+ * `modelVersion`, `cacheCreationTokenCount`, or `cacheMetadata`, the call
+ * would lose token, model, or cache tracking. Values the replacement sets are
+ * kept.
  */
 function inheritUnsetModelFields(
   original: LlmResponse,
@@ -201,20 +449,8 @@ function inheritUnsetModelFields(
     return replacement;
   }
   const updates: Partial<LlmResponse> = {};
-  if (replacement.partial === undefined && original.partial !== undefined) {
-    updates.partial = original.partial;
-  }
-  if (
-    replacement.turnComplete === undefined &&
-    original.turnComplete !== undefined
-  ) {
-    updates.turnComplete = original.turnComplete;
-  }
-  if (
-    replacement.usageMetadata === undefined &&
-    original.usageMetadata !== undefined
-  ) {
-    updates.usageMetadata = original.usageMetadata;
+  for (const field of INHERITED_MODEL_RESPONSE_FIELDS) {
+    copyIfUnset(original, replacement, updates, field);
   }
   return Object.keys(updates).length > 0
     ? {...replacement, ...updates}
@@ -229,8 +465,6 @@ function inheritUnsetModelFields(
 const LIVE_KEYS = [
   'responseModalities',
   'speechConfig',
-  'outputAudioTranscription',
-  'inputAudioTranscription',
   'realtimeInputConfig',
   'contextWindowCompression',
   'proactivity',
@@ -244,11 +478,34 @@ function applyLiveRunConfig(
   if (!runConfig) return;
   const liveConfig = (llmRequest.liveConnectConfig ??= {});
   for (const k of LIVE_KEYS) {
-    if (runConfig[k] !== undefined) {
+    if (runConfig[k] != null) {
       (liveConfig as Record<string, unknown>)[k] = runConfig[k];
     }
   }
-  if (runConfig.sessionResumption !== undefined) {
+  if (
+    runConfig.outputAudioTranscription != null &&
+    shouldIncludeOutputAudioTranscription(
+      runConfig,
+      liveConfig.responseModalities,
+    )
+  ) {
+    liveConfig.outputAudioTranscription = runConfig.outputAudioTranscription;
+  } else if (
+    ('outputAudioTranscription' in runConfig &&
+      runConfig.outputAudioTranscription == null) ||
+    isDefaultOutputAudioTranscription(runConfig.outputAudioTranscription)
+  ) {
+    delete liveConfig.outputAudioTranscription;
+  }
+  if (runConfig.inputAudioTranscription != null) {
+    liveConfig.inputAudioTranscription = runConfig.inputAudioTranscription;
+  } else if (
+    'inputAudioTranscription' in runConfig &&
+    runConfig.inputAudioTranscription == null
+  ) {
+    delete liveConfig.inputAudioTranscription;
+  }
+  if (runConfig.sessionResumption != null) {
     liveConfig.sessionResumption = {...runConfig.sessionResumption};
   }
   if (runConfig.supportCfc) {
@@ -367,6 +624,34 @@ export type SingleAfterToolCallback = (params: {
 export type AfterToolCallback =
   SingleAfterToolCallback | SingleAfterToolCallback[];
 
+/**
+ * A callback that runs when a tool call fails or cannot be resolved.
+ *
+ * @param params.tool The tool that failed or could not be resolved.
+ * @param params.args The arguments passed to the tool.
+ * @param params.context Context for the tool call.
+ * @param params.error The error thrown during tool resolution or execution.
+ * @returns When present, the returned record replaces the tool error response.
+ */
+export type SingleOnToolErrorCallback = (params: {
+  tool: BaseTool;
+  args: Record<string, unknown>;
+  context: Context;
+  error: Error;
+}) =>
+  | Record<string, unknown>
+  | undefined
+  | Promise<Record<string, unknown> | undefined>;
+
+/**
+ * A single callback or an array of callbacks invoked when a tool call fails.
+ *
+ * When an array is provided, the callbacks run in order until one returns a
+ * non-nullish value.
+ */
+export type OnToolErrorCallback =
+  SingleOnToolErrorCallback | SingleOnToolErrorCallback[];
+
 /** A list of examples or an example provider. */
 export type ExamplesUnion = Example[] | BaseExampleProvider;
 
@@ -388,6 +673,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   instruction?: string | InstructionProvider;
 
   /**
+   * Literal static instructions sent unchanged to the model, keeping the
+   * system prompt prefix stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
+
+  /**
    * Instructions for all the agents in the entire agent tree.
    *
    * ONLY the globalInstruction in root agent will take effect.
@@ -405,9 +696,9 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * The additional content generation configurations.
    *
-   * Three fields are rejected by the constructor, because the agent owns them:
-   * `tools` (set them through `tools`), `systemInstruction` (through
-   * `instruction`) and `responseSchema` (through `outputSchema`). Every other
+   * Three fields are rejected by {@link validateGenerateContentConfig}: `tools`
+   * (set them through `tools`), `systemInstruction` (through `instruction`),
+   * and `responseSchema` (through `outputSchema`). Every other
    * field is forwarded to the model as given. That includes `thinkingConfig`,
    * unless `planner` is a `BuiltInPlanner` with its own `thinkingConfig`: the
    * planner's `thinkingConfig` then takes precedence.
@@ -420,10 +711,10 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * Disallows LLM-controlled transferring to the parent agent.
    *
-   * NOTE: Setting this to `true` also prevents this agent to continue reply to
-   * the end-user. This behavior prevents one-way transfer, in which end-user
-   * may be stuck with one agent that cannot transfer to other agents in the
-   * agent tree.
+   * NOTE: Setting this to `true` also prevents this agent from continuing to reply
+   * to the end-user, and will transfer control back to the parent agent in the
+   * next turn. This behavior prevents one-way transfer, in which end-user may be
+   * stuck with one agent that cannot transfer to other agents in the agent tree.
    */
   disallowTransferToParent?: boolean;
 
@@ -457,10 +748,13 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * The output schema when the agent replies.
    *
-   * Can be combined with {@link LlmAgentConfig.tools}. Native `responseSchema`
-   * enforcement is used on Vertex AI Gemini 2.0+ models; other models receive
-   * {@link SetModelResponseTool} during turn-by-turn runs. Configuring an output
-   * schema automatically disables parent and peer agent transfers.
+   * Works alongside {@link LlmAgentConfig.tools} and agent transfers
+   * (`subAgents`, parent, and peers) without overriding
+   * {@link LlmAgentConfig.disallowTransferToParent} or
+   * {@link LlmAgentConfig.disallowTransferToPeers}. Native `responseSchema`
+   * enforcement is used when no tools or transfer targets are present, or on
+   * Vertex AI Gemini 2.0+ models; other models receive `SetModelResponseTool`
+   * during turn-by-turn runs when tools or transfer targets are present.
    */
   outputSchema?: LlmAgentSchema;
 
@@ -492,6 +786,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    * Callbacks to be called after calling the tool.
    */
   afterToolCallback?: AfterToolCallback;
+
+  /**
+   * Callback or array of callbacks invoked when a tool fails to resolve or
+   * throws an error.
+   */
+  onToolErrorCallback?: OnToolErrorCallback;
 
   /**
    * Processors to run before the LLM request is sent.
@@ -527,10 +827,145 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   planner?: BasePlanner;
 }
 
-async function convertToolUnionToTools(
-  toolUnion: ToolUnion,
-  context?: ReadonlyContext,
-): Promise<BaseTool[]> {
+const GOOGLE_SEARCH_AGENT_TOOL_JS_MODULE =
+  '../tools/google_search_agent_tool.js';
+const GOOGLE_SEARCH_AGENT_TOOL_TS_MODULE =
+  '../tools/google_search_agent_tool.ts';
+
+interface GoogleSearchAgentToolModule {
+  createGoogleSearchAgent: (model: string | BaseLlm) => LlmAgent;
+  GoogleSearchAgentTool: new (config: {agent: LlmAgent}) => BaseTool;
+}
+
+const DISCOVERY_ENGINE_TOOL_JS_MODULE =
+  '../tools/discovery_engine_search_tool.js';
+// Fallback for unbuilt TypeScript runs (such as Vitest and tsx) where compiled
+// .js siblings are absent.
+const DISCOVERY_ENGINE_TOOL_TS_MODULE =
+  '../tools/discovery_engine_search_tool.ts';
+
+interface DiscoveryEngineSearchToolModule {
+  DiscoveryEngineSearchTool: DiscoveryEngineSearchToolConstructor;
+}
+
+function isModuleNotFoundError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+  return (
+    error.code === 'ERR_MODULE_NOT_FOUND' || error.code === 'MODULE_NOT_FOUND'
+  );
+}
+
+async function loadGoogleSearchAgentToolFactory(): Promise<GoogleSearchAgentToolFactory> {
+  const registered = getRegisteredGoogleSearchAgentToolFactory();
+  if (registered) {
+    return registered;
+  }
+
+  try {
+    const mod = (await import(
+      GOOGLE_SEARCH_AGENT_TOOL_JS_MODULE
+    )) as GoogleSearchAgentToolModule;
+    return (model) =>
+      new mod.GoogleSearchAgentTool({
+        agent: mod.createGoogleSearchAgent(model),
+      });
+  } catch (error) {
+    if (isModuleNotFoundError(error)) {
+      try {
+        const mod = (await import(
+          GOOGLE_SEARCH_AGENT_TOOL_TS_MODULE
+        )) as GoogleSearchAgentToolModule;
+        return (model) =>
+          new mod.GoogleSearchAgentTool({
+            agent: mod.createGoogleSearchAgent(model),
+          });
+      } catch {
+        // Keep the primary `.js` import error as the cause.
+      }
+    }
+    throw new Error(
+      'GoogleSearchTool with bypassMultiToolsLimit requires ' +
+        'GoogleSearchAgentTool, which could not be resolved — import from ' +
+        '@google/adk or ensure the runtime can resolve ' +
+        'tools/google_search_agent_tool.',
+      {cause: error},
+    );
+  }
+}
+
+async function loadDiscoveryEngineSearchToolClass(): Promise<DiscoveryEngineSearchToolConstructor> {
+  const registered = getRegisteredDiscoveryEngineSearchTool();
+  if (registered) {
+    return registered;
+  }
+
+  try {
+    const mod = (await import(
+      DISCOVERY_ENGINE_TOOL_JS_MODULE
+    )) as DiscoveryEngineSearchToolModule;
+    return mod.DiscoveryEngineSearchTool;
+  } catch (error) {
+    if (isModuleNotFoundError(error)) {
+      try {
+        const mod = (await import(
+          DISCOVERY_ENGINE_TOOL_TS_MODULE
+        )) as DiscoveryEngineSearchToolModule;
+        return mod.DiscoveryEngineSearchTool;
+      } catch {
+        // Keep the primary `.js` import error as the cause.
+      }
+    }
+    throw new Error(
+      'VertexAiSearchTool with bypassMultiToolsLimit requires ' +
+        'DiscoveryEngineSearchTool (available in Node.js environments), ' +
+        'which could not be resolved — import from the Node.js @google/adk ' +
+        'entry point or ensure the runtime can resolve ' +
+        'tools/discovery_engine_search_tool.',
+      {cause: error},
+    );
+  }
+}
+
+async function convertToolUnionToTools({
+  toolUnion,
+  context,
+  getModel,
+  multipleTools = false,
+}: {
+  toolUnion: ToolUnion;
+  context?: ReadonlyContext;
+  getModel: () => string | BaseLlm | Promise<string | BaseLlm>;
+  multipleTools?: boolean;
+}): Promise<BaseTool[]> {
+  if (
+    multipleTools &&
+    isGoogleSearchTool(toolUnion) &&
+    toolUnion.bypassMultiToolsLimit
+  ) {
+    const createTool = await loadGoogleSearchAgentToolFactory();
+    return [createTool(await getModel())];
+  }
+  if (
+    multipleTools &&
+    isVertexAiSearchTool(toolUnion) &&
+    toolUnion.bypassMultiToolsLimit
+  ) {
+    const DiscoveryEngineSearchTool =
+      await loadDiscoveryEngineSearchToolClass();
+    return [
+      new DiscoveryEngineSearchTool({
+        dataStoreId: toolUnion.dataStoreId,
+        dataStoreSpecs: toolUnion.dataStoreSpecs,
+        searchEngineId: toolUnion.searchEngineId,
+        filter: toolUnion.filter,
+        maxResults: toolUnion.maxResults,
+        name: toolUnion.customName,
+        description: toolUnion.customDescription,
+      }),
+    ];
+  }
   if (isBaseTool(toolUnion)) {
     return [toolUnion];
   }
@@ -544,6 +979,35 @@ async function convertToolUnionToTools(
     : await toolUnion.getTools(context);
 }
 
+function isToolAllowed({
+  tool,
+  toolUnion,
+  allowedTools,
+  multipleTools,
+}: {
+  tool: BaseTool;
+  toolUnion: ToolUnion;
+  allowedTools: string[] | undefined;
+  multipleTools: boolean;
+}): boolean {
+  if (!allowedTools) {
+    return true;
+  }
+  if (allowedTools.includes(tool.name)) {
+    return true;
+  }
+  // When a bypassed search tool is wrapped after request processors ran (e.g.
+  // due to SetModelResponseTool or pre-registered toolsDict entries), honor
+  // an allowlist entry matching its unwrapped name too.
+  return (
+    multipleTools &&
+    isBaseTool(toolUnion) &&
+    ((isGoogleSearchTool(toolUnion) && toolUnion.bypassMultiToolsLimit) ||
+      (isVertexAiSearchTool(toolUnion) && toolUnion.bypassMultiToolsLimit)) &&
+    allowedTools.includes(toolUnion.name)
+  );
+}
+
 function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
   return (
     event.author === agentName &&
@@ -553,6 +1017,20 @@ function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
     !event.interrupted &&
     (!event.content?.parts || event.content.parts.length === 0) &&
     isDefaultEventActions(event.actions)
+  );
+}
+
+function isOwnBranchEvent({
+  event,
+  agentName,
+  branch,
+}: {
+  event: Event;
+  agentName: string;
+  branch?: string;
+}): boolean {
+  return (
+    event.author === agentName && (!event.branch || event.branch === branch)
   );
 }
 
@@ -607,6 +1085,33 @@ export function isLlmAgent(obj: unknown): obj is LlmAgent {
 }
 
 /**
+ * Validates a `GenerateContentConfig` for use with {@link LlmAgent}.
+ *
+ * Rejects `tools`, `systemInstruction`, and `responseSchema`, which must be
+ * configured on `LlmAgent` instead.
+ *
+ * @param generateContentConfig Optional generation configuration to validate.
+ * @returns The validated configuration, or an empty object when omitted.
+ */
+export function validateGenerateContentConfig(
+  generateContentConfig?: GenerateContentConfig,
+): GenerateContentConfig {
+  if (!generateContentConfig) {
+    return {};
+  }
+  if (generateContentConfig.tools) {
+    throw new Error('All tools must be set via LlmAgent.tools.');
+  }
+  if (generateContentConfig.systemInstruction) {
+    throw new Error('System instruction must be set via LlmAgent.instruction.');
+  }
+  if (generateContentConfig.responseSchema) {
+    throw new Error('Response schema must be set via LlmAgent.outputSchema.');
+  }
+  return generateContentConfig;
+}
+
+/**
  * An agent that uses a large language model to generate responses.
  */
 export class LlmAgent extends BaseAgent<LlmAgentConfig> {
@@ -615,6 +1120,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
   model?: string | BaseLlm;
   instruction: string | InstructionProvider;
+  /**
+   * Literal static instructions sent unchanged to the model, keeping the
+   * system prompt prefix stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
   /** @deprecated Use GlobalInstructionPlugin instead. */
   globalInstruction: string | InstructionProvider;
   tools: ToolUnion[];
@@ -651,10 +1161,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   readonly outputSchemaSource?: SchemaLike;
   outputKey?: string;
   private _finishTaskTool?: FinishTaskTool;
+  private hasWarnedGlobalInstruction = false;
   beforeModelCallback?: BeforeModelCallback;
   afterModelCallback?: AfterModelCallback;
   beforeToolCallback?: BeforeToolCallback;
   afterToolCallback?: AfterToolCallback;
+  onToolErrorCallback?: OnToolErrorCallback;
   requestProcessors: BaseLlmRequestProcessor[];
   responseProcessors: BaseLlmResponseProcessor[];
   codeExecutor?: BaseCodeExecutor;
@@ -672,9 +1184,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     });
     this.model = config.model;
     this.instruction = config.instruction ?? '';
+    this.staticInstruction = config.staticInstruction;
     this.globalInstruction = config.globalInstruction ?? '';
     this.tools = config.tools ?? [];
-    this.generateContentConfig = config.generateContentConfig;
     this.disallowTransferToParent = config.disallowTransferToParent ?? false;
     this.disallowTransferToPeers = config.disallowTransferToPeers ?? false;
     this.includeContents = config.includeContents ?? 'default';
@@ -699,6 +1211,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     this.afterModelCallback = config.afterModelCallback;
     this.beforeToolCallback = config.beforeToolCallback;
     this.afterToolCallback = config.afterToolCallback;
+    this.onToolErrorCallback = config.onToolErrorCallback;
     this.codeExecutor = config.codeExecutor;
     this.planner = config.planner;
 
@@ -708,11 +1221,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     this.requestProcessors = config.requestProcessors ?? [
       BASIC_LLM_REQUEST_PROCESSOR,
       AUTH_PREPROCESSOR,
-      IDENTITY_LLM_REQUEST_PROCESSOR,
-      INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR,
       REQUEST_INPUT_LLM_REQUEST_PROCESSOR,
+      IDENTITY_LLM_REQUEST_PROCESSOR,
+      INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       CONTENT_REQUEST_PROCESSOR,
+      CONTEXT_CACHE_REQUEST_PROCESSOR,
       // Planning clears the thought flags that the planning response
       // processor sets, so it must run after the contents are built and
       // before code execution rewrites them.
@@ -760,49 +1274,59 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     // Validate generateContentConfig.
-    if (config.generateContentConfig) {
-      if (config.generateContentConfig.tools) {
-        throw new Error('All tools must be set via LlmAgent.tools.');
-      }
-      if (config.generateContentConfig.systemInstruction) {
-        throw new Error(
-          'System instruction must be set via LlmAgent.instruction.',
-        );
-      }
-      if (config.generateContentConfig.responseSchema) {
-        throw new Error(
-          'Response schema must be set via LlmAgent.outputSchema.',
-        );
-      }
-      if (
-        config.generateContentConfig.thinkingConfig &&
-        isBuiltInPlanner(this.planner) &&
-        this.planner.thinkingConfig
-      ) {
-        logger.warn(
-          `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
-        );
-      }
-    } else {
-      this.generateContentConfig = {};
+    this.generateContentConfig = validateGenerateContentConfig(
+      config.generateContentConfig,
+    );
+    if (
+      this.generateContentConfig.thinkingConfig &&
+      isBuiltInPlanner(this.planner) &&
+      this.planner.thinkingConfig
+    ) {
+      logger.warn(
+        `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
+      );
+    }
+  }
+
+  /**
+   * Returns whether this agent configures a `NodeTool` or auto-wrapped node
+   * with the given tool name.
+   *
+   * @internal
+   */
+  override isNodeToolName(toolName: string): boolean {
+    return this.tools.some(
+      (toolUnion) =>
+        (isNodeTool(toolUnion) && toolUnion.name === toolName) ||
+        (isBaseNode(toolUnion) &&
+          toolUnion.inputSchema !== undefined &&
+          toolUnion.name === toolName),
+    );
+  }
+
+  /**
+   * The configured model string or `BaseLlm` instance for this agent, walking
+   * ancestor `LlmAgent`s when unset.
+   *
+   * @internal
+   */
+  get configuredModel(): string | BaseLlm | undefined {
+    if (isBaseLlm(this.model)) {
+      return this.model;
     }
 
-    // Validate output schema related configurations.
-    if (this.outputSchema) {
-      const transferRequested =
-        config.disallowTransferToParent === false ||
-        config.disallowTransferToPeers === false ||
-        !!this.subAgents?.length;
-      if (transferRequested) {
-        logger.warn(
-          `Invalid config for agent ${
-            this.name
-          }: outputSchema cannot co-exist with agent transfer configurations. Setting disallowTransferToParent=true, disallowTransferToPeers=true`,
-        );
-      }
-      this.disallowTransferToParent = true;
-      this.disallowTransferToPeers = true;
+    if (typeof this.model === 'string' && this.model) {
+      return this.model;
     }
+
+    let ancestorAgent = this.parentAgent;
+    while (ancestorAgent) {
+      if (isLlmAgent(ancestorAgent)) {
+        return ancestorAgent.configuredModel;
+      }
+      ancestorAgent = ancestorAgent.parentAgent;
+    }
+    return undefined;
   }
 
   /**
@@ -811,22 +1335,32 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    * When not set, the agent will inherit the model from its ancestor.
    */
   get canonicalModel(): BaseLlm {
-    if (isBaseLlm(this.model)) {
-      return this.model;
+    const configured = this.configuredModel;
+    if (isBaseLlm(configured)) {
+      return configured;
     }
 
-    if (typeof this.model === 'string' && this.model) {
-      return LLMRegistry.newLlm(this.model);
+    if (typeof configured === 'string') {
+      return LLMRegistry.newLlm(configured);
     }
 
-    let ancestorAgent = this.parentAgent;
-    while (ancestorAgent) {
-      if (isLlmAgent(ancestorAgent)) {
-        return ancestorAgent.canonicalModel;
-      }
-      ancestorAgent = ancestorAgent.parentAgent;
-    }
     throw new Error(`No model found for ${this.name}.`);
+  }
+
+  /**
+   * Resolves the effective `BaseLlm` for an invocation, giving registered
+   * plugins an opportunity to override the model before `canonicalModel`
+   * constructs a live client.
+   *
+   * @internal
+   */
+  async resolveLlm(invocationContext: InvocationContext): Promise<BaseLlm> {
+    return (
+      (await invocationContext.pluginManager.runResolveModelOverride({
+        invocationContext,
+        agent: this,
+      })) ?? this.canonicalModel
+    );
   }
 
   /**
@@ -871,6 +1405,14 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   async canonicalGlobalInstruction(
     context: ReadonlyContext,
   ): Promise<{instruction: string; requireStateInjection: boolean}> {
+    if (this.globalInstruction && !this.hasWarnedGlobalInstruction) {
+      this.hasWarnedGlobalInstruction = true;
+      logger.warn(
+        'globalInstruction field is deprecated and will be removed in a ' +
+          'future version. Use GlobalInstructionPlugin instead for the same ' +
+          'functionality at the App level.',
+      );
+    }
     if (typeof this.globalInstruction === 'string') {
       return {
         instruction: this.globalInstruction,
@@ -889,9 +1431,23 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    * This method is only for use by Agent Development Kit.
    */
   async canonicalTools(context?: ReadonlyContext): Promise<BaseTool[]> {
+    const multipleTools =
+      this.tools.length > 1 ||
+      (this.mode === 'task' && this.tools.length > 0) ||
+      getTransferTargets(this).length > 0;
+    const getModel = () =>
+      this.configuredModel ??
+      (context
+        ? this.resolveLlm(context.invocationContext)
+        : this.canonicalModel);
     const resolvedTools: BaseTool[] = [];
     for (const toolUnion of this.tools) {
-      const tools = await convertToolUnionToTools(toolUnion, context);
+      const tools = await convertToolUnionToTools({
+        toolUnion,
+        context,
+        getModel,
+        multipleTools,
+      });
       resolvedTools.push(...tools);
     }
     return resolvedTools;
@@ -950,6 +1506,16 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    */
   get canonicalAfterToolCallbacks(): SingleAfterToolCallback[] {
     return LlmAgent.normalizeCallbackArray(this.afterToolCallback);
+  }
+
+  /**
+   * The resolved onToolErrorCallback field as an array of
+   * {@link SingleOnToolErrorCallback}.
+   *
+   * This method is only for use by Agent Development Kit.
+   */
+  get canonicalOnToolErrorCallbacks(): SingleOnToolErrorCallback[] {
+    return LlmAgent.normalizeCallbackArray(this.onToolErrorCallback);
   }
 
   /**
@@ -1099,6 +1665,78 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (context.abortSignal?.aborted) {
+      return;
+    }
+
+    const agentState = this.loadAgentState(context);
+    if (agentState !== undefined) {
+      const agentToTransfer = this.getSubagentToResume(context);
+      if (agentToTransfer) {
+        const resumePauseTracker = new PauseTracker();
+        let completedDelegation = false;
+        let pausedDelegation = false;
+        // Clear this parent's active state while delegating so a transfer
+        // back from the sub-agent runs the parent's flow instead of
+        // re-entering this delegation branch.
+        context.setAgentState(this.name);
+        try {
+          for await (const event of new Aclosing(
+            agentToTransfer.runAsync(context),
+          )) {
+            if (context.abortSignal?.aborted) {
+              return;
+            }
+
+            resumePauseTracker.observe(context, event);
+            yield event;
+
+            if (context.abortSignal?.aborted) {
+              return;
+            }
+          }
+          completedDelegation = true;
+        } finally {
+          const delegationEnded =
+            Object.hasOwn(context.endOfAgents, agentToTransfer.name) &&
+            Boolean(context.endOfAgents[agentToTransfer.name]);
+          pausedDelegation =
+            resumePauseTracker.shouldPause ||
+            (!delegationEnded && isLastBranchEventPaused(context));
+          const stillActive =
+            (!completedDelegation ||
+              pausedDelegation ||
+              context.abortSignal?.aborted) &&
+            !Object.hasOwn(context.agentStates, this.name) &&
+            !(
+              Object.hasOwn(context.endOfAgents, this.name) &&
+              Boolean(context.endOfAgents[this.name])
+            );
+          if (stillActive) {
+            context.setAgentState(this.name, {agentState});
+          }
+        }
+
+        if (pausedDelegation || context.abortSignal?.aborted) {
+          return;
+        }
+
+        if (
+          context.isResumable &&
+          !(
+            Object.hasOwn(context.endOfAgents, this.name) &&
+            Boolean(context.endOfAgents[this.name])
+          )
+        ) {
+          context.setAgentState(this.name, {endOfAgent: true});
+          yield this.createAgentStateEvent(context);
+        }
+        return;
+      }
+    }
+
+    let paused = false;
+    const replayedCallEvents = new Set<Event>();
     while (true) {
       if (context.abortSignal?.aborted) {
         return;
@@ -1107,7 +1745,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       let lastEvent: Event | undefined = undefined;
       let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
-      for await (const event of new Aclosing(this.runOneStepAsync(context))) {
+      const pauseTracker = new PauseTracker();
+      for await (const event of new Aclosing(
+        this.runOneStepAsync(context, replayedCallEvents),
+      )) {
         if (context.abortSignal?.aborted) {
           return;
         }
@@ -1116,21 +1757,38 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         if (!isEmptyMetadataEvent(event, this.name)) {
           lastMeaningfulEvent = event;
         }
-        if (event.author === this.name && event.actions.transferToAgent) {
+        if (
+          isOwnBranchEvent({
+            event,
+            agentName: this.name,
+            branch: context.branch,
+          }) &&
+          event.actions.transferToAgent
+        ) {
           stepTransferred = true;
         }
         this.maybeSaveOutputToState(event);
+        pauseTracker.observe(context, event);
         yield event;
       }
 
-      if (!lastEvent) {
+      const trailingPaused = hasPausedTrailingEvent(context);
+      if (pauseTracker.shouldPause || trailingPaused) {
+        paused = true;
+      }
+
+      if (
+        !lastEvent ||
+        context.endInvocation ||
+        pauseTracker.shouldPause ||
+        trailingPaused
+      ) {
         break;
       }
 
-      const emptyMetadataEvent = isEmptyMetadataEvent(lastEvent, this.name);
       if (
-        isFinalResponse(lastMeaningfulEvent ?? lastEvent) ||
-        (emptyMetadataEvent && stepTransferred)
+        stepTransferred ||
+        isFinalResponse(lastMeaningfulEvent ?? lastEvent)
       ) {
         break;
       }
@@ -1139,6 +1797,18 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         logger.warn('The last event is partial, which is not expected.');
         break;
       }
+    }
+
+    if (paused || context.abortSignal?.aborted) {
+      return;
+    }
+
+    if (context.isResumable) {
+      if (hasPausedTrailingEvent(context)) {
+        return;
+      }
+      context.setAgentState(this.name, {endOfAgent: true});
+      yield this.createAgentStateEvent(context);
     }
   }
 
@@ -1225,7 +1895,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext.liveSessionResumptionHandle = configuredHandle;
     }
 
-    const llm = this.canonicalModel;
+    const llm = await this.resolveLlm(invocationContext);
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
     let reconnectAttempts = 0;
 
     // Outer reconnect loop. Re-enters on recoverable failures when a session
@@ -1404,7 +2077,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
         yield event;
       }
+      if (
+        invocationContext.endInvocation ||
+        invocationContext.abortSignal?.aborted
+      ) {
+        return;
+      }
     }
+    const multipleTools =
+      this.tools.length > 1 ||
+      Object.keys(llmRequest.toolsDict).length > 0 ||
+      getTransferTargets(this).length > 0;
+    const getModel = () =>
+      this.configuredModel ?? this.resolveLlm(invocationContext);
     for (const toolUnion of this.tools) {
       const toolContext = new Context({invocationContext});
       if (isBaseToolset(toolUnion)) {
@@ -1414,15 +2099,23 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
       }
       const tools = (
-        await convertToolUnionToTools(
+        await convertToolUnionToTools({
           toolUnion,
-          new ReadonlyContext(invocationContext),
-        )
-      ).filter(
-        (tool) =>
-          !llmRequest.allowedTools ||
-          llmRequest.allowedTools.includes(tool.name),
+          context: new ReadonlyContext(invocationContext),
+          getModel,
+          multipleTools,
+        })
+      ).filter((tool) =>
+        isToolAllowed({
+          tool,
+          toolUnion,
+          allowedTools: llmRequest.allowedTools,
+          multipleTools,
+        }),
       );
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
       for (const tool of tools) {
         await tool.processLlmRequest({toolContext, llmRequest});
         if (invocationContext.abortSignal?.aborted) {
@@ -1782,9 +2475,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     const functionCalls = getFunctionCalls(mergedEvent);
     if (mergedEvent.content && functionCalls.length) {
       populateClientFunctionCallId(mergedEvent);
-      mergedEvent.longRunningToolIds = Array.from(
-        getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
-      );
+      if (!mergedEvent.partial) {
+        mergedEvent.longRunningToolIds = Array.from(
+          getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
+        );
+      }
     }
 
     yield mergedEvent;
@@ -1797,7 +2492,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     // Execute any function calls returned in this event.
-    if (!functionCalls.length) {
+    if (!functionCalls.length || mergedEvent.partial) {
       return;
     }
 
@@ -1807,6 +2502,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       toolsDict: llmRequest.toolsDict,
       beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
       afterToolCallbacks: this.canonicalAfterToolCallbacks,
+      onToolErrorCallbacks: this.canonicalOnToolErrorCallbacks,
     });
     if (!functionResponseEvent) {
       return;
@@ -1823,7 +2519,28 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
   private async *runOneStepAsync(
     invocationContext: InvocationContext,
+    replayedCallEvents: Set<Event>,
   ): AsyncGenerator<Event, void, void> {
+    // Short-circuit immediately when resuming on an unresolved long-running
+    // function call with no subsequent user event, avoiding wasted request or
+    // toolset processing. When a user event follows (for example, plain-text
+    // confirmation, NodeTool input, or a partial multi-LRO reply), run through
+    // the resume preprocessors first and re-check before compaction, content
+    // assembly, caching, and toolset resolution.
+    const trailingPause = getTrailingCallPauseState(invocationContext);
+    let lastResumeProcessorIndex = -1;
+    for (let i = 0; i < this.requestProcessors.length; i++) {
+      if (RESUME_REQUEST_PROCESSORS.has(this.requestProcessors[i])) {
+        lastResumeProcessorIndex = i;
+      }
+    }
+    if (
+      trailingPause.isPaused &&
+      (!trailingPause.hasUserEventAfterCall || lastResumeProcessorIndex === -1)
+    ) {
+      return;
+    }
+
     const llmRequest: LlmRequest = {
       contents: [],
       toolsDict: Object.create(null),
@@ -1834,7 +2551,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Preprocess before calling the LLM
     // =========================================================================
     // Runs request processors.
-    for (const processor of this.requestProcessors) {
+    let preprocessYieldedFinalResponse = false;
+    for (let i = 0; i < this.requestProcessors.length; i++) {
+      const processor = this.requestProcessors[i];
       for await (const event of new Aclosing(
         processor.runAsync(invocationContext, llmRequest),
       )) {
@@ -1842,7 +2561,56 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           return;
         }
 
+        const ownEvent = isOwnBranchEvent({
+          event,
+          agentName: this.name,
+          branch: invocationContext.branch,
+        });
+
+        if (
+          ownEvent &&
+          getFunctionResponses(event).length > 0 &&
+          isFinalResponse(event)
+        ) {
+          preprocessYieldedFinalResponse = true;
+        }
+
         yield event;
+
+        const nextAgentName = ownEvent
+          ? event.actions.transferToAgent
+          : undefined;
+        if (nextAgentName) {
+          const nextAgent = this.getAgentByName(
+            invocationContext,
+            nextAgentName,
+          );
+          for await (const transferEvent of new Aclosing(
+            nextAgent.runAsync(invocationContext),
+          )) {
+            if (invocationContext.abortSignal?.aborted) {
+              return;
+            }
+
+            yield transferEvent;
+          }
+          return;
+        }
+      }
+
+      if (
+        preprocessYieldedFinalResponse ||
+        invocationContext.endInvocation ||
+        invocationContext.abortSignal?.aborted
+      ) {
+        return;
+      }
+
+      if (
+        i === lastResumeProcessorIndex &&
+        hasPausedTrailingEvent(invocationContext)
+      ) {
+        return;
       }
     }
     // TODO - b/425992518: check if tool preprocessors can be simplified.
@@ -1853,37 +2621,40 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       // Task mode: the agent completes by calling `finish_task` (whose params
       // mirror the output schema) rather than emitting structured output.
       allTools.push(this.finishTaskTool);
-    } else if (
-      outputSchemaForTool &&
-      !invocationContext.liveRequestQueue &&
-      !invocationContext.runConfig?.supportCfc &&
-      (allTools.length > 0 ||
-        hasFunctionTools(this) ||
-        Object.keys(llmRequest.toolsDict).length > 0) &&
-      !canUseOutputSchemaWithTools(this.canonicalModel)
-    ) {
-      if (llmRequest.config) {
-        delete llmRequest.config.responseSchema;
-        if (this.generateContentConfig?.responseMimeType !== undefined) {
-          llmRequest.config.responseMimeType =
-            this.generateContentConfig.responseMimeType;
-        } else {
-          delete llmRequest.config.responseMimeType;
+    } else if (outputSchemaForTool) {
+      const useSetModelResponseTool =
+        await resolveShouldUseSetModelResponseTool({
+          agent: this,
+          invocationContext,
+          llmRequest,
+        });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      if (useSetModelResponseTool) {
+        if (llmRequest.config) {
+          delete llmRequest.config.responseSchema;
+          if (this.generateContentConfig?.responseMimeType !== undefined) {
+            llmRequest.config.responseMimeType =
+              this.generateContentConfig.responseMimeType;
+          } else {
+            delete llmRequest.config.responseMimeType;
+          }
         }
-      }
-      if (
-        !systemInstructionIncludes(
-          llmRequest.config?.systemInstruction,
-          SET_MODEL_RESPONSE_INSTRUCTION,
-        )
-      ) {
-        appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
-      }
-      if (
-        !allTools.some(isSetModelResponseTool) &&
-        !Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
-      ) {
-        allTools.push(new SetModelResponseTool(outputSchemaForTool));
+        if (
+          !systemInstructionIncludes(
+            llmRequest.config?.systemInstruction,
+            SET_MODEL_RESPONSE_INSTRUCTION,
+          )
+        ) {
+          appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+        }
+        if (
+          !allTools.some(isSetModelResponseTool) &&
+          !Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
+        ) {
+          allTools.push(new SetModelResponseTool(outputSchemaForTool));
+        }
       }
     }
     // Collect turn metadata and event actions
@@ -1893,6 +2664,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       author: this.name,
       branch: invocationContext.branch,
     });
+    const multipleTools =
+      allTools.length > 1 ||
+      Object.keys(llmRequest.toolsDict).length > 0 ||
+      getTransferTargets(this).length > 0;
+    const getModel = () =>
+      this.configuredModel ?? this.resolveLlm(invocationContext);
     for (const toolUnion of allTools) {
       const toolContext = new Context({
         invocationContext,
@@ -1909,20 +2686,28 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
       // process all tools from this tool union
       const tools = (
-        await convertToolUnionToTools(
+        await convertToolUnionToTools({
           toolUnion,
-          new ReadonlyContext(invocationContext),
-        )
+          context: new ReadonlyContext(invocationContext),
+          getModel,
+          multipleTools,
+        })
       ).filter((tool) => {
         // If allowedTools is not set, allow all tools. Otherwise, only allow
         // tools that are in the allowedTools set.
         // The allowedTools set is populated by request processors.
         return (
-          !llmRequest.allowedTools ||
-          llmRequest.allowedTools.includes(tool.name) ||
-          tool.name === SET_MODEL_RESPONSE_TOOL_NAME
+          isToolAllowed({
+            tool,
+            toolUnion,
+            allowedTools: llmRequest.allowedTools,
+            multipleTools,
+          }) || tool.name === SET_MODEL_RESPONSE_TOOL_NAME
         );
       });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
 
       for (const tool of tools) {
         await tool.processLlmRequest({toolContext, llmRequest});
@@ -1940,6 +2725,41 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext.endInvocation ||
       invocationContext.abortSignal?.aborted
     ) {
+      return;
+    }
+
+    // Resume the LLM agent based on the trailing turn window: user content
+    // continues the normal flow, whereas unexecuted non-long-running calls on a
+    // non-partial functionCall event authored by this agent (with no subsequent
+    // agent content response on this branch) are dispatched directly without
+    // issuing a duplicate LLM call. Limiting replay to non-partial events
+    // authored by this agent prevents replaying streamed partial chunks or
+    // foreign/user-supplied calls; omitting answered and long-running calls
+    // lets mixed `[fast, lro]` turns recover fast calls once the LRO is
+    // answered without re-running paused or answered calls; tracking
+    // `replayedCallEvents` prevents replaying the same source event twice if a
+    // caller iterates `runAsync` without persisting yielded events.
+    const unexecutedCall = getUnexecutedAgentFunctionCallEvent(
+      invocationContext,
+      this.name,
+    );
+    if (unexecutedCall && !replayedCallEvents.has(unexecutedCall.sourceEvent)) {
+      if (invocationContext.shouldPauseInvocation(unexecutedCall.replayEvent)) {
+        return;
+      }
+      replayedCallEvents.add(unexecutedCall.sourceEvent);
+      for await (const event of new Aclosing(
+        this.handleFunctionCallsPostprocess({
+          invocationContext,
+          functionCallEvent: unexecutedCall.replayEvent,
+          llmRequest,
+        }),
+      )) {
+        if (invocationContext.abortSignal?.aborted) {
+          return;
+        }
+        yield event;
+      }
       return;
     }
 
@@ -2023,12 +2843,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Builds the merged model response event
     // =========================================================================
-    // A response with NO content that carries usageMetadata is the stream
-    // aggregator's end-of-turn usage report, not an absent model response. In
-    // SSE streaming, close() reports a turn's token counts this way whenever the
-    // turn's parts were already yielded (i.e. any turn ending in a tool call),
-    // so skipping it loses that turn's usage entirely -- silently, because
-    // downstream "no usage reported" and "zero tokens used" are the same value.
+    // A response with NO content that carries usageMetadata or cacheMetadata
+    // is a stream-end metadata report, not an absent model response. In SSE
+    // streaming, close() reports token counts this way whenever the turn's
+    // parts were already yielded (for example, a tool-call-only turn), and
+    // Gemini.generateContentAsync synthesizes {partial: false, cacheMetadata}
+    // when a stream finishes without emitting usageMetadata so session history
+    // records the active cache for reuse instead of orphaning it.
     //
     // Deliberately narrow: this covers `content === undefined` ONLY. A response
     // with an empty PARTS ARRAY stays suppressed, because emitting one puts
@@ -2036,8 +2857,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // NEXT request with HTTP 400 (#21, #22). A content-less event carries no
     // such content, and buildContents() skips events without `content.role`, so
     // it never enters history at all.
-    const isUsageOnlyReport =
-      !llmResponse.content && !!llmResponse.usageMetadata;
+    const isMetadataOnlyReport =
+      !llmResponse.content &&
+      (!!llmResponse.usageMetadata || !!llmResponse.cacheMetadata);
 
     // If no model response, skip.
     if (
@@ -2045,7 +2867,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       !llmResponse.errorCode &&
       !llmResponse.errorMessage &&
       !llmResponse.interrupted &&
-      !isUsageOnlyReport
+      !isMetadataOnlyReport
     ) {
       return;
     }
@@ -2065,9 +2887,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         populateClientFunctionCallId(mergedEvent);
         // TODO - b/425992518: hacky, transaction log, simplify.
         // Long running is a property of tool in registry.
-        mergedEvent.longRunningToolIds = Array.from(
-          getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
-        );
+        if (!mergedEvent.partial) {
+          mergedEvent.longRunningToolIds = Array.from(
+            getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
+          );
+        }
       }
     }
     yield mergedEvent;
@@ -2085,6 +2909,30 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
 
+    for await (const event of new Aclosing(
+      this.handleFunctionCallsPostprocess({
+        invocationContext,
+        functionCallEvent: mergedEvent,
+        llmRequest,
+      }),
+    )) {
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+
+      yield event;
+    }
+  }
+
+  private async *handleFunctionCallsPostprocess({
+    invocationContext,
+    functionCallEvent,
+    llmRequest,
+  }: {
+    invocationContext: InvocationContext;
+    functionCallEvent: Event;
+    llmRequest: LlmRequest;
+  }): AsyncGenerator<Event, void, void> {
     if (invocationContext.runConfig?.pauseOnToolCalls) {
       invocationContext.endInvocation = true;
       return;
@@ -2107,10 +2955,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       try {
         const event = await handleFunctionCallsAsync({
           invocationContext: invocationContext,
-          functionCallEvent: mergedEvent,
+          functionCallEvent,
           toolsDict: llmRequest.toolsDict,
           beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
           afterToolCallbacks: this.canonicalAfterToolCallbacks,
+          onToolErrorCallbacks: this.canonicalOnToolErrorCallbacks,
         });
         return {event};
       } catch (error) {
@@ -2145,7 +2994,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Yields a tool confirmation event if any.
     const toolConfirmationEvent = generateRequestConfirmationEvent({
       invocationContext: invocationContext,
-      functionCallEvent: mergedEvent,
+      functionCallEvent,
       functionResponseEvent: functionResponseEvent,
     });
     if (toolConfirmationEvent) {
@@ -2203,12 +3052,94 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
   }
 
+  private getSubagentToResume(
+    context: InvocationContext,
+  ): BaseAgent | undefined {
+    const events = context.getEvents({
+      currentInvocation: true,
+      currentBranch: true,
+    });
+    if (events.length === 0) {
+      return undefined;
+    }
+
+    let lastEvent: Event | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (!isContentlessUserEvent(events[i])) {
+        lastEvent = events[i];
+        break;
+      }
+    }
+    if (!lastEvent) {
+      return undefined;
+    }
+
+    if (lastEvent.author === this.name) {
+      return this.getTransferToAgentOrNone(context, lastEvent, this.name);
+    }
+
+    if (
+      lastEvent.author === 'user' &&
+      getFunctionResponses(lastEvent).length > 0
+    ) {
+      const functionCallEvent = findMatchingFunctionCall(
+        context.getEvents({currentInvocation: true}),
+        lastEvent,
+      );
+      if (!functionCallEvent) {
+        throw new Error(
+          `No agent to transfer to for resuming agent from function response ${this.name}`,
+        );
+      }
+      if (functionCallEvent.author === this.name) {
+        return undefined;
+      }
+    }
+
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.actions.transferToAgent === this.name) {
+        return undefined;
+      }
+      const agent = this.getTransferToAgentOrNone(context, event, this.name);
+      if (agent) {
+        return agent;
+      }
+    }
+
+    return undefined;
+  }
+
+  private getTransferToAgentOrNone(
+    context: InvocationContext,
+    event: Event,
+    fromAgent: string,
+  ): BaseAgent | undefined {
+    const functionResponses = getFunctionResponses(event);
+    if (functionResponses.length === 0) {
+      return undefined;
+    }
+    const targetAgent = event.actions.transferToAgent;
+    if (
+      targetAgent === undefined ||
+      event.author !== fromAgent ||
+      targetAgent === fromAgent
+    ) {
+      return undefined;
+    }
+    for (const functionResponse of functionResponses) {
+      if (functionResponse.name === 'transfer_to_agent') {
+        return this.getAgentByName(context, targetAgent);
+      }
+    }
+    return undefined;
+  }
+
   /**
    * Retrieves an agent from the agent tree by its name.
    *
-   * Performing a depth-first search to locate the agent with the given name.
-   * - Starts searching from the root agent of the current invocation context.
-   * - Traverses down the agent tree to find the specified agent.
+   * Prefers declared transfer targets of this agent before falling back to
+   * a depth-first search from the root agent.
    *
    * @param invocationContext The current invocation context.
    * @param agentName The name of the agent to retrieve.
@@ -2219,6 +3150,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     invocationContext: InvocationContext,
     agentName: string,
   ): BaseAgent {
+    for (const target of getTransferTargets(this)) {
+      if (target.name === agentName) {
+        return target;
+      }
+    }
+
     const rootAgent = requireAgent(invocationContext).rootAgent;
     const agentToRun = rootAgent.findAgent(agentName);
     if (!agentToRun) {
@@ -2257,8 +3194,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       llmRequest.config.labels[ADK_AGENT_NAME_LABEL_KEY] = this.name;
     }
 
-    const llm = this.canonicalModel;
     invocationContext.incrementLlmCallCount();
+    const groundingToolCheckCache: {hasPropagatingTool?: boolean} = {};
     if (invocationContext.runConfig?.supportCfc) {
       invocationContext.liveRequestQueue ??= new LiveRequestQueue();
       const liveRequestQueue = invocationContext.liveRequestQueue;
@@ -2269,11 +3206,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           if (invocationContext.abortSignal?.aborted) {
             return;
           }
-          const alteredLlmResponse = await this.handleAfterModelCallback(
+          const alteredLlmResponse = await this.handleAfterModelCallback({
             invocationContext,
             llmResponse,
             modelResponseEvent,
-          );
+            llmRequest,
+            groundingToolCheckCache,
+          });
           if (invocationContext.abortSignal?.aborted) {
             return;
           }
@@ -2295,6 +3234,18 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         liveRequestQueue.close();
       }
     } else {
+      const llm = await this.resolveLlm(invocationContext);
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      await invocationContext.pluginManager.runBeforeModelCall({
+        invocationContext,
+        agent: this,
+        llmRequest,
+      });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
       const responsesGenerator = recordInference(
         {invocationContext, llmRequest, modelResponseEvent},
         () =>
@@ -2314,11 +3265,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
 
         // Runs after_model_callback if it exists.
-        const alteredLlmResponse = await this.handleAfterModelCallback(
+        const alteredLlmResponse = await this.handleAfterModelCallback({
           invocationContext,
           llmResponse,
           modelResponseEvent,
-        );
+          llmRequest,
+          groundingToolCheckCache,
+        });
 
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -2373,11 +3326,69 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     return undefined;
   }
 
-  private async handleAfterModelCallback(
-    invocationContext: InvocationContext,
-    llmResponse: LlmResponse,
-    modelResponseEvent: Event,
-  ): Promise<LlmResponse | undefined> {
+  private async maybeAddGroundingMetadata({
+    invocationContext,
+    llmResponse,
+    llmRequest,
+    response,
+    groundingToolCheckCache,
+  }: {
+    invocationContext: InvocationContext;
+    llmResponse: LlmResponse;
+    llmRequest: LlmRequest;
+    response?: LlmResponse;
+    groundingToolCheckCache?: {hasPropagatingTool?: boolean};
+  }): Promise<LlmResponse | undefined> {
+    const groundingMetadata = readTempGroundingMetadata(
+      invocationContext.session?.state,
+    );
+    if (!groundingMetadata) {
+      return response;
+    }
+
+    let hasPropagatingTool = Object.values(llmRequest.toolsDict).some(
+      propagatesGroundingMetadata,
+    );
+    if (!hasPropagatingTool) {
+      if (groundingToolCheckCache?.hasPropagatingTool !== undefined) {
+        hasPropagatingTool = groundingToolCheckCache.hasPropagatingTool;
+      } else {
+        const tools = await this.canonicalTools(
+          new ReadonlyContext(invocationContext),
+        );
+        if (invocationContext.abortSignal?.aborted) {
+          return undefined;
+        }
+        hasPropagatingTool = tools.some(propagatesGroundingMetadata);
+        if (groundingToolCheckCache) {
+          groundingToolCheckCache.hasPropagatingTool = hasPropagatingTool;
+        }
+      }
+    }
+
+    if (!hasPropagatingTool) {
+      return response;
+    }
+
+    return {
+      ...(response ?? llmResponse),
+      groundingMetadata,
+    };
+  }
+
+  private async handleAfterModelCallback({
+    invocationContext,
+    llmResponse,
+    modelResponseEvent,
+    llmRequest,
+    groundingToolCheckCache,
+  }: {
+    invocationContext: InvocationContext;
+    llmResponse: LlmResponse;
+    modelResponseEvent: Event;
+    llmRequest: LlmRequest;
+    groundingToolCheckCache?: {hasPropagatingTool?: boolean};
+  }): Promise<LlmResponse | undefined> {
     const callbackContext = new Context({
       invocationContext,
       eventActions: modelResponseEvent.actions,
@@ -2394,7 +3405,20 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     if (afterModelCallbackResponse) {
-      return inheritUnsetModelFields(llmResponse, afterModelCallbackResponse);
+      const responseWithGrounding = await this.maybeAddGroundingMetadata({
+        invocationContext,
+        llmResponse,
+        llmRequest,
+        response: afterModelCallbackResponse,
+        groundingToolCheckCache,
+      });
+      if (invocationContext.abortSignal?.aborted) {
+        return undefined;
+      }
+      return inheritUnsetModelFields(
+        llmResponse,
+        responseWithGrounding ?? afterModelCallbackResponse,
+      );
     }
 
     // If no override was returned from the plugins, run the canonical callbacks
@@ -2405,14 +3429,33 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       });
 
       if (invocationContext.abortSignal?.aborted) {
-        return;
+        return undefined;
       }
 
       if (callbackResponse) {
-        return inheritUnsetModelFields(llmResponse, callbackResponse);
+        const responseWithGrounding = await this.maybeAddGroundingMetadata({
+          invocationContext,
+          llmResponse,
+          llmRequest,
+          response: callbackResponse,
+          groundingToolCheckCache,
+        });
+        if (invocationContext.abortSignal?.aborted) {
+          return undefined;
+        }
+        return inheritUnsetModelFields(
+          llmResponse,
+          responseWithGrounding ?? callbackResponse,
+        );
       }
     }
-    return undefined;
+
+    return this.maybeAddGroundingMetadata({
+      invocationContext,
+      llmResponse,
+      llmRequest,
+      groundingToolCheckCache,
+    });
   }
 
   protected async *runAndHandleError<T extends LlmResponse | Event>(

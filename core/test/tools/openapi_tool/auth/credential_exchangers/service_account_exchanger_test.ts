@@ -224,6 +224,7 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     fetchSpy.mockRestore();
   });
 
@@ -398,6 +399,8 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
     'http://169.254.169.254/latest/meta-data/',
     'https://localhost/token',
     'http://localhost/token',
+    'https://service.local/token',
+    'https://intranet.internal/token',
     'https://10.0.0.1/token',
     'https://127.0.0.1/token',
   ])(
@@ -474,6 +477,25 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
     await expect(exchange).rejects.toThrow(
       /Failed to resolve outbound URL host/,
     );
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on DNS errors even in shimmed non-Node browser globals', async () => {
+    lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+    const exchanger = new ServiceAccountCredentialExchanger();
+
+    const originalProcess = globalThis.process;
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('process', {env: {}});
+    try {
+      await expect(
+        exchanger.exchange({authCredential: customCredential()}),
+      ).rejects.toBeInstanceOf(AuthCredentialMissingError);
+    } finally {
+      vi.stubGlobal('process', originalProcess);
+    }
+
+    expect(lookupMock).toHaveBeenCalledTimes(1);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

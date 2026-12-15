@@ -7,6 +7,8 @@
 import {describe, expect, it} from 'vitest';
 import {
   formatError,
+  formatOperationError,
+  formatUntrustedValueForError,
   getErrorMessage,
   isInvocationCancellation,
   toError,
@@ -367,4 +369,124 @@ describe('isInvocationCancellation', () => {
       expect(isInvocationCancellation(error, controller.signal)).toBe(false);
     },
   );
+});
+
+describe('formatUntrustedValueForError', () => {
+  it('formats quoted and unquoted string previews with truncation and control escaping', () => {
+    expect(formatUntrustedValueForError('bad-value')).toBe('"bad-value"');
+    expect(formatUntrustedValueForError('bad-value', {quoted: false})).toBe(
+      'bad-value',
+    );
+    expect(
+      formatUntrustedValueForError(
+        'bad\r\n\u001b\u007f\u0085\u2028\u2029\u202e\u2066\u200bname',
+      ),
+    ).toBe(
+      '"bad\\r\\n\\u001b\\u007f\\u0085\\u2028\\u2029\\u202e\\u2066\\u200bname"',
+    );
+    expect(formatUntrustedValueForError('bad\r\nname', {quoted: false})).toBe(
+      'bad\\r\\nname',
+    );
+
+    const longValue = 'a'.repeat(80);
+    expect(formatUntrustedValueForError(longValue)).toBe(
+      `"${'a'.repeat(64)}..."`,
+    );
+    expect(
+      formatUntrustedValueForError(longValue, {maxLength: 8, quoted: false}),
+    ).toBe('aaaaaaaa...');
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'throws RangeError for invalid maxLength %j',
+    (maxLength) => {
+      expect(() => formatUntrustedValueForError('value', {maxLength})).toThrow(
+        RangeError,
+      );
+    },
+  );
+
+  it('safely formats non-string, circular, null-prototype, and hostile-getter values', () => {
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    const nullProto = Object.create(null);
+    const throwingGetter = Object.defineProperty({}, 'constructor', {
+      get() {
+        throw new Error('boom');
+      },
+    });
+    const nonStringCtorName = {constructor: {name: 123}};
+
+    expect(formatUntrustedValueForError(null)).toBe('"<null>"');
+    expect(formatUntrustedValueForError(undefined, {quoted: false})).toBe(
+      '<undefined>',
+    );
+    expect(formatUntrustedValueForError(Symbol('x'))).toBe('"<symbol>"');
+    expect(formatUntrustedValueForError(BigInt(42))).toBe('"<bigint>"');
+    expect(formatUntrustedValueForError(circular)).toBe('"<Object>"');
+    expect(formatUntrustedValueForError(nullProto)).toBe('"<object>"');
+    expect(formatUntrustedValueForError(throwingGetter)).toBe('"<object>"');
+    expect(formatUntrustedValueForError(nonStringCtorName)).toBe('"<object>"');
+  });
+});
+
+describe('formatOperationError', () => {
+  it('returns formatError output for errors, messages, custom toString, and nullish values', () => {
+    expect(formatOperationError({code: 7, message: 'quota exceeded'})).toBe(
+      'quota exceeded',
+    );
+    expect(formatOperationError(new Error('boom'))).toBe('boom');
+    expect(
+      formatOperationError({code: 7, toString: () => 'custom summary'}),
+    ).toBe('custom summary');
+    expect(formatOperationError(null)).toBe('Unknown error');
+    expect(formatOperationError(undefined)).toBe('Unknown error');
+    expect(formatOperationError('')).toBe('Unknown error');
+  });
+
+  it('preserves formatError HTTP body truncation for message-less HTTP-shaped objects', () => {
+    for (const payload of [
+      {status: 500, response: {body: 'x'.repeat(5000)}},
+      {code: 400, message: '', response: {body: 'x'.repeat(5000)}},
+    ]) {
+      const formatted = formatOperationError(payload);
+      expect(formatted).toContain(TRUNCATION_MARKER);
+      expect(formatted).toContain('x'.repeat(MAX_RESPONSE_BODY_LENGTH));
+      expect(formatted).not.toContain('x'.repeat(MAX_RESPONSE_BODY_LENGTH + 1));
+    }
+  });
+
+  it('falls back to bounded JSON for message-less objects and preserves fallback on unserializable inputs', () => {
+    expect(formatOperationError({code: 7, detail: 'missing'})).toBe(
+      '{"code":7,"detail":"missing"}',
+    );
+
+    const longPayload = formatOperationError({
+      code: 7,
+      detail: 'x'.repeat(5000),
+    });
+    expect(longPayload.endsWith(TRUNCATION_MARKER)).toBe(true);
+    expect(longPayload).toHaveLength(
+      MAX_RESPONSE_BODY_LENGTH + TRUNCATION_MARKER.length,
+    );
+
+    expect(formatOperationError({})).toBe('[object Object]');
+    expect(formatOperationError([])).toBe('Unknown error');
+    expect(formatOperationError(new Error(''))).toBe('Unknown error');
+
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    expect(formatOperationError(circular)).toBe('[object Object]');
+
+    const nullProto = Object.assign(Object.create(null), {code: 7});
+    expect(formatOperationError(nullProto)).toBe('{"code":7}');
+
+    const throwingGetter = Object.defineProperty({}, 'message', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    expect(formatOperationError(throwingGetter)).toBe('Unknown error');
+  });
 });

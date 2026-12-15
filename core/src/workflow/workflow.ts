@@ -5,6 +5,7 @@
  */
 
 import {Event} from '../events/event.js';
+import {defineStateProperty} from '../sessions/internal_state.js';
 import {recordWorkflowInvocation} from '../telemetry/api/instrumentation.js';
 import {experimental} from '../utils/experimental.js';
 import {BaseNode, BaseNodeConfig} from './base_node.js';
@@ -660,9 +661,9 @@ export class Workflow extends BaseNode {
       loop.joinArrivals.delete(targetName);
     }
 
-    const outputs: Record<string, unknown> = Object.create(null);
+    const outputs: Record<string, unknown> = {};
     for (const p of predecessors) {
-      outputs[p] = loop.nodeOutputs.get(p);
+      defineStateProperty(outputs, p, loop.nodeOutputs.get(p));
     }
     const branches = [...predecessors].map(
       (p) => loop.nodeBranches.get(p) ?? '',

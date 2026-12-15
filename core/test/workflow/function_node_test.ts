@@ -71,7 +71,7 @@ describe('FunctionNode state delta attachment', () => {
     expect(events.at(-1)?.actions.stateDelta.k).toBe('handler');
   });
 
-  it('drains __proto__ state deltas into a null-prototype object without mutating prototype', async () => {
+  it('drains __proto__ state deltas into a plain object without mutating prototype', async () => {
     const node = new FunctionNode('protoDrain', function* (ctx) {
       Object.defineProperty(ctx.actions.stateDelta, '__proto__', {
         value: {polluted: true},
@@ -87,14 +87,22 @@ describe('FunctionNode state delta attachment', () => {
 
     const emittedDelta = events[0]?.actions.stateDelta;
     expect(emittedDelta).toBeDefined();
-    expect(Object.getPrototypeOf(emittedDelta)).toBeNull();
+    if (!emittedDelta) {
+      return;
+    }
+    expect(Object.getPrototypeOf(emittedDelta)).toBe(Object.prototype);
+    expect(Reflect.get(emittedDelta, 'hasOwnProperty')).toBe(
+      Object.prototype.hasOwnProperty,
+    );
+    expect(String(emittedDelta)).toBe('[object Object]');
     expect('polluted' in emittedDelta).toBe(false);
+    expect('polluted' in Object.prototype).toBe(false);
     expect(Object.hasOwn(emittedDelta, '__proto__')).toBe(true);
     expect(emittedDelta['__proto__']).toEqual({polluted: true});
     expect(emittedDelta['safe']).toBe('ok');
   });
 
-  it('merges context stateDelta and yielded event stateDelta into a null-prototype object', async () => {
+  it('merges context stateDelta and yielded event stateDelta into a plain object', async () => {
     const eventDelta: Record<string, unknown> = JSON.parse(
       '{"__proto__":{"polluted":true},"fromEvent":"yes"}',
     );
@@ -109,9 +117,15 @@ describe('FunctionNode state delta attachment', () => {
     if (!mergedDelta) {
       return;
     }
-    expect(Object.getPrototypeOf(mergedDelta)).toBeNull();
+    expect(Object.getPrototypeOf(mergedDelta)).toBe(Object.prototype);
+    expect(Reflect.get(mergedDelta, 'hasOwnProperty')).toBe(
+      Object.prototype.hasOwnProperty,
+    );
+    expect(String(mergedDelta)).toBe('[object Object]');
     expect('polluted' in mergedDelta).toBe(false);
+    expect('polluted' in Object.prototype).toBe(false);
     expect(Object.hasOwn(mergedDelta, '__proto__')).toBe(true);
+    expect(mergedDelta['__proto__']).toEqual({polluted: true});
     expect(mergedDelta['fromCtx']).toBe('ok');
     expect(mergedDelta['fromEvent']).toBe('yes');
     expect(typeof getDeltaWriteStamp(mergedDelta, 'fromCtx')).toBe('number');
@@ -124,6 +138,25 @@ describe('FunctionNode state delta attachment', () => {
       Object.prototype,
     );
     expect('polluted' in ctx.actions.stateDelta).toBe(false);
+  });
+
+  it('drops the context write-order stamp when a yielded event overwrites the key without a stamp', async () => {
+    const node = new FunctionNode('stampOverride', function* (ctx) {
+      ctx.state.set('k', 'fromCtx');
+      yield createEvent({
+        output: 'x',
+        actions: {stateDelta: {k: 'fromEvent'}},
+      });
+    });
+
+    const {events} = await driveNode(node);
+    const mergedDelta = events.at(-1)?.actions.stateDelta;
+    expect(mergedDelta).toBeDefined();
+    if (!mergedDelta) {
+      return;
+    }
+    expect(mergedDelta['k']).toBe('fromEvent');
+    expect(getDeltaWriteStamp(mergedDelta, 'k')).toBeUndefined();
   });
 });
 

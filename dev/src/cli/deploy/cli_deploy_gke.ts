@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {LogLevel, validatePathSegment} from '@google/adk';
+import {InputValidationError, LogLevel, validatePathSegment} from '@google/adk';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+} from '@google/adk/internal';
 import {createHash} from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -25,6 +29,7 @@ import {version} from '../../version.js';
 import {
   assertSafeDockerfileToken,
   assertSafeNpmVersion,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   type BaseDeployOptions,
   copyAgentFiles,
@@ -114,6 +119,15 @@ const K8S_SECRET_MANIFEST_MODE = 0o600;
 const K8S_TEMP_DIR_MODE = 0o700;
 const K8S_STARTUP_PROBE_PERIOD_SECONDS = 5;
 const K8S_STARTUP_PROBE_FAILURE_THRESHOLD = 24;
+
+function assertValidGkeProjectId(project: string): void {
+  assertSafeGcpProjectId(project, 'project');
+  if (project.includes(':')) {
+    throw new InputValidationError(
+      `Invalid project ${JSON.stringify(project)}: colon-scoped project IDs are not supported in generated container image references or Dockerfiles.`,
+    );
+  }
+}
 
 function assertValidClusterName(
   clusterName: string | undefined,
@@ -281,9 +295,9 @@ export function createGkeDeploymentManifest(
 ): string {
   assertValidK8sServiceName(options.serviceName);
   assertValidPort(options.port);
-  assertSafeDockerfileToken(options.project, 'project');
+  assertValidGkeProjectId(options.project);
   if (options.region !== undefined && options.region !== '') {
-    assertSafeDockerfileToken(options.region, 'region');
+    assertSafeGcpLocation(options.region, 'region');
   }
   const adkVersion = options.adkVersion ?? version;
   assertSafeNpmVersion(adkVersion);
@@ -480,16 +494,6 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
   const hasApiAuth =
     options.authToken !== undefined ||
     options.authTokenSecretName !== undefined;
-  if (hasApiAuth && options.allowUnauthenticated === true) {
-    throw new Error(
-      'Cannot combine --allow_unauthenticated_api with --auth_token or --auth_token_secret_name.',
-    );
-  }
-  if (!hasApiAuth && options.allowUnauthenticated !== true) {
-    throw new Error(
-      'Refusing to deploy to GKE without API authentication configured. Pass --auth_token, --auth_token_secret_name, or pass --allow_unauthenticated_api to deploy unauthenticated.',
-    );
-  }
 
   assertValidClusterName(options.clusterName);
   assertValidK8sServiceName(options.serviceName);
@@ -499,21 +503,22 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
 
   const region = options.region || undefined;
   if (region !== undefined) {
-    assertSafeDockerfileToken(region, 'region');
+    assertSafeGcpLocation(region, 'region');
   }
 
+  let project: string;
   if (options.project) {
-    assertSafeDockerfileToken(options.project, 'project');
-  }
-  const project =
-    options.project || (await resolveDefaultFromGcloudConfig('project'));
-  if (!project || project === '(unset)') {
-    throw new Error(
-      'Project is not specified and default value for "project" is not set in gcloud config. Please specify project with --project option or set default value running "gcloud config set project YOUR_PROJECT".',
-    );
-  }
-  assertSafeDockerfileToken(project, 'project');
-  if (!options.project) {
+    assertValidGkeProjectId(options.project);
+    project = options.project;
+  } else {
+    const resolvedProject = await resolveDefaultFromGcloudConfig('project');
+    if (!resolvedProject || resolvedProject === '(unset)') {
+      throw new Error(
+        'Project is not specified and default value for "project" is not set in gcloud config. Please specify project with --project option or set default value running "gcloud config set project YOUR_PROJECT".',
+      );
+    }
+    assertValidGkeProjectId(resolvedProject);
+    project = resolvedProject;
     logger.info(
       `--project option is not provided, using default project from gcloud config: ${project}`,
     );
@@ -551,7 +556,6 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     a2a: options.a2a,
     agentFileLoadOptions: options.agentFileLoadOptions,
     adkVersion,
-    allowUnauthenticated: !hasApiAuth && options.allowUnauthenticated === true,
     enableDevRoutes: options.enableDevRoutes,
   });
 
@@ -572,6 +576,11 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
   });
 
   warnIfWithUi(options.withUi, (msg) => logger.warn(msg));
+  if (!hasApiAuth && serviceType !== 'ClusterIP') {
+    logger.warn(
+      `SECURITY WARNING: deploying GKE Service with type ${serviceType} WITHOUT API authentication configured, so any caller that can reach the service can invoke the agent. Pass --auth_token or --auth_token_secret_name to require a bearer credential.`,
+    );
+  }
   if (
     options.a2a &&
     !options.a2aAuthToken &&
@@ -585,6 +594,15 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     );
   }
 
+  const validatedTempFolder =
+    options.tempFolder !== undefined
+      ? await assertSafeTempFolder({
+          tempFolder: options.tempFolder,
+          agentDir,
+          agentPath: normalizedAgentPath,
+        })
+      : undefined;
+
   logger.info('Starting deployment to GKE...');
 
   const agentLoader = new AgentLoader(
@@ -592,9 +610,9 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     options.agentFileLoadOptions,
   );
   const tempFolder =
-    options.tempFolder ?? (await createTempDir('gke_deploy_src'));
+    validatedTempFolder ?? (await createTempDir('gke_deploy_src'));
 
-  if (options.tempFolder && (await isFolderExists(tempFolder))) {
+  if (validatedTempFolder !== undefined && (await isFolderExists(tempFolder))) {
     logger.debug('Cleaning up existing temporary files...');
     await fs.rm(tempFolder, {recursive: true, force: true});
   }

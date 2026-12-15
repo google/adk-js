@@ -7,7 +7,7 @@
 import {getTrackingHeaders} from '../utils/client_labels.js';
 
 import {BaseLlmConnection} from './base_llm_connection.js';
-import {LlmRequest} from './llm_request.js';
+import {lastNonTransientContent, type LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
 
 /**
@@ -44,8 +44,8 @@ export abstract class BaseLlm {
   /**
    * Creates an instance of BaseLLM.
    * @param params The parameters for creating a BaseLlm instance.
-   * @param params.model The name of the LLM, e.g. gemini-1.5-flash or
-   *     gemini-1.5-flash-001.
+   * @param params.model The name of the LLM, e.g. gemini-2.5-flash or
+   *     gemini-2.5-pro.
    */
   constructor({model}: {model: string}) {
     this.model = model;
@@ -88,7 +88,8 @@ export abstract class BaseLlm {
    * @param llmRequest LlmRequest, the request to send to the LLM.
    */
   maybeAppendUserContent(llmRequest: LlmRequest): void {
-    if (llmRequest.contents.length === 0) {
+    const lastContent = lastNonTransientContent(llmRequest);
+    if (!lastContent) {
       llmRequest.contents.push({
         role: 'user',
         parts: [
@@ -97,9 +98,13 @@ export abstract class BaseLlm {
           },
         ],
       });
+      return;
     }
 
-    if (llmRequest.contents[llmRequest.contents.length - 1]?.role !== 'user') {
+    if (
+      lastContent.role !== 'user' ||
+      llmRequest.contents[llmRequest.contents.length - 1]?.role !== 'user'
+    ) {
       llmRequest.contents.push({
         role: 'user',
         parts: [

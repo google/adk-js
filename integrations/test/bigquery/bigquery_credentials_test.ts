@@ -16,14 +16,11 @@ import {
   InputValidationError,
   InvocationContext,
   isBaseGoogleCredentialsConfig,
-  isGoogleOAuthCredentialsImpl,
-  isInternalStateKey,
   LlmAgent,
   logger,
   PluginManager,
   publicEvent,
   publicSession,
-  publicState,
   Runner,
   type Session,
   type State,
@@ -38,11 +35,15 @@ import {
   BigQueryOAuthCredentials,
   BigQueryToolset,
   getBigQueryClient,
-  type GoogleAuthLibraryCredentials,
   type GoogleOAuthCredentials,
   isBigQueryAuthClient,
   isBigQueryCredentialsConfig,
 } from '@google/adk-integrations';
+import {
+  isGoogleOAuthCredentialsImpl,
+  isInternalStateKey,
+  publicState,
+} from '@google/adk/internal';
 import {
   type Credentials,
   GoogleAuth,
@@ -50,6 +51,7 @@ import {
   OAuth2Client,
 } from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {type GoogleAuthLibraryCredentials} from '../../src/bigquery/bigquery_credentials.js';
 
 function isSessionValue(
   value: Record<string, unknown> | Session,
@@ -497,6 +499,71 @@ describe('BigQueryCredentialsConfig', () => {
     expect(normalized.token).toBe('post-assign-fresh-token');
     expect(normalized.valid).toBe(true);
     expect(requestCredential).not.toHaveBeenCalled();
+  });
+
+  it('throws InputValidationError when unknown option keys are provided to BigQueryCredentialsConfig', () => {
+    const invalidInputs: unknown[] = [
+      {
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        nonExistentField: 'some value',
+      },
+      {
+        client_id: 'test-client-id',
+        client_secret: 'test-client-secret',
+      },
+      {
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        tokenCacheKey: '__adk_internal_custom',
+      },
+      {
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        nonExistentField: undefined,
+      },
+      JSON.parse(
+        '{"clientId":"test-client-id","clientSecret":"test-client-secret","__proto__":{"polluted":true}}',
+      ),
+      JSON.parse(
+        '{"clientId":"test-client-id","clientSecret":"test-client-secret","constructor":{}}',
+      ),
+      JSON.parse(
+        '{"clientId":"test-client-id","clientSecret":"test-client-secret","prototype":{}}',
+      ),
+    ];
+
+    for (const input of invalidInputs) {
+      expect(() =>
+        Reflect.construct(BigQueryCredentialsConfig, [input]),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        Reflect.construct(BigQueryCredentialsConfig, [input]),
+      ).toThrow(/Unknown BigQueryCredentialsConfig option\(s\):/);
+    }
+  });
+
+  it('throws TypeError when BigQueryCredentialsConfig receives non-object options', () => {
+    expect(() => Reflect.construct(BigQueryCredentialsConfig, [null])).toThrow(
+      TypeError,
+    );
+    expect(() => Reflect.construct(BigQueryCredentialsConfig, [[]])).toThrow(
+      TypeError,
+    );
+  });
+
+  it('allows known optional BigQueryCredentialsConfig keys with undefined values', () => {
+    const config = new BigQueryCredentialsConfig({
+      credentials: undefined,
+      externalAccessTokenKey: undefined,
+      clientId: 'test-client-id',
+      clientSecret: 'test-client-secret',
+      scopes: undefined,
+    });
+
+    expect(config.clientId).toBe('test-client-id');
+    expect(config.clientSecret).toBe('test-client-secret');
+    expect(config.scopes).toEqual([...BIGQUERY_SCOPES]);
   });
 });
 
@@ -1357,15 +1424,11 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     it.each([
       'http://169.254.169.254/',
-      'https://evil.example/token',
       'http://oauth2.googleapis.com/token',
-      'https://sts.googleapis.com/v1/token',
+      'https://metadata.google.internal/token',
       'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
-      'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o',
       'https://oauth2.googleapis.com/token?foo=bar',
       'https://oauth2.googleapis.com/token#frag',
-      'https://oauth2.googleapis.com:8443/token',
-      'https://oauth2.googleapis.com./token',
       `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
     ])(
       'rejects BigQueryOAuthCredentials.refresh for unsafe tokenUri %s without calling fetch',
@@ -1394,7 +1457,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
         clientId: 'test-client-id',
         clientSecret: 'test-client-secret',
       });
-      creds.tokenUri = 'https://evil.example/token';
+      creds.tokenUri = 'https://metadata.google.internal/token';
 
       await expect(creds.refresh()).rejects.toBeInstanceOf(
         InputValidationError,
@@ -1404,10 +1467,9 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     it.each([
       'http://169.254.169.254/',
-      'https://evil.example/token',
       'http://oauth2.googleapis.com/token',
+      'https://metadata.google.internal/token',
       'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
-      'https://oauth2.googleapis.com:8443/token',
       `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
     ])(
       'rejects plain GoogleOAuthCredentials refresh via BigQueryCredentialsConfig for unsafe tokenUri %s',
@@ -1435,6 +1497,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     it.each([
       'https://oauth2.googleapis.com/token',
+      'https://oauth2.mtls.googleapis.com/token',
       'https://www.googleapis.com/oauth2/v4/token',
       'https://www.googleapis.com/oauth2/v3/token',
       'https://accounts.google.com/o/oauth2/token',

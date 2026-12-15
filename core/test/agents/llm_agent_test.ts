@@ -6,6 +6,7 @@
 
 import {
   ActiveStreamingTool,
+  AgentTool,
   AsyncQueue,
   AUTH_PREPROCESSOR,
   BaseAgent,
@@ -19,43 +20,58 @@ import {
   BuiltInPlanner,
   CONTENT_REQUEST_PROCESSOR,
   Context,
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
   ContextCompactorRequestProcessor,
+  createCacheMetadata,
+  createContextCacheConfig,
   createEvent,
+  createResumabilityConfig,
   createRunConfig,
   createSession,
+  DiscoveryEngineSearchTool,
   Event,
   FunctionTool,
   Gemini,
   getFunctionCalls,
   getFunctionResponses,
+  GOOGLE_SEARCH,
+  GoogleSearchTool,
+  InMemoryRunner,
   InMemorySessionService,
   InputValidationError,
   INTERACTIONS_REQUEST_PROCESSOR,
-  internalStateKey,
   InvocationContext,
+  isDiscoveryEngineSearchTool,
   isFinalResponse,
-  type LiveRequest,
+  isGoogleSearchAgentTool,
+  isGoogleSearchTool,
+  isVertexAiSearchTool,
   LiveRequestQueue,
   LlmAgent,
+  LLMRegistry,
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
+  node,
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   RunAsyncToolRequest,
   Runner,
   Session,
-  SET_MODEL_RESPONSE_TOOL_NAME,
-  SetModelResponseTool,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
   SkillToolset,
   StreamingMode,
-  tempInternalStateKey,
   ToolProcessLlmRequest,
+  validateGenerateContentConfig,
+  VertexAiSearchTool,
+  type LiveRequest,
+  type OnToolErrorCallback,
+  type SingleOnToolErrorCallback,
 } from '@google/adk';
 import {
   Content,
@@ -65,6 +81,7 @@ import {
   Part,
   Schema,
   Type,
+  type GroundingMetadata,
 } from '@google/genai';
 import {
   afterEach,
@@ -96,7 +113,30 @@ import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../src/agents/proce
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../src/agents/processors/request_input_llm_request_processor.js';
 import {TOOL_FILTER_REQUEST_PROCESSOR} from '../../src/agents/processors/tool_filter_request_processor.js';
 import {systemInstructionIncludes} from '../../src/models/llm_request.js';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
+import {
+  getRegisteredGoogleSearchAgentToolFactory,
+  registerGoogleSearchAgentToolFactory,
+} from '../../src/tools/google_search_tool.js';
+import {
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../../src/tools/set_model_response_tool.js';
+import {
+  getRegisteredDiscoveryEngineSearchTool,
+  registerDiscoveryEngineSearchTool,
+  type DiscoveryEngineSearchToolConstructor,
+} from '../../src/tools/vertex_ai_search_tool.js';
+import {
+  INSTRUCTION_BEGIN,
+  INSTRUCTION_END,
+} from '../../src/utils/fencing_utils.js';
+import {LiveResponseAggregator} from '../../src/utils/live_connection_utils.js';
 import {logger} from '../../src/utils/logger.js';
+import {liveServerMessage} from '../utils/live_server_message_test_utils.js';
 
 class MockLlmConnection implements BaseLlmConnection {
   sendHistory(_history: Content[]): Promise<void> {
@@ -170,25 +210,34 @@ class StreamingMockLlm extends BaseLlm {
 }
 
 /**
- * Yields the chunks of `turns[n]` on the n-th call and counts how many turns
- * the agent asked for.
+ * Yields the chunks of `turns[n]` on the n-th call, records each request, and
+ * counts how many turns the agent asked for.
  */
 class CountingMockLlm extends BaseLlm {
   callCount = 0;
+  readonly capturedRequests: LlmRequest[] = [];
 
   constructor(private readonly turns: LlmResponse[][]) {
     super({model: 'counting-mock-llm'});
   }
 
   async *generateContentAsync(
-    _request: LlmRequest,
+    request: LlmRequest,
   ): AsyncGenerator<LlmResponse, void, void> {
+    this.capturedRequests.push(request);
     yield* this.turns[this.callCount++] ?? [];
   }
 
   async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
     return new MockLlmConnection();
   }
+}
+
+function functionCallTurn(
+  name: string,
+  args: Record<string, unknown>,
+): LlmResponse[] {
+  return [{content: {role: 'model', parts: [{functionCall: {name, args}}]}}];
 }
 
 class MockPlugin extends BasePlugin {
@@ -577,47 +626,55 @@ describe('LlmAgent Schema Initialization', () => {
     expect((agent.outputSchema as Schema).properties?.bar?.type).toBe('NUMBER');
   });
 
-  it('should enforce transfer restrictions when outputSchema is present', () => {
-    const outputSchema: Schema = {type: Type.OBJECT};
-    const agent = new LlmAgent({
-      name: 'test',
-      outputSchema,
+  it.each([
+    {
+      label: 'by default',
+      disallowTransferToParent: undefined,
+      disallowTransferToPeers: undefined,
+      subAgents: undefined,
+    },
+    {
+      label: 'when explicitly set to false',
       disallowTransferToParent: false,
       disallowTransferToPeers: false,
+      subAgents: undefined,
+    },
+    {
+      label: 'when subAgents are present',
+      disallowTransferToParent: undefined,
+      disallowTransferToPeers: undefined,
+      subAgents: [new LlmAgent({name: 'childAgent'})],
+    },
+  ])(
+    'preserves transfer flags as false and logs no warning with outputSchema $label',
+    ({disallowTransferToParent, disallowTransferToPeers, subAgents}) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const agent = new LlmAgent({
+          name: 'schemaAgent',
+          outputSchema: {type: Type.OBJECT},
+          disallowTransferToParent,
+          disallowTransferToPeers,
+          subAgents,
+        });
+        expect(agent.disallowTransferToParent).toBe(false);
+        expect(agent.disallowTransferToPeers).toBe(false);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it('respects explicit disallowTransferToParent and disallowTransferToPeers when outputSchema is present', () => {
+    const agent = new LlmAgent({
+      name: 'restrictedSchemaAgent',
+      outputSchema: {type: Type.OBJECT},
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
     });
     expect(agent.disallowTransferToParent).toBe(true);
     expect(agent.disallowTransferToPeers).toBe(true);
-  });
-
-  it('warns about transfer only when transfer was asked for explicitly', () => {
-    const outputSchema: Schema = {type: Type.OBJECT};
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-
-    const quiet = new LlmAgent({name: 'quiet', outputSchema});
-    expect(warnSpy).not.toHaveBeenCalled();
-    expect(quiet.disallowTransferToParent).toBe(true);
-    expect(quiet.disallowTransferToPeers).toBe(true);
-
-    new LlmAgent({
-      name: 'loud',
-      outputSchema,
-      disallowTransferToPeers: false,
-    });
-    expect(warnSpy).toHaveBeenCalledOnce();
-
-    warnSpy.mockRestore();
-  });
-
-  it('warns about transfer when outputSchema co-exists with subAgents', () => {
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    const agent = new LlmAgent({
-      name: 'parent',
-      outputSchema: {type: Type.OBJECT},
-      subAgents: [new LlmAgent({name: 'child'})],
-    });
-    expect(warnSpy).toHaveBeenCalledOnce();
-    expect(agent.disallowTransferToPeers).toBe(true);
-    warnSpy.mockRestore();
   });
 });
 
@@ -1605,6 +1662,57 @@ describe('LlmAgent partial function call events', () => {
     expect(executed).toEqual(['only']);
     expect(history).toEqual(['text', 'call', 'response', 'text']);
   });
+
+  it('does not set longRunningToolIds or treat partial functionCall chunks as final in SSE mode', async () => {
+    const executed: string[] = [];
+    const runner = new InMemoryRunner({
+      appName: 'testApp',
+      agent: new LlmAgent({
+        name: 'lroAgent',
+        model: new CountingMockLlm([
+          [callTurn('partOne', true), callTurn('finalJob', false, 'fc-lro-1')],
+        ]),
+        tools: [
+          new LongRunningFunctionTool({
+            name: 'track',
+            description: 'Starts lookup.',
+            parameters: z4.object({callId: z4.string()}),
+            execute: ({callId}) => {
+              executed.push(callId);
+              return undefined;
+            },
+          }),
+        ],
+      }),
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'testApp',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start lookup'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      events.push(event);
+    }
+
+    expect(events[0].content?.parts?.[0]?.functionCall?.id).toMatch(/^adk-/);
+    expect(
+      events.map((e) => ({
+        partial: e.partial,
+        ids: e.longRunningToolIds,
+        final: isFinalResponse(e),
+      })),
+    ).toEqual([
+      {partial: true, ids: [], final: false},
+      {partial: false, ids: ['fc-lro-1'], final: true},
+    ]);
+    expect(executed).toEqual(['finalJob']);
+  });
 });
 
 describe('LlmAgent Default Request Processors', () => {
@@ -2063,6 +2171,131 @@ describe('LlmAgent outputSchema with tools', () => {
         SET_MODEL_RESPONSE_INSTRUCTION,
       ),
     ).toBe(false);
+  });
+
+  it('allows outputSchema agents to combine set_model_response, Runner resumption, and child/peer/parent transfers', async () => {
+    vi.stubEnv(VERTEX_ENV_VAR, undefined);
+
+    const coordinatorLlm = new CountingMockLlm([
+      functionCallTurn('transfer_to_agent', {agent_name: 'specialist'}),
+      functionCallTurn(SET_MODEL_RESPONSE_TOOL_NAME, {summary: 'from-parent'}),
+    ]);
+    const specialistLlm = new CountingMockLlm([
+      functionCallTurn(SET_MODEL_RESPONSE_TOOL_NAME, {
+        answer: 'from-specialist',
+      }),
+      functionCallTurn('transfer_to_agent', {agent_name: 'peerAgent'}),
+    ]);
+    const peerLlm = new CountingMockLlm([
+      functionCallTurn('transfer_to_agent', {agent_name: 'coordinator'}),
+    ]);
+
+    const specialist = new LlmAgent({
+      name: 'specialist',
+      description: 'Answers structured questions',
+      model: specialistLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      outputKey: 'specialistResult',
+    });
+    const peerAgent = new LlmAgent({
+      name: 'peerAgent',
+      description: 'Handles peer escalations',
+      model: peerLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      outputKey: 'peerResult',
+    });
+    const coordinator = new LlmAgent({
+      name: 'coordinator',
+      description: 'Routes requests',
+      model: coordinatorLlm,
+      outputSchema: z4.object({summary: z4.string()}),
+      outputKey: 'coordinatorSummary',
+      subAgents: [specialist, peerAgent],
+    });
+
+    const runner = new InMemoryRunner({
+      agent: coordinator,
+      appName: 'transferApp',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'transferApp',
+      userId: 'user-1',
+    });
+
+    const turn1Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'ask specialist'}]},
+    })) {
+      turn1Events.push(event);
+    }
+
+    expect(coordinatorLlm.capturedRequests[0]?.toolsDict).toHaveProperty(
+      'transfer_to_agent',
+    );
+    expect(coordinatorLlm.capturedRequests[0]?.toolsDict).toHaveProperty(
+      SET_MODEL_RESPONSE_TOOL_NAME,
+    );
+    const specReq = specialistLlm.capturedRequests[0];
+    expect(specReq?.config?.responseSchema).toBeUndefined();
+    expect(specReq?.toolsDict).toHaveProperty('transfer_to_agent');
+    expect(specReq?.toolsDict).toHaveProperty(SET_MODEL_RESPONSE_TOOL_NAME);
+    const transferDecl =
+      specReq?.toolsDict['transfer_to_agent']._getDeclaration();
+    expect(transferDecl?.parameters?.properties?.['agent_name']?.enum).toEqual([
+      'coordinator',
+      'peerAgent',
+    ]);
+    expect(
+      systemInstructionIncludes(
+        specReq?.config?.systemInstruction,
+        SET_MODEL_RESPONSE_INSTRUCTION,
+      ),
+    ).toBe(true);
+    expect(turn1Events.at(-1)?.author).toBe('specialist');
+    expect(turn1Events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      '{"answer":"from-specialist"}',
+    );
+    const afterTurn1 = await runner.sessionService.getSession({
+      appName: 'transferApp',
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    expect(afterTurn1?.state['specialistResult']).toEqual({
+      answer: 'from-specialist',
+    });
+    expect(afterTurn1?.state['coordinatorSummary']).toBeUndefined();
+
+    const turn2Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'escalate'}]},
+    })) {
+      turn2Events.push(event);
+    }
+
+    expect(turn2Events[0]?.author).toBe('specialist');
+    expect(coordinatorLlm.callCount).toBe(2);
+    expect(specialistLlm.callCount).toBe(2);
+    expect(peerLlm.callCount).toBe(1);
+    expect(turn2Events.at(-1)?.author).toBe('coordinator');
+    expect(turn2Events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      '{"summary":"from-parent"}',
+    );
+    const afterTurn2 = await runner.sessionService.getSession({
+      appName: 'transferApp',
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    expect(afterTurn2?.state['specialistResult']).toEqual({
+      answer: 'from-specialist',
+    });
+    expect(afterTurn2?.state['peerResult']).toBeUndefined();
+    expect(afterTurn2?.state['coordinatorSummary']).toEqual({
+      summary: 'from-parent',
+    });
   });
 
   it.each([
@@ -2561,11 +2794,12 @@ describe('LlmAgent planning processor positions', () => {
   const DEFAULT_REQUEST_PROCESSORS = [
     BASIC_LLM_REQUEST_PROCESSOR,
     AUTH_PREPROCESSOR,
-    IDENTITY_LLM_REQUEST_PROCESSOR,
-    INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
     REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR,
     REQUEST_INPUT_LLM_REQUEST_PROCESSOR,
+    IDENTITY_LLM_REQUEST_PROCESSOR,
+    INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
     CONTENT_REQUEST_PROCESSOR,
+    CONTEXT_CACHE_REQUEST_PROCESSOR,
     NL_PLANNING_REQUEST_PROCESSOR,
     INTERACTIONS_REQUEST_PROCESSOR,
     CODE_EXECUTION_REQUEST_PROCESSOR,
@@ -2573,14 +2807,15 @@ describe('LlmAgent planning processor positions', () => {
     AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
   ];
 
-  it('places the planning request processor right after the content processor', () => {
+  it('places the context cache and planning request processors right after the content processor', () => {
     const agent = new LlmAgent({name: 'test_agent'});
     const processors = agent.requestProcessors;
+    const contentIndex = processors.indexOf(CONTENT_REQUEST_PROCESSOR);
+    const cacheIndex = processors.indexOf(CONTEXT_CACHE_REQUEST_PROCESSOR);
     const planningIndex = processors.indexOf(NL_PLANNING_REQUEST_PROCESSOR);
 
-    expect(processors[processors.indexOf(CONTENT_REQUEST_PROCESSOR) + 1]).toBe(
-      NL_PLANNING_REQUEST_PROCESSOR,
-    );
+    expect(cacheIndex).toBe(contentIndex + 1);
+    expect(planningIndex).toBe(cacheIndex + 1);
     expect(processors.indexOf(INTERACTIONS_REQUEST_PROCESSOR)).toBe(
       planningIndex + 1,
     );
@@ -3278,6 +3513,82 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     );
   });
 
+  it('forwards contextWindowCompression from runConfig through runLivePreprocess to BaseLlm.connect', async () => {
+    const connection = new ScriptedLiveConnection([{turnComplete: true}]);
+    const llm = new ScriptedLiveLlm(connection);
+    let observedDuringPreprocess: LlmRequest['liveConnectConfig'] | undefined;
+    class ObserveCompressionTool extends BaseTool {
+      constructor() {
+        super({
+          name: 'observeCompression',
+          description: 'Observes liveConnectConfig during runLivePreprocess.',
+        });
+      }
+      override _getDeclaration() {
+        return {
+          name: this.name,
+          description: this.description,
+          parameters: {type: Type.OBJECT, properties: {}},
+        };
+      }
+      override async processLlmRequest(
+        request: ToolProcessLlmRequest,
+      ): Promise<void> {
+        observedDuringPreprocess = structuredClone(
+          request.llmRequest.liveConnectConfig,
+        );
+        await super.processLlmRequest(request);
+      }
+      async runAsync(_request: RunAsyncToolRequest): Promise<unknown> {
+        return {};
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'liveCompressionAgent',
+      model: llm,
+      tools: [new ObserveCompressionTool()],
+    });
+    const session = createSession({
+      id: 'sess-live-compression',
+      appName: 'test-app',
+      userId: 'test-user',
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    liveRequestQueue.sendRealtime({
+      data: 'audio-bytes',
+      mimeType: 'audio/pcm',
+    });
+    liveRequestQueue.close();
+
+    const contextWindowCompression = {
+      triggerTokens: '1000',
+      slidingWindow: {targetTokens: '500'},
+    };
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-compression',
+      session,
+      agent,
+      liveRequestQueue,
+      runConfig: createRunConfig({
+        responseModalities: [Modality.AUDIO],
+        contextWindowCompression,
+      }),
+      pluginManager: new PluginManager(),
+    });
+
+    for await (const _event of agent.runLive(ctx)) {
+      // drain
+    }
+
+    expect(observedDuringPreprocess?.contextWindowCompression).toEqual(
+      contextWindowCompression,
+    );
+    expect(
+      llm.lastConnectedRequest?.liveConnectConfig?.contextWindowCompression,
+    ).toEqual(contextWindowCompression);
+  });
+
   it('calls BaseToolset.processLlmRequest before tool hooks in runLivePreprocess', async () => {
     const callOrder: string[] = [];
 
@@ -3456,6 +3767,106 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     ).not.toBe(sessionResumption);
   });
 
+  it('omits undefined and runtime null audio transcription configs and defaulted outputAudioTranscription on supportCfc and TEXT-only live runs in applyLiveRunConfig', async () => {
+    const makeConnection = () =>
+      new ScriptedLiveConnection([
+        {
+          content: {role: 'model', parts: [{text: 'done'}]},
+          turnComplete: true,
+        },
+      ]);
+
+    const runWithConfig = async (
+      runConfig: ReturnType<typeof createRunConfig>,
+      customProcessors = false,
+    ) => {
+      const llm = new ScriptedLiveLlm(makeConnection());
+      const agent = new LlmAgent({
+        name: 'liveConfigAgent',
+        model: llm,
+        ...(customProcessors ? {requestProcessors: []} : {}),
+      });
+      const liveRequestQueue = new LiveRequestQueue();
+      liveRequestQueue.close();
+      const ctx = new InvocationContext({
+        invocationId: 'inv-live-config',
+        session: createSession({
+          id: 'sess-live-config',
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        agent,
+        liveRequestQueue,
+        runConfig,
+        pluginManager: new PluginManager(),
+      });
+      for await (const _ of agent.runLive(ctx)) {
+        // drain
+      }
+      return llm.lastConnectedRequest?.liveConnectConfig;
+    };
+
+    const explicitOptOut = await runWithConfig(
+      createRunConfig({
+        outputAudioTranscription: undefined,
+        inputAudioTranscription: undefined,
+      }),
+      true,
+    );
+    expect(explicitOptOut?.outputAudioTranscription).toBeUndefined();
+    expect(explicitOptOut?.inputAudioTranscription).toBeUndefined();
+    expect(
+      explicitOptOut ? 'outputAudioTranscription' in explicitOptOut : false,
+    ).toBe(false);
+    expect(
+      explicitOptOut ? 'inputAudioTranscription' in explicitOptOut : false,
+    ).toBe(false);
+
+    const rawJsonOptOut: ReturnType<typeof createRunConfig> = JSON.parse(
+      '{"saveInputBlobsAsArtifacts":false,"supportCfc":false,"enableAffectiveDialog":false,"streamingMode":"none","pauseOnToolCalls":false,"saveLiveBlob":false,"maxLlmCalls":500,"outputAudioTranscription":null,"inputAudioTranscription":null}',
+    );
+    const jsonNullOptOut = await runWithConfig(rawJsonOptOut, true);
+    expect(jsonNullOptOut?.outputAudioTranscription).toBeUndefined();
+    expect(jsonNullOptOut?.inputAudioTranscription).toBeUndefined();
+    expect(
+      jsonNullOptOut ? 'outputAudioTranscription' in jsonNullOptOut : false,
+    ).toBe(false);
+    expect(
+      jsonNullOptOut ? 'inputAudioTranscription' in jsonNullOptOut : false,
+    ).toBe(false);
+
+    const mutatedDefault = createRunConfig();
+    mutatedDefault.supportCfc = true;
+    const cfcLiveConfig = await runWithConfig(mutatedDefault, true);
+    expect(cfcLiveConfig?.responseModalities).toEqual([Modality.TEXT]);
+    expect(cfcLiveConfig?.outputAudioTranscription).toBeUndefined();
+
+    const textOnlyConfig = await runWithConfig(
+      createRunConfig({responseModalities: [Modality.TEXT]}),
+    );
+    expect(textOnlyConfig?.responseModalities).toEqual([Modality.TEXT]);
+    expect(textOnlyConfig?.outputAudioTranscription).toBeUndefined();
+    expect(textOnlyConfig?.inputAudioTranscription).toEqual({});
+
+    const explicitTextOnlyConfig = await runWithConfig(
+      createRunConfig({
+        responseModalities: [Modality.TEXT],
+        outputAudioTranscription: {},
+      }),
+    );
+    expect(explicitTextOnlyConfig?.outputAudioTranscription).toEqual({});
+
+    const explicitCfcConfig = await runWithConfig(
+      createRunConfig({
+        supportCfc: true,
+        outputAudioTranscription: {},
+      }),
+      true,
+    );
+    expect(explicitCfcConfig?.responseModalities).toEqual([Modality.TEXT]);
+    expect(explicitCfcConfig?.outputAudioTranscription).toEqual({});
+  });
+
   it('keeps one event id across partial chunks and final event of a streamed response, minting a fresh id only after a complete event', async () => {
     class MultiResponseLlm extends BaseLlm {
       constructor(private readonly responses: LlmResponse[]) {
@@ -3605,6 +4016,195 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     expect(events[0].timestamp).toBe(1_700_000_000_100);
     expect(events[1].timestamp).toBe(1_700_000_000_200);
     expect(events[2].timestamp).toBe(1_700_000_000_300);
+  });
+
+  it('executes mixed text and functionCall live turns and ignores partial long-running chunks until final', async () => {
+    const regularExec = vi.fn().mockReturnValue({state: 'ready'});
+    const longExec = vi.fn();
+    const lroChunk = (step: string, partial: boolean): LlmResponse => ({
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-lro', name: 'longTask', args: {step}}}],
+      },
+      partial,
+      ...(partial ? {} : {turnComplete: true}),
+    });
+    const connection = new ScriptedLiveConnection([
+      ...new LiveResponseAggregator().processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking'},
+                {
+                  functionCall: {
+                    id: 'fc-reg',
+                    name: 'checkStatus',
+                    args: {target: 'j1'},
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        }),
+      ),
+      lroChunk('partial', true),
+      lroChunk('final', false),
+    ]);
+    const liveRequestQueue = new LiveRequestQueue();
+    const agent = new LlmAgent({
+      name: 'liveMixedAgent',
+      model: new ScriptedLiveLlm(connection),
+      tools: [
+        new FunctionTool({
+          name: 'checkStatus',
+          description: 'Status.',
+          parameters: z4.object({target: z4.string()}),
+          execute: regularExec,
+        }),
+        new LongRunningFunctionTool({
+          name: 'longTask',
+          description: 'Task.',
+          parameters: z4.object({step: z4.string()}),
+          execute: longExec,
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-mixed',
+      session: createSession({id: 'sess-live', appName: 'app', userId: 'u1'}),
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+    } finally {
+      liveRequestQueue.close();
+    }
+
+    expect(regularExec).toHaveBeenCalledTimes(1);
+    expect(regularExec).toHaveBeenCalledWith({target: 'j1'}, expect.anything());
+    expect(longExec).toHaveBeenCalledTimes(1);
+    expect(longExec).toHaveBeenCalledWith({step: 'final'}, expect.anything());
+    expect(
+      connection.sentContents.map((c) => c.parts?.[0]?.functionResponse),
+    ).toEqual([
+      {id: 'fc-reg', name: 'checkStatus', response: {state: 'ready'}},
+    ]);
+    expect(
+      events
+        .filter((e) => getFunctionCalls(e).some((fc) => fc.id === 'fc-lro'))
+        .map((e) => ({
+          partial: e.partial,
+          ids: e.longRunningToolIds,
+          final: isFinalResponse(e),
+        })),
+    ).toEqual([
+      {partial: true, ids: [], final: false},
+      {partial: false, ids: ['fc-lro'], final: true},
+    ]);
+  });
+
+  it('invokes agent onToolErrorCallback in runLive for unresolvable and throwing tools', async () => {
+    const failingLiveTool = new FunctionTool({
+      name: 'failingLiveTool',
+      description: 'Throws in live mode.',
+      parameters: z4.object({item: z4.string()}),
+      execute: async () => {
+        throw new Error('live tool boom');
+      },
+    });
+    const noopCb = vi.fn<SingleOnToolErrorCallback>(() => undefined);
+    const recoverCb = vi.fn<SingleOnToolErrorCallback>(({tool}) => ({
+      recoveredLive: tool.name,
+    }));
+    const connection = new ScriptedLiveConnection([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-missing',
+                name: 'missingLiveTool',
+                args: {},
+              },
+            },
+            {
+              functionCall: {
+                id: 'fc-live-fail',
+                name: 'failingLiveTool',
+                args: {item: 'widget'},
+              },
+            },
+          ],
+        },
+        partial: false,
+        turnComplete: true,
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'liveToolErrorAgent',
+      model: new ScriptedLiveLlm(connection),
+      tools: [failingLiveTool],
+      onToolErrorCallback: [noopCb, recoverCb],
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-tool-error',
+      session: createSession({
+        id: 'sess-live-tool-error',
+        appName: 'test-app',
+        userId: 'test-user',
+      }),
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+
+      expect(noopCb).toHaveBeenCalledTimes(2);
+      expect(recoverCb).toHaveBeenCalledTimes(2);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(events).toHaveLength(2);
+      expect(getFunctionCalls(events[0])).toEqual([
+        {id: 'fc-live-missing', name: 'missingLiveTool', args: {}},
+        {id: 'fc-live-fail', name: 'failingLiveTool', args: {item: 'widget'}},
+      ]);
+      const expectedResponses = [
+        {
+          id: 'fc-live-missing',
+          name: 'missingLiveTool',
+          response: {recoveredLive: 'missingLiveTool'},
+        },
+        {
+          id: 'fc-live-fail',
+          name: 'failingLiveTool',
+          response: {recoveredLive: 'failingLiveTool'},
+        },
+      ];
+      expect(getFunctionResponses(events[1])).toEqual(expectedResponses);
+      expect(connection.sentContents).toHaveLength(1);
+      expect(
+        connection.sentContents[0].parts?.map((p) => p.functionResponse),
+      ).toEqual(expectedResponses);
+    } finally {
+      warnSpy.mockRestore();
+      liveRequestQueue.close();
+    }
   });
 });
 
@@ -4575,6 +5175,111 @@ describe('LlmAgent model callbacks', () => {
       ]);
       expect(saved.map((e) => e.turnComplete)).toEqual([false, false, false]);
     });
+
+    it('preserves modelVersion, cacheCreationTokenCount, and cacheMetadata when unset on replacement', async () => {
+      const originalCacheMetadata = createCacheMetadata({
+        fingerprint: 'orig-fp',
+        contentsCount: 2,
+      });
+      const model = new CountingMockLlm([
+        [
+          {
+            content: text('Hello'),
+            partial: false,
+            usageMetadata: usage,
+            turnComplete: true,
+            modelVersion: 'claude-sonnet-4-5-20250929',
+            cacheCreationTokenCount: 512,
+            cacheMetadata: originalCacheMetadata,
+          },
+        ],
+      ]);
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'testApp',
+        agent: new LlmAgent({
+          name: 'testAgent',
+          model,
+          afterModelCallback: ({response}) => upperCase(response),
+        }),
+        sessionService,
+      });
+      const session = await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'user',
+      });
+
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      })) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].modelVersion).toBe('claude-sonnet-4-5-20250929');
+      expect(events[0].cacheCreationTokenCount).toBe(512);
+      expect(events[0].cacheMetadata).toEqual(originalCacheMetadata);
+    });
+
+    it('honors modelVersion, cacheCreationTokenCount, and cacheMetadata overrides set by replacement', async () => {
+      const originalCacheMetadata = createCacheMetadata({
+        fingerprint: 'orig-fp',
+        contentsCount: 2,
+      });
+      const overrideCacheMetadata = createCacheMetadata({
+        fingerprint: 'override-fp',
+        contentsCount: 4,
+      });
+      const model = new CountingMockLlm([
+        [
+          {
+            content: text('Hello'),
+            partial: false,
+            usageMetadata: usage,
+            turnComplete: true,
+            modelVersion: 'model-v1',
+            cacheCreationTokenCount: 512,
+            cacheMetadata: originalCacheMetadata,
+          },
+        ],
+      ]);
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'testApp',
+        agent: new LlmAgent({
+          name: 'testAgent',
+          model,
+          afterModelCallback: ({response}) => ({
+            ...upperCase(response),
+            modelVersion: 'model-v2',
+            cacheCreationTokenCount: 0,
+            cacheMetadata: overrideCacheMetadata,
+          }),
+        }),
+        sessionService,
+      });
+      const session = await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'user',
+      });
+
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      })) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].modelVersion).toBe('model-v2');
+      expect(events[0].cacheCreationTokenCount).toBe(0);
+      expect(events[0].cacheMetadata).toEqual(overrideCacheMetadata);
+    });
   });
 
   describe('model callback chaining', () => {
@@ -4840,6 +5545,34 @@ describe('LlmAgent canonical fields and config validation', () => {
     });
   });
 
+  it('logs a deprecation warning once per agent when globalInstruction is non-empty and stays silent when unset', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const silentAgent = new LlmAgent({name: 'quietGlobalAgent'});
+      const silentCtx = await createReadonlyContext(silentAgent);
+      await silentAgent.canonicalGlobalInstruction(silentCtx);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      const agent = new LlmAgent({
+        name: 'warnGlobalAgent',
+        globalInstruction: 'Always respond politely.',
+      });
+      const ctx = await createReadonlyContext(agent);
+      await agent.canonicalGlobalInstruction(ctx);
+      await agent.canonicalGlobalInstruction(ctx);
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('globalInstruction field is deprecated'),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('GlobalInstructionPlugin'),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('resolves an async global instruction provider without state injection', async () => {
     const agent = new LlmAgent({
       name: 'test_agent',
@@ -4892,6 +5625,67 @@ describe('LlmAgent canonical fields and config validation', () => {
     ).toThrow('Response schema must be set via LlmAgent.outputSchema.');
   });
 
+  it('allows generateContentConfig with httpOptions including headers and baseUrl', () => {
+    const agent = new LlmAgent({
+      name: 'customHttpOptionsAgent',
+      generateContentConfig: {
+        httpOptions: {
+          baseUrl: 'https://example.invalid',
+          headers: {'x-custom-header': 'value'},
+        },
+      },
+    });
+
+    expect(agent.generateContentConfig?.httpOptions?.baseUrl).toBe(
+      'https://example.invalid',
+    );
+    expect(agent.generateContentConfig?.httpOptions?.headers).toEqual({
+      'x-custom-header': 'value',
+    });
+  });
+
+  describe('validateGenerateContentConfig', () => {
+    it('returns an empty object when config is omitted', () => {
+      expect(validateGenerateContentConfig(undefined)).toEqual({});
+    });
+
+    it('returns a valid config unchanged including httpOptions', () => {
+      const config = {
+        temperature: 0.2,
+        httpOptions: {
+          baseUrl: 'https://example.invalid',
+          headers: {'x-request-id': 'req-1'},
+        },
+      };
+
+      expect(validateGenerateContentConfig(config)).toBe(config);
+    });
+
+    it('throws when tools is set', () => {
+      expect(() =>
+        validateGenerateContentConfig({
+          tools: [{functionDeclarations: []}],
+        }),
+      ).toThrow('All tools must be set via LlmAgent.tools.');
+    });
+
+    it('throws when systemInstruction is set', () => {
+      expect(() =>
+        validateGenerateContentConfig({
+          systemInstruction: 'custom system instruction',
+        }),
+      ).toThrow('System instruction must be set via LlmAgent.instruction.');
+    });
+
+    it('throws when responseSchema is set', () => {
+      expect(() =>
+        validateGenerateContentConfig({
+          responseSchema: {type: Type.OBJECT},
+        }),
+      ).toThrow('Response schema must be set via LlmAgent.outputSchema.');
+    });
+  });
+
   it('allows transfer to parent and peers by default', () => {
     const subAgent = new LlmAgent({name: 'sub_agent'});
     const agent = new LlmAgent({name: 'test_agent', subAgents: [subAgent]});
@@ -4917,25 +5711,29 @@ describe('LlmAgent canonical fields and config validation', () => {
     expect(toolset.receivedContext).toBe(ctx);
   });
 
-  describe('canonicalBeforeToolCallbacks and canonicalAfterToolCallbacks', () => {
+  describe('canonicalBeforeToolCallbacks, canonicalAfterToolCallbacks, and canonicalOnToolErrorCallbacks', () => {
     it('returns empty arrays when no tool callbacks are configured', () => {
       const agent = new LlmAgent({name: 'test_agent'});
 
       expect(agent.canonicalBeforeToolCallbacks).toEqual([]);
       expect(agent.canonicalAfterToolCallbacks).toEqual([]);
+      expect(agent.canonicalOnToolErrorCallbacks).toEqual([]);
     });
 
     it('normalizes single tool callbacks into single-element arrays', () => {
       const beforeCb: SingleBeforeToolCallback = () => undefined;
       const afterCb: SingleAfterToolCallback = () => undefined;
+      const errorCb: SingleOnToolErrorCallback = () => undefined;
       const agent = new LlmAgent({
         name: 'test_agent',
         beforeToolCallback: beforeCb,
         afterToolCallback: afterCb,
+        onToolErrorCallback: errorCb,
       });
 
       expect(agent.canonicalBeforeToolCallbacks).toEqual([beforeCb]);
       expect(agent.canonicalAfterToolCallbacks).toEqual([afterCb]);
+      expect(agent.canonicalOnToolErrorCallbacks).toEqual([errorCb]);
     });
 
     it('preserves tool callback arrays in order', () => {
@@ -4943,10 +5741,14 @@ describe('LlmAgent canonical fields and config validation', () => {
       const beforeCb2: SingleBeforeToolCallback = async () => undefined;
       const afterCb1: SingleAfterToolCallback = () => undefined;
       const afterCb2: SingleAfterToolCallback = async () => undefined;
+      const errorCb1: SingleOnToolErrorCallback = () => undefined;
+      const errorCb2: SingleOnToolErrorCallback = async () => undefined;
+      const errorCallbacks: OnToolErrorCallback = [errorCb1, errorCb2];
       const agent = new LlmAgent({
         name: 'test_agent',
         beforeToolCallback: [beforeCb1, beforeCb2],
         afterToolCallback: [afterCb1, afterCb2],
+        onToolErrorCallback: errorCallbacks,
       });
 
       expect(agent.canonicalBeforeToolCallbacks).toEqual([
@@ -4954,7 +5756,71 @@ describe('LlmAgent canonical fields and config validation', () => {
         beforeCb2,
       ]);
       expect(agent.canonicalAfterToolCallbacks).toEqual([afterCb1, afterCb2]);
+      expect(agent.canonicalOnToolErrorCallbacks).toEqual([errorCb1, errorCb2]);
     });
+  });
+
+  it('wires onToolErrorCallback through InMemoryRunner for unresolvable and throwing tools', async () => {
+    const failingTool = new FunctionTool({
+      name: 'failingTool',
+      description: 'Throws an error.',
+      parameters: z4.object({}),
+      execute: async () => {
+        throw new Error('tool boom');
+      },
+    });
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(async ({tool}) => ({
+      recovered: tool.name,
+    }));
+    const llm = new CountingMockLlm([
+      functionCallTurn('missingTool', {input: 'v'}),
+      functionCallTurn('failingTool', {}),
+      [{content: {role: 'model', parts: [{text: 'done'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'toolErrorRunnerAgent',
+      model: llm,
+      tools: [failingTool],
+      onToolErrorCallback: onToolError,
+    });
+    const runner = new InMemoryRunner({
+      agent,
+      appName: 'tool-error-callback-app',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'tool-error-callback-app',
+      userId: 'user-1',
+    });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    try {
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run tools'}]},
+      })) {
+        events.push(event);
+      }
+
+      expect(onToolError).toHaveBeenCalledTimes(2);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(events).toHaveLength(5);
+      expect(
+        events.flatMap((e) =>
+          getFunctionResponses(e).map((r) => ({
+            name: r.name,
+            response: r.response,
+          })),
+        ),
+      ).toEqual([
+        {name: 'missingTool', response: {recovered: 'missingTool'}},
+        {name: 'failingTool', response: {recovered: 'failingTool'}},
+      ]);
+      expect(events[4].content?.parts?.[0]?.text).toBe('done');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 
@@ -7050,5 +7916,3177 @@ describe('LlmAgent live outputSchema warning and Aclosing cleanup', () => {
     expect(processLlmRequestSpy).toHaveBeenCalledTimes(1);
     expect(events).toHaveLength(1);
     expect(events[0].content?.parts?.[0]?.functionCall?.name).toBe('abortStep');
+  });
+});
+
+describe('LlmAgent preprocess transfer, short-circuit, and confirmation ordering', () => {
+  it('places confirmation and input request processors before instructions in the default chain', () => {
+    const agent = new LlmAgent({name: 'orderedAgent'});
+    const processors = agent.requestProcessors;
+
+    expect(processors.indexOf(REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR)).toBe(
+      processors.indexOf(AUTH_PREPROCESSOR) + 1,
+    );
+    expect(processors.indexOf(REQUEST_INPUT_LLM_REQUEST_PROCESSOR)).toBe(
+      processors.indexOf(REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR) + 1,
+    );
+    expect(
+      processors.indexOf(REQUEST_INPUT_LLM_REQUEST_PROCESSOR),
+    ).toBeLessThan(processors.indexOf(INSTRUCTIONS_LLM_REQUEST_PROCESSOR));
+  });
+
+  it('dispatches a confirmed transfer_to_agent call directly to the target agent in Runner.runAsync', async () => {
+    const specialistModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Handled by specialist'}]}}],
+    ]);
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'transfer-call-1',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'specialistAgent'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+
+    const specialistAgent = new LlmAgent({
+      name: 'specialistAgent',
+      description: 'Handles specialist inquiries.',
+      model: specialistModel,
+    });
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [specialistAgent],
+      beforeToolCallback: ({tool, context}) => {
+        if (tool.name === 'transfer_to_agent' && !context.toolConfirmation) {
+          context.requestConfirmation({hint: 'Approve transfer?'});
+          return {error: 'Transfer requires user confirmation.'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'transferConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'transferConfirmApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Route me to a specialist'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(specialistModel.callCount).toBe(1);
+    expect(turnTwoEvents).toHaveLength(2);
+    expect(turnTwoEvents[0].author).toBe('coordinatorAgent');
+    expect(turnTwoEvents[0].actions.transferToAgent).toBe('specialistAgent');
+    expect(getFunctionResponses(turnTwoEvents[0])).toEqual([
+      {
+        id: 'transfer-call-1',
+        name: 'transfer_to_agent',
+        response: {result: 'Transfer queued'},
+      },
+    ]);
+    expect(turnTwoEvents[1].author).toBe('specialistAgent');
+    expect(turnTwoEvents[1].content?.parts?.[0]?.text).toBe(
+      'Handled by specialist',
+    );
+  });
+
+  it('short-circuits before calling the model when a confirmed tool sets skipSummarization', async () => {
+    const downstreamSpy = vi.fn();
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const directTool = new FunctionTool({
+      name: 'completeDirectly',
+      description: 'Completes the turn without model summarization.',
+      parameters: z4.object({item: z4.string()}),
+      requireConfirmation: true,
+      execute: ({item}, toolContext) => {
+        if (toolContext) {
+          toolContext.actions.skipSummarization = true;
+        }
+        return {result: `Done: ${item}`};
+      },
+    });
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'skip-call-1',
+                  name: 'completeDirectly',
+                  args: {item: 'order-7'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [{content: {role: 'model', parts: [{text: 'Unexpected summary'}]}}],
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'skipSummarizationAgent',
+      model,
+      tools: [directTool],
+    });
+    agent.requestProcessors.push(new DownstreamProbeProcessor());
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'skipApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'skipApp',
+      agent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Complete order-7'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(model.callCount).toBe(1);
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+    expect(turnTwoEvents).toHaveLength(1);
+    expect(turnTwoEvents[0].actions.skipSummarization).toBe(true);
+    expect(getFunctionResponses(turnTwoEvents[0])).toEqual([
+      {
+        id: 'skip-call-1',
+        name: 'completeDirectly',
+        response: {result: 'Done: order-7'},
+      },
+    ]);
+  });
+
+  it('short-circuits remaining processors and the model call when a request processor sets endInvocation', async () => {
+    const downstreamSpy = vi.fn();
+    let endingProcessorRuns = 0;
+    class EndingRequestProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        endingProcessorRuns += 1;
+        if (endingProcessorRuns > 2) {
+          return;
+        }
+        invocationContext.endInvocation = true;
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'ended-call-1',
+                  name: 'checkGate',
+                  response: {status: 'halted'},
+                },
+              },
+            ],
+          },
+        });
+      }
+    }
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const model = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Unexpected response'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'endingPreprocessAgent',
+      model,
+      requestProcessors: [
+        new EndingRequestProcessor(),
+        new DownstreamProbeProcessor(),
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'endInvocationApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'endInvocationApp',
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Proceed'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(endingProcessorRuns).toBe(1);
+    expect(model.callCount).toBe(0);
+    expect(downstreamSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(getFunctionResponses(events[0])).toEqual([
+      {
+        id: 'ended-call-1',
+        name: 'checkGate',
+        response: {status: 'halted'},
+      },
+    ]);
+  });
+
+  it('exposes stateDelta written by a confirmed tool to instruction placeholders on the resumption turn', async () => {
+    const capturedSystemInstructions: Array<ContentUnion | undefined> = [];
+    const approveTool = new FunctionTool({
+      name: 'issueApproval',
+      description: 'Writes approval state after user confirmation.',
+      parameters: z4.object({code: z4.string()}),
+      requireConfirmation: true,
+      execute: ({code}, toolContext) => {
+        toolContext?.state.set('approvalCode', code);
+        if (toolContext) {
+          toolContext.actions.stateDelta['ticketId'] = 'T-99';
+        }
+        return {status: 'approved'};
+      },
+    });
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'approve-call-1',
+                  name: 'issueApproval',
+                  args: {code: 'OK-42'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [{content: {role: 'model', parts: [{text: 'Approval recorded'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'statefulConfirmAgent',
+      model,
+      instruction: 'Approval code: {approvalCode?}, Ticket: {ticketId?}.',
+      tools: [approveTool],
+      beforeModelCallback: ({request}) => {
+        capturedSystemInstructions.push(request.config?.systemInstruction);
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'stateDeltaConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'stateDeltaConfirmApp',
+      agent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Issue approval OK-42'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(model.callCount).toBe(2);
+    expect(
+      systemInstructionIncludes(
+        capturedSystemInstructions[0],
+        'Approval code: , Ticket: .',
+      ),
+    ).toBe(true);
+    expect(
+      systemInstructionIncludes(
+        capturedSystemInstructions[1],
+        'Approval code: OK-42, Ticket: T-99.',
+      ),
+    ).toBe(true);
+    expect(
+      turnTwoEvents[turnTwoEvents.length - 1].content?.parts?.[0]?.text,
+    ).toBe('Approval recorded');
+  });
+
+  it('continues to the model call when a request processor yields a non-function-response event', async () => {
+    class MetadataRequestProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          actions: {stateDelta: {preprocessReady: true}},
+        });
+      }
+    }
+
+    const model = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Model answered'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'metadataPreprocessAgent',
+      model,
+      requestProcessors: [
+        new MetadataRequestProcessor(),
+        CONTENT_REQUEST_PROCESSOR,
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'metadataPreprocessApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'metadataPreprocessApp',
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(model.callCount).toBe(1);
+    expect(events).toHaveLength(2);
+    expect(events[0].actions.stateDelta).toEqual({preprocessReady: true});
+    expect(events[1].content?.parts?.[0]?.text).toBe('Model answered');
+  });
+
+  it('ignores foreign-author and child-branch transferToAgent events yielded during preprocess', async () => {
+    const downstreamSpy = vi.fn();
+    let processorCompleted = false;
+
+    class NestedTransferRequestProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'nestedWorkflowAgent',
+          branch: invocationContext.branch,
+          actions: {transferToAgent: 'missingNestedSubAgent'},
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          branch: 'nestedWorkflow@call-1',
+          actions: {transferToAgent: 'outerSubAgent'},
+        });
+        processorCompleted = true;
+      }
+    }
+
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const subAgentModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Unexpected sub-agent'}]}}],
+    ]);
+    const outerModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Outer model answered'}]}}],
+    ]);
+    const subAgent = new LlmAgent({
+      name: 'outerSubAgent',
+      description: 'Sub-agent in outer tree.',
+      model: subAgentModel,
+    });
+    const outerAgent = new LlmAgent({
+      name: 'outerAgent',
+      model: outerModel,
+      subAgents: [subAgent],
+      requestProcessors: [
+        new NestedTransferRequestProcessor(),
+        new DownstreamProbeProcessor(),
+        CONTENT_REQUEST_PROCESSOR,
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'nestedTransferPreprocessApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'nestedTransferPreprocessApp',
+      agent: outerAgent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Resume nested workflow'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(processorCompleted).toBe(true);
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+    expect(subAgentModel.callCount).toBe(0);
+    expect(outerModel.callCount).toBe(1);
+    expect(events).toHaveLength(3);
+    expect(events[2].author).toBe('outerAgent');
+    expect(events[2].content?.parts?.[0]?.text).toBe('Outer model answered');
+  });
+
+  it('ignores foreign-author and child-branch skipSummarization events yielded during preprocess', async () => {
+    const downstreamSpy = vi.fn();
+
+    class NestedFinalResponseProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'nestedWorkflowAgent',
+          branch: invocationContext.branch,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'nested-call-1',
+                  name: 'nestedTool',
+                  args: {},
+                },
+              },
+            ],
+          },
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'nestedWorkflowAgent',
+          branch: invocationContext.branch,
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'nested-call-1',
+                  name: 'nestedTool',
+                  response: {result: 'foreign done'},
+                },
+              },
+            ],
+          },
+          actions: {skipSummarization: true},
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          branch: 'nestedWorkflow@call-2',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'nested-call-2',
+                  name: 'nestedTool',
+                  args: {},
+                },
+              },
+            ],
+          },
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          branch: 'nestedWorkflow@call-2',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'nested-call-2',
+                  name: 'nestedTool',
+                  response: {result: 'child branch done'},
+                },
+              },
+            ],
+          },
+          actions: {skipSummarization: true},
+        });
+      }
+    }
+
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const outerModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Outer model continued'}]}}],
+    ]);
+    const outerAgent = new LlmAgent({
+      name: 'outerSkipAgent',
+      model: outerModel,
+      requestProcessors: [
+        new NestedFinalResponseProcessor(),
+        new DownstreamProbeProcessor(),
+        CONTENT_REQUEST_PROCESSOR,
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'nestedSkipPreprocessApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'nestedSkipPreprocessApp',
+      agent: outerAgent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Continue after nested tool'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+    expect(outerModel.callCount).toBe(1);
+    expect(events).toHaveLength(5);
+    expect(events[4].author).toBe('outerSkipAgent');
+    expect(events[4].content?.parts?.[0]?.text).toBe('Outer model continued');
+  });
+
+  it('does not call the source model again when a confirmed transfer target yields zero events', async () => {
+    class SilentTargetAgent extends BaseAgent {
+      runCount = 0;
+
+      // eslint-disable-next-line require-yield -- silent test target performs side effects without emitting events
+      protected override async *runAsyncImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        this.runCount += 1;
+      }
+
+      // eslint-disable-next-line require-yield -- silent test target emits no live events
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        this.runCount += 1;
+      }
+    }
+
+    const silentTarget = new SilentTargetAgent({
+      name: 'silentTarget',
+      description: 'Performs background work without emitting events.',
+    });
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'silent-transfer-1',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'silentTarget'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [silentTarget],
+      beforeToolCallback: ({tool, context}) => {
+        if (tool.name === 'transfer_to_agent' && !context.toolConfirmation) {
+          context.requestConfirmation({hint: 'Approve silent transfer?'});
+          return {error: 'Transfer requires user confirmation.'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'silentTransferConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'silentTransferConfirmApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hand off silently'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(silentTarget.runCount).toBe(1);
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(turnTwoEvents).toHaveLength(1);
+    expect(turnTwoEvents[0].author).toBe('coordinatorAgent');
+    expect(turnTwoEvents[0].actions.transferToAgent).toBe('silentTarget');
+    expect(getFunctionResponses(turnTwoEvents[0])).toEqual([
+      {
+        id: 'silent-transfer-1',
+        name: 'transfer_to_agent',
+        response: {result: 'Transfer queued'},
+      },
+    ]);
+  });
+
+  it('does not call the source model again when a confirmed transfer target pauses on pauseOnToolCalls', async () => {
+    const targetToolSpy = vi.fn(() => ({status: 'executed'}));
+    const targetTool = new FunctionTool({
+      name: 'targetAction',
+      description: 'Runs a target action.',
+      parameters: z4.object({}),
+      execute: targetToolSpy,
+    });
+    const targetModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'target-tool-1',
+                  name: 'targetAction',
+                  args: {},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected target follow-up'}],
+          },
+        },
+      ],
+    ]);
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'pause-transfer-1',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'pausedTarget'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+
+    const pausedTarget = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Calls a tool that pauses on pauseOnToolCalls.',
+      model: targetModel,
+      tools: [targetTool],
+    });
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [pausedTarget],
+      beforeToolCallback: ({tool, context}) => {
+        if (tool.name === 'transfer_to_agent' && !context.toolConfirmation) {
+          context.requestConfirmation({hint: 'Approve transfer?'});
+          return {error: 'Transfer requires user confirmation.'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'pauseTransferConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'pauseTransferConfirmApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Transfer to pausedTarget'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+      runConfig: {pauseOnToolCalls: true},
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(targetModel.callCount).toBe(1);
+    expect(targetToolSpy).not.toHaveBeenCalled();
+    expect(turnTwoEvents).toHaveLength(2);
+    expect(turnTwoEvents[0].author).toBe('coordinatorAgent');
+    expect(turnTwoEvents[0].actions.transferToAgent).toBe('pausedTarget');
+    expect(turnTwoEvents[1].author).toBe('pausedTarget');
+    expect(getFunctionCalls(turnTwoEvents[1])).toEqual([
+      {
+        id: 'target-tool-1',
+        name: 'targetAction',
+        args: {},
+      },
+    ]);
+  });
+});
+
+describe('LlmAgent context caching and static instructions', () => {
+  const BASE_EPOCH_SECONDS = 1_700_000_000;
+
+  class RequestCapturingLlm extends BaseLlm {
+    readonly capturedRequests: LlmRequest[] = [];
+    private callIndex = 0;
+
+    constructor(private readonly turns: LlmResponse[][]) {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      this.capturedRequests.push({
+        ...llmRequest,
+        contents: llmRequest.contents.map((content) => ({
+          ...content,
+          parts: content.parts ? [...content.parts] : undefined,
+        })),
+        config: llmRequest.config ? {...llmRequest.config} : undefined,
+        cacheMetadata: llmRequest.cacheMetadata
+          ? {...llmRequest.cacheMetadata}
+          : undefined,
+      });
+      const responses = this.turns[this.callIndex] ?? [];
+      this.callIndex += 1;
+      for (const response of responses) {
+        yield response;
+      }
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used in these tests.');
+    }
+  }
+
+  it('populates cacheConfig, incremented cacheMetadata, and cacheableContentsTokenCount via default request processors', async () => {
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    });
+    const priorCache = createCacheMetadata({
+      cacheName:
+        'projects/test-project/locations/us-central1/cachedContents/cache-1',
+      expireTime: BASE_EPOCH_SECONDS + 1800,
+      fingerprint: 'fp-1',
+      invocationsUsed: 2,
+      contentsCount: 4,
+      createdAt: BASE_EPOCH_SECONDS - 60,
+    });
+    const model = new RequestCapturingLlm([
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Cached answer'}]},
+          partial: false,
+        },
+      ],
+    ]);
+    const agent = new LlmAgent({
+      name: 'cachingAgent',
+      model,
+    });
+    const session = createSession({
+      id: 'sess-cache-default',
+      appName: 'cache-app',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-prev',
+          author: 'cachingAgent',
+          cacheMetadata: priorCache,
+          usageMetadata: {promptTokenCount: 2048},
+        }),
+        createEvent({
+          invocationId: 'inv-curr',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Continue'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-curr',
+      agent,
+      session,
+      contextCacheConfig: cacheConfig,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const _ of agent.runAsync(ctx)) {
+      // consume stream
+    }
+
+    expect(model.capturedRequests).toHaveLength(1);
+    const req = model.capturedRequests[0];
+    expect(req?.cacheConfig).toEqual(cacheConfig);
+    expect(req?.cacheMetadata).toEqual({
+      ...priorCache,
+      invocationsUsed: 3,
+    });
+    expect(req?.cacheableContentsTokenCount).toBe(2048);
+  });
+
+  it('routes multimodal staticInstruction to index 0 and fences dynamic instruction through the default processor chain', async () => {
+    const fileUri = 'gs://test-bucket/manual.pdf';
+    const model = new RequestCapturingLlm([
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Reviewed manual'}]},
+          partial: false,
+        },
+      ],
+    ]);
+    const agent = new LlmAgent({
+      name: 'staticFlowAgent',
+      model,
+      staticInstruction: {
+        role: 'user',
+        parts: [
+          {text: 'Literal {placeholder} policy'},
+          {fileData: {fileUri, mimeType: 'application/pdf'}},
+        ],
+      },
+      instruction: 'Active customer tier: {tier}',
+    });
+    const session = createSession({
+      id: 'sess-static-flow',
+      appName: 'static-app',
+      userId: 'user-1',
+      state: {placeholder: 'ignored', tier: 'gold'},
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Turn 1'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'staticFlowAgent',
+          content: {role: 'model', parts: [{text: 'Reply 1'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Turn 2'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-2',
+      agent,
+      session,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const _ of agent.runAsync(ctx)) {
+      // consume stream
+    }
+
+    expect(model.capturedRequests).toHaveLength(1);
+    const req = model.capturedRequests[0];
+    expect(req?.config?.systemInstruction).toContain(
+      'Literal {placeholder} policy',
+    );
+    expect(req?.config?.systemInstruction).toContain(
+      `[Reference to file data: file_data_0 (URI: ${fileUri}, type: application/pdf)]`,
+    );
+    expect(req?.contents).toHaveLength(5);
+    expect(req?.contents[0]?.parts?.[0]?.text).toBe(
+      'Referenced file data: file_data_0',
+    );
+    expect(req?.contents[0]?.parts?.[1]?.fileData?.fileUri).toBe(fileUri);
+    const dynamicText = req?.contents[1]?.parts?.[0]?.text ?? '';
+    expect(dynamicText).toContain(INSTRUCTION_BEGIN);
+    expect(dynamicText).toContain(INSTRUCTION_END);
+    expect(dynamicText).toContain('Active customer tier: gold');
+    expect(req?.contents[2]?.parts?.[0]?.text).toBe('Turn 1');
+    expect(req?.contents[3]?.parts?.[0]?.text).toBe('Reply 1');
+    expect(req?.contents[4]?.parts?.[0]?.text).toBe('Turn 2');
+  });
+
+  it('emits content-less cacheMetadata responses in postprocess while suppressing empty content parts', async () => {
+    const cacheMetadata = createCacheMetadata({
+      cacheName:
+        'projects/test-project/locations/us-central1/cachedContents/cache-meta',
+      expireTime: BASE_EPOCH_SECONDS + 1800,
+      fingerprint: 'fp-meta',
+      invocationsUsed: 1,
+      contentsCount: 2,
+      createdAt: BASE_EPOCH_SECONDS,
+    });
+
+    const contentlessModel = new RequestCapturingLlm([
+      [{partial: false, cacheMetadata}],
+    ]);
+    const contentlessAgent = new LlmAgent({
+      name: 'contentlessCacheAgent',
+      model: contentlessModel,
+    });
+    const contentlessEvents: Event[] = [];
+    for await (const event of contentlessAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-meta-only',
+        agent: contentlessAgent,
+        session: createSession({
+          id: 'sess-meta-only',
+          appName: 'cache-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      }),
+    )) {
+      contentlessEvents.push(event);
+    }
+
+    expect(contentlessEvents).toHaveLength(1);
+    expect(contentlessEvents[0]?.cacheMetadata).toEqual(cacheMetadata);
+    expect(contentlessEvents[0]?.content).toBeUndefined();
+
+    const emptyPartsModel = new RequestCapturingLlm([
+      [
+        {
+          content: {role: 'model', parts: []},
+          partial: false,
+          cacheMetadata,
+        },
+      ],
+    ]);
+    const emptyPartsAgent = new LlmAgent({
+      name: 'emptyPartsCacheAgent',
+      model: emptyPartsModel,
+    });
+    const emptyPartsEvents: Event[] = [];
+    for await (const event of emptyPartsAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-empty-parts',
+        agent: emptyPartsAgent,
+        session: createSession({
+          id: 'sess-empty-parts',
+          appName: 'cache-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      }),
+    )) {
+      emptyPartsEvents.push(event);
+    }
+
+    expect(emptyPartsEvents).toEqual([]);
+  });
+
+  it('persists and reuses streamed cacheMetadata without usageMetadata across steps and increments on the next turn', async () => {
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    });
+    const createdCache = createCacheMetadata({
+      cacheName:
+        'projects/test-project/locations/us-central1/cachedContents/stream-cache',
+      expireTime: BASE_EPOCH_SECONDS + 1800,
+      fingerprint: 'fp-stream',
+      invocationsUsed: 1,
+      contentsCount: 3,
+      createdAt: BASE_EPOCH_SECONDS,
+    });
+
+    const lookupTool = new FunctionTool({
+      name: 'lookupOrder',
+      description: 'Looks up an order status.',
+      execute: async () => ({status: 'shipped'}),
+    });
+
+    const model = new RequestCapturingLlm([
+      // Turn 1, Step 1: tool-call-only SSE stream ending with synthesized cacheMetadata without usageMetadata.
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'call-order-1',
+                  name: 'lookupOrder',
+                  args: {},
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+        {
+          partial: false,
+          cacheMetadata: createdCache,
+        },
+      ],
+      // Turn 1, Step 2: final answer within the same invocation.
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Your order has shipped.'}]},
+          partial: false,
+        },
+      ],
+      // Turn 2: new invocation on the same session.
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Anything else?'}]},
+          partial: false,
+        },
+      ],
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'streamCacheAgent',
+      model,
+      tools: [lookupTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'stream-cache-app',
+      userId: 'user-1',
+    });
+
+    async function runTurn(invocationId: string, text: string): Promise<void> {
+      await sessionService.appendEvent({
+        session,
+        event: createEvent({
+          invocationId,
+          author: 'user',
+          content: {role: 'user', parts: [{text}]},
+        }),
+      });
+      const ctx = new InvocationContext({
+        invocationId,
+        agent,
+        session,
+        sessionService,
+        contextCacheConfig: cacheConfig,
+        runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+        pluginManager: new PluginManager([]),
+      });
+      for await (const event of agent.runAsync(ctx)) {
+        if (!event.partial) {
+          await sessionService.appendEvent({session, event});
+        }
+      }
+    }
+
+    await runTurn('inv-turn-1', 'Check my order.');
+    await runTurn('inv-turn-2', 'Thanks!');
+
+    expect(model.capturedRequests).toHaveLength(3);
+    // Step 1 had no prior cache metadata.
+    expect(model.capturedRequests[0]?.cacheMetadata).toBeUndefined();
+    // Step 2 in the same invocation reused persisted cacheMetadata without incrementing.
+    expect(model.capturedRequests[1]?.cacheMetadata).toEqual(createdCache);
+    expect(model.capturedRequests[1]?.cacheMetadata?.invocationsUsed).toBe(1);
+    // Turn 2 in a new invocation incremented invocationsUsed.
+    expect(model.capturedRequests[2]?.cacheMetadata).toEqual({
+      ...createdCache,
+      invocationsUsed: 2,
+    });
+
+    const persistedSession = await sessionService.getSession({
+      appName: 'stream-cache-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    const persistedCacheEvents =
+      persistedSession?.events.filter((e) => e.cacheMetadata !== undefined) ??
+      [];
+    expect(persistedCacheEvents).toHaveLength(1);
+    expect(persistedCacheEvents[0]?.cacheMetadata).toEqual(createdCache);
+    expect(persistedCacheEvents[0]?.content).toBeUndefined();
+  });
+});
+
+describe('LlmAgent resumable pause handling', () => {
+  class CountingScriptedLlm extends BaseLlm {
+    callCount = 0;
+
+    constructor(private readonly responses: LlmResponse[]) {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(): AsyncGenerator<
+      LlmResponse,
+      void,
+      void
+    > {
+      const response = this.responses[this.callCount];
+      this.callCount += 1;
+      if (response) {
+        yield response;
+      }
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connection not used in this test.');
+    }
+  }
+
+  it('pauses after completing step 1 tool execution on a resumable long-running call without a second LLM call', async () => {
+    const toolExecuted = vi.fn(async () => ({status: 'pending', ticketId: 42}));
+    const longRunningTool = new LongRunningFunctionTool({
+      name: 'startApproval',
+      description: 'Starts an approval flow.',
+      execute: toolExecuted,
+    });
+    const llm = new CountingScriptedLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-lro-pause',
+                name: 'startApproval',
+                args: {},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'unexpected second llm call'}]},
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'resumableLroAgent',
+      model: llm,
+      tools: [longRunningTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'resumable-lro-app',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'resumable-lro-app',
+      agent,
+      sessionService,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start approval'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(toolExecuted).toHaveBeenCalledOnce();
+    expect(llm.callCount).toBe(1);
+    expect(
+      events.some((e) => e.longRunningToolIds?.includes('fc-lro-pause')),
+    ).toBe(true);
+    expect(
+      events.some((e) =>
+        getFunctionResponses(e).some((fr) => fr.id === 'fc-lro-pause'),
+      ),
+    ).toBe(true);
+  });
+
+  it('continues to step 2 summarization when a synchronous NodeTool completes in a resumable run', async () => {
+    const syncNode = node(
+      (_ctx, input: {value: number}) => ({doubled: input.value * 2}),
+      {
+        name: 'computeDouble',
+        inputSchema: z3.object({value: z3.number()}),
+      },
+    );
+    const llm = new CountingScriptedLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-sync-node',
+                name: 'computeDouble',
+                args: {value: 21},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'The doubled result is 42.'}]},
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'resumableNodeToolAgent',
+      model: llm,
+      tools: [syncNode],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'resumable-node-tool-app',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'resumable-node-tool-app',
+      agent,
+      sessionService,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'double 21'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(llm.callCount).toBe(2);
+    expect(
+      events.some(
+        (e) => e.content?.parts?.[0]?.text === 'The doubled result is 42.',
+      ),
+    ).toBe(true);
+  });
+
+  it('preserves step 2 summarization for long-running tools when resumabilityConfig is unset', async () => {
+    const longRunningTool = new LongRunningFunctionTool({
+      name: 'startNonResumable',
+      description: 'Returns a pending handle.',
+      execute: async () => ({status: 'queued'}),
+    });
+    const llm = new CountingScriptedLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-non-resumable',
+                name: 'startNonResumable',
+                args: {},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'Your job is queued.'}]},
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'nonResumableLroAgent',
+      model: llm,
+      tools: [longRunningTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'non-resumable-lro-app',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'non-resumable-lro-app',
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'queue job'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(llm.callCount).toBe(2);
+    expect(
+      events.some((e) => e.content?.parts?.[0]?.text === 'Your job is queued.'),
+    ).toBe(true);
+  });
+});
+
+describe('LlmAgent search tool multi-tool bypass wrapping', () => {
+  it('wraps GoogleSearchTool with bypassMultiToolsLimit into GoogleSearchAgentTool when paired with another tool', async () => {
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const fakeLlm = new MockLlm(null);
+    const agent = new LlmAgent({
+      name: 'searchMultiAgent',
+      model: fakeLlm,
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const ctx = await createReadonlyContext(agent);
+
+    const resolved = await agent.canonicalTools(ctx);
+
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0]?.name).toBe('helperTool');
+    expect(isGoogleSearchAgentTool(resolved[1])).toBe(true);
+    expect(resolved[1]?.name).toBe('google_search_agent');
+    if (isGoogleSearchAgentTool(resolved[1])) {
+      expect(resolved[1]._getDeclaration()).toEqual(
+        expect.objectContaining({name: 'google_search_agent'}),
+      );
+    }
+
+    vi.stubEnv('GEMINI_API_KEY', 'test-key');
+    try {
+      const stringModelAgent = new LlmAgent({
+        name: 'searchMultiStrModel',
+        model: 'gemini-flash-latest',
+        tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+      });
+      const strResolved = await stringModelAgent.canonicalTools(
+        await createReadonlyContext(stringModelAgent),
+      );
+      expect(isGoogleSearchAgentTool(strResolved[1])).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps GoogleSearchTool unwrapped when bypassMultiToolsLimit is false or when it is the sole tool', async () => {
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const noBypassAgent = new LlmAgent({
+      name: 'searchNoBypassAgent',
+      model: new MockLlm(null),
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: false})],
+    });
+    const noBypassTools = await noBypassAgent.canonicalTools(
+      await createReadonlyContext(noBypassAgent),
+    );
+    expect(noBypassTools).toHaveLength(2);
+    expect(isGoogleSearchTool(noBypassTools[1])).toBe(true);
+    expect(noBypassTools[1]?.name).toBe('google_search');
+
+    // Also verifies canonicalModel is not evaluated prematurely when sole tool has bypass=true.
+    const soleModelLessAgent = new LlmAgent({
+      name: 'soleSearchAgent',
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const soleTools = await soleModelLessAgent.canonicalTools(
+      await createReadonlyContext(soleModelLessAgent),
+    );
+    expect(soleTools).toHaveLength(1);
+    expect(isGoogleSearchTool(soleTools[0])).toBe(true);
+  });
+
+  it('replaces VertexAiSearchTool with DiscoveryEngineSearchTool when bypassMultiToolsLimit is true alongside other tools and forwards custom metadata and options', async () => {
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const dataStoreSpecs = [
+      {
+        dataStore:
+          'projects/p/locations/global/collections/default_collection/dataStores/ds-1',
+        filter: 'category = "docs"',
+      },
+    ];
+    const agent = new LlmAgent({
+      name: 'vaisMultiAgent',
+      model: new MockLlm(null),
+      tools: [
+        otherTool,
+        new VertexAiSearchTool({
+          searchEngineId:
+            'projects/p/locations/global/collections/default_collection/engines/eng-1',
+          dataStoreSpecs,
+          filter: 'lang = "en"',
+          maxResults: 5,
+          bypassMultiToolsLimit: true,
+          name: 'customSearch',
+          description: 'Custom enterprise search description.',
+        }),
+      ],
+    });
+    const resolved = await agent.canonicalTools(
+      await createReadonlyContext(agent),
+    );
+
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0]?.name).toBe('helperTool');
+    const replaced = resolved[1];
+    expect(isDiscoveryEngineSearchTool(replaced)).toBe(true);
+    expect(replaced?.name).toBe('customSearch');
+    expect(replaced?.description).toBe('Custom enterprise search description.');
+    if (isDiscoveryEngineSearchTool(replaced)) {
+      expect(replaced.servingConfig).toBe(
+        'projects/p/locations/global/collections/default_collection/engines/eng-1/servingConfigs/default_config',
+      );
+      expect(replaced.searchEngineId).toBe(
+        'projects/p/locations/global/collections/default_collection/engines/eng-1',
+      );
+      expect(replaced.dataStoreSpecs).toEqual(dataStoreSpecs);
+      expect(replaced.filter).toBe('lang = "en"');
+      expect(replaced.maxResults).toBe(5);
+
+      const request: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const context = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-vais-req',
+          agent,
+          session: createSession({id: 'sess-vais', appName: 'vais-app'}),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      await replaced.processLlmRequest({
+        toolContext: context,
+        llmRequest: request,
+      });
+      expect(request.toolsDict['customSearch']).toBe(replaced);
+      const firstTool = request.config?.tools?.[0];
+      expect(
+        firstTool && 'functionDeclarations' in firstTool
+          ? firstTool.functionDeclarations?.[0]
+          : undefined,
+      ).toMatchObject({
+        name: 'customSearch',
+        description: 'Custom enterprise search description.',
+      });
+    }
+  });
+
+  it('wraps bypassed search tools when reachable transfer targets exist and leaves unbypassed or isolated search tools unwrapped', async () => {
+    const model = new MockLlm(null);
+    const searchWithSubAgent = new LlmAgent({
+      name: 'searchWithSub',
+      model,
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+      subAgents: [new LlmAgent({name: 'childAgent'})],
+    });
+    const subResolved = await searchWithSubAgent.canonicalTools();
+    expect(isGoogleSearchAgentTool(subResolved[0])).toBe(true);
+
+    const vaisInHierarchy = new LlmAgent({
+      name: 'vaisWithParent',
+      model,
+      tools: [
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          bypassMultiToolsLimit: true,
+        }),
+      ],
+    });
+    new LlmAgent({
+      name: 'parentOrchestrator',
+      model,
+      subAgents: [vaisInHierarchy],
+    });
+    const hierarchyResolved = await vaisInHierarchy.canonicalTools();
+    expect(isDiscoveryEngineSearchTool(hierarchyResolved[0])).toBe(true);
+
+    const isolatedLeaf = new LlmAgent({
+      name: 'isolatedLeaf',
+      model,
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
+    });
+    new LlmAgent({
+      name: 'parentWithIsolatedLeaf',
+      model,
+      subAgents: [isolatedLeaf],
+    });
+    const isolatedResolved = await isolatedLeaf.canonicalTools();
+    expect(isGoogleSearchTool(isolatedResolved[0])).toBe(true);
+    expect(isolatedResolved[0]?.name).toBe('google_search');
+
+    const noBypassHierarchy = new LlmAgent({
+      name: 'noBypassLeaf',
+      model,
+      tools: [
+        GOOGLE_SEARCH,
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          bypassMultiToolsLimit: false,
+        }),
+      ],
+    });
+    const noBypassResolved = await noBypassHierarchy.canonicalTools();
+    expect(isGoogleSearchTool(noBypassResolved[0])).toBe(true);
+    expect(isVertexAiSearchTool(noBypassResolved[1])).toBe(true);
+  });
+
+  it('wraps bypassed search tools during runOneStepAsync when task mode or SetModelResponseTool adds a framework tool', async () => {
+    class RequestCapturingLlm extends BaseLlm {
+      readonly capturedRequests: LlmRequest[] = [];
+
+      constructor() {
+        super({model: 'custom-non-gemini-model'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        this.capturedRequests.push(llmRequest);
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: 'done'}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Not used.');
+      }
+    }
+
+    const taskLlm = new RequestCapturingLlm();
+    const taskSearchAgent = new LlmAgent({
+      name: 'taskSearchAgent',
+      model: taskLlm,
+      mode: 'task',
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const taskCtx = new InvocationContext({
+      invocationId: 'inv-task-search',
+      agent: taskSearchAgent,
+      session: createSession({id: 'sess-task-search', appName: 'search-app'}),
+      pluginManager: new PluginManager(),
+      userContent: {role: 'user', parts: [{text: 'search something'}]},
+    });
+    for await (const _ of taskSearchAgent.runAsync(taskCtx)) {
+      // consume stream
+    }
+    expect(taskLlm.capturedRequests).toHaveLength(1);
+    expect(taskLlm.capturedRequests[0]?.toolsDict['finish_task']).toBeDefined();
+    expect(
+      isGoogleSearchAgentTool(
+        taskLlm.capturedRequests[0]?.toolsDict['google_search_agent'],
+      ),
+    ).toBe(true);
+
+    const structuredLlm = new RequestCapturingLlm();
+    const structuredVaisAgent = new LlmAgent({
+      name: 'structuredVaisAgent',
+      model: structuredLlm,
+      outputSchema: z4.object({summary: z4.string()}),
+      tools: [
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          bypassMultiToolsLimit: true,
+        }),
+      ],
+    });
+    const structuredCtx = new InvocationContext({
+      invocationId: 'inv-structured-vais',
+      agent: structuredVaisAgent,
+      session: createSession({
+        id: 'sess-structured-vais',
+        appName: 'search-app',
+      }),
+      pluginManager: new PluginManager(),
+      userContent: {role: 'user', parts: [{text: 'summarize docs'}]},
+    });
+    for await (const _ of structuredVaisAgent.runAsync(structuredCtx)) {
+      // consume stream
+    }
+    expect(structuredLlm.capturedRequests).toHaveLength(1);
+    expect(
+      structuredLlm.capturedRequests[0]?.toolsDict[
+        SET_MODEL_RESPONSE_TOOL_NAME
+      ],
+    ).toBeDefined();
+    expect(
+      isDiscoveryEngineSearchTool(
+        structuredLlm.capturedRequests[0]?.toolsDict['discovery_engine_search'],
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps bypassed search tools across beforeToolSelection filtering in task mode and structured-output runs', async () => {
+    class RequestCapturingLlm extends BaseLlm {
+      readonly capturedRequests: LlmRequest[] = [];
+
+      constructor() {
+        super({model: 'custom-non-gemini-model'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        this.capturedRequests.push(llmRequest);
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: 'done'}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Not used.');
+      }
+    }
+
+    class FilteringPlugin extends BasePlugin {
+      readonly seenToolNames: string[] = [];
+
+      constructor(private readonly keepTools: boolean) {
+        super('searchFilterPlugin');
+      }
+
+      override async beforeToolSelection(params: {
+        callbackContext: Context;
+        tools: Readonly<Record<string, BaseTool>>;
+      }): Promise<Record<string, BaseTool>> {
+        this.seenToolNames.push(...Object.keys(params.tools));
+        return this.keepTools ? {...params.tools} : {};
+      }
+    }
+
+    const taskLlm = new RequestCapturingLlm();
+    const taskAgent = new LlmAgent({
+      name: 'taskFilterSearchAgent',
+      model: taskLlm,
+      mode: 'task',
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const taskCanonical = await taskAgent.canonicalTools(
+      await createReadonlyContext(taskAgent),
+    );
+    expect(taskCanonical).toHaveLength(1);
+    expect(isGoogleSearchAgentTool(taskCanonical[0])).toBe(true);
+
+    const keepTaskPlugin = new FilteringPlugin(true);
+    for await (const _ of taskAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-task-filter-keep',
+        agent: taskAgent,
+        session: createSession({id: 'sess-task-keep', appName: 'search-app'}),
+        pluginManager: new PluginManager([keepTaskPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(keepTaskPlugin.seenToolNames).toEqual(['google_search_agent']);
+    expect(
+      isGoogleSearchAgentTool(
+        taskLlm.capturedRequests[0]?.toolsDict['google_search_agent'],
+      ),
+    ).toBe(true);
+
+    const dropTaskPlugin = new FilteringPlugin(false);
+    for await (const _ of taskAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-task-filter-drop',
+        agent: taskAgent,
+        session: createSession({id: 'sess-task-drop', appName: 'search-app'}),
+        pluginManager: new PluginManager([dropTaskPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(
+      taskLlm.capturedRequests[1]?.toolsDict['google_search_agent'],
+    ).toBeUndefined();
+
+    const structuredLlm = new RequestCapturingLlm();
+    const structuredAgent = new LlmAgent({
+      name: 'structuredFilterSearchAgent',
+      model: structuredLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const keepStructuredPlugin = new FilteringPlugin(true);
+    for await (const _ of structuredAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-structured-filter-keep',
+        agent: structuredAgent,
+        session: createSession({
+          id: 'sess-structured-keep',
+          appName: 'search-app',
+        }),
+        pluginManager: new PluginManager([keepStructuredPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(keepStructuredPlugin.seenToolNames).toEqual(['google_search']);
+    expect(
+      isGoogleSearchAgentTool(
+        structuredLlm.capturedRequests[0]?.toolsDict['google_search_agent'],
+      ),
+    ).toBe(true);
+    expect(
+      structuredLlm.capturedRequests[0]?.toolsDict[
+        SET_MODEL_RESPONSE_TOOL_NAME
+      ],
+    ).toBeDefined();
+
+    const dropStructuredPlugin = new FilteringPlugin(false);
+    for await (const _ of structuredAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-structured-filter-drop',
+        agent: structuredAgent,
+        session: createSession({
+          id: 'sess-structured-drop',
+          appName: 'search-app',
+        }),
+        pluginManager: new PluginManager([dropStructuredPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(
+      structuredLlm.capturedRequests[1]?.toolsDict['google_search_agent'],
+    ).toBeUndefined();
+  });
+
+  it('uses the registered DiscoveryEngineSearchTool constructor before falling back to dynamic import', async () => {
+    expect(getRegisteredDiscoveryEngineSearchTool()).toBe(
+      DiscoveryEngineSearchTool,
+    );
+
+    const receivedOptions: Array<
+      ConstructorParameters<DiscoveryEngineSearchToolConstructor>[0]
+    > = [];
+    const createdInstances: BaseTool[] = [];
+
+    class RegisteredSearchToolStub extends BaseTool {
+      constructor(
+        options: ConstructorParameters<DiscoveryEngineSearchToolConstructor>[0],
+      ) {
+        super({
+          name: options.name ?? 'stubDiscoveryEngineSearch',
+          description: options.description ?? 'Stub description.',
+        });
+        receivedOptions.push(options);
+        createdInstances.push(this);
+      }
+
+      override async runAsync(): Promise<unknown> {
+        return {status: 'success', results: []};
+      }
+    }
+
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const agent = new LlmAgent({
+      name: 'registeredVaisAgent',
+      model: new MockLlm(null),
+      tools: [
+        otherTool,
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          filter: 'lang = "en"',
+          maxResults: 3,
+          bypassMultiToolsLimit: true,
+          name: 'registeredSearch',
+          description: 'Registered enterprise search.',
+        }),
+      ],
+    });
+
+    const previous = getRegisteredDiscoveryEngineSearchTool();
+    try {
+      registerDiscoveryEngineSearchTool(RegisteredSearchToolStub);
+      const resolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(resolved).toHaveLength(2);
+      expect(resolved[1]).toBe(createdInstances[0]);
+      expect(receivedOptions).toEqual([
+        {
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          dataStoreSpecs: undefined,
+          searchEngineId: undefined,
+          filter: 'lang = "en"',
+          maxResults: 3,
+          name: 'registeredSearch',
+          description: 'Registered enterprise search.',
+        },
+      ]);
+
+      // Clearing the registry exercises the unbundled dynamic import fallback.
+      registerDiscoveryEngineSearchTool(undefined);
+      expect(getRegisteredDiscoveryEngineSearchTool()).toBeUndefined();
+      const fallbackResolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(fallbackResolved).toHaveLength(2);
+      expect(isDiscoveryEngineSearchTool(fallbackResolved[1])).toBe(true);
+    } finally {
+      registerDiscoveryEngineSearchTool(previous);
+    }
+  });
+
+  it('uses the registered GoogleSearchAgentTool factory before falling back to dynamic import', async () => {
+    const previous = getRegisteredGoogleSearchAgentToolFactory();
+    expect(previous).toBeTypeOf('function');
+
+    const receivedModels: Array<string | BaseLlm> = [];
+    const createdStub = new FunctionTool({
+      name: 'registeredGoogleSearchStub',
+      description: 'Stub Google Search agent tool.',
+      execute: async () => ({ok: true}),
+    });
+
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const fakeLlm = new MockLlm(null);
+    const agent = new LlmAgent({
+      name: 'registeredGoogleSearchAgent',
+      model: fakeLlm,
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+
+    try {
+      registerGoogleSearchAgentToolFactory((model) => {
+        receivedModels.push(model);
+        return createdStub;
+      });
+      const resolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(resolved).toHaveLength(2);
+      expect(resolved[1]).toBe(createdStub);
+      expect(receivedModels).toEqual([fakeLlm]);
+
+      // Clearing the registry exercises the unbundled dynamic import fallback.
+      registerGoogleSearchAgentToolFactory(undefined);
+      expect(getRegisteredGoogleSearchAgentToolFactory()).toBeUndefined();
+      const fallbackResolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(fallbackResolved).toHaveLength(2);
+      expect(isGoogleSearchAgentTool(fallbackResolved[1])).toBe(true);
+    } finally {
+      registerGoogleSearchAgentToolFactory(previous);
+    }
+  });
+
+  it('passes the agent BaseLlm instance to the GoogleSearchAgentTool factory during runAsync preprocessing', async () => {
+    const previous = getRegisteredGoogleSearchAgentToolFactory();
+    const receivedModels: Array<string | BaseLlm> = [];
+    const createdStub = new FunctionTool({
+      name: 'runAsyncSearchStub',
+      description: 'Stub Google Search agent tool.',
+      execute: async () => ({ok: true}),
+    });
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const fakeLlm = new MockLlm({
+      content: {role: 'model', parts: [{text: 'final answer'}]},
+    });
+    const agent = new LlmAgent({
+      name: 'runAsyncSearchAgent',
+      model: fakeLlm,
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-run-async-search',
+      agent,
+      session: createSession({
+        id: 'sess-run-async-search',
+        appName: 'test-app',
+        userId: 'test-user',
+        events: [
+          createEvent({
+            invocationId: 'inv-run-async-search',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'search'}]},
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager(),
+    });
+
+    try {
+      registerGoogleSearchAgentToolFactory((model) => {
+        receivedModels.push(model);
+        return createdStub;
+      });
+      for await (const _event of agent.runAsync(ctx)) {
+        // drain
+      }
+      expect(receivedModels.length).toBeGreaterThanOrEqual(1);
+      for (const model of receivedModels) {
+        expect(model).toBe(fakeLlm);
+      }
+    } finally {
+      registerGoogleSearchAgentToolFactory(previous);
+    }
+  });
+});
+
+describe('LlmAgent grounding metadata propagation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const sampleGroundingMetadata: GroundingMetadata = {
+    webSearchQueries: ['adk grounding query'],
+  };
+
+  interface GroundingCase {
+    readonly name: string;
+    readonly buildTools: () => Array<BaseTool | BaseToolset>;
+    readonly stateMetadata: unknown;
+    readonly expectMetadata: boolean;
+  }
+
+  function createHelperTool(): FunctionTool {
+    return new FunctionTool({
+      name: 'helperTool',
+      description: 'Helper function tool.',
+      execute: async () => ({ok: true}),
+    });
+  }
+
+  function createPropagatingAgentTool(): AgentTool {
+    return new AgentTool({
+      agent: new LlmAgent({
+        name: 'groundedSubAgent',
+        model: new MockLlm({
+          content: {role: 'model', parts: [{text: 'sub answer'}]},
+        }),
+      }),
+      propagateGroundingMetadata: true,
+    });
+  }
+
+  const groundingCases: readonly GroundingCase[] = [
+    {
+      name: 'with no tools and no grounding metadata',
+      buildTools: () => [],
+      stateMetadata: undefined,
+      expectMetadata: false,
+    },
+    {
+      name: 'with wrapped GoogleSearchTool and valid grounding metadata',
+      buildTools: () => [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+      stateMetadata: sampleGroundingMetadata,
+      expectMetadata: true,
+    },
+    {
+      name: 'with non-propagating tool and valid grounding metadata',
+      buildTools: () => [createHelperTool()],
+      stateMetadata: sampleGroundingMetadata,
+      expectMetadata: false,
+    },
+    {
+      name: 'with wrapped GoogleSearchTool and missing grounding metadata',
+      buildTools: () => [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+      stateMetadata: undefined,
+      expectMetadata: false,
+    },
+    {
+      name: 'with wrapped GoogleSearchTool and empty grounding metadata',
+      buildTools: () => [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+      stateMetadata: {},
+      expectMetadata: false,
+    },
+    {
+      name: 'with propagating AgentTool and valid grounding metadata',
+      buildTools: () => [createPropagatingAgentTool()],
+      stateMetadata: sampleGroundingMetadata,
+      expectMetadata: true,
+    },
+    {
+      name: 'with propagating AgentTool and empty grounding metadata',
+      buildTools: () => [createPropagatingAgentTool()],
+      stateMetadata: {},
+      expectMetadata: false,
+    },
+  ];
+
+  async function runSingleTurn(options: {
+    agent: LlmAgent;
+    stateMetadata: unknown;
+    plugins?: BasePlugin[];
+  }): Promise<Event[]> {
+    const state: Record<string, unknown> = {};
+    if (options.stateMetadata !== undefined) {
+      state['temp:_adk_grounding_metadata'] = options.stateMetadata;
+    }
+    const session = createSession({
+      id: 'sess-grounding',
+      appName: 'grounding-app',
+      userId: 'user-1',
+      state,
+      events: [
+        createEvent({
+          invocationId: 'inv-grounding',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'answer with sources'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-grounding',
+      agent: options.agent,
+      session,
+      pluginManager: new PluginManager(options.plugins ?? []),
+    });
+    const events: Event[] = [];
+    for await (const event of options.agent.runAsync(ctx)) {
+      events.push(event);
+    }
+    return events;
+  }
+
+  it.each(groundingCases)(
+    'propagates grounding metadata without afterModelCallback $name',
+    async ({buildTools, stateMetadata, expectMetadata}) => {
+      const modelResponse: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'model answer'}]},
+      };
+      const agent = new LlmAgent({
+        name: 'groundingAgent',
+        model: new MockLlm(modelResponse),
+        tools: buildTools(),
+      });
+
+      const events = await runSingleTurn({agent, stateMetadata});
+      expect(events).toHaveLength(1);
+      expect(events[0]?.content?.parts?.[0]?.text).toBe('model answer');
+      expect(events[0]?.groundingMetadata).toEqual(
+        expectMetadata ? sampleGroundingMetadata : undefined,
+      );
+      expect(modelResponse.groundingMetadata).toBeUndefined();
+    },
+  );
+
+  it.each(groundingCases)(
+    'propagates grounding metadata with agent afterModelCallback override $name',
+    async ({buildTools, stateMetadata, expectMetadata}) => {
+      const modelResponse: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'original answer'}]},
+        usageMetadata: {promptTokenCount: 12, candidatesTokenCount: 4},
+        modelVersion: 'gemini-flash-latest',
+      };
+      const callbackOverride: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'callback override'}]},
+      };
+      const afterModelSpy = vi.fn(() => callbackOverride);
+      const agent = new LlmAgent({
+        name: 'groundingCallbackAgent',
+        model: new MockLlm(modelResponse),
+        tools: buildTools(),
+        afterModelCallback: afterModelSpy,
+      });
+
+      const events = await runSingleTurn({agent, stateMetadata});
+      expect(afterModelSpy).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.content?.parts?.[0]?.text).toBe('callback override');
+      expect(events[0]?.usageMetadata).toEqual(modelResponse.usageMetadata);
+      expect(events[0]?.modelVersion).toBe('gemini-flash-latest');
+      expect(events[0]?.groundingMetadata).toEqual(
+        expectMetadata ? sampleGroundingMetadata : undefined,
+      );
+      expect(callbackOverride.groundingMetadata).toBeUndefined();
+    },
+  );
+
+  it.each(groundingCases)(
+    'propagates grounding metadata with plugin afterModelCallback override $name',
+    async ({buildTools, stateMetadata, expectMetadata}) => {
+      const modelResponse: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'original answer'}]},
+        usageMetadata: {promptTokenCount: 15, candidatesTokenCount: 5},
+        modelVersion: 'gemini-flash-latest',
+      };
+      const pluginOverride: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'plugin override'}]},
+      };
+      const plugin = new MockPlugin('groundingPlugin');
+      plugin.afterModelResponse = pluginOverride;
+      const pluginSpy = vi.spyOn(plugin, 'afterModelCallback');
+      const agent = new LlmAgent({
+        name: 'groundingPluginAgent',
+        model: new MockLlm(modelResponse),
+        tools: buildTools(),
+      });
+
+      const events = await runSingleTurn({
+        agent,
+        stateMetadata,
+        plugins: [plugin],
+      });
+      expect(pluginSpy).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.content?.parts?.[0]?.text).toBe('plugin override');
+      expect(events[0]?.usageMetadata).toEqual(modelResponse.usageMetadata);
+      expect(events[0]?.modelVersion).toBe('gemini-flash-latest');
+      expect(events[0]?.groundingMetadata).toEqual(
+        expectMetadata ? sampleGroundingMetadata : undefined,
+      );
+      expect(pluginOverride.groundingMetadata).toBeUndefined();
+    },
+  );
+
+  it('attaches sub-agent groundingMetadata onto the parent final response via InMemoryRunner without persisting temp state', async () => {
+    class GroundingMockLlm extends BaseLlm {
+      callCount = 0;
+
+      constructor(private readonly turns: readonly LlmResponse[][]) {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        _request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        yield* this.turns[this.callCount++] ?? [];
+      }
+
+      override async connect(
+        _llmRequest: LlmRequest,
+      ): Promise<BaseLlmConnection> {
+        return new MockLlmConnection();
+      }
+    }
+
+    const sharedModel = new GroundingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-search-1',
+                  name: 'google_search_agent',
+                  args: {request: 'latest release notes'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'search sub-agent summary'}],
+          },
+          groundingMetadata: sampleGroundingMetadata,
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'parent grounded final answer'}],
+          },
+        },
+      ],
+    ]);
+
+    const parentAgent = new LlmAgent({
+      name: 'parentSearchAgent',
+      model: sharedModel,
+      tools: [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+    });
+    const runner = new InMemoryRunner({
+      agent: parentAgent,
+      appName: 'grounding-e2e-app',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'grounding-e2e-app',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'find latest release notes'}]},
+    })) {
+      events.push(event);
+    }
+
+    const finalEvent = events[events.length - 1];
+    expect(finalEvent?.content?.parts?.[0]?.text).toBe(
+      'parent grounded final answer',
+    );
+    expect(finalEvent?.groundingMetadata).toEqual(sampleGroundingMetadata);
+
+    for (const event of events) {
+      expect(
+        Object.hasOwn(
+          event.actions.stateDelta ?? {},
+          'temp:_adk_grounding_metadata',
+        ),
+      ).toBe(false);
+    }
+
+    const persistedSession = await runner.sessionService.getSession({
+      appName: 'grounding-e2e-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(
+      Object.hasOwn(
+        persistedSession?.state ?? {},
+        'temp:_adk_grounding_metadata',
+      ),
+    ).toBe(false);
+  });
+
+  it('caches canonicalTools fallback across SSE streaming chunks when temp grounding metadata is present', async () => {
+    const getToolsSpy = vi.fn(async () => [createHelperTool()]);
+
+    class CountingToolset extends BaseToolset {
+      constructor() {
+        super([]);
+      }
+
+      override async getTools(_context?: ReadonlyContext): Promise<BaseTool[]> {
+        return getToolsSpy();
+      }
+
+      override async close(): Promise<void> {}
+    }
+
+    let getToolsCallsBeforeStream = 0;
+
+    class ObservingStreamingLlm extends StreamingMockLlm {
+      override async *generateContentAsync(
+        request: LlmRequest,
+        stream?: boolean,
+        abortSignal?: AbortSignal,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        getToolsCallsBeforeStream = getToolsSpy.mock.calls.length;
+        yield* super.generateContentAsync(request, stream, abortSignal);
+      }
+    }
+
+    const streamingLlm = new ObservingStreamingLlm([
+      {
+        content: {role: 'model', parts: [{text: 'chunk 1'}]},
+        partial: true,
+      },
+      {
+        content: {role: 'model', parts: [{text: 'chunk 2'}]},
+        partial: true,
+      },
+      {
+        content: {role: 'model', parts: [{text: 'chunk 1chunk 2'}]},
+        partial: false,
+        turnComplete: true,
+      },
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'streamingGroundingAgent',
+      model: streamingLlm,
+      tools: [new CountingToolset()],
+    });
+    const session = createSession({
+      id: 'sess-sse-grounding',
+      appName: 'sse-app',
+      userId: 'user-1',
+      state: {'temp:_adk_grounding_metadata': sampleGroundingMetadata},
+      events: [
+        createEvent({
+          invocationId: 'inv-sse-grounding',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'stream answer'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-sse-grounding',
+      agent,
+      session,
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(3);
+    expect(getToolsSpy.mock.calls.length - getToolsCallsBeforeStream).toBe(1);
+    for (const event of events) {
+      expect(event.groundingMetadata).toBeUndefined();
+    }
+  });
+});
+
+function stubOfflineApiKeyEnv(): void {
+  vi.stubEnv('GOOGLE_API_KEY', undefined);
+  vi.stubEnv('GEMINI_API_KEY', undefined);
+  vi.stubEnv('GOOGLE_GENAI_API_KEY', undefined);
+  vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+}
+
+function createDeferred<T = void>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return {promise, resolve};
+}
+
+function snapshotTestRequest(llmRequest: LlmRequest): LlmRequest {
+  return {
+    ...llmRequest,
+    contents: structuredClone(llmRequest.contents),
+    config: llmRequest.config
+      ? {
+          ...llmRequest.config,
+          tools: llmRequest.config.tools
+            ? structuredClone(llmRequest.config.tools)
+            : undefined,
+        }
+      : undefined,
+  };
+}
+
+class StubOverrideLlm extends BaseLlm {
+  readonly recordedRequests: LlmRequest[] = [];
+  private readonly chunksByCall: LlmResponse[][];
+  private readonly mutateRequestInPlace?: (request: LlmRequest) => void;
+  private readonly onGenerate?: () => Promise<void> | void;
+  private callIndex = 0;
+
+  constructor(options: {
+    model: string;
+    chunksByCall?: LlmResponse[][];
+    mutateRequestInPlace?: (request: LlmRequest) => void;
+    onGenerate?: () => Promise<void> | void;
+  }) {
+    super({model: options.model});
+    this.chunksByCall = options.chunksByCall ?? [
+      [{content: {role: 'model', parts: [{text: 'ok'}]}, partial: false}],
+    ];
+    this.mutateRequestInPlace = options.mutateRequestInPlace;
+    this.onGenerate = options.onGenerate;
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    this.recordedRequests.push(snapshotTestRequest(llmRequest));
+    this.mutateRequestInPlace?.(llmRequest);
+    await this.onGenerate?.();
+    const chunks =
+      this.chunksByCall[
+        Math.min(this.callIndex, this.chunksByCall.length - 1)
+      ] ?? [];
+    this.callIndex++;
+    for (const chunk of chunks) {
+      yield chunk;
+    }
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    const connection = new MockLlmConnection();
+    let yielded = false;
+    connection.receive = async function* () {
+      if (!yielded) {
+        yielded = true;
+        yield {
+          content: {role: 'model', parts: [{text: 'cfc reply'}]},
+          turnComplete: true,
+        };
+      }
+    };
+    return connection;
+  }
+}
+
+class ModelOverrideTestPlugin extends BasePlugin {
+  readonly beforeModelCallRequests: LlmRequest[] = [];
+
+  constructor(
+    private readonly resolver: (params: {
+      invocationContext: InvocationContext;
+      agent: LlmAgent;
+    }) => BaseLlm | undefined | Promise<BaseLlm | undefined>,
+    private readonly onBeforeModelCall?: (params: {
+      invocationContext: InvocationContext;
+      agent: LlmAgent;
+      llmRequest: LlmRequest;
+    }) => void,
+  ) {
+    super('modelOverrideTestPlugin');
+  }
+
+  override async resolveModelOverride(params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    return this.resolver(params);
+  }
+
+  override async beforeModelCall(params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    this.beforeModelCallRequests.push(snapshotTestRequest(params.llmRequest));
+    this.onBeforeModelCall?.(params);
+  }
+}
+
+async function runDirectInvocation(options: {
+  agent: LlmAgent;
+  plugins: BasePlugin[];
+  session?: Session;
+  invocationId?: string;
+  streamingMode?: StreamingMode;
+  text?: string;
+}): Promise<Event[]> {
+  const sessionService = new InMemorySessionService();
+  const session =
+    options.session ??
+    createSession({
+      id: `sess-${options.invocationId ?? '1'}`,
+      appName: 'overrideApp',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: options.invocationId ?? 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: options.text ?? 'hello'}]},
+        }),
+      ],
+    });
+  const ctx = new InvocationContext({
+    invocationId: options.invocationId ?? 'inv-1',
+    agent: options.agent,
+    session,
+    sessionService,
+    pluginManager: new PluginManager(options.plugins),
+    runConfig: createRunConfig({
+      streamingMode: options.streamingMode ?? StreamingMode.NONE,
+    }),
+  });
+  const events: Event[] = [];
+  for await (const event of options.agent.runAsync(ctx)) {
+    events.push(event);
+  }
+  return events;
+}
+
+describe('LlmAgent model override hook', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('streams partial and final chunks offline on a string-model agent without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {content: {role: 'model', parts: [{text: 'hel'}]}, partial: true},
+          {content: {role: 'model', parts: [{text: 'lo'}]}, partial: true},
+          {content: {role: 'model', parts: [{text: 'hello'}]}, partial: false},
+        ],
+      ],
+    });
+    const agent = new LlmAgent({
+      name: 'offlineAgent',
+      model: 'gemini-flash-latest',
+    });
+
+    const events = await runDirectInvocation({
+      agent,
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+      streamingMode: StreamingMode.SSE,
+    });
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(events.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+      'hel',
+      'lo',
+      'hello',
+    ]);
+    expect(events.map((e) => e.partial)).toEqual([true, true, false]);
+  });
+
+  it('inherits parent configured string model without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    let overrideLlm: StubOverrideLlm | undefined;
+    const childAgent = new LlmAgent({name: 'childAgent'});
+    new LlmAgent({
+      name: 'parentAgent',
+      model: 'gemini-2.5-pro',
+      subAgents: [childAgent],
+    });
+
+    const plugin = new ModelOverrideTestPlugin(({agent}) => {
+      const configured = agent.configuredModel;
+      if (typeof configured !== 'string') {
+        return undefined;
+      }
+      overrideLlm ??= new StubOverrideLlm({model: configured});
+      return overrideLlm;
+    });
+
+    const events = await runDirectInvocation({
+      agent: childAgent,
+      plugins: [plugin],
+    });
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(overrideLlm?.recordedRequests[0]?.model).toBe('gemini-2.5-pro');
+  });
+
+  it('isolates distinct overrides across concurrent await-interleaved invocations on one agent', async () => {
+    stubOfflineApiKeyEnv();
+    const startedFirst = createDeferred();
+    const releaseFirst = createDeferred();
+    const llmOne = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'reply-1'}]},
+            partial: false,
+          },
+        ],
+      ],
+      onGenerate: async () => {
+        startedFirst.resolve();
+        await releaseFirst.promise;
+      },
+    });
+    const llmTwo = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'reply-2'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const sharedAgent = new LlmAgent({
+      name: 'sharedAgent',
+      model: 'gemini-flash-latest',
+    });
+    const plugin = new ModelOverrideTestPlugin(({invocationContext}) =>
+      invocationContext.invocationId === 'inv-1' ? llmOne : llmTwo,
+    );
+
+    const runOne = runDirectInvocation({
+      agent: sharedAgent,
+      plugins: [plugin],
+      invocationId: 'inv-1',
+    });
+    await startedFirst.promise;
+    const eventsTwo = await runDirectInvocation({
+      agent: sharedAgent,
+      plugins: [plugin],
+      invocationId: 'inv-2',
+    });
+    releaseFirst.resolve();
+    const eventsOne = await runOne;
+
+    expect(eventsOne[0]?.content?.parts?.[0]?.text).toBe('reply-1');
+    expect(eventsTwo[0]?.content?.parts?.[0]?.text).toBe('reply-2');
+  });
+
+  it('falls back to canonicalModel when resolveModelOverride returns undefined', async () => {
+    const fallbackLlm = new StubOverrideLlm({
+      model: 'fallback-model',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'canonical'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const agent = new LlmAgent({name: 'fallbackAgent', model: fallbackLlm});
+
+    const events = await runDirectInvocation({
+      agent,
+      plugins: [new ModelOverrideTestPlugin(() => undefined)],
+    });
+
+    expect(events[0]?.content?.parts?.[0]?.text).toBe('canonical');
+  });
+
+  it('rejects non-BaseLlm override returns with TypeError', async () => {
+    const agent = new LlmAgent({
+      name: 'badOverrideAgent',
+      model: 'gemini-flash-latest',
+    });
+    class BadOverridePlugin extends BasePlugin {}
+    const badPlugin = new BadOverridePlugin('badPlugin');
+    Reflect.defineProperty(badPlugin, 'resolveModelOverride', {
+      value: () => ({notAModel: true}),
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-bad-override',
+      agent,
+      session: createSession({
+        id: 'sess-bad-override',
+        appName: 'overrideApp',
+        userId: 'user-1',
+      }),
+      sessionService: new InMemorySessionService(),
+      pluginManager: new PluginManager([badPlugin]),
+    });
+
+    await expect(agent.resolveLlm(ctx)).rejects.toThrow(TypeError);
+  });
+
+  it('preserves concrete Gemini useInteractionsApi and Vertex outputSchema-with-tools capabilities during override', async () => {
+    stubOfflineApiKeyEnv();
+    // Pinned numeric model version because isGemini2OrAbove requires a versioned Gemini 2+ name.
+    const concreteGemini = new Gemini({
+      model: 'gemini-2.5-flash',
+      vertexai: true,
+      project: 'test-project',
+      location: 'us-central1',
+      useInteractionsApi: true,
+    });
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-2.5-flash',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: '{"answer":"ok"}'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const agent = new LlmAgent({
+      name: 'vertexInteractionsAgent',
+      model: concreteGemini,
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [
+        new FunctionTool({
+          name: 'ping',
+          description: 'Ping',
+          execute: async () => ({ok: true}),
+        }),
+      ],
+    });
+    const session = createSession({
+      id: 'sess-interactions',
+      appName: 'overrideApp',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-prev',
+          author: 'vertexInteractionsAgent',
+          interactionId: 'interaction-42',
+          content: {role: 'model', parts: [{text: 'prior'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-cur',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'next'}]},
+        }),
+      ],
+    });
+
+    await runDirectInvocation({
+      agent,
+      session,
+      invocationId: 'inv-cur',
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+    });
+
+    const sentRequest = overrideLlm.recordedRequests[0];
+    expect(sentRequest?.previousInteractionId).toBe('interaction-42');
+    expect(sentRequest?.config?.responseSchema).toBeDefined();
+    expect(
+      sentRequest?.config?.tools?.some((tool) =>
+        'functionDeclarations' in tool
+          ? tool.functionDeclarations?.some(
+              (decl) => decl.name === SET_MODEL_RESPONSE_TOOL_NAME,
+            )
+          : false,
+      ),
+    ).toBe(false);
+  });
+
+  it('resolves GoogleSearchAgentTool offline via configuredModel and via resolveLlm fallback without LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({model: 'gemini-flash-latest'});
+    const plugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Helper',
+      execute: async () => ({ok: true}),
+    });
+
+    const stringModelAgent = new LlmAgent({
+      name: 'searchStrAgent',
+      model: 'gemini-flash-latest',
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const stringTools = await stringModelAgent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-str-tool',
+          agent: stringModelAgent,
+          session: createSession({
+            id: 'sess-str-tool',
+            appName: 'overrideApp',
+            userId: 'user-1',
+          }),
+          sessionService: new InMemorySessionService(),
+          pluginManager: new PluginManager([plugin]),
+        }),
+      ),
+    );
+    expect(isGoogleSearchAgentTool(stringTools[1])).toBe(true);
+    expect(newLlmSpy).not.toHaveBeenCalled();
+
+    const modelLessAgent = new LlmAgent({
+      name: 'searchModelLessAgent',
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const resolveLlmSpy = vi.spyOn(modelLessAgent, 'resolveLlm');
+    const modelLessTools = await modelLessAgent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-modelless-tool',
+          agent: modelLessAgent,
+          session: createSession({
+            id: 'sess-modelless-tool',
+            appName: 'overrideApp',
+            userId: 'user-1',
+          }),
+          sessionService: new InMemorySessionService(),
+          pluginManager: new PluginManager([plugin]),
+        }),
+      ),
+    );
+    expect(resolveLlmSpy).toHaveBeenCalledOnce();
+    expect(isGoogleSearchAgentTool(modelLessTools[1])).toBe(true);
+    expect(newLlmSpy).not.toHaveBeenCalled();
+  });
+
+  it('supports Runner.runAsync with supportCfc offline on gemini-2.5-flash via override without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({model: 'gemini-2.5-flash'});
+    const runner = new Runner({
+      appName: 'cfcApp',
+      agent: new LlmAgent({name: 'cfcAgent', model: 'gemini-2.5-flash'}),
+      sessionService: new InMemorySessionService(),
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'cfcApp',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello cfc'}]},
+      runConfig: createRunConfig({supportCfc: true}),
+    })) {
+      events.push(event);
+    }
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(
+      events.some((e) => e.content?.parts?.[0]?.text === 'cfc reply'),
+    ).toBe(true);
+  });
+
+  it('rejects unsupported supportCfc models in Runner before LLMRegistry.newLlm, plugin callbacks, or session append', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const callbackSpy = vi.fn();
+    class SpyRunPlugin extends BasePlugin {
+      constructor() {
+        super('spyRunPlugin');
+      }
+      override async onUserMessageCallback() {
+        callbackSpy('onUserMessageCallback');
+        return undefined;
+      }
+      override async beforeRunCallback() {
+        callbackSpy('beforeRunCallback');
+        return undefined;
+      }
+    }
+    const runner = new Runner({
+      appName: 'cfcRejectApp',
+      agent: new LlmAgent({name: 'cfcLegacyAgent', model: 'gemini-1.5-flash'}),
+      sessionService: new InMemorySessionService(),
+      plugins: [new SpyRunPlugin()],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'cfcRejectApp',
+      userId: 'user-1',
+    });
+
+    await expect(
+      (async () => {
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          runConfig: createRunConfig({supportCfc: true}),
+        })) {
+          // drain
+        }
+      })(),
+    ).rejects.toThrow('CFC is not supported for model: gemini-1.5-flash');
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(callbackSpy).not.toHaveBeenCalled();
+    const persisted = await runner.sessionService.getSession({
+      appName: 'cfcRejectApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(persisted?.events).toEqual([]);
+  });
+
+  it('invokes beforeModelCall after beforeModelCallback, excludes generateContentAsync mutations, and skips on short-circuit', async () => {
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      mutateRequestInPlace: (req) => {
+        req.contents.push({role: 'user', parts: [{text: 'in-place-mutation'}]});
+      },
+    });
+    const plugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const mutatingAgent = new LlmAgent({
+      name: 'beforeCallMutateAgent',
+      model: 'gemini-flash-latest',
+      beforeModelCallback: ({request}) => {
+        request.contents.push({role: 'user', parts: [{text: 'from-callback'}]});
+        return undefined;
+      },
+    });
+
+    await runDirectInvocation({agent: mutatingAgent, plugins: [plugin]});
+
+    expect(plugin.beforeModelCallRequests).toHaveLength(1);
+    const capturedTexts = plugin.beforeModelCallRequests[0]?.contents.map(
+      (c) => c.parts?.[0]?.text,
+    );
+    expect(capturedTexts).toEqual(['hello', 'from-callback']);
+
+    const shortCircuitPlugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const shortCircuitAgent = new LlmAgent({
+      name: 'shortCircuitAgent',
+      model: 'gemini-flash-latest',
+      beforeModelCallback: () => ({
+        content: {role: 'model', parts: [{text: 'short-circuited'}]},
+        partial: false,
+      }),
+    });
+
+    const shortCircuitEvents = await runDirectInvocation({
+      agent: shortCircuitAgent,
+      plugins: [shortCircuitPlugin],
+    });
+    expect(shortCircuitEvents[0]?.content?.parts?.[0]?.text).toBe(
+      'short-circuited',
+    );
+    expect(shortCircuitPlugin.beforeModelCallRequests).toHaveLength(0);
   });
 });

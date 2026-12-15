@@ -9,10 +9,9 @@ import {
   Context,
   createEvent,
   INTERNAL_METADATA_PREFIX,
-  internalStateKey,
   type InvocationContext,
-  tempInternalStateKey,
 } from '@google/adk';
+import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
 import {describe, expect, it} from 'vitest';
 import {
   resolveModelName,

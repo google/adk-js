@@ -19,6 +19,45 @@ export type {
   GoogleIapAuthenticatorOptions,
   GoogleIdTokenAuthenticatorOptions,
 } from '@google/adk';
+export {
+  ServiceRegistry,
+  getServiceRegistry,
+  isServiceRegistry,
+} from './cli/service_registry.js';
+export type {
+  ArtifactServiceFactory,
+  MemoryServiceFactory,
+  ServiceFactory,
+  ServiceFactoryOptions,
+  SessionServiceFactory,
+  SessionServiceFactoryOptions,
+} from './cli/service_registry.js';
+export {AdkWebServerClient} from './conformance/adk_web_server_client.js';
+export type {
+  AdkWebServerClientOptions,
+  ConformanceRunMode,
+  RunAgentConformanceOptions,
+} from './conformance/adk_web_server_client.js';
+export {
+  RecordingsPlugin,
+  isRecordingsPlugin,
+} from './integration/recordings_plugin.js';
+export type {RecordingsPluginOptions} from './integration/recordings_plugin.js';
+export {
+  ReplayConfigError,
+  ReplayPlugin,
+  ReplayVerificationError,
+  isReplayConfigError,
+  isReplayPlugin,
+  isReplayVerificationError,
+} from './integration/replay_plugin.js';
+export type {ReplayPluginOptions} from './integration/replay_plugin.js';
+export type {
+  LlmRecording,
+  Recording,
+  Recordings,
+  ToolRecording,
+} from './integration/test_types.js';
 export {AdkApiClient} from './server/adk_api_client.js';
 export type {
   AdkApiClientConfig,
@@ -29,7 +68,12 @@ export {
   AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
 } from './server/adk_api_server.js';
-export type {ServerOptions} from './server/adk_api_server.js';
+export type {
+  ApiCreateSessionRequest,
+  ServerOptions,
+  UpdateMemoryRequest,
+  UpdateSessionRequest,
+} from './server/adk_api_server.js';
 export {AgentChangeEventHandler} from './utils/agent_change_handler.js';
 export type {
   AgentChangeEventHandlerOptions,

@@ -4,8 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {AppOptions, InvocationContext} from '@google/adk';
-import {App, BaseAgent, isApp, validateAppName} from '@google/adk';
+import type {
+  AppOptions,
+  BaseLlmConnection,
+  CompactedEvent,
+  Event,
+  EventsCompactionConfig,
+  InvocationContext,
+  LlmEventSummarizerOptions,
+  LlmRequest,
+  LlmResponse,
+} from '@google/adk';
+import {
+  App,
+  BaseAgent,
+  BaseEventsSummarizer,
+  BaseLlm,
+  LlmEventSummarizer,
+  createContextCacheConfig,
+  createEventsCompactionConfig,
+  createResumabilityConfig,
+  isApp,
+  isBaseEventsSummarizer,
+  isLlmEventSummarizer,
+  validateAppName,
+} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 
 class DummyAgent extends BaseAgent {
@@ -14,6 +37,30 @@ class DummyAgent extends BaseAgent {
   }
   protected async *runAsyncImpl(_context: InvocationContext) {}
   protected async *runLiveImpl(_context: InvocationContext) {}
+}
+
+class BarrelMockLlm extends BaseLlm {
+  constructor() {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    _llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void> {
+    yield {content: {role: 'model', parts: [{text: 'Summary'}]}};
+  }
+
+  override async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    throw new Error('Live connections are not used in this test.');
+  }
+}
+
+class BarrelCustomSummarizer extends BaseEventsSummarizer {
+  override async maybeSummarizeEvents(
+    _events: readonly Event[],
+  ): Promise<CompactedEvent | undefined> {
+    return undefined;
+  }
 }
 
 describe('apps/app exports from @google/adk', () => {
@@ -47,5 +94,47 @@ describe('apps/app exports from @google/adk', () => {
     };
 
     expect(new App(options).name).toBe('barrel_app');
+  });
+
+  it('exports createContextCacheConfig and createResumabilityConfig for AppOptions', () => {
+    const contextCacheConfig = createContextCacheConfig({ttlSeconds: 600});
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const options: AppOptions = {
+      name: 'configuredBarrelApp',
+      rootAgent: new DummyAgent(),
+      contextCacheConfig,
+      resumabilityConfig,
+    };
+
+    const app = new App(options);
+    expect(app.contextCacheConfig).toBe(contextCacheConfig);
+    expect(app.resumabilityConfig).toBe(resumabilityConfig);
+  });
+
+  it('exports event compaction config, summarizer classes, type guards, and types', () => {
+    const llmOptions: LlmEventSummarizerOptions = {llm: new BarrelMockLlm()};
+    const llmSummarizer = new LlmEventSummarizer(llmOptions);
+    const customSummarizer = new BarrelCustomSummarizer();
+
+    expect(isBaseEventsSummarizer(llmSummarizer)).toBe(true);
+    expect(isLlmEventSummarizer(llmSummarizer)).toBe(true);
+    expect(isBaseEventsSummarizer(customSummarizer)).toBe(true);
+    expect(isLlmEventSummarizer(customSummarizer)).toBe(false);
+    expect(isBaseEventsSummarizer({})).toBe(false);
+    expect(isLlmEventSummarizer({})).toBe(false);
+
+    const eventsCompactionConfig: EventsCompactionConfig =
+      createEventsCompactionConfig({
+        summarizer: llmSummarizer,
+        compactionInterval: 3,
+        overlapSize: 1,
+      });
+    const app = new App({
+      name: 'compactionBarrelApp',
+      rootAgent: new DummyAgent(),
+      eventsCompactionConfig,
+    });
+
+    expect(app.eventsCompactionConfig).toBe(eventsCompactionConfig);
   });
 });

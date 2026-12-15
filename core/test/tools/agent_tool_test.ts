@@ -6,31 +6,38 @@
 
 import {
   AgentTool,
+  App,
   BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
+  BasePlugin,
+  type BaseSessionService,
   Context,
+  createContextCacheConfig,
   createEvent,
   createEventActions,
   createSession,
   type Event,
   FunctionTool,
   InMemoryCredentialService,
+  InMemoryRunner,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   LlmAgent,
+  type LlmRequest,
   type LlmResponse,
   PluginManager,
   Runner,
   State,
-  tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 import {z} from 'zod/v4';
-import {deriveChildAppName} from '../../src/tools/agent_tool.js';
 
 vi.mock('../../src/runner/runner.js', async (importOriginal) => {
   const actual =
@@ -48,6 +55,10 @@ vi.mock('../../src/runner/runner.js', async (importOriginal) => {
 });
 
 describe('AgentTool', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('propagates session context and state delta', async () => {
     const mockAgent = {
       name: 'sub-agent',
@@ -57,6 +68,7 @@ describe('AgentTool', () => {
 
     const mockSessionService = new InMemorySessionService();
     vi.spyOn(mockSessionService, 'getOrCreateSession');
+    vi.spyOn(mockSessionService, 'createSession');
 
     const session = createSession({
       id: 'parent-session',
@@ -89,7 +101,12 @@ describe('AgentTool', () => {
       });
     };
 
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    let capturedAppName: string | undefined;
+    let capturedSessionService: BaseSessionService | undefined;
     vi.mocked(Runner).mockImplementation(function (config) {
+      capturedAppName = config?.appName;
+      capturedSessionService = config?.sessionService;
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -97,28 +114,98 @@ describe('AgentTool', () => {
       } as unknown as Runner;
     });
 
-    const result = await tool.runAsync({
-      args: {request: 'hello'},
-      toolContext,
-    });
+    try {
+      const result = await tool.runAsync({
+        args: {request: 'hello'},
+        toolContext,
+      });
 
-    expect(result).toBe('hello');
+      expect(result).toBe('hello');
+      expect(capturedAppName).toBe('parent-app');
+      expect(capturedSessionService).toBeInstanceOf(InMemorySessionService);
+      expect(capturedSessionService).not.toBe(mockSessionService);
+      expect(mockSessionService.getOrCreateSession).not.toHaveBeenCalled();
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
 
-    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        appName: deriveChildAppName('parent-app', 'sub-agent'),
+      const childSessions = await capturedSessionService?.listSessions({
+        appName: 'parent-app',
         userId: 'parent-user',
-        sessionId: 'parent-session',
-      }),
-    );
+      });
+      expect(childSessions?.sessions).toHaveLength(1);
+      expect(childSessions?.sessions[0]?.appName).toBe('parent-app');
+      expect(childSessions?.sessions[0]?.userId).toBe('parent-user');
 
-    // Verify state update called with sub-agent's state delta
-    expect(toolContext.state.update).toHaveBeenCalledWith({
-      someKey: 'someValue',
-    });
+      // Verify state update called with sub-agent's state delta
+      expect(toolContext.state.update).toHaveBeenCalledWith({
+        someKey: 'someValue',
+      });
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
   });
 
-  it('reuses existing session on second invocation within the same parent session', async () => {
+  it('falls back to the wrapped agent name when parent appName is absent', async () => {
+    const subAgent = new LlmAgent({
+      name: 'sub-agent',
+    });
+
+    const tool = new AgentTool({agent: subAgent});
+    const session = createSession({
+      id: 'parent-session',
+      appName: '',
+      userId: 'parent-user',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'test-invocation',
+      agent: subAgent,
+      session,
+      pluginManager: new PluginManager([]),
+    });
+    const toolContext = new Context({invocationContext});
+
+    const mockRunAsync = async function* () {
+      yield createEvent({
+        author: 'sub-agent',
+        content: {role: 'model', parts: [{text: 'fallback'}]},
+      });
+    };
+
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    let capturedAppName: string | undefined;
+    let capturedSessionService: BaseSessionService | undefined;
+    vi.mocked(Runner).mockImplementation(function (config) {
+      capturedAppName = config?.appName;
+      capturedSessionService = config?.sessionService;
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: mockRunAsync,
+      } as unknown as Runner;
+    });
+
+    try {
+      const result = await tool.runAsync({
+        args: {request: 'hello'},
+        toolContext,
+      });
+
+      expect(result).toBe('fallback');
+      expect(capturedAppName).toBe('sub-agent');
+      const childSessions = await capturedSessionService?.listSessions({
+        appName: 'sub-agent',
+        userId: 'parent-user',
+      });
+      expect(childSessions?.sessions).toHaveLength(1);
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
+  });
+
+  it('creates a fresh in-memory session service and ephemeral session on each invocation', async () => {
     const mockAgent = {
       name: 'sub-agent',
     } as unknown as LlmAgent;
@@ -126,13 +213,8 @@ describe('AgentTool', () => {
     const tool = new AgentTool({agent: mockAgent});
 
     const mockSessionService = new InMemorySessionService();
-    vi.spyOn(mockSessionService, 'getOrCreateSession').mockResolvedValue(
-      createSession({
-        id: 'parent-session',
-        appName: 'sub-agent',
-        userId: 'parent-user',
-      }),
-    );
+    vi.spyOn(mockSessionService, 'getOrCreateSession');
+    vi.spyOn(mockSessionService, 'createSession');
 
     const session = createSession({
       id: 'parent-session',
@@ -150,14 +232,19 @@ describe('AgentTool', () => {
 
     const toolContext = new Context({invocationContext});
 
-    const mockRunAsync = async function* () {
+    const capturedServices: Array<BaseSessionService | undefined> = [];
+    const capturedSessionIds: string[] = [];
+    const mockRunAsync = async function* (params: {sessionId: string}) {
+      capturedSessionIds.push(params.sessionId);
       yield createEvent({
         author: 'sub-agent',
         content: {role: 'model', parts: [{text: 'result'}]},
       });
     };
 
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
     vi.mocked(Runner).mockImplementation(function (config) {
+      capturedServices.push(config?.sessionService);
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -165,16 +252,30 @@ describe('AgentTool', () => {
       } as unknown as Runner;
     });
 
-    // Invoke twice simulating two turns in the same parent session
-    await tool.runAsync({args: {request: 'first'}, toolContext});
-    await tool.runAsync({args: {request: 'second'}, toolContext});
+    try {
+      // Invoke twice simulating two turns in the same parent session.
+      await tool.runAsync({args: {request: 'first'}, toolContext});
+      await tool.runAsync({args: {request: 'second'}, toolContext});
 
-    // getOrCreateSession should be called twice, returning the existing
-    // session on the second call rather than throwing a duplicate-session error
-    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledTimes(2);
-    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledWith(
-      expect.objectContaining({sessionId: 'parent-session'}),
-    );
+      expect(capturedServices).toHaveLength(2);
+      expect(capturedServices[0]).toBeInstanceOf(InMemorySessionService);
+      expect(capturedServices[1]).toBeInstanceOf(InMemorySessionService);
+      expect(capturedServices[0]).not.toBe(mockSessionService);
+      expect(capturedServices[1]).not.toBe(mockSessionService);
+      expect(capturedServices[0]).not.toBe(capturedServices[1]);
+
+      expect(capturedSessionIds).toHaveLength(2);
+      expect(capturedSessionIds[0]).not.toBe('parent-session');
+      expect(capturedSessionIds[1]).not.toBe('parent-session');
+      expect(capturedSessionIds[0]).not.toBe(capturedSessionIds[1]);
+
+      expect(mockSessionService.getOrCreateSession).not.toHaveBeenCalled();
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
   });
 
   it('strips thought parts from the merged result', async () => {
@@ -492,7 +593,11 @@ describe('AgentTool', () => {
       invocationContext,
     });
 
-    const mockRunAsync = async function* () {
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    let capturedChildSessionService: BaseSessionService | undefined;
+    let capturedSessionId = '';
+    const mockRunAsync = async function* (params: {sessionId: string}) {
+      capturedSessionId = params.sessionId;
       yield createEvent({
         author: 'sub-agent',
         content: {role: 'model', parts: [{text: 'hello'}]},
@@ -500,6 +605,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
+      capturedChildSessionService = config?.sessionService;
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -507,22 +613,33 @@ describe('AgentTool', () => {
       } as unknown as Runner;
     });
 
-    await tool.runAsync({
-      args: {request: 'hello'},
-      toolContext,
-    });
+    try {
+      await tool.runAsync({
+        args: {request: 'hello'},
+        toolContext,
+      });
 
-    const subAgentSession = await mockSessionService.getSession({
-      appName: deriveChildAppName('parent-app', 'sub-agent'),
-      userId: 'parent-user',
-      sessionId: 'parent-session',
-    });
+      const subAgentSession = await capturedChildSessionService?.getSession({
+        appName: 'parent-app',
+        userId: 'parent-user',
+        sessionId: capturedSessionId,
+      });
 
-    expect(subAgentSession).toBeDefined();
-    expect(subAgentSession?.state).toHaveProperty('normalKey', 'parentValue');
-    expect(subAgentSession?.state).not.toHaveProperty(
-      `${State.TEMP_PREFIX}tempKey`,
-    );
+      expect(subAgentSession).toBeDefined();
+      expect(subAgentSession?.state).toHaveProperty('normalKey', 'parentValue');
+      expect(subAgentSession?.state).not.toHaveProperty(
+        `${State.TEMP_PREFIX}tempKey`,
+      );
+      const parentSessions = await mockSessionService.listSessions({
+        appName: 'parent-app',
+        userId: 'parent-user',
+      });
+      expect(parentSessions.sessions).toHaveLength(0);
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
   });
 
   it('forwards credentialService from parent invocationContext to the child Runner', async () => {
@@ -774,11 +891,13 @@ describe('AgentTool', () => {
       });
       const toolContext = new Context({invocationContext});
 
-      const mockRunAsync = async function* () {
-        const subSession = await sessionService.getSession({
-          appName: deriveChildAppName('parent-app', 'tool_agent'),
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      let capturedChildSessionService: BaseSessionService | undefined;
+      const mockRunAsync = async function* (params: {sessionId: string}) {
+        const subSession = await capturedChildSessionService?.getSession({
+          appName: 'parent-app',
           userId: 'parent-user',
-          sessionId: 'parent-session',
+          sessionId: params.sessionId,
         });
         expect(subSession?.state['state_1']).toBe('state1_value');
         yield createEvent({
@@ -794,6 +913,7 @@ describe('AgentTool', () => {
       };
 
       vi.mocked(Runner).mockImplementation(function (config) {
+        capturedChildSessionService = config?.sessionService;
         return {
           appName: config?.appName,
           sessionService: config?.sessionService,
@@ -801,13 +921,24 @@ describe('AgentTool', () => {
         } as unknown as Runner;
       });
 
-      const result = await tool.runAsync({
-        args: {request: 'test1'},
-        toolContext,
-      });
+      try {
+        const result = await tool.runAsync({
+          args: {request: 'test1'},
+          toolContext,
+        });
 
-      expect(result).toBe('{"custom_output": "response1"}');
-      expect(toolContext.state.get('state_1')).toBe('changed_value');
+        expect(result).toBe('{"custom_output": "response1"}');
+        expect(toolContext.state.get('state_1')).toBe('changed_value');
+        const parentSessions = await sessionService.listSessions({
+          appName: 'parent-app',
+          userId: 'parent-user',
+        });
+        expect(parentSessions.sessions).toHaveLength(0);
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
     });
 
     it('concatenates multiple non-thought text parts from the final event', async () => {
@@ -1160,6 +1291,7 @@ describe('AgentTool', () => {
         expect(reply2).toBe('child done 2');
 
         expect(childObservedStates[1]['app:mode']).toBe('v2');
+        expect(childObservedStates[1]['app:fromChild']).toBe('child-1');
         expect(
           childObservedStates[1][internalStateKey('parentSecret')],
         ).toBeUndefined();
@@ -1167,10 +1299,9 @@ describe('AgentTool', () => {
           childObservedStates[1][`app:${internalStateKey('parentAppSecret')}`],
         ).toBeUndefined();
         expect(childObservedStates[1]['temp:parentTemp']).toBeUndefined();
-        // Child's own non-temp internal key persisted inside its own session.
-        expect(childObservedStates[1][internalStateKey('childSecret')]).toBe(
-          'c-secret-1',
-        );
+        expect(
+          childObservedStates[1][internalStateKey('childSecret')],
+        ).toBeUndefined();
       } finally {
         if (previousRunnerImpl) {
           vi.mocked(Runner).mockImplementation(previousRunnerImpl);
@@ -1402,47 +1533,47 @@ describe('AgentTool', () => {
     });
   });
 
+  class ScriptedResponseLlm extends BaseLlm {
+    private step = 0;
+
+    constructor(private readonly responses: readonly LlmResponse[]) {
+      super({model: 'scripted-trailing-llm'});
+    }
+
+    override async *generateContentAsync(): AsyncGenerator<
+      LlmResponse,
+      void,
+      void
+    > {
+      const response =
+        this.responses[Math.min(this.step, this.responses.length - 1)];
+      this.step += 1;
+      yield response;
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used in ScriptedResponseLlm.');
+    }
+  }
+
+  async function runWithRealRunner<T>(fn: () => Promise<T>): Promise<T> {
+    const actualRunnerModule = await vi.importActual<
+      typeof import('../../src/runner/runner.js')
+    >('../../src/runner/runner.js');
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    vi.mocked(Runner).mockImplementation(function (config) {
+      return new actualRunnerModule.Runner(config);
+    });
+    try {
+      return await fn();
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
+  }
+
   describe('trailing content-less events', () => {
-    class ScriptedResponseLlm extends BaseLlm {
-      private step = 0;
-
-      constructor(private readonly responses: readonly LlmResponse[]) {
-        super({model: 'scripted-trailing-llm'});
-      }
-
-      override async *generateContentAsync(): AsyncGenerator<
-        LlmResponse,
-        void,
-        void
-      > {
-        const response =
-          this.responses[Math.min(this.step, this.responses.length - 1)];
-        this.step += 1;
-        yield response;
-      }
-
-      override async connect(): Promise<BaseLlmConnection> {
-        throw new Error('Live connection is not used in ScriptedResponseLlm.');
-      }
-    }
-
-    async function runWithRealRunner<T>(fn: () => Promise<T>): Promise<T> {
-      const actualRunnerModule = await vi.importActual<
-        typeof import('../../src/runner/runner.js')
-      >('../../src/runner/runner.js');
-      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
-      vi.mocked(Runner).mockImplementation(function (config) {
-        return new actualRunnerModule.Runner(config);
-      });
-      try {
-        return await fn();
-      } finally {
-        if (previousRunnerImpl) {
-          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
-        }
-      }
-    }
-
     async function createParentToolContext(
       invocationId: string,
     ): Promise<Context> {
@@ -1643,6 +1774,457 @@ describe('AgentTool', () => {
         });
 
         expect(result).toEqual({status: 'ok', count: 2});
+      });
+    });
+  });
+
+  describe('plugin inheritance', () => {
+    it('forwards parent plugins to the child runner by default and when includePlugins is true', async () => {
+      await runWithRealRunner(async () => {
+        class TrackingPlugin extends BasePlugin {
+          constructor(name: string) {
+            super(name);
+          }
+        }
+
+        const pluginOne = new TrackingPlugin('pluginOne');
+        const pluginTwo = new TrackingPlugin('pluginTwo');
+        const subAgent = new LlmAgent({
+          name: 'childAgent',
+          description: 'Child agent.',
+          model: new ScriptedResponseLlm([
+            {content: {role: 'model', parts: [{text: 'done'}]}},
+            {content: {role: 'model', parts: [{text: 'done again'}]}},
+          ]),
+        });
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-plugins-default',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([pluginOne, pluginTwo]),
+            sessionService,
+          }),
+        });
+
+        vi.mocked(Runner).mockClear();
+        await new AgentTool({agent: subAgent}).runAsync({
+          args: {request: 'hi'},
+          toolContext,
+        });
+        await new AgentTool({agent: subAgent, includePlugins: true}).runAsync({
+          args: {request: 'hi again'},
+          toolContext,
+        });
+
+        expect(vi.mocked(Runner).mock.calls).toHaveLength(2);
+        expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toEqual([
+          pluginOne,
+          pluginTwo,
+        ]);
+        expect(vi.mocked(Runner).mock.calls[1]?.[0]?.plugins).toEqual([
+          pluginOne,
+          pluginTwo,
+        ]);
+      });
+    });
+
+    it('omits parent plugins when includePlugins is false', async () => {
+      await runWithRealRunner(async () => {
+        class TrackingPlugin extends BasePlugin {
+          constructor(name: string) {
+            super(name);
+          }
+        }
+
+        const pluginOne = new TrackingPlugin('pluginOne');
+        const subAgent = new LlmAgent({
+          name: 'isolatedChildAgent',
+          description: 'Isolated child agent.',
+          model: new ScriptedResponseLlm([
+            {content: {role: 'model', parts: [{text: 'isolated'}]}},
+          ]),
+        });
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-plugins-isolated',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([pluginOne]),
+            sessionService,
+          }),
+        });
+
+        vi.mocked(Runner).mockClear();
+        const result = await new AgentTool({
+          agent: subAgent,
+          includePlugins: false,
+        }).runAsync({
+          args: {request: 'hi'},
+          toolContext,
+        });
+
+        expect(result).toBe('isolated');
+        expect(vi.mocked(Runner).mock.calls).toHaveLength(1);
+        expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toBeUndefined();
+      });
+    });
+
+    it('handles a missing pluginManager on invocationContext without throwing', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'noPluginManagerChild',
+          description: 'Child agent.',
+          model: new ScriptedResponseLlm([
+            {content: {role: 'model', parts: [{text: 'ok'}]}},
+          ]),
+        });
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const invocationContext = new InvocationContext({
+          invocationId: 'inv-no-plugin-manager',
+          agent: new LlmAgent({name: 'parentAgent'}),
+          session,
+          pluginManager: new PluginManager(),
+          sessionService,
+        });
+        Object.defineProperty(invocationContext, 'pluginManager', {
+          value: undefined,
+          configurable: true,
+        });
+        const toolContext = new Context({invocationContext});
+
+        vi.mocked(Runner).mockClear();
+        const result = await new AgentTool({agent: subAgent}).runAsync({
+          args: {request: 'hi'},
+          toolContext,
+        });
+
+        expect(result).toBe('ok');
+        expect(vi.mocked(Runner).mock.calls).toHaveLength(1);
+        expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toEqual([]);
+      });
+    });
+  });
+
+  describe('contextCacheConfig propagation', () => {
+    class CapturingMockLlm extends BaseLlm {
+      readonly requests: LlmRequest[] = [];
+      private step = 0;
+
+      constructor(private readonly responses: readonly LlmResponse[]) {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        this.requests.push(llmRequest);
+        const response =
+          this.responses[Math.min(this.step, this.responses.length - 1)];
+        this.step += 1;
+        yield response;
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connection is not used in CapturingMockLlm.');
+      }
+    }
+
+    it.each([
+      {
+        label: 'caps parent TTL above 300s down to 300s',
+        parentTtlSeconds: 1800,
+        expectedChildTtlSeconds: 300,
+      },
+      {
+        label: 'preserves parent TTL at or below 300s',
+        parentTtlSeconds: 120,
+        expectedChildTtlSeconds: 120,
+      },
+      {
+        label: 'leaves child cacheConfig undefined when parent has none',
+        parentTtlSeconds: undefined,
+        expectedChildTtlSeconds: undefined,
+      },
+    ])('$label', async ({parentTtlSeconds, expectedChildTtlSeconds}) => {
+      await runWithRealRunner(async () => {
+        const httpOptions = {timeout: 5000};
+        const childModel = new CapturingMockLlm([
+          {content: {role: 'model', parts: [{text: 'child result'}]}},
+        ]);
+        const childAgent = new LlmAgent({
+          name: 'toolAgent',
+          description: 'Child agent.',
+          model: childModel,
+        });
+        const parentModel = new CapturingMockLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-cache-1',
+                    name: 'toolAgent',
+                    args: {request: 'check cache'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'done'}]}},
+        ]);
+        const parentAgent = new LlmAgent({
+          name: 'rootAgent',
+          model: parentModel,
+          tools: [new AgentTool({agent: childAgent})],
+        });
+        const cacheConfig =
+          parentTtlSeconds !== undefined
+            ? createContextCacheConfig({
+                minTokens: 1024,
+                ttlSeconds: parentTtlSeconds,
+                cacheIntervals: 5,
+                createHttpOptions: httpOptions,
+              })
+            : undefined;
+        const app = new App({
+          name: 'cachedParentApp',
+          rootAgent: parentAgent,
+          contextCacheConfig: cacheConfig,
+        });
+        const runner = new InMemoryRunner({app});
+        const session = await runner.sessionService.createSession({
+          appName: app.name,
+          userId: 'parentUser',
+        });
+
+        for await (const _ of runner.runAsync({
+          userId: 'parentUser',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'go'}]},
+        })) {
+          // consume events
+        }
+
+        expect(childModel.requests).toHaveLength(1);
+        const childRequest = childModel.requests[0];
+        if (expectedChildTtlSeconds === undefined) {
+          expect(parentModel.requests.map((r) => r.cacheConfig)).toEqual([
+            undefined,
+            undefined,
+          ]);
+          expect(childRequest.cacheConfig).toBeUndefined();
+        } else {
+          expect(
+            parentModel.requests.map((r) => r.cacheConfig?.ttlSeconds),
+          ).toEqual([parentTtlSeconds, parentTtlSeconds]);
+          expect(childRequest.cacheConfig).toEqual({
+            ttlSeconds: expectedChildTtlSeconds,
+            minTokens: 1024,
+            cacheIntervals: 5,
+            createHttpOptions: httpOptions,
+          });
+        }
+      });
+    });
+
+    it('uses a fresh ephemeral child session across repeated AgentTool calls while capping TTL at 300s', async () => {
+      await runWithRealRunner(async () => {
+        const childModel = new CapturingMockLlm([
+          {
+            content: {role: 'model', parts: [{text: 'first child reply'}]},
+            usageMetadata: {promptTokenCount: 2048},
+          },
+          {
+            content: {role: 'model', parts: [{text: 'second child reply'}]},
+            usageMetadata: {promptTokenCount: 4096},
+          },
+        ]);
+        const childAgent = new LlmAgent({
+          name: 'reusedChildAgent',
+          description: 'Child agent.',
+          model: childModel,
+        });
+        const parentModel = new CapturingMockLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-child-1',
+                    name: 'reusedChildAgent',
+                    args: {request: 'turn one'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'parent turn 1'}]}},
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-child-2',
+                    name: 'reusedChildAgent',
+                    args: {request: 'turn two'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'parent turn 2'}]}},
+        ]);
+        const parentAgent = new LlmAgent({
+          name: 'parentAgent',
+          model: parentModel,
+          tools: [new AgentTool({agent: childAgent})],
+        });
+        const app = new App({
+          name: 'reusedChildCacheApp',
+          rootAgent: parentAgent,
+          contextCacheConfig: {ttlSeconds: 3600, minTokens: 1024},
+        });
+        const runner = new InMemoryRunner({app});
+        const session = await runner.sessionService.createSession({
+          appName: app.name,
+          userId: 'parentUser',
+        });
+
+        for await (const _ of runner.runAsync({
+          userId: 'parentUser',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'first'}]},
+        })) {
+          // consume events
+        }
+        for await (const _ of runner.runAsync({
+          userId: 'parentUser',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'second'}]},
+        })) {
+          // consume events
+        }
+
+        expect(childModel.requests).toHaveLength(2);
+        expect(childModel.requests[0].cacheConfig?.ttlSeconds).toBe(300);
+        expect(
+          childModel.requests[0].cacheableContentsTokenCount,
+        ).toBeUndefined();
+        expect(childModel.requests[1].cacheConfig?.ttlSeconds).toBe(300);
+        expect(
+          childModel.requests[1].cacheableContentsTokenCount,
+        ).toBeUndefined();
+      });
+    });
+  });
+
+  describe('groundingMetadata propagation', () => {
+    it('does not propagate groundingMetadata to temp state by default', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'searchSubAgent',
+          description: 'Returns response with grounding metadata.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {role: 'model', parts: [{text: 'grounded reply'}]},
+              groundingMetadata: {webSearchQueries: ['adk query']},
+            },
+          ]),
+        });
+        const tool = new AgentTool({agent: subAgent});
+        expect(tool.propagateGroundingMetadata).toBe(false);
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-no-propagate-grounding',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([]),
+            sessionService,
+          }),
+        });
+
+        const result = await tool.runAsync({
+          args: {request: 'search'},
+          toolContext,
+        });
+
+        expect(result).toBe('grounded reply');
+        expect(
+          toolContext.state.get('temp:_adk_grounding_metadata'),
+        ).toBeUndefined();
+      });
+    });
+
+    it('propagates groundingMetadata from the last content event when propagateGroundingMetadata is true', async () => {
+      await runWithRealRunner(async () => {
+        const metadata = {webSearchQueries: ['adk grounding query']};
+        const subAgent = new LlmAgent({
+          name: 'groundingSubAgent',
+          description: 'Returns response with grounding metadata.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {role: 'model', parts: [{text: 'grounded reply'}]},
+              groundingMetadata: metadata,
+            },
+          ]),
+          afterAgentCallback: async (callbackContext) => {
+            callbackContext.state.set('completed', true);
+            return undefined;
+          },
+        });
+        const tool = new AgentTool({
+          agent: subAgent,
+          propagateGroundingMetadata: true,
+        });
+        expect(tool.propagateGroundingMetadata).toBe(true);
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-propagate-grounding',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([]),
+            sessionService,
+          }),
+        });
+
+        const result = await tool.runAsync({
+          args: {request: 'search'},
+          toolContext,
+        });
+
+        expect(result).toBe('grounded reply');
+        expect(toolContext.state.get('temp:_adk_grounding_metadata')).toEqual(
+          metadata,
+        );
+        expect(toolContext.state.get('completed')).toBe(true);
       });
     });
   });

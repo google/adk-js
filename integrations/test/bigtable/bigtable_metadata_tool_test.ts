@@ -14,21 +14,25 @@ import {
   logger,
 } from '@google/adk';
 import {
-  BigtableAdminClient,
-  type GetBigtableClientOptions,
-  getBigtableAdminClient,
   getBigtableInstanceInfo,
-  getBigtableInstanceInfoParameters,
   getBigtableTableInfo,
-  getBigtableTableInfoParameters,
   listBigtableInstances,
-  listBigtableInstancesParameters,
   listBigtableTables,
-  listBigtableTablesParameters,
 } from '@google/adk-integrations';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  getBigtableInstanceInfoParameters,
+  getBigtableTableInfoParameters,
+  listBigtableInstancesParameters,
+  listBigtableTablesParameters,
+} from '../../src/bigtable/metadata_tool.js';
 
-import type {InternalGetBigtableClientOptions} from '../../src/bigtable/client.js';
+import {
+  BigtableAdminClient,
+  type GetBigtableClientOptions,
+  type InternalGetBigtableClientOptions,
+  getBigtableAdminClient,
+} from '../../src/bigtable/client.js';
 
 const realListInstances = BigtableAdminClient.prototype.listInstances;
 const realGetInstanceInfo = BigtableAdminClient.prototype.getInstanceInfo;

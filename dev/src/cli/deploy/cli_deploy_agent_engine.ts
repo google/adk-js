@@ -7,15 +7,14 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 import {Client} from '@google-cloud/vertexai';
+import {InputValidationError, validatePathSegment} from '@google/adk';
 import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
-  InputValidationError,
   parseReasoningEngineResourceName,
   validateGcpResourcePath,
-  validatePathSegment,
-} from '@google/adk';
+} from '@google/adk/internal';
 import dotenv from 'dotenv';
 
 import {
@@ -31,6 +30,7 @@ import {
 } from './agent_engine_config.js';
 import {
   assertSafeDockerfileToken,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   BaseDeployOptions,
   copyAgentFiles,
@@ -482,14 +482,14 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
   if (a2aAuthTokenEntry && a2aAuthTokenEntry.value !== '') {
     assertValidDeployAuthToken(a2aAuthTokenEntry.value, A2A_AUTH_TOKEN_ENV_VAR);
   }
-
-  const hasConfiguredAuthToken =
-    authTokenEntry !== undefined && authTokenEntry.value !== '';
-  if (hasConfiguredAuthToken && options.allowUnauthenticated === true) {
-    throw new Error(
-      `Cannot combine --allow_unauthenticated_api with ${AUTH_TOKEN_ENV_VAR}.`,
-    );
-  }
+  const validatedTempFolder =
+    options.tempFolder !== undefined
+      ? await assertSafeTempFolder({
+          tempFolder: options.tempFolder,
+          agentDir,
+          agentPath: options.agentPath,
+        })
+      : undefined;
 
   const agentLoader = new AgentLoader(
     options.agentPath,
@@ -501,9 +501,9 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
   console.info('Starting deployment to Agent Engine...');
 
   const tempFolder =
-    options.tempFolder ?? (await createTempDir('agent_engine_deploy_src'));
+    validatedTempFolder ?? (await createTempDir('agent_engine_deploy_src'));
 
-  if (options.tempFolder && (await isFolderExists(tempFolder))) {
+  if (validatedTempFolder !== undefined && (await isFolderExists(tempFolder))) {
     await fs.rm(tempFolder, {recursive: true, force: true});
   }
 
@@ -532,8 +532,6 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       a2a: options.a2a,
       agentFileLoadOptions: options.agentFileLoadOptions,
       adkVersion: options.adkVersion,
-      allowUnauthenticated:
-        !hasConfiguredAuthToken && (options.allowUnauthenticated ?? true),
       enableDevRoutes: options.enableDevRoutes,
     });
 

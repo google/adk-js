@@ -167,6 +167,14 @@ export function carryMergedDeltaStamp({
 }
 
 /**
+ * Returns the current value of the shared monotonic write clock without
+ * advancing it.
+ */
+export function getStateWriteClock(): number {
+  return writeClock;
+}
+
+/**
  * Returns the newest write-order stamp recorded for `key` on `state`, or
  * `undefined` when `key` has no recorded stamp.
  */

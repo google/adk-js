@@ -926,4 +926,45 @@ describe('OperationParser', () => {
       });
     });
   });
+
+  describe('empty return schema fallback', () => {
+    it.each<{label: string; responses: OpenAPIV3.ResponsesObject}>([
+      {
+        label: 'only non-2xx responses exist',
+        responses: {'400': {description: 'Client Error'}},
+      },
+      {
+        label: 'responses is empty',
+        responses: {},
+      },
+      {
+        label: 'a 2xx response has empty content',
+        responses: {'200': {description: 'Success', content: {}}},
+      },
+      {
+        label: 'the lowest 2xx response has empty content',
+        responses: {
+          '200': {description: 'Success', content: {}},
+          '201': {
+            description: 'Created',
+            content: {'application/json': {schema: {type: 'string'}}},
+          },
+        },
+      },
+    ])(
+      'should fall back to an empty return schema when $label',
+      ({responses}) => {
+        const parser = new OperationParser({
+          operationId: 'emptyReturnOp',
+          responses,
+        });
+
+        const returnValue = parser.getReturnValue();
+
+        expect(returnValue).toBeDefined();
+        expect(returnValue?.paramSchema).toEqual({});
+        expect(parser.getReturnTypeHint()).toBe('Any');
+      },
+    );
+  });
 });

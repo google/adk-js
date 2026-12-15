@@ -5,7 +5,10 @@
  */
 
 import {InputValidationError} from '@google/adk';
+import * as yaml from 'js-yaml';
+import {statSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {
@@ -32,26 +35,55 @@ import {
   tryToFindFileRecursively,
 } from '../../src/utils/file_utils.js';
 import {version} from '../../src/version.js';
-
-type Callback = (error: Error | null, result?: unknown) => void;
+import {
+  createSpawnChild,
+  EXPECTED_GCLOUD_CMD,
+  FAKE_WIN_GCLOUD_CMD,
+  FAKE_WIN_GCLOUD_PY,
+  FAKE_WIN_PYTHON,
+  FAKE_WIN_SDK_ROOT,
+  getGcloudSubcommandArgs,
+  IS_WIN32,
+  toExpectedGcloudArgs,
+} from './deploy_test_utils.js';
 
 const A2A_TOKEN = 'test-a2a-token';
+const regularFileStat = statSync(process.execPath);
 
-const execMock = vi.fn();
 const spawnMock =
   vi.fn<(cmd: string, args: string[], opts: unknown) => unknown>();
 
 vi.mock('node:child_process', () => ({
-  exec: (cmd: string, callback: Callback) => execMock(cmd, callback),
   spawn: (cmd: string, args: string[], opts: unknown) =>
     spawnMock(cmd, args, opts),
 }));
 
 vi.mock('node:fs/promises', () => {
   const mockFs = {
+    chmod: vi.fn().mockResolvedValue(undefined),
     cp: vi.fn().mockResolvedValue(undefined),
+    lstat: vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error('ENOENT'), {code: 'ENOENT'})),
     mkdir: vi.fn().mockResolvedValue(undefined),
+    readlink: vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error('EINVAL'), {code: 'EINVAL'})),
+    realpath: vi.fn((targetPath: string) =>
+      Promise.resolve(path.resolve(targetPath)),
+    ),
     rm: vi.fn().mockResolvedValue(undefined),
+    stat: vi.fn(async (targetPath: string) => {
+      if (
+        IS_WIN32 &&
+        [FAKE_WIN_GCLOUD_CMD, FAKE_WIN_GCLOUD_PY, FAKE_WIN_PYTHON].includes(
+          String(targetPath),
+        )
+      ) {
+        return regularFileStat;
+      }
+      throw Object.assign(new Error('ENOENT'), {code: 'ENOENT'});
+    }),
   };
   return {
     ...mockFs,
@@ -415,6 +447,7 @@ describe('assertSafeDockerfileToken and assertSafeNpmVersion', () => {
 });
 
 describe('deployToCloudRun', () => {
+  const resolvedDefaultTempFolder = path.resolve('/tmp/test-deploy');
   const defaultOptions = {
     agentPath: 'path/to/agent',
     serviceName: 'test-service',
@@ -425,7 +458,6 @@ describe('deployToCloudRun', () => {
     port: 8080,
     withUi: false,
     logLevel: 'info',
-    allowUnauthenticated: true,
   };
   let originalExitCode: typeof process.exitCode;
 
@@ -437,9 +469,41 @@ describe('deployToCloudRun', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 
+    if (IS_WIN32) {
+      vi.stubEnv('PATH', path.join(FAKE_WIN_SDK_ROOT, 'bin'));
+      vi.stubEnv('CLOUDSDK_PYTHON', '');
+      vi.stubEnv('CLOUDSDK_PYTHON_ARGS', '');
+      vi.stubEnv('CLOUDSDK_PYTHON_SITEPACKAGES', '');
+    }
+
     // Default mock behavior
+    (createTempDir as Mock).mockImplementation(async (prefix: string) =>
+      path.resolve('/tmp', `${prefix}-default`),
+    );
     (isFile as Mock).mockResolvedValue(false);
     (isFolderExists as Mock).mockResolvedValue(false);
+    (fs.chmod as Mock).mockResolvedValue(undefined);
+    (fs.lstat as Mock).mockRejectedValue(
+      Object.assign(new Error('ENOENT'), {code: 'ENOENT'}),
+    );
+    (fs.readlink as Mock).mockRejectedValue(
+      Object.assign(new Error('EINVAL'), {code: 'EINVAL'}),
+    );
+    (fs.realpath as Mock).mockImplementation((targetPath: string) =>
+      Promise.resolve(path.resolve(targetPath)),
+    );
+    (fs.rm as Mock).mockResolvedValue(undefined);
+    (fs.stat as Mock).mockImplementation(async (targetPath: string) => {
+      if (
+        IS_WIN32 &&
+        [FAKE_WIN_GCLOUD_CMD, FAKE_WIN_GCLOUD_PY, FAKE_WIN_PYTHON].includes(
+          String(targetPath),
+        )
+      ) {
+        return regularFileStat;
+      }
+      throw Object.assign(new Error('ENOENT'), {code: 'ENOENT'});
+    });
     (tryToFindFileRecursively as Mock).mockResolvedValue(
       'path/to/package.json',
     );
@@ -459,27 +523,23 @@ describe('deployToCloudRun', () => {
       };
     });
 
-    execMock.mockImplementation((cmd: string, callback: Callback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(null, {stdout: 'gcloud-project\n'});
-      } else if (cmd.includes('config get-value run/region')) {
-        callback(null, {stdout: 'gcloud-region\n'});
-      } else {
-        callback(null, {stdout: ''});
-      }
-    });
-
-    spawnMock.mockReturnValue({
-      on: vi.fn((event: string, cb: (code: number) => void) => {
-        if (event === 'close') {
-          process.nextTick(() => cb(0));
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (subArgs[0] === 'config' && subArgs[1] === 'get-value') {
+        if (subArgs[2] === 'project') {
+          return createSpawnChild({stdout: 'gcloud-project\n'});
         }
-      }),
+        if (subArgs[2] === 'run/region') {
+          return createSpawnChild({stdout: 'gcloud-region\n'});
+        }
+      }
+      return createSpawnChild();
     });
   });
 
   afterEach(() => {
     process.exitCode = originalExitCode;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -499,19 +559,21 @@ describe('deployToCloudRun', () => {
     await deployToCloudRun(defaultOptions);
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        'run',
-        'deploy',
-        'test-service',
-        '--project',
-        'test-project',
-        '--region',
-        'us-central1',
-      ]),
+      EXPECTED_GCLOUD_CMD,
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          'run',
+          'deploy',
+          'test-service',
+          '--project',
+          'test-project',
+          '--region',
+          'us-central1',
+        ]),
+      ),
       expect.any(Object),
     );
-    expect(fs.rm).toHaveBeenCalledWith('/tmp/test-deploy', {
+    expect(fs.rm).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
       recursive: true,
       force: true,
     });
@@ -523,7 +585,7 @@ describe('deployToCloudRun', () => {
 
     expect(fs.cp).toHaveBeenCalledWith(
       'path/to/agent1.ts',
-      path.join('/tmp/test-deploy', 'agents', 'agent', 'agent1.ts'),
+      path.join(resolvedDefaultTempFolder, 'agents', 'agent', 'agent1.ts'),
     );
   });
 
@@ -535,7 +597,7 @@ describe('deployToCloudRun', () => {
 
     await deployToCloudRun(defaultOptions);
 
-    const appFolder = path.join('/tmp/test-deploy', 'agents', 'agent');
+    const appFolder = path.join(resolvedDefaultTempFolder, 'agents', 'agent');
     expect(fs.mkdir).toHaveBeenCalledWith(path.join(appFolder, 'agent1'), {
       recursive: true,
     });
@@ -560,7 +622,7 @@ describe('deployToCloudRun', () => {
 
     await deployToCloudRun(defaultOptions);
 
-    const appFolder = path.join('/tmp/test-deploy', 'agents', 'agent');
+    const appFolder = path.join(resolvedDefaultTempFolder, 'agents', 'agent');
     expect(fs.cp).toHaveBeenCalledWith(
       'path/to/agent1.cjs',
       path.join(appFolder, 'agent1', 'agent.cjs'),
@@ -579,7 +641,7 @@ describe('deployToCloudRun', () => {
 
     await deployToCloudRun(defaultOptions);
 
-    const appFolder = path.join('/tmp/test-deploy', 'agents', 'agent');
+    const appFolder = path.join(resolvedDefaultTempFolder, 'agents', 'agent');
     expect(fs.cp).toHaveBeenCalledWith(
       'path/to/agent1/app.cjs',
       path.join(appFolder, 'agent1', 'app.cjs'),
@@ -599,23 +661,27 @@ describe('deployToCloudRun', () => {
 
     await deployToCloudRun(optionsWithoutProjectRegion);
 
-    expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('config get-value project'),
-      expect.any(Function),
+    expect(spawnMock).toHaveBeenCalledWith(
+      EXPECTED_GCLOUD_CMD,
+      toExpectedGcloudArgs(['config', 'get-value', 'project']),
+      expect.objectContaining({stdio: ['ignore', 'pipe', 'pipe']}),
     );
-    expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('config get-value run/region'),
-      expect.any(Function),
+    expect(spawnMock).toHaveBeenCalledWith(
+      EXPECTED_GCLOUD_CMD,
+      toExpectedGcloudArgs(['config', 'get-value', 'run/region']),
+      expect.objectContaining({stdio: ['ignore', 'pipe', 'pipe']}),
     );
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        '--project',
-        'gcloud-project',
-        '--region',
-        'gcloud-region',
-      ]),
+      EXPECTED_GCLOUD_CMD,
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          '--project',
+          'gcloud-project',
+          '--region',
+          'gcloud-region',
+        ]),
+      ),
       expect.any(Object),
     );
   });
@@ -626,12 +692,12 @@ describe('deployToCloudRun', () => {
       project: '',
     };
 
-    execMock.mockImplementation((cmd: string, callback: Callback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(null, {stdout: '(unset)\n'});
-      } else if (cmd.includes('config get-value run/region')) {
-        callback(null, {stdout: 'gcloud-region\n'});
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (subArgs[2] === 'project') {
+        return createSpawnChild({stdout: '(unset)\n'});
       }
+      return createSpawnChild({stdout: 'gcloud-region\n'});
     });
 
     await expect(deployToCloudRun(optionsWithoutProject)).rejects.toThrow(
@@ -645,12 +711,14 @@ describe('deployToCloudRun', () => {
       project: '',
     };
 
-    execMock.mockImplementation((cmd: string, callback: Callback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(new Error('gcloud command failed'));
-      } else {
-        callback(null, {stdout: 'gcloud-region\n'});
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (subArgs[2] === 'project') {
+        return createSpawnChild({
+          emitError: new Error('gcloud command failed'),
+        });
       }
+      return createSpawnChild({stdout: 'gcloud-region\n'});
     });
 
     await expect(deployToCloudRun(optionsWithoutProject)).rejects.toThrow(
@@ -665,7 +733,9 @@ describe('deployToCloudRun', () => {
     await deployToCloudRun({...defaultOptions, tempFolder: undefined});
 
     expect(createTempDir).toHaveBeenCalledWith('cloud_run_deploy_src');
-    expect(spawnMock.mock.calls[0][1]).toContain(createdTempFolder);
+    expect(getGcloudSubcommandArgs(spawnMock.mock.calls[0][1])).toContain(
+      createdTempFolder,
+    );
     expect(isFolderExists).not.toHaveBeenCalled();
     expect(fs.rm).toHaveBeenCalledTimes(1);
     expect(fs.rm).toHaveBeenCalledWith(createdTempFolder, {
@@ -679,7 +749,7 @@ describe('deployToCloudRun', () => {
 
     await deployToCloudRun(defaultOptions);
 
-    expect(fs.rm).toHaveBeenCalledWith('/tmp/test-deploy', {
+    expect(fs.rm).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
       recursive: true,
       force: true,
     });
@@ -719,8 +789,10 @@ describe('deployToCloudRun', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('should forward the A2A token to Cloud Run as an environment variable', async () => {
+  it('should forward the A2A token via --flags-file instead of argv', async () => {
     const consoleWarnSpy = vi.spyOn(console, 'warn');
+    const flagsDir = path.resolve('/tmp', 'cloud_run_flags-a2a');
+    (createTempDir as Mock).mockResolvedValueOnce(flagsDir);
 
     await deployToCloudRun({
       ...defaultOptions,
@@ -728,23 +800,29 @@ describe('deployToCloudRun', () => {
       a2aAuthToken: A2A_TOKEN,
     });
 
-    const gcloudArgs = spawnMock.mock.calls[0][1];
-    const flagIndex = gcloudArgs.indexOf('--update-env-vars');
-    expect(flagIndex).toBeGreaterThan(-1);
-    expect(gcloudArgs[flagIndex + 1]).toBe(
-      `${A2A_AUTH_TOKEN_ENV_VAR}=${A2A_TOKEN}`,
-    );
+    const gcloudArgs = getGcloudSubcommandArgs(spawnMock.mock.calls[0][1]);
+    const flagsFileIndex = gcloudArgs.indexOf('--flags-file');
+    expect(flagsFileIndex).toBeGreaterThan(-1);
+    const flagsFilePath = path.join(flagsDir, 'flags.yaml');
+    expect(gcloudArgs[flagsFileIndex + 1]).toBe(flagsFilePath);
+    expect(gcloudArgs).not.toContain('--update-env-vars');
+    expect(gcloudArgs.join(' ')).not.toContain(A2A_TOKEN);
+    expect(saveToFile).toHaveBeenCalledWith(flagsFilePath, expect.any(String), {
+      mode: 0o600,
+    });
     expect(consoleWarnSpy).not.toHaveBeenCalledWith(
       expect.stringContaining('WITHOUT authentication'),
     );
   });
 
-  it('should not touch environment variables when no A2A token is given', async () => {
+  it('should not touch environment variables or create flags-file when no auth tokens are given', async () => {
     await deployToCloudRun(defaultOptions);
 
-    const gcloudArgs = spawnMock.mock.calls[0][1];
+    const gcloudArgs = getGcloudSubcommandArgs(spawnMock.mock.calls[0][1]);
     expect(gcloudArgs).not.toContain('--update-env-vars');
+    expect(gcloudArgs).not.toContain('--flags-file');
     expect(gcloudArgs.join(' ')).not.toContain(A2A_AUTH_TOKEN_ENV_VAR);
+    expect(createTempDir).not.toHaveBeenCalled();
   });
 
   it.each(['--set-env-vars=FOO=bar', '--remove-env-vars=FOO'])(
@@ -774,13 +852,15 @@ describe('deployToCloudRun', () => {
     expect(fs.rm).not.toHaveBeenCalled();
   });
 
-  it('should still allow user env-var flags when no A2A token is given', async () => {
+  it('should still allow user env-var flags when no inline token is given', async () => {
     await deployToCloudRun({
       ...defaultOptions,
       extraGcloudArgs: ['--set-env-vars=FOO=bar'],
     });
 
-    expect(spawnMock.mock.calls[0][1]).toContain('--set-env-vars=FOO=bar');
+    expect(getGcloudSubcommandArgs(spawnMock.mock.calls[0][1])).toContain(
+      '--set-env-vars=FOO=bar',
+    );
   });
 
   it('should warn when deploying an A2A surface with no token', async () => {
@@ -797,7 +877,7 @@ describe('deployToCloudRun', () => {
     await deployToCloudRun(defaultOptions);
 
     expect(saveToFile).toHaveBeenCalledWith(
-      path.join('/tmp/test-deploy', 'Dockerfile'),
+      path.join(resolvedDefaultTempFolder, 'Dockerfile'),
       expect.stringContaining('RUN npm install @google/adk-devtools@1.0.0\n'),
     );
   });
@@ -812,13 +892,13 @@ describe('deployToCloudRun', () => {
       String(call[0]),
     );
     expect(mkdirPaths).not.toContain(
-      path.join('/tmp/test-deploy', 'node_modules'),
+      path.join(resolvedDefaultTempFolder, 'node_modules'),
     );
     expect(savedPaths).not.toContain(
-      path.join('/tmp/test-deploy', 'package-lock.json'),
+      path.join(resolvedDefaultTempFolder, 'package-lock.json'),
     );
     expect(saveToFile).toHaveBeenCalledWith(
-      path.join('/tmp/test-deploy', 'package.json'),
+      path.join(resolvedDefaultTempFolder, 'package.json'),
       {dependencies: {'@google/adk': '^1.0.0'}},
     );
   });
@@ -854,7 +934,7 @@ describe('deployToCloudRun', () => {
 
     await deployToCloudRun(defaultOptions);
 
-    expect(fs.rm).toHaveBeenCalledWith('/tmp/test-deploy', {
+    expect(fs.rm).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
       recursive: true,
       force: true,
     });
@@ -869,7 +949,7 @@ describe('deployToCloudRun', () => {
       });
 
       expect(saveToFile).toHaveBeenCalledWith(
-        path.join('/tmp/test-deploy', 'Dockerfile'),
+        path.join(resolvedDefaultTempFolder, 'Dockerfile'),
         expect.stringContaining('agents/custom-app-name'),
       );
     });
@@ -928,6 +1008,223 @@ describe('deployToCloudRun', () => {
       expect(fs.rm).not.toHaveBeenCalled();
       expect(fs.cp).not.toHaveBeenCalled();
     });
+
+    it.each([
+      '--flag',
+      '-s',
+      '',
+      'Bad_Svc',
+      '1digit',
+      'svc-',
+      'svc\nRUN id',
+      'a'.repeat(64),
+    ])(
+      'rejects invalid serviceName %j before gcloud, staging, or spawning',
+      async (serviceName) => {
+        const rejection = deployToCloudRun({
+          ...defaultOptions,
+          serviceName,
+          tempFolder: undefined,
+        });
+        await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+        await expect(rejection).rejects.toThrow(/Invalid serviceName/);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['a', `a${'b'.repeat(61)}1`])(
+      'accepts valid Cloud Run serviceName boundary %j',
+      async (serviceName) => {
+        await deployToCloudRun({
+          ...defaultOptions,
+          serviceName,
+        });
+
+        expect(spawnMock).toHaveBeenCalledWith(
+          EXPECTED_GCLOUD_CMD,
+          expect.arrayContaining(
+            toExpectedGcloudArgs(['run', 'deploy', serviceName]),
+          ),
+          expect.any(Object),
+        );
+      },
+    );
+
+    it.each([
+      {
+        label: 'flag-like project',
+        overrides: {project: '--project-flag'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'short-flag project',
+        overrides: {project: '-p'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'dot project',
+        overrides: {project: '.'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'dot-dot project',
+        overrides: {project: '..'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'project with spaces',
+        overrides: {project: 'proj with spaces'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'project with newline',
+        overrides: {project: 'proj\nRUN id'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'colon-scoped project',
+        overrides: {project: 'example.com:my-proj'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'flag-like region',
+        overrides: {region: '--region-flag'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'short-flag region',
+        overrides: {region: '-r'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'dot region',
+        overrides: {region: '.'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'dot-dot region',
+        overrides: {region: '..'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'region with dot',
+        overrides: {region: 'us.east1'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'region with space',
+        overrides: {region: 'us central1'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'region with newline',
+        overrides: {region: 'us-central1\nRUN id'},
+        expectedError: /Invalid region/,
+      },
+    ])(
+      'rejects explicit $label before gcloud, AgentLoader, staging, or spawning',
+      async ({overrides, expectedError}) => {
+        const rejection = deployToCloudRun({
+          ...defaultOptions,
+          tempFolder: undefined,
+          ...overrides,
+        });
+        await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+        await expect(rejection).rejects.toThrow(expectedError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {
+        label: 'invalid gcloud-resolved project',
+        overrides: {project: ''},
+        gcloudProject: '--evil\n',
+        gcloudRegion: 'us-central1\n',
+        expectedError: /Invalid project/,
+        isInputValidation: true,
+      },
+      {
+        label: 'colon-scoped gcloud-resolved project',
+        overrides: {project: ''},
+        gcloudProject: 'example.com:my-proj\n',
+        gcloudRegion: 'us-central1\n',
+        expectedError: /Invalid project/,
+        isInputValidation: true,
+      },
+      {
+        label: 'unset gcloud-resolved region',
+        overrides: {region: ''},
+        gcloudProject: 'gcloud-project\n',
+        gcloudRegion: '(unset)\n',
+        expectedError: /Region is not specified/,
+        isInputValidation: false,
+      },
+      {
+        label: 'flag-like gcloud-resolved region',
+        overrides: {region: ''},
+        gcloudProject: 'gcloud-project\n',
+        gcloudRegion: '--evil\n',
+        expectedError: /Invalid region/,
+        isInputValidation: true,
+      },
+      {
+        label: 'dotted gcloud-resolved region',
+        overrides: {region: ''},
+        gcloudProject: 'gcloud-project\n',
+        gcloudRegion: 'us.east1\n',
+        expectedError: /Invalid region/,
+        isInputValidation: true,
+      },
+    ])(
+      'rejects $label before staging or spawning gcloud run deploy',
+      async ({
+        overrides,
+        gcloudProject,
+        gcloudRegion,
+        expectedError,
+        isInputValidation,
+      }) => {
+        spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+          const subArgs = getGcloudSubcommandArgs(args);
+          if (subArgs[2] === 'project') {
+            return createSpawnChild({stdout: gcloudProject});
+          }
+          if (subArgs[2] === 'run/region') {
+            return createSpawnChild({stdout: gcloudRegion});
+          }
+          return createSpawnChild();
+        });
+
+        const rejection = deployToCloudRun({
+          ...defaultOptions,
+          tempFolder: undefined,
+          ...overrides,
+        });
+        await expect(rejection).rejects.toThrow(expectedError);
+        if (isInputValidation) {
+          await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+        }
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+        const runDeployCalls = spawnMock.mock.calls.filter(
+          (call) => getGcloudSubcommandArgs(call[1] as string[])[0] === 'run',
+        );
+        expect(runDeployCalls).toHaveLength(0);
+      },
+    );
   });
 
   describe('service URI options', () => {
@@ -939,7 +1236,7 @@ describe('deployToCloudRun', () => {
       });
 
       expect(saveToFile).toHaveBeenCalledWith(
-        path.join('/tmp/test-deploy', 'Dockerfile'),
+        path.join(resolvedDefaultTempFolder, 'Dockerfile'),
         expect.stringContaining(
           "--artifact_service_uri='gs://my-artifact-bucket' --session_service_uri='sqlite:///tmp/sessions.db'",
         ),
@@ -953,74 +1250,159 @@ describe('deployToCloudRun', () => {
       });
 
       expect(saveToFile).toHaveBeenCalledWith(
-        path.join('/tmp/test-deploy', 'Dockerfile'),
+        path.join(resolvedDefaultTempFolder, 'Dockerfile'),
         expect.stringContaining("--memory_service_uri='rag://my-corpus'"),
       );
     });
   });
 
-  describe('authentication, secrets, labels, and UI warnings', () => {
-    it('fails fast before gcloud config lookups or staging when no auth or allowUnauthenticated is configured', async () => {
-      await expect(
-        deployToCloudRun({
+  describe('authentication, flags-file, secrets, labels, and UI warnings', () => {
+    it('succeeds without --flags-file when unauthenticated', async () => {
+      await deployToCloudRun(defaultOptions);
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const gcloudArgs = getGcloudSubcommandArgs(spawnMock.mock.calls[0][1]);
+      expect(gcloudArgs).not.toContain('--flags-file');
+      expect(gcloudArgs).not.toContain('--update-env-vars');
+    });
+
+    it.each([
+      {
+        label: 'authToken only',
+        overrides: {authToken: '  cloud-run-api-token  '},
+        expectedEnv: {[AUTH_TOKEN_ENV_VAR]: 'cloud-run-api-token'},
+      },
+      {
+        label: 'a2aAuthToken only',
+        overrides: {a2a: true, a2aAuthToken: 'cloud-run-a2a-token'},
+        expectedEnv: {[A2A_AUTH_TOKEN_ENV_VAR]: 'cloud-run-a2a-token'},
+      },
+      {
+        label: 'both tokens with identical YAML-ambiguous values',
+        overrides: {
+          a2a: true,
+          authToken: 'true',
+          a2aAuthToken: 'true',
+        },
+        expectedEnv: {
+          [AUTH_TOKEN_ENV_VAR]: 'true',
+          [A2A_AUTH_TOKEN_ENV_VAR]: 'true',
+        },
+      },
+      {
+        label: 'YAML-ambiguous null with commas and Windows cmd metacharacters',
+        overrides: {
+          a2a: true,
+          authToken: 'null',
+          a2aAuthToken: 'tok,with%cmd^&|<>()"chars',
+        },
+        expectedEnv: {
+          [AUTH_TOKEN_ENV_VAR]: 'null',
+          [A2A_AUTH_TOKEN_ENV_VAR]: 'tok,with%cmd^&|<>()"chars',
+        },
+      },
+    ])(
+      'delivers $label via 0o600 flags.yaml in a 0o700 dir outside tempFolder ahead of user --',
+      async ({overrides, expectedEnv}) => {
+        const flagsTempDir = path.resolve('/tmp', 'cloud_run_flags-secret');
+        (createTempDir as Mock).mockResolvedValueOnce(flagsTempDir);
+
+        await deployToCloudRun({
           ...defaultOptions,
-          project: '',
-          region: '',
-          tempFolder: undefined,
-          allowUnauthenticated: undefined,
-        }),
-      ).rejects.toThrow(
-        /Refusing to deploy to Cloud Run without API authentication/,
-      );
+          logLevel: 'debug',
+          extraGcloudArgs: ['--', '--memory=1Gi'],
+          ...overrides,
+        });
 
-      expect(execMock).not.toHaveBeenCalled();
-      expect(AgentLoader).not.toHaveBeenCalled();
-      expect(createTempDir).not.toHaveBeenCalled();
-      expect(fs.cp).not.toHaveBeenCalled();
-      expect(spawnMock).not.toHaveBeenCalled();
-    });
+        expect(createTempDir).toHaveBeenCalledWith('cloud_run_flags');
+        expect(fs.chmod).toHaveBeenCalledWith(flagsTempDir, 0o700);
+        const flagsFilePath = path.join(flagsTempDir, 'flags.yaml');
+        expect(flagsFilePath.startsWith(resolvedDefaultTempFolder)).toBe(false);
 
-    it('forwards authToken via --update-env-vars without writing it to the Dockerfile', async () => {
-      const apiToken = 'cloud-run-api-token';
+        const flagsCall = (saveToFile as Mock).mock.calls.find(
+          (call) => call[0] === flagsFilePath,
+        );
+        expect(flagsCall).toBeDefined();
+        expect(flagsCall?.[2]).toEqual({mode: 0o600});
+        const yamlContent = String(flagsCall?.[1] ?? '');
+        expect(yamlContent).not.toContain('*ref');
+        expect(yaml.load(yamlContent)).toEqual({
+          '--update-env-vars': expectedEnv,
+        });
+
+        const [, rawGcloudArgs, spawnOpts] = spawnMock.mock.calls[0];
+        const gcloudArgs = getGcloudSubcommandArgs(rawGcloudArgs);
+        const flagsIdx = gcloudArgs.indexOf('--flags-file');
+        const userSepIdx = gcloudArgs.indexOf('--');
+        expect(flagsIdx).toBeGreaterThan(-1);
+        expect(userSepIdx).toBeGreaterThan(flagsIdx + 1);
+        expect(gcloudArgs[flagsIdx + 1]).toBe(flagsFilePath);
+        expect(gcloudArgs[gcloudArgs.indexOf('--verbosity') + 1]).toBe('info');
+        expect(spawnOpts).toMatchObject({
+          stdio: 'inherit',
+          env: expect.objectContaining({
+            CLOUDSDK_CORE_DISABLE_FILE_LOGGING: '1',
+            CLOUDSDK_CORE_LOG_HTTP: '0',
+          }),
+        });
+
+        for (const token of Object.values(expectedEnv)) {
+          expect(gcloudArgs.join(' ')).not.toContain(token);
+        }
+        const dockerfileCall = (saveToFile as Mock).mock.calls.find(
+          (call) =>
+            call[0] === path.join(resolvedDefaultTempFolder, 'Dockerfile'),
+        );
+        const dockerfileContent = String(dockerfileCall?.[1] ?? '');
+        for (const token of Object.values(expectedEnv)) {
+          expect(dockerfileContent).not.toContain(token);
+        }
+        expect(fs.rm).toHaveBeenCalledWith(flagsTempDir, {
+          recursive: true,
+          force: true,
+        });
+      },
+    );
+
+    it('cleans up flagsTempDir in finally on both spawn failure and fs.rm(tempFolder) rejection', async () => {
+      const flagsTempDir = path.resolve('/tmp', 'cloud_run_flags-cleanup');
+      (createTempDir as Mock).mockResolvedValueOnce(flagsTempDir);
+      const consoleWarnSpy = vi.spyOn(console, 'warn');
+      const consoleInfoSpy = vi.spyOn(console, 'info');
+
+      spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+        const subArgs = getGcloudSubcommandArgs(args);
+        if (subArgs[0] === 'run' && subArgs[1] === 'deploy') {
+          return createSpawnChild({exitCode: 1});
+        }
+        return createSpawnChild();
+      });
+      (fs.rm as Mock).mockImplementation(async (targetPath: string) => {
+        if (targetPath === resolvedDefaultTempFolder) {
+          throw new Error('EACCES tempFolder');
+        }
+      });
 
       await deployToCloudRun({
         ...defaultOptions,
-        allowUnauthenticated: undefined,
-        authToken: apiToken,
+        authToken: 'inline-secret',
       });
 
-      const gcloudArgs = spawnMock.mock.calls[0][1];
-      const envIndex = gcloudArgs.indexOf('--update-env-vars');
-      expect(envIndex).toBeGreaterThan(-1);
-      expect(gcloudArgs[envIndex + 1]).toBe(
-        `${AUTH_TOKEN_ENV_VAR}=${apiToken}`,
-      );
-
-      const dockerfileCall = (saveToFile as Mock).mock.calls.find(
-        (call) => call[0] === path.join('/tmp/test-deploy', 'Dockerfile'),
-      );
-      const dockerfileContent = String(dockerfileCall?.[1] ?? '');
-      expect(dockerfileContent).not.toContain(apiToken);
-      expect(dockerfileContent).not.toContain('--allow_unauthenticated_api');
-    });
-
-    it('combines authToken and a2aAuthToken into a single --update-env-vars argument', async () => {
-      await deployToCloudRun({
-        ...defaultOptions,
-        allowUnauthenticated: undefined,
-        a2a: true,
-        authToken: 'primary-api-token',
-        a2aAuthToken: 'dedicated-a2a-token',
+      expect(process.exitCode).toBe(1);
+      expect(fs.rm).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
+        recursive: true,
+        force: true,
       });
-
-      const gcloudArgs = spawnMock.mock.calls[0][1];
-      const updateEnvFlags = gcloudArgs.filter(
-        (arg) => arg === '--update-env-vars',
+      expect(fs.rm).toHaveBeenCalledWith(flagsTempDir, {
+        recursive: true,
+        force: true,
+      });
+      expect(consoleWarnSpy).toHaveBeenCalledWith(
+        `Failed to clean up ${resolvedDefaultTempFolder}:`,
+        'EACCES tempFolder',
       );
-      expect(updateEnvFlags).toHaveLength(1);
-      const envIndex = gcloudArgs.indexOf('--update-env-vars');
-      expect(gcloudArgs[envIndex + 1]).toBe(
-        `${AUTH_TOKEN_ENV_VAR}=primary-api-token,${A2A_AUTH_TOKEN_ENV_VAR}=dedicated-a2a-token`,
+      expect(consoleInfoSpy).not.toHaveBeenCalledWith(
+        'Temporary files cleaned up.',
       );
     });
 
@@ -1029,17 +1411,17 @@ describe('deployToCloudRun', () => {
       async (authTokenSecret) => {
         await deployToCloudRun({
           ...defaultOptions,
-          allowUnauthenticated: undefined,
           authTokenSecret,
         });
 
-        const gcloudArgs = spawnMock.mock.calls[0][1];
+        const gcloudArgs = getGcloudSubcommandArgs(spawnMock.mock.calls[0][1]);
         const secretIndex = gcloudArgs.indexOf('--update-secrets');
         expect(secretIndex).toBeGreaterThan(-1);
         expect(gcloudArgs[secretIndex + 1]).toBe(
           `${AUTH_TOKEN_ENV_VAR}=${authTokenSecret}`,
         );
         expect(gcloudArgs).not.toContain('--update-env-vars');
+        expect(gcloudArgs).not.toContain('--flags-file');
       },
     );
 
@@ -1054,7 +1436,6 @@ describe('deployToCloudRun', () => {
         await expect(
           deployToCloudRun({
             ...defaultOptions,
-            allowUnauthenticated: undefined,
             authTokenSecret: 'my-secret:latest',
             extraGcloudArgs: [extraArg],
           }),
@@ -1068,7 +1449,6 @@ describe('deployToCloudRun', () => {
       await expect(
         deployToCloudRun({
           ...defaultOptions,
-          allowUnauthenticated: undefined,
           authToken: 'inline-token',
           authTokenSecret: 'my-secret:latest',
         }),
@@ -1076,14 +1456,121 @@ describe('deployToCloudRun', () => {
         /Cannot specify both --auth_token and --auth_token_secret/,
       );
 
-      expect(execMock).not.toHaveBeenCalled();
       expect(spawnMock).not.toHaveBeenCalled();
     });
 
     it.each([
+      {
+        label: 'authToken with --update-secrets ADK_AUTH_TOKEN',
+        overrides: {
+          authToken: 'inline-token',
+          extraGcloudArgs: ['--update-secrets=ADK_AUTH_TOKEN=sec:1'],
+        },
+        envVar: AUTH_TOKEN_ENV_VAR,
+      },
+      {
+        label: 'authToken with space-separated --set-secrets ADK_AUTH_TOKEN',
+        overrides: {
+          authToken: 'inline-token',
+          extraGcloudArgs: ['--set-secrets', 'ADK_AUTH_TOKEN=sec:1'],
+        },
+        envVar: AUTH_TOKEN_ENV_VAR,
+      },
+      {
+        label: 'authTokenSecret with --update-env-vars ADK_AUTH_TOKEN',
+        overrides: {
+          authTokenSecret: 'my-secret:latest',
+          extraGcloudArgs: ['--update-env-vars=ADK_AUTH_TOKEN=inline-tok'],
+        },
+        envVar: AUTH_TOKEN_ENV_VAR,
+      },
+      {
+        label: 'authTokenSecret with --set-env-vars ADK_AUTH_TOKEN',
+        overrides: {
+          authTokenSecret: 'my-secret:latest',
+          extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=inline-tok'],
+        },
+        envVar: AUTH_TOKEN_ENV_VAR,
+      },
+      {
+        label: 'a2aAuthToken with --update-secrets ADK_A2A_AUTH_TOKEN',
+        overrides: {
+          a2a: true,
+          a2aAuthToken: 'a2a-inline',
+          extraGcloudArgs: ['--update-secrets=ADK_A2A_AUTH_TOKEN=sec:1'],
+        },
+        envVar: A2A_AUTH_TOKEN_ENV_VAR,
+      },
+      {
+        label:
+          'external --set-env-vars and --update-secrets for ADK_AUTH_TOKEN',
+        overrides: {
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-tok',
+            '--update-secrets=ADK_AUTH_TOKEN=sec:1',
+          ],
+        },
+        envVar: AUTH_TOKEN_ENV_VAR,
+      },
+      {
+        label:
+          'external --set-env-vars and --update-secrets for ADK_A2A_AUTH_TOKEN',
+        overrides: {
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_A2A_AUTH_TOKEN=inline-a2a',
+            '--update-secrets=ADK_A2A_AUTH_TOKEN=sec:1',
+          ],
+        },
+        envVar: A2A_AUTH_TOKEN_ENV_VAR,
+      },
+    ])(
+      'rejects env-vs-secret conflict for $label before staging',
+      async ({overrides, envVar}) => {
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            tempFolder: undefined,
+            ...overrides,
+          }),
+        ).rejects.toThrow(
+          `Cannot configure ${envVar} as both an environment variable and a Cloud Run secret binding`,
+        );
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {
+        label: 'authToken with unrelated --update-secrets',
+        overrides: {
+          authToken: 'inline-token',
+          extraGcloudArgs: ['--update-secrets=OTHER_KEY=sec:1'],
+        },
+      },
+      {
+        label: 'authTokenSecret with unrelated --update-env-vars',
+        overrides: {
+          authTokenSecret: 'my-secret:latest',
+          extraGcloudArgs: ['--update-env-vars=LOG_FORMAT=json'],
+        },
+      },
+    ])(
+      'allows $label without false env-vs-secret conflict',
+      async ({overrides}) => {
+        await deployToCloudRun({
+          ...defaultOptions,
+          ...overrides,
+        });
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
       {label: 'empty string', value: ''},
       {label: 'whitespace-only', value: '   \t '},
-      {label: 'comma delimiter', value: 'part1,OTHER_VAR=injected'},
       {label: 'internal space', value: 'secret-tok with spaces'},
       {label: 'newline', value: 'secret-tok\nEXTRA=1'},
       {label: 'carriage return', value: 'secret-tok\rEXTRA=1'},
@@ -1097,7 +1584,6 @@ describe('deployToCloudRun', () => {
         try {
           await deployToCloudRun({
             ...defaultOptions,
-            allowUnauthenticated: undefined,
             authToken: value,
           });
         } catch (error: unknown) {
@@ -1110,7 +1596,6 @@ describe('deployToCloudRun', () => {
         if (value.trim().length > 0) {
           expect(errorMessage).not.toContain(value);
           expect(errorMessage).not.toContain('secret-tok');
-          expect(errorMessage).not.toContain('injected');
         }
         expect(spawnMock).not.toHaveBeenCalled();
       },
@@ -1118,7 +1603,6 @@ describe('deployToCloudRun', () => {
 
     it.each([
       {label: 'empty string', value: ''},
-      {label: 'comma delimiter', value: 'a2a-secret,OTHER=1'},
       {label: 'internal space', value: 'a2a-secret with spaces'},
       {label: 'newline', value: 'a2a-secret\nOTHER=1'},
       {label: 'null control byte', value: 'a2a-secret\x00tail'},
@@ -1159,7 +1643,6 @@ describe('deployToCloudRun', () => {
       await expect(
         deployToCloudRun({
           ...defaultOptions,
-          allowUnauthenticated: undefined,
           authTokenSecret,
         }),
       ).rejects.toThrow(/Invalid --auth_token_secret/);
@@ -1167,267 +1650,118 @@ describe('deployToCloudRun', () => {
       expect(spawnMock).not.toHaveBeenCalled();
     });
 
-    it.each([
-      {
-        label: '--set-env-vars= form',
-        extraGcloudArgs: ['--set-env-vars=FOO=1,ADK_AUTH_TOKEN=ext-token'],
-      },
-      {
-        label: '--set-env-vars space-separated form',
-        extraGcloudArgs: ['--set-env-vars', 'ADK_AUTH_TOKEN=ext-token'],
-      },
-      {
-        label:
-          '--update-env-vars with custom gcloud delimiter and comma in token',
-        extraGcloudArgs: [
-          '--update-env-vars=^:^FOO=a,b:ADK_AUTH_TOKEN=ext,token',
-        ],
-      },
-      {
-        label:
-          '--update-env-vars overwriting an earlier invalid token with a valid token',
-        extraGcloudArgs: [
-          '--update-env-vars=ADK_AUTH_TOKEN=bad\u00e9,ADK_AUTH_TOKEN=ext-token',
-        ],
-      },
-      {
-        label: '--set-secrets= form',
-        extraGcloudArgs: ['--set-secrets=ADK_AUTH_TOKEN=my-secret:latest'],
-      },
-      {
-        label: '--update-secrets space-separated form',
-        extraGcloudArgs: ['--update-secrets', 'ADK_AUTH_TOKEN=my-secret:1'],
-      },
-      {
-        label: '--update-env-vars where later assignment is non-empty',
-        extraGcloudArgs: [
-          '--update-env-vars=ADK_AUTH_TOKEN=,ADK_AUTH_TOKEN=ext-token',
-        ],
-      },
-      {
-        label: '--set-env-vars ADK_AUTH_TOKEN alongside unrelated secrets flag',
-        extraGcloudArgs: [
-          '--set-env-vars=ADK_AUTH_TOKEN=ext-token',
-          '--set-secrets=OTHER=sec:1',
-        ],
-      },
-      {
-        label: 'repeated --set-env-vars flags merging keys',
-        extraGcloudArgs: [
-          '--set-env-vars=ADK_AUTH_TOKEN=ext-token',
-          '--set-env-vars=FOO=bar',
-        ],
-      },
-      {
-        label: 'repeated --set-secrets flags merging keys',
-        extraGcloudArgs: [
-          '--set-secrets=ADK_AUTH_TOKEN=sec:1',
-          '--set-secrets=OTHER=sec:2',
-        ],
-      },
-      {
-        label:
-          '--update-env-vars with --remove-env-vars (gcloud removes before updating)',
-        extraGcloudArgs: [
-          '--update-env-vars=ADK_AUTH_TOKEN=ext-token',
-          '--remove-env-vars=ADK_AUTH_TOKEN',
-        ],
-      },
-      {
-        label:
-          '--update-secrets with --remove-secrets (gcloud removes before updating)',
-        extraGcloudArgs: [
-          '--update-secrets=ADK_AUTH_TOKEN=sec:1',
-          '--remove-secrets=ADK_AUTH_TOKEN',
-        ],
-      },
-    ])(
-      'accepts external ADK_AUTH_TOKEN supplied via $label',
-      async ({extraGcloudArgs}) => {
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: undefined,
-          extraGcloudArgs,
-        });
+    it('warns on --allow-unauthenticated before -- without API auth, and suppresses warning when API auth is configured', async () => {
+      const consoleWarnSpy = vi.spyOn(console, 'warn');
 
-        expect(spawnMock).toHaveBeenCalledTimes(1);
-        const gcloudArgs = spawnMock.mock.calls[0][1];
-        for (const arg of extraGcloudArgs) {
-          expect(gcloudArgs).toContain(arg);
-        }
-      },
-    );
-
-    it.each([
-      {
-        label: '--set-env-vars=ADK_AUTH_TOKEN=',
-        args: ['--set-env-vars=ADK_AUTH_TOKEN='],
-      },
-      {
-        label: '--set-secrets=OTHER_VAR=my-secret:latest',
-        args: ['--set-secrets=OTHER_VAR=my-secret:latest'],
-      },
-      {
-        label: 'repeated key cleared later in --update-env-vars',
-        args: ['--update-env-vars=ADK_AUTH_TOKEN=tok,ADK_AUTH_TOKEN='],
-      },
-      {
-        label: 'repeated key cleared later in --update-secrets',
-        args: ['--update-secrets=ADK_AUTH_TOKEN=sec:1,ADK_AUTH_TOKEN='],
-      },
-      {
-        label: '--set-env-vars cleared by subsequent --clear-env-vars',
-        args: ['--set-env-vars=ADK_AUTH_TOKEN=tok\u00e9', '--clear-env-vars'],
-      },
-      {
-        label: '--set-secrets cleared by subsequent --clear-secrets',
-        args: ['--set-secrets=ADK_AUTH_TOKEN=sec:1', '--clear-secrets'],
-      },
-      {
-        label: '--set-secrets removed by subsequent --remove-secrets',
-        args: [
-          '--set-secrets=ADK_AUTH_TOKEN=sec:1',
-          '--remove-secrets',
-          'ADK_AUTH_TOKEN',
-        ],
-      },
-    ])(
-      'still fails fast when external gcloud args ($label) do not set a non-empty ADK_AUTH_TOKEN',
-      async ({args: extraGcloudArgs}) => {
-        await expect(
-          deployToCloudRun({
-            ...defaultOptions,
-            allowUnauthenticated: undefined,
-            extraGcloudArgs,
-          }),
-        ).rejects.toThrow(
-          /Refusing to deploy to Cloud Run without API authentication/,
-        );
-
-        expect(spawnMock).not.toHaveBeenCalled();
-      },
-    );
-
-    it.each([
-      {
-        label: 'whitespace-only ADK_AUTH_TOKEN via --update-env-vars',
-        args: ['--update-env-vars', 'ADK_AUTH_TOKEN=   '],
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-        expectedReason: /token must not be empty or whitespace-only/,
-      },
-      {
-        label: 'non-ASCII ADK_AUTH_TOKEN via --update-env-vars',
-        args: ['--update-env-vars=ADK_AUTH_TOKEN=ext-secret-tok\u00e9'],
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-        expectedReason: /printable non-whitespace ASCII/,
-      },
-      {
-        label: 'internal-whitespace ADK_AUTH_TOKEN via --set-env-vars',
-        args: ['--set-env-vars=ADK_AUTH_TOKEN=ext-secret with spaces'],
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-        expectedReason: /printable non-whitespace ASCII/,
-      },
-      {
-        label: 'newline in ADK_AUTH_TOKEN via --update-env-vars',
-        args: ['--update-env-vars=ADK_AUTH_TOKEN=ext-secret\nnext'],
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-        expectedReason: /newlines or control characters/,
-      },
-      {
-        label: 'non-ASCII ADK_A2A_AUTH_TOKEN via --update-env-vars',
-        args: ['--update-env-vars=ADK_A2A_AUTH_TOKEN=ext-secret-tok\u00e9'],
-        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
-        expectedReason: /printable non-whitespace ASCII/,
-      },
-      {
-        label:
-          'invalid ADK_A2A_AUTH_TOKEN retained across repeated --set-env-vars',
-        args: [
-          '--set-env-vars=ADK_A2A_AUTH_TOKEN=ext-secret with space',
-          '--set-env-vars=ADK_AUTH_TOKEN=valid-token',
-        ],
-        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
-        expectedReason: /printable non-whitespace ASCII/,
-      },
-      {
-        label:
-          'invalid ADK_AUTH_TOKEN in --update-env-vars not masked by --remove-env-vars',
-        args: [
-          '--update-env-vars=ADK_AUTH_TOKEN=ext-secret\u00e9',
-          '--remove-env-vars=FOO,ADK_AUTH_TOKEN',
-        ],
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-        expectedReason: /printable non-whitespace ASCII/,
-      },
-    ])(
-      'rejects invalid external env-var token ($label) before staging without echoing the raw token',
-      async ({args: extraGcloudArgs, expectedVar, expectedReason}) => {
-        let errorMessage = '';
-        try {
-          await deployToCloudRun({
-            ...defaultOptions,
-            project: '',
-            region: '',
-            tempFolder: undefined,
-            allowUnauthenticated: true,
-            extraGcloudArgs,
-          });
-        } catch (error: unknown) {
-          if (error instanceof Error) {
-            errorMessage = error.message;
-          }
-        }
-
-        expect(errorMessage).toContain(`Invalid ${expectedVar}`);
-        expect(errorMessage).toMatch(expectedReason);
-        expect(errorMessage).not.toContain('ext-secret');
-        expect(execMock).not.toHaveBeenCalled();
-        expect(createTempDir).not.toHaveBeenCalled();
-        expect(spawnMock).not.toHaveBeenCalled();
-      },
-    );
-
-    it.each(['--allow-unauthenticated', '--no-allow-unauthenticated'])(
-      'passes %s through to gcloud run deploy untouched',
-      async (iamFlag) => {
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: undefined,
-          authToken: 'api-token',
-          extraGcloudArgs: [iamFlag],
-        });
-
-        const gcloudArgs = spawnMock.mock.calls[0][1];
-        expect(gcloudArgs).toContain(iamFlag);
-      },
-    );
-
-    it('merges --labels=k=v and --labels k=v with created-by=adk without trailing commas or duplicate flags', async () => {
       await deployToCloudRun({
         ...defaultOptions,
-        extraGcloudArgs: [
-          '--labels=env=prod',
-          '--labels',
-          'team=core',
-          '--labels=',
-          '--labels',
-          '',
-          '--allow-unauthenticated',
-        ],
+        extraGcloudArgs: ['--allow-unauthenticated'],
       });
+      expect(consoleWarnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('SECURITY WARNING: deploying to Cloud Run'),
+      );
 
-      const gcloudArgs = spawnMock.mock.calls[0][1];
-      const labelsIndices = gcloudArgs.reduce<number[]>(
-        (acc, arg, idx) => (arg === '--labels' ? [...acc, idx] : acc),
-        [],
-      );
-      expect(labelsIndices).toHaveLength(1);
-      expect(gcloudArgs[labelsIndices[0] + 1]).toBe(
-        'created-by=adk,env=prod,team=core',
-      );
-      expect(gcloudArgs).toContain('--allow-unauthenticated');
-      expect(gcloudArgs.some((arg) => arg.startsWith('--labels='))).toBe(false);
+      for (const overrides of [
+        {authToken: 'api-token', extraGcloudArgs: ['--allow-unauthenticated']},
+        {
+          authTokenSecret: 'sec:1',
+          extraGcloudArgs: ['--allow-unauthenticated'],
+        },
+        {
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=ext-tok',
+            '--allow-unauthenticated',
+          ],
+        },
+        {extraGcloudArgs: ['--', '--allow-unauthenticated']},
+      ]) {
+        consoleWarnSpy.mockClear();
+        await deployToCloudRun({...defaultOptions, ...overrides});
+        expect(consoleWarnSpy).not.toHaveBeenCalledWith(
+          expect.stringContaining('SECURITY WARNING: deploying to Cloud Run'),
+        );
+      }
     });
+
+    it.each([
+      {
+        label: '--allow-unauthenticated=true before --',
+        overrides: {extraGcloudArgs: ['--allow-unauthenticated=true']},
+        shouldWarn: true,
+      },
+      {
+        label: 'mixed-case --allow-unauthenticated=True before --',
+        overrides: {extraGcloudArgs: ['--allow-unauthenticated=True']},
+        shouldWarn: true,
+      },
+      {
+        label:
+          '--allow-unauthenticated=true overriding --no-allow-unauthenticated',
+        overrides: {
+          extraGcloudArgs: [
+            '--no-allow-unauthenticated',
+            '--allow-unauthenticated=true',
+          ],
+        },
+        shouldWarn: true,
+      },
+      {
+        label: '--allow-unauthenticated=true with authToken configured',
+        overrides: {
+          authToken: 'api-token',
+          extraGcloudArgs: ['--allow-unauthenticated=true'],
+        },
+        shouldWarn: false,
+      },
+      {
+        label: '--allow-unauthenticated=false before --',
+        overrides: {extraGcloudArgs: ['--allow-unauthenticated=false']},
+        shouldWarn: false,
+      },
+      {
+        label: '--no-allow-unauthenticated overriding --allow-unauthenticated',
+        overrides: {
+          extraGcloudArgs: [
+            '--allow-unauthenticated',
+            '--no-allow-unauthenticated',
+          ],
+        },
+        shouldWarn: false,
+      },
+      {
+        label:
+          '--allow-unauthenticated=false overriding --allow-unauthenticated',
+        overrides: {
+          extraGcloudArgs: [
+            '--allow-unauthenticated',
+            '--allow-unauthenticated=false',
+          ],
+        },
+        shouldWarn: false,
+      },
+      {
+        label: '--allow-unauthenticated=true after nested --',
+        overrides: {extraGcloudArgs: ['--', '--allow-unauthenticated=true']},
+        shouldWarn: false,
+      },
+    ])(
+      'handles Cloud Run unauthenticated warning for $label',
+      async ({overrides, shouldWarn}) => {
+        const consoleWarnSpy = vi.spyOn(console, 'warn');
+
+        await deployToCloudRun({...defaultOptions, ...overrides});
+
+        if (shouldWarn) {
+          expect(consoleWarnSpy).toHaveBeenCalledWith(
+            expect.stringContaining('SECURITY WARNING: deploying to Cloud Run'),
+          );
+        } else {
+          expect(consoleWarnSpy).not.toHaveBeenCalledWith(
+            expect.stringContaining('SECURITY WARNING: deploying to Cloud Run'),
+          );
+        }
+      },
+    );
 
     it('warns when deploying with the Web UI enabled', async () => {
       const consoleWarnSpy = vi.spyOn(console, 'warn');
@@ -1444,6 +1778,12 @@ describe('deployToCloudRun', () => {
         label: 'external ADK_AUTH_TOKEN',
         overrides: {extraGcloudArgs: ['--set-secrets=ADK_AUTH_TOKEN=sec:1']},
       },
+      {
+        label: 'external ADK_A2A_AUTH_TOKEN',
+        overrides: {
+          extraGcloudArgs: ['--set-env-vars=ADK_A2A_AUTH_TOKEN=ext-a2a'],
+        },
+      },
     ])(
       'suppresses the unauthenticated A2A warning when $label is configured',
       async ({overrides}) => {
@@ -1451,7 +1791,6 @@ describe('deployToCloudRun', () => {
 
         await deployToCloudRun({
           ...defaultOptions,
-          allowUnauthenticated: undefined,
           a2a: true,
           ...overrides,
         });
@@ -1462,178 +1801,19 @@ describe('deployToCloudRun', () => {
       },
     );
 
-    it.each(['%', '^', '&', '|', '<', '>', '"'])(
-      'rejects Windows cmd.exe metacharacter %j in authToken and a2aAuthToken on win32 without echoing the raw token',
-      async (metachar) => {
-        const originalPlatform = process.platform;
-        Object.defineProperty(process, 'platform', {
-          value: 'win32',
-          configurable: true,
-        });
-        try {
-          const unsafeToken = `win-secret${metachar}tail`;
-          for (const [flagName, overrides] of [
-            [
-              '--auth_token',
-              {allowUnauthenticated: undefined, authToken: unsafeToken},
-            ],
-            ['--a2a_auth_token', {a2a: true, a2aAuthToken: unsafeToken}],
-          ] as const) {
-            let errorMessage = '';
-            try {
-              await deployToCloudRun({
-                ...defaultOptions,
-                ...overrides,
-              });
-            } catch (error: unknown) {
-              if (error instanceof Error) {
-                errorMessage = error.message;
-              }
-            }
-
-            expect(errorMessage).toContain(`Invalid ${flagName}`);
-            expect(errorMessage).toContain('Windows cmd.exe metacharacters');
-            expect(errorMessage).not.toContain('win-secret');
-          }
-          expect(spawnMock).not.toHaveBeenCalled();
-        } finally {
-          Object.defineProperty(process, 'platform', {
-            value: originalPlatform,
-            configurable: true,
-          });
-        }
-      },
-    );
-
-    it('allows non-comma cmd.exe metacharacters in authToken on non-Windows platforms', async () => {
-      const originalPlatform = process.platform;
-      Object.defineProperty(process, 'platform', {
-        value: 'linux',
-        configurable: true,
-      });
-      try {
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: undefined,
-          authToken: 'safe%tok&val',
-        });
-
-        const gcloudArgs = spawnMock.mock.calls[0][1];
-        const envIndex = gcloudArgs.indexOf('--update-env-vars');
-        expect(gcloudArgs[envIndex + 1]).toBe(
-          `${AUTH_TOKEN_ENV_VAR}=safe%tok&val`,
-        );
-      } finally {
-        Object.defineProperty(process, 'platform', {
-          value: originalPlatform,
-          configurable: true,
-        });
-      }
-    });
-
-    it('names recognized gcloud auth flags and mentions --env-vars-file in the fail-fast refusal message', async () => {
-      let errorMessage = '';
-      try {
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: undefined,
-          extraGcloudArgs: ['--env-vars-file=env.yaml'],
-        });
-      } catch (error: unknown) {
-        if (error instanceof Error) {
-          errorMessage = error.message;
-        }
-      }
-
-      expect(errorMessage).toContain(
-        '--set-env-vars/--update-env-vars/--set-secrets/--update-secrets',
-      );
-      expect(errorMessage).toContain('--env-vars-file');
-      expect(errorMessage).toContain('--allow_unauthenticated_api');
-      expect(spawnMock).not.toHaveBeenCalled();
-    });
-
-    it('trims leading and trailing whitespace from authToken and a2aAuthToken on win32 so cmd.exe cannot split gcloud args', async () => {
-      const originalPlatform = process.platform;
-      Object.defineProperty(process, 'platform', {
-        value: 'win32',
-        configurable: true,
-      });
-      try {
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: undefined,
-          a2a: true,
-          authToken: '  padded-api-token  ',
-          a2aAuthToken: '  padded-a2a-token  ',
-        });
-
-        const gcloudArgs = spawnMock.mock.calls[0][1];
-        const envIndex = gcloudArgs.indexOf('--update-env-vars');
-        expect(envIndex).toBeGreaterThan(-1);
-        expect(gcloudArgs[envIndex + 1]).toBe(
-          `${AUTH_TOKEN_ENV_VAR}=padded-api-token,${A2A_AUTH_TOKEN_ENV_VAR}=padded-a2a-token`,
-        );
-        expect(gcloudArgs[envIndex + 1]).not.toMatch(/\s/);
-      } finally {
-        Object.defineProperty(process, 'platform', {
-          value: originalPlatform,
-          configurable: true,
-        });
-      }
-    });
-
-    it('forwards allowUnauthenticated and enableDevRoutes into the generated Dockerfile', async () => {
+    it('forwards enableDevRoutes into the generated Dockerfile', async () => {
       await deployToCloudRun({
         ...defaultOptions,
-        allowUnauthenticated: true,
         enableDevRoutes: true,
       });
 
       const dockerfileCall = (saveToFile as Mock).mock.calls.find(
-        (call) => call[0] === path.join('/tmp/test-deploy', 'Dockerfile'),
+        (call) =>
+          call[0] === path.join(resolvedDefaultTempFolder, 'Dockerfile'),
       );
       const dockerfileContent = String(dockerfileCall?.[1] ?? '');
-      expect(dockerfileContent).toContain('--allow_unauthenticated_api');
       expect(dockerfileContent).toContain('--enable_dev_routes');
     });
-
-    it.each([
-      {label: 'authToken', overrides: {authToken: 'api-token'}},
-      {label: 'authTokenSecret', overrides: {authTokenSecret: 'my-secret:1'}},
-      {
-        label: 'external --set-env-vars ADK_AUTH_TOKEN',
-        overrides: {extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=tok']},
-      },
-      {
-        label: 'external --set-secrets ADK_AUTH_TOKEN',
-        overrides: {extraGcloudArgs: ['--set-secrets=ADK_AUTH_TOKEN=sec:1']},
-      },
-    ])(
-      'rejects combining --allow_unauthenticated_api with $label and points to --allow-unauthenticated',
-      async ({overrides}) => {
-        let errorMessage = '';
-        try {
-          await deployToCloudRun({
-            ...defaultOptions,
-            tempFolder: undefined,
-            allowUnauthenticated: true,
-            ...overrides,
-          });
-        } catch (error: unknown) {
-          if (error instanceof Error) {
-            errorMessage = error.message;
-          }
-        }
-
-        expect(errorMessage).toContain(
-          'Cannot combine --allow_unauthenticated_api',
-        );
-        expect(errorMessage).toContain('--allow-unauthenticated');
-        expect(createTempDir).not.toHaveBeenCalled();
-        expect(spawnMock).not.toHaveBeenCalled();
-      },
-    );
 
     it.each([['--flags-file=flags.yaml'], ['--flags-file', 'flags.yaml']])(
       'rejects --flags-file in extraGcloudArgs (%j) as an ADK-managed argument',
@@ -1653,78 +1833,8 @@ describe('deployToCloudRun', () => {
 
     it.each([
       {
-        label: 'authToken with external ADK_AUTH_TOKEN secret',
-        overrides: {
-          allowUnauthenticated: undefined,
-          authToken: 'api-token',
-          extraGcloudArgs: ['--set-secrets=ADK_AUTH_TOKEN=sec:1'],
-        },
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-      },
-      {
-        label: 'authTokenSecret with external ADK_AUTH_TOKEN env var',
-        overrides: {
-          allowUnauthenticated: undefined,
-          authTokenSecret: 'my-secret:latest',
-          extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=api-token'],
-        },
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-      },
-      {
-        label: 'external ADK_AUTH_TOKEN in both env and secrets',
-        overrides: {
-          allowUnauthenticated: undefined,
-          extraGcloudArgs: [
-            '--set-env-vars=ADK_AUTH_TOKEN=api-token',
-            '--set-secrets=ADK_AUTH_TOKEN=sec:1',
-          ],
-        },
-        expectedVar: AUTH_TOKEN_ENV_VAR,
-      },
-      {
-        label: 'a2aAuthToken with external ADK_A2A_AUTH_TOKEN secret',
-        overrides: {
-          a2a: true,
-          a2aAuthToken: 'a2a-token',
-          extraGcloudArgs: ['--set-secrets=ADK_A2A_AUTH_TOKEN=sec:1'],
-        },
-        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
-      },
-      {
-        label: 'external ADK_A2A_AUTH_TOKEN in both env and secrets',
-        overrides: {
-          a2a: true,
-          extraGcloudArgs: [
-            '--set-env-vars=ADK_A2A_AUTH_TOKEN=a2a-token',
-            '--set-secrets=ADK_A2A_AUTH_TOKEN=sec:1',
-          ],
-        },
-        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
-      },
-    ])(
-      'rejects cross-channel env/secret conflict ($label) before staging',
-      async ({overrides, expectedVar}) => {
-        await expect(
-          deployToCloudRun({
-            ...defaultOptions,
-            tempFolder: undefined,
-            ...overrides,
-          }),
-        ).rejects.toThrow(
-          new RegExp(
-            `Cannot configure ${expectedVar} as both an environment variable and a Cloud Run secret binding`,
-          ),
-        );
-
-        expect(createTempDir).not.toHaveBeenCalled();
-        expect(spawnMock).not.toHaveBeenCalled();
-      },
-    );
-
-    it.each([
-      {
         label: 'authToken',
-        overrides: {allowUnauthenticated: undefined, authToken: 'inline-tok'},
+        overrides: {authToken: 'inline-tok'},
       },
       {
         label: 'a2aAuthToken',
@@ -1733,131 +1843,108 @@ describe('deployToCloudRun', () => {
       {
         label: 'external --set-env-vars ADK_AUTH_TOKEN',
         overrides: {
-          allowUnauthenticated: undefined,
           extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok'],
         },
       },
+      {
+        label: 'external ADK_AUTH_TOKEN after nested --',
+        overrides: {
+          extraGcloudArgs: [
+            '--',
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+          ],
+        },
+      },
     ])(
-      'caps --verbosity at info and disables gcloud file logging when inline tokens ($label) are passed',
+      'sets CLOUDSDK_CORE_LOG_HTTP=0, disables file logging, and caps --verbosity at info for $label',
       async ({overrides}) => {
+        vi.stubEnv('CLOUDSDK_CORE_LOG_HTTP', 'true');
+        vi.stubEnv('cloudsdk_core_log_http', 'true');
+        vi.stubEnv('Cloudsdk_Core_Disable_File_Logging', '0');
+
         await deployToCloudRun({
           ...defaultOptions,
           logLevel: 'debug',
           ...overrides,
         });
 
-        const [, gcloudArgs, spawnOpts] = spawnMock.mock.calls[0];
-        const verbosityIdx = gcloudArgs.indexOf('--verbosity');
-        expect(gcloudArgs[verbosityIdx + 1]).toBe('info');
-        expect(spawnOpts).toMatchObject({
-          stdio: 'inherit',
-          env: expect.objectContaining({
-            CLOUDSDK_CORE_DISABLE_FILE_LOGGING: '1',
-          }),
-        });
+        const [, rawGcloudArgs, spawnOpts] = spawnMock.mock.calls[0];
+        const gcloudArgs = getGcloudSubcommandArgs(rawGcloudArgs);
+        expect(gcloudArgs[gcloudArgs.indexOf('--verbosity') + 1]).toBe('info');
+        const env = (spawnOpts as {env: Record<string, string | undefined>})
+          .env;
+        expect(env['CLOUDSDK_CORE_LOG_HTTP']).toBe('0');
+        expect(env['CLOUDSDK_CORE_DISABLE_FILE_LOGGING']).toBe('1');
+        expect(
+          Object.keys(env).filter(
+            (key) => key.toUpperCase() === 'CLOUDSDK_CORE_LOG_HTTP',
+          ),
+        ).toEqual(['CLOUDSDK_CORE_LOG_HTTP']);
+        expect(
+          Object.keys(env).filter(
+            (key) => key.toUpperCase() === 'CLOUDSDK_CORE_DISABLE_FILE_LOGGING',
+          ),
+        ).toEqual(['CLOUDSDK_CORE_DISABLE_FILE_LOGGING']);
       },
     );
 
     it('preserves --verbosity debug and default gcloud logging when using Secret Manager without inline tokens', async () => {
       await deployToCloudRun({
         ...defaultOptions,
-        allowUnauthenticated: undefined,
         logLevel: 'debug',
         authTokenSecret: 'my-secret:latest',
       });
 
-      const [, gcloudArgs, spawnOpts] = spawnMock.mock.calls[0];
-      const verbosityIdx = gcloudArgs.indexOf('--verbosity');
-      expect(gcloudArgs[verbosityIdx + 1]).toBe('debug');
+      const [, rawGcloudArgs, spawnOpts] = spawnMock.mock.calls[0];
+      const gcloudArgs = getGcloudSubcommandArgs(rawGcloudArgs);
+      expect(gcloudArgs[gcloudArgs.indexOf('--verbosity') + 1]).toBe('debug');
       expect(spawnOpts).not.toHaveProperty('env');
     });
 
-    it('splits custom-delimited --labels values before merging with created-by=adk', async () => {
+    it.each([
+      {
+        label: 'authToken with --log-http',
+        overrides: {
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--log-http'],
+        },
+      },
+      {
+        label: 'external inline ADK_AUTH_TOKEN with --log-http=true',
+        overrides: {
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--log-http=true',
+          ],
+        },
+      },
+    ])(
+      'rejects --log-http when inline auth tokens are present ($label)',
+      async ({overrides}) => {
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            tempFolder: undefined,
+            ...overrides,
+          }),
+        ).rejects.toThrow(
+          /--log-http.*conflict with ADK's automatic configuration/,
+        );
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows --log-http with authTokenSecret when no inline tokens are present', async () => {
       await deployToCloudRun({
         ...defaultOptions,
-        extraGcloudArgs: ['--labels=^:^env=prod:team=core'],
+        authTokenSecret: 'my-secret:latest',
+        extraGcloudArgs: ['--log-http'],
       });
 
-      const gcloudArgs = spawnMock.mock.calls[0][1];
-      const labelsIndex = gcloudArgs.indexOf('--labels');
-      expect(labelsIndex).toBeGreaterThan(-1);
-      expect(gcloudArgs[labelsIndex + 1]).toBe(
-        'created-by=adk,env=prod,team=core',
-      );
+      expect(spawnMock).toHaveBeenCalledTimes(1);
     });
-
-    it.each([
-      {
-        label: '--set-env-vars ADK_A2A_AUTH_TOKEN',
-        extraGcloudArgs: ['--set-env-vars=ADK_A2A_AUTH_TOKEN=ext-a2a-token'],
-      },
-      {
-        label: '--set-secrets ADK_A2A_AUTH_TOKEN',
-        extraGcloudArgs: ['--set-secrets=ADK_A2A_AUTH_TOKEN=a2a-sec:1'],
-      },
-    ])(
-      'suppresses the unauthenticated A2A warning when $label is set alongside --allow_unauthenticated_api',
-      async ({extraGcloudArgs}) => {
-        const consoleWarnSpy = vi.spyOn(console, 'warn');
-
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: true,
-          a2a: true,
-          extraGcloudArgs,
-        });
-
-        expect(consoleWarnSpy).not.toHaveBeenCalledWith(
-          expect.stringContaining('WITHOUT authentication'),
-        );
-      },
-    );
-
-    it.each([
-      {
-        label: 'cmd.exe metacharacter in external ADK_AUTH_TOKEN',
-        extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=win-ext%tok'],
-        expectedReason: /Windows cmd\.exe metacharacters/,
-      },
-      {
-        label: 'surrounding whitespace in external ADK_AUTH_TOKEN',
-        extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN= win-ext-tok '],
-        expectedReason: /leading or trailing whitespace/,
-      },
-    ])(
-      'rejects $label on win32 without echoing the raw token',
-      async ({extraGcloudArgs, expectedReason}) => {
-        const originalPlatform = process.platform;
-        Object.defineProperty(process, 'platform', {
-          value: 'win32',
-          configurable: true,
-        });
-        try {
-          let errorMessage = '';
-          try {
-            await deployToCloudRun({
-              ...defaultOptions,
-              allowUnauthenticated: undefined,
-              extraGcloudArgs,
-            });
-          } catch (error: unknown) {
-            if (error instanceof Error) {
-              errorMessage = error.message;
-            }
-          }
-
-          expect(errorMessage).toContain(`Invalid ${AUTH_TOKEN_ENV_VAR}`);
-          expect(errorMessage).toMatch(expectedReason);
-          expect(errorMessage).not.toContain('win-ext');
-          expect(spawnMock).not.toHaveBeenCalled();
-        } finally {
-          Object.defineProperty(process, 'platform', {
-            value: originalPlatform,
-            configurable: true,
-          });
-        }
-      },
-    );
   });
 
   describe('extra gcloud arguments and label merging', () => {
@@ -1916,14 +2003,10 @@ describe('deployToCloudRun', () => {
         expectedExtraArgs: ['--cpu=1'],
       },
       {
-        name: 'merges --labels=env=prod with --timeout and --max-instances',
-        extraGcloudArgs: [
-          '--timeout=300',
-          '--labels=env=prod',
-          '--max-instances=10',
-        ],
-        expectedLabels: 'created-by=adk,env=prod',
-        expectedExtraArgs: ['--timeout=300', '--max-instances=10'],
+        name: 'splits custom-delimited --labels values before merging',
+        extraGcloudArgs: ['--labels=^:^env=prod:team=core'],
+        expectedLabels: 'created-by=adk,env=prod,team=core',
+        expectedExtraArgs: [],
       },
     ])(
       '$name',
@@ -1933,11 +2016,12 @@ describe('deployToCloudRun', () => {
           extraGcloudArgs,
         });
 
-        const gcloudArgs = spawnMock.mock.calls[0]?.[1];
-        expect(gcloudArgs).toBeDefined();
-        if (!gcloudArgs) {
+        const rawArgs = spawnMock.mock.calls[0]?.[1];
+        expect(rawArgs).toBeDefined();
+        if (!rawArgs) {
           return;
         }
+        const gcloudArgs = getGcloudSubcommandArgs(rawArgs);
         const labelFlagCount = gcloudArgs.filter(
           (arg) => arg === '--labels' || arg.startsWith('--labels='),
         ).length;
@@ -1950,6 +2034,32 @@ describe('deployToCloudRun', () => {
         }
       },
     );
+
+    it('leaves tokens after a nested -- untouched without moving labels or raising managed-flag conflicts', async () => {
+      await deployToCloudRun({
+        ...defaultOptions,
+        extraGcloudArgs: [
+          '--memory=1Gi',
+          '--',
+          '--labels',
+          'a=b',
+          '--project=x',
+        ],
+      });
+
+      const gcloudArgs = getGcloudSubcommandArgs(spawnMock.mock.calls[0][1]);
+      const labelsIndex = gcloudArgs.indexOf('--labels');
+      expect(labelsIndex).toBeGreaterThan(-1);
+      expect(gcloudArgs[labelsIndex + 1]).toBe('created-by=adk');
+      const nestedSepIndex = gcloudArgs.indexOf('--');
+      expect(nestedSepIndex).toBeGreaterThan(labelsIndex);
+      expect(gcloudArgs.slice(nestedSepIndex)).toEqual([
+        '--',
+        '--labels',
+        'a=b',
+        '--project=x',
+      ]);
+    });
 
     it.each([
       {
@@ -2023,5 +2133,185 @@ describe('deployToCloudRun', () => {
         expect(spawnMock).not.toHaveBeenCalled();
       },
     );
+  });
+
+  describe('tempFolder safety guard', () => {
+    it.each([
+      {
+        label: 'current working directory',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: process.cwd(),
+      },
+      {
+        label: 'agentDir when agentPath is a file',
+        agentPath: '/workspace/agents/agent.ts',
+        isAgentFile: true,
+        tempFolder: '/workspace/agents',
+      },
+      {
+        label: 'empty string resolving to cwd',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: '',
+      },
+    ])(
+      'rejects unsafe --temp_folder ($label) before AgentLoader or fs.rm',
+      async ({agentPath, isAgentFile, tempFolder}) => {
+        (isFile as Mock).mockResolvedValue(isAgentFile);
+        (isFolderExists as Mock).mockResolvedValue(true);
+
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            agentPath,
+            appName: 'my-agent',
+            tempFolder,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(isFolderExists).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts a normal staging directory inside os.tmpdir()', async () => {
+      const tempFolder = path.join(os.tmpdir(), 'adk-cr-safe-staging');
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await deployToCloudRun({
+        ...defaultOptions,
+        agentPath: '/workspace/agents/my-agent',
+        appName: 'my-agent',
+        tempFolder,
+      });
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(fs.rm).toHaveBeenCalledWith(tempFolder, {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it('rejects a symlink --temp_folder target across all platforms before AgentLoader, isFolderExists, or fs.rm', async () => {
+      const symlinkStat = Object.assign(statSync(process.execPath), {
+        isDirectory: () => false,
+        isSymbolicLink: () => true,
+      });
+      const linkPath = path.resolve(
+        os.tmpdir(),
+        'adk-cr-symlink-guard',
+        'link',
+      );
+      (fs.lstat as Mock).mockImplementation(async (targetPath) => {
+        if (String(targetPath) === linkPath) {
+          return symlinkStat;
+        }
+        return statSync(os.tmpdir());
+      });
+
+      await expect(
+        deployToCloudRun({
+          ...defaultOptions,
+          agentPath: '/workspace/agents/my-agent',
+          appName: 'my-agent',
+          tempFolder: linkPath,
+        }),
+      ).rejects.toThrow(/existing non-directory file/);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(isFolderExists).not.toHaveBeenCalled();
+      expect(fs.rm).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === 'win32').each([
+      {label: 'symlink/..', suffix: '..'},
+      {label: 'symlink/../target', suffix: `..${path.sep}target`},
+    ])(
+      'rejects $label on POSIX before AgentLoader, isFolderExists, or fs.rm',
+      async ({suffix}) => {
+        const dirStat = statSync(os.tmpdir());
+        const symlinkStat = Object.assign(statSync(process.execPath), {
+          isDirectory: () => false,
+          isSymbolicLink: () => true,
+        });
+        const stagingRoot = path.resolve(os.tmpdir(), 'adk-cr-symlink-guard');
+        const linkPath = path.join(stagingRoot, 'link');
+        const victimRoot = path.resolve(os.tmpdir(), 'adk-cr-victim');
+        const victimProject = path.join(victimRoot, 'project');
+        (fs.lstat as Mock).mockImplementation(async (targetPath) => {
+          if (String(targetPath) === linkPath) {
+            return symlinkStat;
+          }
+          return dirStat;
+        });
+        (fs.readlink as Mock).mockImplementation(async (targetPath) => {
+          if (String(targetPath) === linkPath) {
+            return victimProject;
+          }
+          throw Object.assign(new Error('EINVAL'), {code: 'EINVAL'});
+        });
+        (fs.realpath as Mock).mockImplementation(async (targetPath) => {
+          const str = String(targetPath);
+          if (str === `${linkPath}${path.sep}..`) {
+            return victimRoot;
+          }
+          if (str === `${linkPath}${path.sep}..${path.sep}target`) {
+            return path.join(victimRoot, 'target');
+          }
+          if (str === linkPath) {
+            return victimProject;
+          }
+          return path.resolve(str);
+        });
+
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            agentPath: '/workspace/agents/my-agent',
+            appName: 'my-agent',
+            tempFolder: `${linkPath}${path.sep}${suffix}`,
+          }),
+        ).rejects.toThrow(/symbolic link/);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(isFolderExists).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('passes the resolved tempFolder path to isFolderExists, fs.rm, --source, and finally when .. collapses safely', async () => {
+      const dirStat = statSync(os.tmpdir());
+      const safeStaging = path.resolve(os.tmpdir(), 'adk-cr-safe-dotdot');
+      const rawTempFolder = `${safeStaging}${path.sep}sub${path.sep}..`;
+      (fs.lstat as Mock).mockResolvedValue(dirStat);
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await deployToCloudRun({
+        ...defaultOptions,
+        agentPath: '/workspace/agents/my-agent',
+        appName: 'my-agent',
+        tempFolder: rawTempFolder,
+      });
+
+      expect(isFolderExists).toHaveBeenCalledWith(safeStaging);
+      expect(fs.rm).toHaveBeenNthCalledWith(1, safeStaging, {
+        recursive: true,
+        force: true,
+      });
+      expect(fs.rm).toHaveBeenNthCalledWith(2, safeStaging, {
+        recursive: true,
+        force: true,
+      });
+      const gcloudArgs = getGcloudSubcommandArgs(spawnMock.mock.calls[0][1]);
+      const sourceIndex = gcloudArgs.indexOf('--source');
+      expect(sourceIndex).toBeGreaterThan(-1);
+      expect(gcloudArgs[sourceIndex + 1]).toBe(safeStaging);
+    });
   });
 });

@@ -6,7 +6,7 @@ This sample demonstrates how to equip an `LlmAgent` with `BigtableToolset`, `Big
 
 `bigtableDataAssistant` is an `LlmAgent` configured with:
 
-1. `BigtableCredentialsConfig` for OAuth2 client credentials and default `BIGTABLE_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/bigtable.admin` and `https://www.googleapis.com/auth/bigtable.data`), caching credentials under `BIGTABLE_TOKEN_CACHE_KEY` (`'__adk_internal_bigtable_token_cache'`).
+1. `BigtableCredentialsConfig` for OAuth2 client credentials and default `BIGTABLE_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/bigtable.admin` and `https://www.googleapis.com/auth/bigtable.data`), caching credentials under `'__adk_internal_bigtable_token_cache'`.
 2. `BigtableToolSettings` capping query results at `50` rows (`maxQueryResultRows`).
 3. `BigtableToolset` exposing `list_instances`, `get_instance_info`, `list_tables`, `get_table_info`, and `execute_sql` (prefixed with `bigtable_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
 
@@ -62,5 +62,5 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Bigtable toolset](../../../docs/guides/integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `getBigtableAdminClient`, and `getBigtableDataClient`.
+- [Bigtable toolset](../../../docs/guides/integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, and `executeBigtableSql`.
 - [Tools](../../../docs/guides/tools/index.md) - `BaseTool`, `FunctionTool`, `GoogleTool`, and `BaseToolset`.
