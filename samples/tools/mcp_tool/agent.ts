@@ -18,10 +18,11 @@
  *     alongside a `list_incidents` tool and an `oncall_runbook` resource.
  *   - `tools: [mcpToolset, loadMcpResource]` gives `rootAgent` every tool on the
  *     server plus `LoadMcpResourceTool` to read `oncall_runbook` into the prompt.
- *   - `statusToolset` applies `toolNamePrefix: 'ops'` and `toolFilter:
- *     ['lookup_service_status']` so `toolFilter` matches the unprefixed server
- *     name (`McpTool.rawMcpTool` keeps the server's `Tool` definition), while
- *     `LlmAgent` resolves `getToolsWithPrefix()` so `status_agent` calls
+ *   - `statusToolset` applies `toolNamePrefix: 'ops'`, `toolFilter:
+ *     ['lookup_service_status']`, and a `headerProvider` so `toolFilter`
+ *     matches the unprefixed server name (`McpTool.rawMcpTool` keeps the
+ *     server's `Tool` definition), while `LlmAgent` resolves
+ *     `getToolsWithPrefix()` so `status_agent` calls
  *     `ops_lookup_service_status`.
  *
  * REQUIRES an API key. Set GEMINI_API_KEY, then:
@@ -76,6 +77,9 @@ const statusToolset = new McpToolset({
   connectionParams,
   toolFilter: ['lookup_service_status'],
   toolNamePrefix: 'ops',
+  headerProvider: (readonlyContext) => ({
+    'X-Session-Id': readonlyContext.sessionId,
+  }),
 });
 
 const statusAgent = new LlmAgent({
