@@ -116,21 +116,36 @@ export interface EventActions {
  *
  * @param state - Optional partial {@link EventActions} whose properties
  *   override the defaults. Record fields (`stateDelta`, `artifactDelta`,
- *   `requestedAuthConfigs`, `requestedToolConfirmations`) default to `{}`;
- *   scalar fields (`skipSummarization`, `transferToAgent`, `escalate`,
- *   `endOfAgent`, `setModelResponse`, `compaction`,
- *   `rewindBeforeInvocationId`) default to `undefined`.
+ *   `requestedAuthConfigs`, `requestedToolConfirmations`) default to `{}` when
+ *   missing or not a plain object; scalar fields (`skipSummarization`,
+ *   `transferToAgent`, `escalate`, `endOfAgent`, `setModelResponse`,
+ *   `compaction`, `rewindBeforeInvocationId`) default to `undefined`.
  * @returns A fully populated {@link EventActions} object.
  */
 export function createEventActions(
   state: Partial<EventActions> = {},
 ): EventActions {
+  if (!isPlainRecord(state)) {
+    return {
+      stateDelta: {},
+      artifactDelta: {},
+      requestedAuthConfigs: {},
+      requestedToolConfirmations: {},
+    };
+  }
+
   return {
-    stateDelta: {},
-    artifactDelta: {},
-    requestedAuthConfigs: {},
-    requestedToolConfirmations: {},
     ...state,
+    stateDelta: isPlainRecord(state.stateDelta) ? state.stateDelta : {},
+    artifactDelta: isPlainRecord(state.artifactDelta)
+      ? state.artifactDelta
+      : {},
+    requestedAuthConfigs: isPlainRecord(state.requestedAuthConfigs)
+      ? state.requestedAuthConfigs
+      : {},
+    requestedToolConfirmations: isPlainRecord(state.requestedToolConfirmations)
+      ? state.requestedToolConfirmations
+      : {},
   };
 }
 

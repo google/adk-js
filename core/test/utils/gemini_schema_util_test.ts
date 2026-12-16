@@ -2479,4 +2479,33 @@ describe('openApiSchemaToGeminiSchema', () => {
       },
     });
   });
+
+  it('normalizes multi-type nullable arrays, standalone null, and snake-case any_of unions', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        nullableNumber: {type: ['null', 'integer']},
+        multiTypesNullable: {type: ['string', 'null', 'integer']},
+        onlyNull: {type: 'null'},
+        nextPageToken: {
+          any_of: [{type: 'string'}, {type: ['object', 'null']}],
+          description: 'The nextPageToken to fetch the next page of results.',
+          title: 'Next Page Token',
+        },
+      },
+    });
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        nullableNumber: {type: Type.INTEGER, nullable: true},
+        multiTypesNullable: {type: Type.STRING, nullable: true},
+        onlyNull: {type: Type.OBJECT, nullable: true},
+        nextPageToken: {
+          description: 'The nextPageToken to fetch the next page of results.',
+          anyOf: [{type: Type.STRING}, {type: Type.OBJECT, nullable: true}],
+        },
+      },
+    });
+  });
 });

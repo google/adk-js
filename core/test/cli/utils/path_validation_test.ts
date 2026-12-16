@@ -6,8 +6,12 @@
 
 import {InputValidationError, validatePathSegment} from '@google/adk';
 import * as path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {describe, expect, it} from 'vitest';
-import {isStrictlyInside} from '../../../src/cli/utils/path_validation.js';
+import {
+  isStrictlyInside,
+  parseLocalFileUri,
+} from '../../../src/cli/utils/path_validation.js';
 
 describe('validatePathSegment', () => {
   it.each([undefined, null, 123, {}])(
@@ -55,5 +59,93 @@ describe('isStrictlyInside', () => {
     ['a path outside through ..', path.resolve(baseDir, '../other'), false],
   ])('returns the expected result for %s', (_label, target, expected) => {
     expect(isStrictlyInside(baseDir, target)).toBe(expected);
+  });
+});
+
+describe('parseLocalFileUri', () => {
+  it('parses local file:/// and file://localhost/ URIs case-insensitively', () => {
+    const absPath = path.resolve('/tmp/adk-local-store');
+    const fileUri = pathToFileURL(absPath).href;
+
+    expect(parseLocalFileUri(fileUri)).toBe(absPath);
+    expect(parseLocalFileUri(fileUri.replace(/^file:/, 'FILE:'))).toBe(absPath);
+    expect(
+      parseLocalFileUri(fileUri.replace(/^file:\/\//, 'file://localhost')),
+    ).toBe(absPath);
+  });
+
+  it('rejects opaque file: URIs including embedded :// substrings', () => {
+    expect(() => parseLocalFileUri('file:foo://a/b')).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri('file:/tmp/foo://a/b')).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri('file:/tmp/a')).toThrow(
+      InputValidationError,
+    );
+  });
+
+  it('rejects remote hosts, UNC double-slash paths, credentials, ports, missing paths, queries, fragments, backslashes, and control chars', () => {
+    const fileUri = pathToFileURL(path.resolve('/tmp/adk-local-store')).href;
+
+    expect(() =>
+      parseLocalFileUri('file://example.com/shared/evals', 'eval storage URI'),
+    ).toThrow(InputValidationError);
+    expect(() => parseLocalFileUri('file:////server/share/dir')).toThrow(
+      InputValidationError,
+    );
+    expect(() =>
+      parseLocalFileUri('file://localhost//server/share/dir'),
+    ).toThrow(InputValidationError);
+    expect(() => parseLocalFileUri('file://')).toThrow(InputValidationError);
+    expect(() => parseLocalFileUri('file://localhost')).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri('file://./relative')).toThrow(
+      /absolute path/i,
+    );
+    let thrown: unknown;
+    try {
+      parseLocalFileUri(
+        fileUri.replace(/^file:\/\//, 'file://user:secret-pass@localhost'),
+      );
+    } catch (err: unknown) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(InputValidationError);
+    if (thrown instanceof InputValidationError) {
+      expect(thrown.message).not.toContain('secret-pass');
+    }
+    expect(() =>
+      parseLocalFileUri(fileUri.replace(/^file:\/\//, 'file://localhost:8080')),
+    ).toThrow(InputValidationError);
+    expect(() => parseLocalFileUri(`${fileUri}?query=1`)).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri(`${fileUri}#frag`)).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri(`${fileUri}/foo%2Fbar`)).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri(`${fileUri}/foo%5Cbar`)).toThrow(
+      /backslashes/i,
+    );
+    expect(() => parseLocalFileUri(`${fileUri}/foo%5cbar`)).toThrow(
+      /backslashes/i,
+    );
+    expect(() => parseLocalFileUri(`${fileUri}/bad%00path`)).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri('file://\\example.com/share/evals')).toThrow(
+      /backslashes/i,
+    );
+    expect(() => parseLocalFileUri('file://localhost\\tmp/evals')).toThrow(
+      InputValidationError,
+    );
+    expect(() => parseLocalFileUri(`${fileUri}\\child`)).toThrow(
+      InputValidationError,
+    );
   });
 });

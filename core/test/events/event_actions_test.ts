@@ -83,6 +83,23 @@ describe('createEventActions', () => {
         .rewindBeforeInvocationId,
     ).toBe('inv-target');
   });
+
+  it('defaults undefined record fields to empty objects while preserving scalar fields', () => {
+    const actions = createEventActions({
+      stateDelta: undefined,
+      artifactDelta: undefined,
+      requestedAuthConfigs: undefined,
+      requestedToolConfirmations: undefined,
+      skipSummarization: true,
+    });
+    expect(actions).toEqual({
+      stateDelta: {},
+      artifactDelta: {},
+      requestedAuthConfigs: {},
+      requestedToolConfirmations: {},
+      skipSummarization: true,
+    });
+  });
 });
 
 describe('isDefaultEventActions', () => {

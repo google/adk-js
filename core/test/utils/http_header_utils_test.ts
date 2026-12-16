@@ -9,6 +9,8 @@ import {describe, expect, it} from 'vitest';
 import {
   assertSafeHeaderName,
   assertSafeHeaderValue,
+  mergeDefaultHeaders,
+  mergeHeadersCaseInsensitive,
   sanitizeHeaderValue,
   setHeaderCaseInsensitive,
 } from '../../src/utils/http_header_utils.js';
@@ -136,5 +138,85 @@ describe('HTTP header utilities', () => {
         expect(headers).toEqual({'user-agent': 'existing'});
       },
     );
+  });
+
+  describe('mergeHeadersCaseInsensitive', () => {
+    it('returns a defensive copy and deduplicates a single record case-insensitively', () => {
+      const source: Record<string, string> = {
+        'X-Tenant': 'first',
+        'x-tenant': 'second',
+        'X-Keep': 'yes',
+      };
+
+      const normalized = mergeHeadersCaseInsensitive(source);
+      source['X-Keep'] = 'mutated';
+
+      expect(normalized).toEqual({'x-tenant': 'second', 'X-Keep': 'yes'});
+    });
+
+    it('skips undefined records and merges records with later precedence', () => {
+      const merged = mergeHeadersCaseInsensitive(
+        undefined,
+        {'X-Tenant': 't-1', authorization: 'Bearer low'},
+        undefined,
+        {Authorization: 'Bearer high', 'X-Extra': 'extra'},
+      );
+
+      expect(merged).toEqual({
+        'X-Tenant': 't-1',
+        Authorization: 'Bearer high',
+        'X-Extra': 'extra',
+      });
+    });
+
+    it('rejects invalid header names or values across merged records', () => {
+      expect(() =>
+        mergeHeadersCaseInsensitive({'X-Test': 'ok\r\nX-Evil: 1'}),
+      ).toThrow(InputValidationError);
+      expect(() => mergeHeadersCaseInsensitive({'X-Test': 'ok\0bad'})).toThrow(
+        InputValidationError,
+      );
+      expect(() =>
+        mergeHeadersCaseInsensitive(
+          {'X-Ok': 'ok'},
+          {'X-Bad': 'bad\nX-Evil: 1'},
+        ),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        mergeHeadersCaseInsensitive({'Bad Name': 'ok'}, {'X-Ok': 'ok'}),
+      ).toThrow(InputValidationError);
+    });
+  });
+
+  describe('mergeDefaultHeaders', () => {
+    it('preserves existing headers and skipHeaderNames case-insensitively', () => {
+      const headers: Record<string, string> = {'User-Agent': 'agent/1.0'};
+
+      mergeDefaultHeaders(
+        headers,
+        {
+          'user-agent': 'default-agent',
+          'CONTENT-TYPE': 'application/json',
+          'X-Default': 'default-value',
+        },
+        {skipHeaderNames: ['Content-Type']},
+      );
+
+      expect(headers).toEqual({
+        'User-Agent': 'agent/1.0',
+        'X-Default': 'default-value',
+      });
+    });
+
+    it('leaves headers unchanged when defaultHeaders is empty and validates merged entries', () => {
+      const headers: Record<string, string> = {'X-Existing': 'yes'};
+
+      mergeDefaultHeaders(headers, {});
+      expect(headers).toEqual({'X-Existing': 'yes'});
+
+      expect(() =>
+        mergeDefaultHeaders(headers, {'X-Bad': 'bad\r\nX-Evil: 1'}),
+      ).toThrow(InputValidationError);
+    });
   });
 });

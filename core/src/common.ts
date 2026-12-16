@@ -77,6 +77,7 @@ export type {
 export {
   LlmAgent as Agent,
   LlmAgent,
+  isInstructionProviderObject,
   isLlmAgent,
   validateGenerateContentConfig,
 } from './agents/llm_agent.js';
@@ -86,12 +87,15 @@ export type {
   BeforeModelCallback,
   BeforeToolCallback,
   InstructionProvider,
+  InstructionProviderObject,
   LlmAgentConfig,
   LlmAgentSchema,
+  OnToolErrorCallback,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
+  SingleOnToolErrorCallback,
   ToolUnion,
 } from './agents/llm_agent.js';
 export {
@@ -253,6 +257,10 @@ export {BaseEnvironment} from './environment/base_environment.js';
 export type {ExecutionResult} from './environment/base_environment.js';
 export {AlreadyExistsError} from './errors/already_exists_error.js';
 export {InputValidationError} from './errors/input_validation_error.js';
+export {
+  InvocationNotFoundError,
+  isInvocationNotFoundError,
+} from './errors/invocation_not_found_error.js';
 export {NotFoundError} from './errors/not_found_error.js';
 export {SessionNotFoundError} from './errors/session_not_found_error.js';
 export {
@@ -444,7 +452,11 @@ export {
   isRoutableLlmAgent,
   isRunner,
 } from './runner/runner.js';
-export type {RunnerConfig} from './runner/runner.js';
+export type {
+  RewindAsyncParams,
+  RunDebugOptions,
+  RunnerConfig,
+} from './runner/runner.js';
 export {BaseSessionService} from './sessions/base_session_service.js';
 export type {
   AppendEventRequest,
@@ -654,6 +666,15 @@ export type {
 } from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
+export {
+  allowFileUriPrefixes,
+  denyAllFileUris,
+} from './utils/file_uri_policy.js';
+export type {
+  FileUriPolicy,
+  FileUriPolicyContext,
+  FileUriPolicySource,
+} from './utils/file_uri_policy.js';
 export {toGeminiSchema} from './utils/gemini_schema_util.js';
 export type {MCPToolSchema} from './utils/gemini_schema_util.js';
 export {genaiSchemaToJsonSchema} from './utils/genai_schema_to_json.js';
@@ -786,6 +807,8 @@ export {
   convertSessionToEvalInvocations,
 } from './cli/utils/evals.js';
 export type {
+  ConversationScenario,
+  ConversationScenarios,
   EvalCase,
   EvalIntermediateData,
   EvalInvocation,

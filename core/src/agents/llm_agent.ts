@@ -525,6 +525,43 @@ export type InstructionProvider = (
 ) => string | Promise<string>;
 
 /**
+ * An object exposing a `getInstruction` method for resolving agent instructions.
+ */
+export interface InstructionProviderObject {
+  /** Resolves an instruction string for the given invocation context. */
+  getInstruction(context: ReadonlyContext): string | Promise<string>;
+}
+
+/**
+ * Type guard checking whether `value` implements {@link InstructionProviderObject}.
+ */
+export function isInstructionProviderObject(
+  value: unknown,
+): value is InstructionProviderObject {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'getInstruction' in value &&
+    typeof value.getInstruction === 'function'
+  );
+}
+
+/**
+ * Normalizes an instruction input to a string or {@link InstructionProvider}.
+ */
+export function normalizeInstructionInput(
+  input?: string | InstructionProvider | InstructionProviderObject,
+): string | InstructionProvider {
+  if (input == null) {
+    return '';
+  }
+  if (isInstructionProviderObject(input)) {
+    return (context: ReadonlyContext) => input.getInstruction(context);
+  }
+  return input;
+}
+
+/**
  * A callback that runs before a request is sent to the model.
  *
  * @param params.context The current callback context.
@@ -624,6 +661,34 @@ export type SingleAfterToolCallback = (params: {
 export type AfterToolCallback =
   SingleAfterToolCallback | SingleAfterToolCallback[];
 
+/**
+ * A callback that runs when a tool call fails or cannot be resolved.
+ *
+ * @param params.tool The tool that failed or could not be resolved.
+ * @param params.args The arguments passed to the tool.
+ * @param params.context Context for the tool call.
+ * @param params.error The error thrown during tool resolution or execution.
+ * @returns When present, the returned record replaces the tool error response.
+ */
+export type SingleOnToolErrorCallback = (params: {
+  tool: BaseTool;
+  args: Record<string, unknown>;
+  context: Context;
+  error: Error;
+}) =>
+  | Record<string, unknown>
+  | undefined
+  | Promise<Record<string, unknown> | undefined>;
+
+/**
+ * A single callback or an array of callbacks invoked when a tool call fails.
+ *
+ * When an array is provided, the callbacks run in order until one returns a
+ * non-nullish value.
+ */
+export type OnToolErrorCallback =
+  SingleOnToolErrorCallback | SingleOnToolErrorCallback[];
+
 /** A list of examples or an example provider. */
 export type ExamplesUnion = Example[] | BaseExampleProvider;
 
@@ -641,8 +706,14 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    */
   model?: string | BaseLlm;
 
-  /** Instructions for the LLM model, guiding the agent's behavior. */
-  instruction?: string | InstructionProvider;
+  /**
+   * Instructions for the LLM model, guiding the agent's behavior.
+   *
+   * Object providers (such as `McpInstructionProvider`) are wrapped in a closure
+   * on construction, so callers must retain their own reference to call
+   * `close()`.
+   */
+  instruction?: string | InstructionProvider | InstructionProviderObject;
 
   /**
    * Literal static instructions sent unchanged to the model, keeping the
@@ -658,9 +729,13 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    * For example: use globalInstruction to make all agents have a stable
    * identity or personality.
    *
+   * Object providers (such as `McpInstructionProvider`) are wrapped in a closure
+   * on construction, so callers must retain their own reference to call
+   * `close()`.
+   *
    * @deprecated Use GlobalInstructionPlugin instead.
    */
-  globalInstruction?: string | InstructionProvider;
+  globalInstruction?: string | InstructionProvider | InstructionProviderObject;
 
   /** Tools available to this agent. */
   tools?: ToolUnion[];
@@ -683,10 +758,10 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * Disallows LLM-controlled transferring to the parent agent.
    *
-   * NOTE: Setting this to `true` also prevents this agent to continue reply to
-   * the end-user. This behavior prevents one-way transfer, in which end-user
-   * may be stuck with one agent that cannot transfer to other agents in the
-   * agent tree.
+   * NOTE: Setting this to `true` also prevents this agent from continuing to reply
+   * to the end-user, and will transfer control back to the parent agent in the
+   * next turn. This behavior prevents one-way transfer, in which end-user may be
+   * stuck with one agent that cannot transfer to other agents in the agent tree.
    */
   disallowTransferToParent?: boolean;
 
@@ -758,6 +833,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    * Callbacks to be called after calling the tool.
    */
   afterToolCallback?: AfterToolCallback;
+
+  /**
+   * Callback or array of callbacks invoked when a tool fails to resolve or
+   * throws an error.
+   */
+  onToolErrorCallback?: OnToolErrorCallback;
 
   /**
    * Processors to run before the LLM request is sent.
@@ -1132,6 +1213,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   afterModelCallback?: AfterModelCallback;
   beforeToolCallback?: BeforeToolCallback;
   afterToolCallback?: AfterToolCallback;
+  onToolErrorCallback?: OnToolErrorCallback;
   requestProcessors: BaseLlmRequestProcessor[];
   responseProcessors: BaseLlmResponseProcessor[];
   codeExecutor?: BaseCodeExecutor;
@@ -1148,9 +1230,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       waitForOutput: config.waitForOutput ?? config.mode === 'task',
     });
     this.model = config.model;
-    this.instruction = config.instruction ?? '';
+    this.instruction = normalizeInstructionInput(config.instruction);
     this.staticInstruction = config.staticInstruction;
-    this.globalInstruction = config.globalInstruction ?? '';
+    this.globalInstruction = normalizeInstructionInput(
+      config.globalInstruction,
+    );
     this.tools = config.tools ?? [];
     this.disallowTransferToParent = config.disallowTransferToParent ?? false;
     this.disallowTransferToPeers = config.disallowTransferToPeers ?? false;
@@ -1176,6 +1260,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     this.afterModelCallback = config.afterModelCallback;
     this.beforeToolCallback = config.beforeToolCallback;
     this.afterToolCallback = config.afterToolCallback;
+    this.onToolErrorCallback = config.onToolErrorCallback;
     this.codeExecutor = config.codeExecutor;
     this.planner = config.planner;
 
@@ -1470,6 +1555,16 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    */
   get canonicalAfterToolCallbacks(): SingleAfterToolCallback[] {
     return LlmAgent.normalizeCallbackArray(this.afterToolCallback);
+  }
+
+  /**
+   * The resolved onToolErrorCallback field as an array of
+   * {@link SingleOnToolErrorCallback}.
+   *
+   * This method is only for use by Agent Development Kit.
+   */
+  get canonicalOnToolErrorCallbacks(): SingleOnToolErrorCallback[] {
+    return LlmAgent.normalizeCallbackArray(this.onToolErrorCallback);
   }
 
   /**
@@ -2456,6 +2551,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       toolsDict: llmRequest.toolsDict,
       beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
       afterToolCallbacks: this.canonicalAfterToolCallbacks,
+      onToolErrorCallbacks: this.canonicalOnToolErrorCallbacks,
     });
     if (!functionResponseEvent) {
       return;
@@ -2912,6 +3008,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           toolsDict: llmRequest.toolsDict,
           beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
           afterToolCallbacks: this.canonicalAfterToolCallbacks,
+          onToolErrorCallbacks: this.canonicalOnToolErrorCallbacks,
         });
         return {event};
       } catch (error) {
@@ -3111,7 +3208,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     const rootAgent = requireAgent(invocationContext).rootAgent;
     const agentToRun = rootAgent.findAgent(agentName);
     if (!agentToRun) {
-      throw new Error(`Agent ${agentName} not found in the agent tree.`);
+      const available = collectAvailableAgentNames(rootAgent);
+      throw new Error(
+        `Agent '${agentName}' not found.\n` +
+          `Available agents: ${available.join(', ')}\n\n` +
+          'Possible causes:\n' +
+          '  1. Agent not registered before being referenced\n' +
+          '  2. Agent name mismatch (typo or case sensitivity)\n' +
+          '  3. Timing issue (agent referenced before creation)\n\n' +
+          'Suggested fixes:\n' +
+          '  - Verify agent is registered with root agent\n' +
+          '  - Check agent name spelling and case\n' +
+          '  - Ensure agents are created before being referenced',
+      );
     }
     return agentToRun;
   }
@@ -3490,4 +3599,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   // TODO - b/425992518: LlmAgent features not implemented yet.
   // - codeExecutor
   // - configuring agents from a YAML file
+}
+
+function collectAvailableAgentNames(agent: BaseAgent): string[] {
+  return [agent.name, ...agent.subAgents.flatMap(collectAvailableAgentNames)];
 }

@@ -254,4 +254,16 @@ describe('createRunConfig', () => {
 
     expect(config.contextWindowCompression).toEqual(contextWindowCompression);
   });
+
+  it('defaults customMetadata to undefined and preserves a configured value', () => {
+    expect(createRunConfig().customMetadata).toBeUndefined();
+
+    const customMetadata = {
+      requestSource: 'web',
+      nested: {priority: 1},
+    };
+    expect(createRunConfig({customMetadata}).customMetadata).toEqual(
+      customMetadata,
+    );
+  });
 });

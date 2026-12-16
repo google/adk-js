@@ -7,6 +7,7 @@
 import {
   Content,
   createPartFromText,
+  createUserContent,
   type FunctionResponse,
   Modality,
   Part,
@@ -36,6 +37,7 @@ import {
 } from '../agents/invocation_context.js';
 import {LiveRequestQueue} from '../agents/live_request_queue.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
+import {filterRewoundEvents} from '../agents/processors/content_processor_utils.js';
 import {
   createRunConfig,
   hasAudioOutputModality,
@@ -60,6 +62,8 @@ import {
   BuiltInCodeExecutor,
   isBuiltInCodeExecutor,
 } from '../code_executors/built_in_code_executor.js';
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
+import {InvocationNotFoundError} from '../errors/invocation_not_found_error.js';
 import {SessionNotFoundError} from '../errors/session_not_found_error.js';
 import {buildAbortEvents, isAbortEvent} from '../events/abort_events.js';
 import {
@@ -88,6 +92,7 @@ import {isStaleSessionError} from '../sessions/stale_session_error.js';
 import {recordInvocation} from '../telemetry/api/instrumentation.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
 import {Aclosing} from '../utils/context_utils.js';
+import {printEvent} from '../utils/debug_output.js';
 import {
   formatError,
   isInvocationCancellation,
@@ -106,6 +111,10 @@ import {
   runNodeAsInvocation,
 } from '../workflow/run_node_as_invocation.js';
 import {nodeNameFromPath} from '../workflow/utils/rehydration_utils.js';
+import {
+  computeArtifactDeltaForRewind,
+  computeStateDeltaForRewind,
+} from './rewind_utils.js';
 
 const FALLBACK_ASYNC_DISPOSE_SYMBOL = Symbol.for('Symbol.asyncDispose');
 
@@ -119,6 +128,9 @@ const TOOLSET_CLEANUP_TIMEOUT_MS = 10_000;
 const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
   'google.adk.runner.toolsetCleanupTimeout',
 );
+
+const DEFAULT_DEBUG_USER_ID = 'debug_user_id';
+const DEFAULT_DEBUG_SESSION_ID = 'debug_session_id';
 
 /**
  * The configuration parameters for the Runner.
@@ -198,6 +210,36 @@ export interface RunnerConfig {
    * use is expected to create it.
    */
   autoCreateSession?: boolean;
+}
+
+/**
+ * Parameters for {@link Runner.rewindAsync}.
+ */
+export interface RewindAsyncParams {
+  /** The user ID of the session to rewind. */
+  readonly userId: string;
+  /** The ID of the session to rewind. */
+  readonly sessionId: string;
+  /** The invocation ID to rewind the session to before. */
+  readonly rewindBeforeInvocationId: string;
+}
+
+/**
+ * Options for {@link Runner.runDebug}.
+ */
+export interface RunDebugOptions {
+  /** User identifier for the debug session. Defaults to `'debug_user_id'`. */
+  readonly userId?: string;
+  /** Session identifier for conversation persistence. Defaults to `'debug_session_id'`. */
+  readonly sessionId?: string;
+  /** Optional {@link RunConfig} forwarded to each {@link Runner.runAsync} call. */
+  readonly runConfig?: RunConfig;
+  /** When `true`, suppresses printed session status, prompt, and event output. Defaults to `false`. */
+  readonly quiet?: boolean;
+  /** When `true`, prints tool calls, tool responses, thoughts, and non-text parts. Defaults to `false`. */
+  readonly verbose?: boolean;
+  /** Optional signal to abort the debug run between messages and inside each turn. */
+  readonly abortSignal?: AbortSignal;
 }
 
 /**
@@ -399,6 +441,183 @@ export class Runner implements AsyncDisposable {
     customMetadata?: Record<string, unknown>;
   }): AsyncGenerator<Event, void, undefined> {
     yield* this.runAsyncInternal(params, true);
+  }
+
+  /**
+   * Rewinds the session to the state and artifacts before the specified
+   * invocation.
+   *
+   * @param params The user, session, and target invocation identifiers.
+   * @throws {SessionNotFoundError} If the session does not exist.
+   * @throws {InvocationNotFoundError} If `rewindBeforeInvocationId` is empty or
+   *     does not match an active (non-rewound) invocation in the session
+   *     history.
+   */
+  async rewindAsync({
+    userId,
+    sessionId,
+    rewindBeforeInvocationId,
+  }: RewindAsyncParams): Promise<void> {
+    if (!this.appName) {
+      throw new Error(
+        'Session lookup failed: appName must be provided in runner constructor (or via app.name)',
+      );
+    }
+
+    // Read directly via getSession rather than resolveSession so a failed
+    // rewind never creates an orphan session when autoCreateSession is true.
+    const session = await this.sessionService.getSession({
+      appName: this.appName,
+      userId,
+      sessionId,
+    });
+    if (!session) {
+      throw new SessionNotFoundError(
+        `Session not found: ${sessionId} (appName=${this.appName}, userId=${userId})`,
+      );
+    }
+
+    const activeEvents = filterRewoundEvents(session.events);
+    const hasActiveTarget =
+      rewindBeforeInvocationId !== '' &&
+      activeEvents.some(
+        (event) => event.invocationId === rewindBeforeInvocationId,
+      );
+    const rewindEventIndex = hasActiveTarget
+      ? session.events.findIndex(
+          (event) => event.invocationId === rewindBeforeInvocationId,
+        )
+      : -1;
+    if (rewindEventIndex === -1) {
+      throw new InvocationNotFoundError(
+        `Invocation ID not found: ${rewindBeforeInvocationId}`,
+      );
+    }
+
+    const stateDelta = computeStateDeltaForRewind(session, rewindEventIndex);
+    const artifactDelta = await computeArtifactDeltaForRewind({
+      session,
+      rewindEventIndex,
+      artifactService: this.artifactService,
+      appName: this.appName,
+    });
+
+    const rewindEvent = createEvent({
+      invocationId: newInvocationContextId(),
+      author: 'user',
+      actions: createEventActions({
+        rewindBeforeInvocationId,
+        stateDelta,
+        artifactDelta,
+      }),
+    });
+
+    logger.debug(
+      `Rewinding session ${session.id} before invocation ${rewindBeforeInvocationId} (rewindEventId=${rewindEvent.id}, stateDeltaKeys=${Object.keys(stateDelta).length}, artifactDeltaKeys=${Object.keys(artifactDelta).length})`,
+    );
+
+    await this.sessionService.appendEvent({session, event: rewindEvent});
+  }
+
+  /**
+   * Debug helper for quick agent experimentation and multi-turn testing.
+   *
+   * Reuses or creates the target debug session, sends each user message in
+   * sequence through {@link Runner.runAsync}, optionally prints streamed
+   * {@link Event} output, and returns all collected events. Intended for local
+   * debugging and experimentation; use {@link Runner.runAsync} directly in
+   * production applications.
+   *
+   * @param userMessages A single prompt or an array of prompts to send in order.
+   * @param options Optional session identifiers, output flags, run config, and
+   *     abort signal.
+   * @returns All {@link Event} values emitted across the debug turns.
+   * @throws {Error} If `appName` is missing or session lookup/creation fails.
+   */
+  async runDebug(
+    userMessages: string | readonly string[],
+    options: RunDebugOptions = {},
+  ): Promise<Event[]> {
+    if (!this.appName) {
+      throw new Error(
+        'Session lookup failed: appName must be provided in runner constructor (or via app.name)',
+      );
+    }
+
+    const messages =
+      typeof userMessages === 'string' ? [userMessages] : [...userMessages];
+
+    const userId = options.userId ?? DEFAULT_DEBUG_USER_ID;
+    const sessionId = options.sessionId ?? DEFAULT_DEBUG_SESSION_ID;
+    const quiet = options.quiet ?? false;
+    const verbose = options.verbose ?? false;
+    const {runConfig, abortSignal} = options;
+    const collectedEvents: Event[] = [];
+
+    let session = await this.sessionService.getSession({
+      appName: this.appName,
+      userId,
+      sessionId,
+    });
+
+    let createdNewSession = false;
+    if (!session) {
+      try {
+        session = await this.sessionService.createSession({
+          appName: this.appName,
+          userId,
+          sessionId,
+        });
+        createdNewSession = true;
+      } catch (error: unknown) {
+        if (!(error instanceof AlreadyExistsError)) {
+          throw error;
+        }
+        session = await this.sessionService.getSession({
+          appName: this.appName,
+          userId,
+          sessionId,
+        });
+        if (!session) {
+          throw error;
+        }
+      }
+    }
+
+    if (!quiet) {
+      console.log(
+        createdNewSession
+          ? `Created new session: ${session.id}`
+          : `Continue session: ${session.id}`,
+      );
+    }
+
+    for (const message of messages) {
+      if (abortSignal?.aborted) {
+        break;
+      }
+
+      if (!quiet) {
+        console.log(`User > ${message}`);
+      }
+
+      for await (const event of new Aclosing(
+        this.runAsync({
+          userId,
+          sessionId: session.id,
+          newMessage: createUserContent(createPartFromText(message)),
+          ...(runConfig !== undefined ? {runConfig} : {}),
+          ...(abortSignal !== undefined ? {abortSignal} : {}),
+        }),
+      )) {
+        if (!quiet) {
+          printEvent(event, {verbose});
+        }
+        collectedEvents.push(event);
+      }
+    }
+
+    return collectedEvents;
   }
 
   private async *runAsyncInternal(
@@ -740,7 +959,7 @@ export class Runner implements AsyncDisposable {
     if (
       !isFunctionResponse &&
       findUserMessageForInvocation(
-        invocationContext.session.events,
+        invocationContext.getEvents(),
         invocationContext.invocationId,
       ) &&
       !isPlainTextResumeReply(invocationContext, message)
@@ -858,13 +1077,26 @@ export class Runner implements AsyncDisposable {
     abortSignal?: AbortSignal;
     customMetadata?: Record<string, unknown>;
   }): Promise<InvocationContext | undefined> {
-    if (params.session.events.length === 0) {
+    const activeEvents = filterRewoundEvents(params.session.events);
+    if (activeEvents.length === 0) {
       throw new Error(`Session ${params.session.id} has no events to resume.`);
+    }
+
+    const appearedInHistory = params.session.events.some(
+      (event) => event.invocationId === params.invocationId,
+    );
+    const activeInHistory = activeEvents.some(
+      (event) => event.invocationId === params.invocationId,
+    );
+    if (appearedInHistory && !activeInHistory) {
+      throw new InvocationNotFoundError(
+        `Invocation ID not found: ${params.invocationId}`,
+      );
     }
 
     const userMessage =
       params.newMessage ??
-      findUserMessageForInvocation(params.session.events, params.invocationId);
+      findUserMessageForInvocation(activeEvents, params.invocationId);
     if (!userMessage) {
       throw new Error(
         `No user message available for resuming invocation: ${params.invocationId}`,
@@ -1232,7 +1464,7 @@ export class Runner implements AsyncDisposable {
     invocationContext: InvocationContext,
   ): Promise<Event[]> {
     const abortEvents = buildAbortEvents({
-      events: invocationContext.session.events,
+      events: invocationContext.getEvents(),
       invocationId: invocationContext.invocationId,
       rootAgentName: this.agent.name,
       branch: invocationContext.branch,
@@ -1621,6 +1853,7 @@ export function determineAgentForResumption(
   rootAgent: BaseAgent,
   resumabilityConfig?: ResumabilityConfig,
 ): BaseAgent {
+  const activeEvents = filterRewoundEvents(session.events);
   // =========================================================================
   // Case 1: If the last event is a function response, this returns the agent
   // that made the original function call. A response the user sends always
@@ -1631,17 +1864,17 @@ export function determineAgentForResumption(
   // A synthetic abort response seals a cancelled call; neither it nor a later
   // user answer to that call may route the next turn back to the agent that
   // issued the call.
-  let effectiveEndIndex = session.events.length;
+  let effectiveEndIndex = activeEvents.length;
   while (
     effectiveEndIndex > 0 &&
-    isContentlessUserEvent(session.events[effectiveEndIndex - 1])
+    isContentlessUserEvent(activeEvents[effectiveEndIndex - 1])
   ) {
     effectiveEndIndex--;
   }
   const effectiveEvents =
-    effectiveEndIndex === session.events.length
-      ? session.events
-      : session.events.slice(0, effectiveEndIndex);
+    effectiveEndIndex === activeEvents.length
+      ? activeEvents
+      : activeEvents.slice(0, effectiveEndIndex);
   const lastEvent = effectiveEvents.at(-1);
   const lastNonUserEvent = findLastNonUserEvent(effectiveEvents);
   const event =
@@ -1684,9 +1917,9 @@ export function determineAgentForResumption(
   // transferable across the agent tree.
   // =========================================================================
   // simplicity: O(N) backward event scan, upgrade to indexed lookups or map if N > 1000.
-  for (let i = session.events.length - 1; i >= 0; i--) {
-    logger.debug('event:', stringifyWithRedactedInlineData(session.events[i]));
-    const event = session.events[i];
+  for (let i = activeEvents.length - 1; i >= 0; i--) {
+    logger.debug('event:', stringifyWithRedactedInlineData(activeEvents[i]));
+    const event = activeEvents[i];
     // Abort-sealing and internal state checkpoint events are skipped: neither
     // carries user-facing agent turns, and otherwise they would route the next
     // turn back to the emitting agent.
@@ -1932,10 +2165,11 @@ function resolveInvocationIdFromFunctionResponses({
     return undefined;
   }
 
+  const activeEvents = filterRewoundEvents(session.events);
   const invocationIds = new Set<string>();
   const missingInvocationIdCallIds: string[] = [];
-  for (let i = session.events.length - 1; i >= 0; i--) {
-    const event = session.events[i];
+  for (let i = activeEvents.length - 1; i >= 0; i--) {
+    const event = activeEvents[i];
     for (const functionCall of getFunctionCalls(event)) {
       if (functionCall.id && pendingIds.has(functionCall.id)) {
         if (event.invocationId) {
@@ -2132,7 +2366,8 @@ function isPlainTextResumeReply(
 }
 
 /**
- * Finds the initial non-function-response user message for `invocationId`.
+ * Finds the initial non-function-response user message for `invocationId`
+ * within active `events`.
  */
 function findUserMessageForInvocation(
   events: readonly Event[],
@@ -2244,7 +2479,7 @@ function restoreBranchFromHistory({
   agent: BaseAgent;
   invocationId?: string;
 }): void {
-  const events = invocationContext.session.events;
+  const events = invocationContext.getEvents();
   const toolCallIds = collectFunctionCallIds(events);
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];

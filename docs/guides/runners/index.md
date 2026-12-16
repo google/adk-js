@@ -170,13 +170,15 @@ thrown cancellation, it is logged while preserving the close or cancellation.
 
 Each method answers a different question about where the conversation lives.
 
-| Method                                                      | Use it when                                                                        |
-| :---------------------------------------------------------- | :--------------------------------------------------------------------------------- |
-| `runAsync({userId, sessionId, newMessage?, invocationId?})` | The conversation has a session, and you want to run a turn or resume a paused one. |
-| `runEphemeral({userId, newMessage})`                        | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
-| `runLive({userId, sessionId, liveRequestQueue})`            | The conversation is bidirectional streaming audio or text. Experimental.           |
-| `close()`                                                   | You want to explicitly close all toolsets reachable from the runner's root.        |
-| `[Symbol.asyncDispose]()`                                   | You manage runner lifetime with `await using runner = new Runner(...)`.            |
+| Method                                                       | Use it when                                                                        |
+| :----------------------------------------------------------- | :--------------------------------------------------------------------------------- |
+| `runAsync({userId, sessionId, newMessage?, invocationId?})`  | The conversation has a session, and you want to run a turn or resume a paused one. |
+| `runDebug(userMessages, options?)`                           | You are prototyping locally and want multi-turn output printed and collected.      |
+| `runEphemeral({userId, newMessage})`                         | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
+| `runLive({userId, sessionId, liveRequestQueue})`             | The conversation is bidirectional streaming audio or text. Experimental.           |
+| `rewindAsync({userId, sessionId, rewindBeforeInvocationId})` | You want to roll session state and artifacts back before a target invocation.      |
+| `close()`                                                    | You want to explicitly close all toolsets reachable from the runner's root.        |
+| `[Symbol.asyncDispose]()`                                    | You manage runner lifetime with `await using runner = new Runner(...)`.            |
 
 `runAsync` also takes optional `invocationId`, `stateDelta`, `runConfig`,
 `abortSignal`, and `customMetadata`.
@@ -275,6 +277,51 @@ agent runs, the runner reads the session and picks, in order:
 
 The same logic is exported as `determineAgentForResumption` and
 `isRoutableLlmAgent`, for a caller that needs to predict the choice.
+
+### Quick experimentation with `runDebug`
+
+`await runner.runDebug(userMessages, options?)` (`RunDebugOptions`) runs one
+prompt or a `readonly string[]` of prompts sequentially for quick local
+experimentation, creates or reuses a debug session (`userId: 'debug_user_id'`,
+`sessionId: 'debug_session_id'` by default), and returns all collected `Event`
+objects as `Promise<Event[]>`.
+
+```ts
+const events = await runner.runDebug(['Hello!', 'What can you help me with?'], {
+  verbose: true,
+});
+```
+
+- **Session reuse and concurrency:** `runDebug` checks
+  `sessionService.getSession` and creates the session if missing, recovering
+  from a concurrent `AlreadyExistsError` by reading the existing session back.
+- **Output:** Unless `quiet: true` is set, session status
+  (`Created new session: <id>` or `Continue session: <id>`), each prompt
+  (`User > <message>`), and each streamed `Event` are written to `console.log`
+  (`verbose: true` includes tool calls, tool responses, code execution, media
+  parts, and thoughts).
+- **Forwarding and cleanup:** `runConfig` and `abortSignal` are forwarded to
+  each `runAsync` call, `abortSignal` is checked before each turn, and each
+  `runAsync` async generator is closed deterministically on normal completion or
+  error. Use `runAsync` directly for production workloads that require
+  incremental streaming or custom error handling.
+
+### Rewinding a session
+
+`await runner.rewindAsync({userId, sessionId, rewindBeforeInvocationId})` (`RewindAsyncParams`) rolls a session back to the point before the first event of `rewindBeforeInvocationId` and appends a rewind marker event authored by `'user'` carrying `actions.rewindBeforeInvocationId`, `stateDelta`, and `artifactDelta`.
+
+```ts
+await runner.rewindAsync({
+  userId: 'user_1',
+  sessionId: session.id,
+  rewindBeforeInvocationId: targetInvocationId,
+});
+```
+
+- **State rollback:** Session-scoped keys changed at or after the target invocation are restored to their pre-rewind values (skipping deeply equal values), and session-scoped keys added only by undone events are cleared to `null`. Untouched initial state from `createSession` and `app:`, `user:`, and `temp:` keys stay unchanged.
+- **Artifact rollback:** When `artifactService` is configured, changed session-scoped artifacts are loaded at their pre-rewind versions via `loadArtifact` and saved as new versions via `saveArtifact`. Artifacts created at or after the target invocation (or missing their pre-rewind version in storage) receive an empty `application/octet-stream` tombstone so `loadArtifact` treats them as absent, while `user:` artifacts are skipped.
+- **Routing and history:** Subsequent `runAsync` calls ignore rewound invocations during prompt building, agent resumption (`determineAgentForResumption`), function-response invocation inference, initial user-message lookup, sub-agent branch restoration, agent-state reconstruction, pause detection, and post-invocation compaction. Resumable `runAsync` rejects resuming a rewound invocation or a session whose events were all rewound.
+- **Errors:** Missing `appName` throws an `Error`. Missing sessions always throw `SessionNotFoundError` without auto-creation even when `autoCreateSession: true` is set. Empty, unknown, already-rewound, or rewind-marker `rewindBeforeInvocationId` values throw `InvocationNotFoundError` (a `NotFoundError` subclass guarded by `isInvocationNotFoundError`).
 
 ### Archiving a finished conversation
 
@@ -425,7 +472,8 @@ false`). A caller that has not created one yet calls `createSession` or
 `autoCreateSession: true` on the runner to have `runAsync` create it.
 
 There is no synchronous `run`. A JavaScript function cannot block on a promise,
-so every entry point is an async generator.
+so streaming entry points (`runAsync`, `runEphemeral`, `runLive`) are async
+generators, while `runDebug` and `rewindAsync` return promises.
 
 `runEphemeral` cannot be paired with archiving. It deletes the session when the
 generator finishes and never exposes the identifier, so there is no point at
@@ -439,11 +487,27 @@ searchable, and the completed event that replaces them is.
 `runLive` does not populate `InvocationContext.activeStreamingTools`, so a
 streaming tool that expects its own `LiveRequestQueue` is not tracked.
 
+If an undone event overwrote a session-scoped key originally passed to
+`createSession`, `rewindAsync` clears that key to `null` instead of restoring
+its initial value because `createSession` state is not recorded in an event.
+
+`FileArtifactService.loadArtifact` does not yet filter rewind tombstones, so
+loading a tombstoned artifact on `FileArtifactService` returns an empty
+`application/octet-stream` inline-data part instead of `undefined`.
+
+Memory services (`InMemoryMemoryService`, `VertexAiMemoryBankService`, and
+`VertexAiRagMemoryService`) currently read raw `session.events` without
+filtering rewound events, so calling `addSessionToMemory` on a rewound session
+makes rewound turns searchable.
+
+`VertexAiSessionService` omits `actions.rewindBeforeInvocationId` when reloading
+a session, so Vertex AI sessions lose rewind markers on reload.
+
 ## Related samples
 
 - [`samples/runners/`](../../../samples/runners/README.md) - Archiving a
-  finished conversation with `addSessionToMemory` and reading it back through a
-  memory-search tool.
+  finished conversation with `addSessionToMemory`, reading it back through a
+  memory-search tool, and rewinding session state with `rewindAsync`.
 
 ## Related guides
 

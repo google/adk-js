@@ -266,6 +266,21 @@ describe('VertexAiMemoryBankService', () => {
 
       expect(clientConstructor).not.toHaveBeenCalled();
     });
+
+    it('throws when projectId, location, and expressModeApiKey are specified together', () => {
+      expect(
+        () =>
+          new VertexAiMemoryBankService({
+            agentEngineId: 'test-engine-id',
+            projectId: TEST_PROJECT,
+            location: TEST_LOCATION,
+            expressModeApiKey: 'test-api-key',
+          }),
+      ).toThrow(
+        'Cannot specify project or location and expressModeApiKey. Either use project and location, or just the expressModeApiKey.',
+      );
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
   });
 
   describe('addSessionToMemory', () => {

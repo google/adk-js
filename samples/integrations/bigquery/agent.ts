@@ -9,9 +9,9 @@
  * ../../../docs/guides/integrations/bigquery/index.md
  *
  * An `LlmAgent` equipped with `BigQueryToolset` from `@google/adk-integrations`
- * and a custom `GoogleTool` from `@google/adk` for inspecting BigQuery datasets
- * and tables, running and dry-running SQL queries, forecasting time series, and
- * analyzing metric contributions.
+ * and a custom `GoogleTool` from `@google/adk` for inspecting BigQuery datasets,
+ * tables, and jobs, running and dry-running SQL queries, forecasting time
+ * series, analyzing metric contributions, and detecting time-series anomalies.
  *
  * Prerequisites:
  *   npm install @google-cloud/bigquery
@@ -54,9 +54,11 @@ export const bigQueryToolset = new BigQueryToolset({
     'get_dataset_info',
     'list_table_ids',
     'get_table_info',
+    'get_job_info',
     'execute_sql',
     'forecast',
     'analyze_contribution',
+    'detect_anomalies',
     'ask_data_insights',
   ],
 });
@@ -83,11 +85,12 @@ export const rootAgent = new LlmAgent({
   name: 'bigqueryDataAssistant',
   model: 'gemini-flash-latest',
   description:
-    'Explores BigQuery datasets and tables, runs and dry-runs SQL queries, forecasts time series, and analyzes metric contributions using BigQueryToolset.',
+    'Explores BigQuery datasets, tables, and jobs, runs and dry-runs SQL queries, forecasts time series, analyzes metric contributions, and detects time-series anomalies using BigQueryToolset.',
   instruction:
-    'You are a BigQuery data assistant. Use the BigQuery metadata tools to ' +
-    'inspect datasets and tables before validating or running SQL queries with ' +
-    'execute_sql (including dry_run), forecasting time series with forecast, ' +
-    'or analyzing metric changes with analyze_contribution.',
+    'You are a BigQuery data assistant. Use the BigQuery metadata tools ' +
+    '(including get_job_info) to inspect datasets, tables, and jobs before ' +
+    'validating or running SQL queries with execute_sql (including dry_run), ' +
+    'forecasting time series with forecast, analyzing metric changes with ' +
+    'analyze_contribution, or detecting time-series anomalies with detect_anomalies.',
   tools: [bigQueryToolset, summarizeBigQueryTargetTool],
 });

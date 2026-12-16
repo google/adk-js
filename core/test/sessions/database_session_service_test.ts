@@ -11,6 +11,7 @@ import {
   createSession,
   DatabaseSessionService,
   Event,
+  isFinalResponse,
   isStaleSessionError,
   StaleSessionError,
   State,
@@ -5296,4 +5297,116 @@ describe('DatabaseSessionService actions.compaction persistence', () => {
       await orm.close(true);
     }
   });
+});
+
+describe('DatabaseSessionService legacy stored EventActions normalization', () => {
+  const defaultActions = {
+    stateDelta: {},
+    artifactDelta: {},
+    requestedAuthConfigs: {},
+    requestedToolConfirmations: {},
+  };
+
+  async function insertAndLoadLegacyEvent(
+    eventData: Record<string, unknown>,
+  ): Promise<Event> {
+    const sqliteService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    const orm = await initCapturingOrm(sqliteService);
+    try {
+      await sqliteService.createSession({
+        appName: 'legacy-actions-app',
+        userId: 'user-1',
+        sessionId: 'sess-legacy',
+      });
+      await orm.driver
+        .getConnection()
+        .execute(
+          'INSERT INTO events (id, app_name, user_id, session_id, invocation_id, timestamp, event_data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [
+            'evt-legacy',
+            'legacy-actions-app',
+            'user-1',
+            'sess-legacy',
+            'inv-legacy-1',
+            1000,
+            JSON.stringify({
+              id: 'evt-legacy',
+              invocation_id: 'inv-legacy-1',
+              author: 'model',
+              timestamp: 1000,
+              content: {role: 'model', parts: [{text: 'done'}]},
+              ...eventData,
+            }),
+          ],
+        );
+      const loaded = await sqliteService.getSession({
+        appName: 'legacy-actions-app',
+        userId: 'user-1',
+        sessionId: 'sess-legacy',
+      });
+      expect(loaded?.events).toHaveLength(1);
+      const [event] = loaded?.events ?? [];
+      if (!event) {
+        throw new Error('Expected loaded event.');
+      }
+      return event;
+    } finally {
+      await orm.close(true);
+    }
+  }
+
+  it.each([
+    [
+      'partial actions',
+      {
+        actions: {
+          state_delta: {step: 1},
+          transfer_to_agent: 'helper',
+          escalate: true,
+        },
+      },
+      {
+        ...defaultActions,
+        stateDelta: {step: 1},
+        transferToAgent: 'helper',
+        escalate: true,
+      },
+    ],
+    ['omitted actions', {}, defaultActions],
+    ['null actions', {actions: null}, defaultActions],
+    ['array actions', {actions: ['bad']}, defaultActions],
+    [
+      'null action map fields',
+      {
+        actions: {
+          state_delta: null,
+          artifact_delta: null,
+          skip_summarization: true,
+        },
+      },
+      {...defaultActions, skipSummarization: true},
+    ],
+    [
+      'non-record action map fields',
+      {
+        actions: {
+          state_delta: null,
+          artifact_delta: [],
+          requested_auth_configs: 'bad',
+          requested_tool_confirmations: 42,
+          escalate: true,
+        },
+      },
+      {...defaultActions, escalate: true},
+    ],
+  ])(
+    'fills missing default EventActions records for %s',
+    async (_, eventData, expectedActions) => {
+      const loadedEvent = await insertAndLoadLegacyEvent(eventData);
+      expect(loadedEvent.actions).toEqual(expectedActions);
+      expect(isFinalResponse(loadedEvent)).toBe(true);
+    },
+  );
 });
