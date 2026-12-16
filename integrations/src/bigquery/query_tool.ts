@@ -49,6 +49,21 @@ const VALID_PRUNING_METHODS = new Set([
 const SUBQUERY_PREFIX_RE = /^(?:SELECT|WITH)(?:[\s(*]|\/\*|$)/;
 const TABLE_IDENTIFIER_RE = /^[A-Za-z0-9_.:-]+$/;
 const COLUMN_IDENTIFIER_RE = /^[A-Za-z0-9_-]+$/;
+const BIGQUERY_TOOL_LABEL_KEY = 'adk-bigquery-tool';
+const BIGQUERY_APPLICATION_NAME_LABEL_KEY = 'adk-bigquery-application-name';
+
+function buildBigQueryJobLabels(
+  callerId: string,
+  applicationName?: string,
+): Record<string, string> {
+  const labels: Record<string, string> = {
+    [BIGQUERY_TOOL_LABEL_KEY]: callerId,
+  };
+  if (applicationName) {
+    labels[BIGQUERY_APPLICATION_NAME_LABEL_KEY] = applicationName;
+  }
+  return labels;
+}
 
 interface BigQuerySessionInfo {
   sessionId: string;
@@ -187,7 +202,8 @@ export interface ExecuteSqlArgs {
   credentials?: BigQueryCredentials;
 
   /**
-   * Tool settings specifying write mode and query row limits.
+   * Tool settings specifying write mode, query row limits, `maximumBytesBilled`,
+   * and `applicationName` (used for `User-Agent` and BigQuery job labels).
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -283,6 +299,8 @@ type PreparedExecuteSql =
   | {
       bqClient: BigQueryClient;
       maxQueryResultRows: number;
+      maximumBytesBilled?: number;
+      labels: Record<string, string>;
       connectionProperties?: BigQueryConnectionProperty[];
       dryRunResult?: BigQueryDryRunResult;
     };
@@ -300,6 +318,11 @@ async function prepareExecuteSql(options: {
   const validatedSettings = resolveValidatedBigQueryConfig(args);
   const maxQueryResultRows =
     validatedSettings?.maxQueryResultRows ?? DEFAULT_MAX_QUERY_RESULT_ROWS;
+  const maximumBytesBilled = validatedSettings?.maximumBytesBilled;
+  const labels = buildBigQueryJobLabels(
+    callerId,
+    validatedSettings?.applicationName,
+  );
   const effectiveProjectId = resolveValidatedProjectId(
     args.project_id,
     process.env['GOOGLE_CLOUD_PROJECT'],
@@ -348,6 +371,7 @@ async function prepareExecuteSql(options: {
         query: 'SELECT 1',
         projectId: bqClient.projectId,
         createSession: true,
+        labels,
       });
       throwIfAborted(signal);
       const sessionId = sessionCreatorJob.sessionInfo?.sessionId;
@@ -379,6 +403,7 @@ async function prepareExecuteSql(options: {
       query: args.query,
       projectId: bqClient.projectId,
       connectionProperties,
+      labels,
     });
     throwIfAborted(signal);
     if (
@@ -398,6 +423,7 @@ async function prepareExecuteSql(options: {
     dryRunResult = await bqClient.dryRun({
       query: args.query,
       projectId: bqClient.projectId,
+      labels,
     });
     throwIfAborted(signal);
     if (dryRunResult.statementType !== 'SELECT') {
@@ -413,6 +439,8 @@ async function prepareExecuteSql(options: {
   return {
     bqClient,
     maxQueryResultRows,
+    maximumBytesBilled,
+    labels,
     connectionProperties,
     dryRunResult,
   };
@@ -428,7 +456,11 @@ async function executePreparedQuery(options: {
     query,
     projectId: prepared.bqClient.projectId,
     maxResults: prepared.maxQueryResultRows,
+    labels: prepared.labels,
   };
+  if (prepared.maximumBytesBilled !== undefined) {
+    queryOptions.maximumBytesBilled = prepared.maximumBytesBilled;
+  }
   if (prepared.connectionProperties !== undefined) {
     queryOptions.connectionProperties = prepared.connectionProperties;
   }
@@ -502,6 +534,7 @@ async function runExecuteSql(options: {
         const dryRunOptions: BigQueryQueryOptions = {
           query: args.query,
           projectId: prepared.bqClient.projectId,
+          labels: prepared.labels,
         };
         if (prepared.connectionProperties !== undefined) {
           dryRunOptions.connectionProperties = prepared.connectionProperties;
@@ -527,8 +560,10 @@ async function runExecuteSql(options: {
 
 /**
  * Runs a BigQuery or BigQuery ML SQL query in the specified project and returns
- * up to `settings.maxQueryResultRows` rows (`50` by default). When `dry_run` is
- * `true`, validates the query without executing it and returns
+ * up to `settings.maxQueryResultRows` rows (`50` by default), optionally capping
+ * billed bytes via `settings.maximumBytesBilled` and attaching BigQuery job
+ * labels (`adk-bigquery-tool` and, when configured, `adk-bigquery-application-name`).
+ * When `dry_run` is `true`, validates the query without executing it and returns
  * `{status: 'SUCCESS', dry_run_info}` containing BigQuery's dry-run job
  * metadata.
  *
@@ -776,7 +811,9 @@ export interface ForecastArgs {
 
   /**
    * Tool settings specifying options such as `applicationName`,
-   * `computeProjectId`, `location`, `writeMode`, and `maxQueryResultRows`.
+   * `computeProjectId`, `location`, `writeMode`, `maximumBytesBilled`, and
+   * `maxQueryResultRows`. BigQuery jobs receive `adk-bigquery-tool` and optional
+   * `adk-bigquery-application-name` labels.
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -923,6 +960,7 @@ function resolveProtectedSessionSettings(
       ? validatedSettings
       : new BigQueryToolConfig({
           writeMode: WriteMode.PROTECTED,
+          maximumBytesBilled: validatedSettings?.maximumBytesBilled,
           maxQueryResultRows: validatedSettings?.maxQueryResultRows,
           applicationName: validatedSettings?.applicationName,
           computeProjectId: validatedSettings?.computeProjectId,
@@ -998,6 +1036,10 @@ async function validateSubquery(options: {
     const dryRunOptions: BigQueryQueryOptions = {
       query: options.subquery,
       projectId: bqClient.projectId,
+      labels: buildBigQueryJobLabels(
+        options.callerId,
+        options.settings?.applicationName,
+      ),
     };
     if (options.settings?.writeMode === WriteMode.PROTECTED) {
       const bqSessionInfo = getRememberedBigQuerySession({
@@ -1279,8 +1321,10 @@ export interface AnalyzeContributionArgs {
   credentials?: BigQueryCredentials;
 
   /**
-   * Tool settings specifying write mode and query options. Must configure
-   * {@link WriteMode.PROTECTED} or {@link WriteMode.ALLOWED}.
+   * Tool settings specifying write mode, `maximumBytesBilled`,
+   * `applicationName` (used for `User-Agent` and BigQuery job labels), and
+   * other query options. Must configure {@link WriteMode.PROTECTED} or
+   * {@link WriteMode.ALLOWED}.
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -1562,8 +1606,10 @@ export interface DetectAnomaliesArgs {
   credentials?: BigQueryCredentials;
 
   /**
-   * Tool settings specifying write mode and query options. Must configure
-   * {@link WriteMode.PROTECTED} or {@link WriteMode.ALLOWED}.
+   * Tool settings specifying write mode, `maximumBytesBilled`,
+   * `applicationName` (used for `User-Agent` and BigQuery job labels), and
+   * other query options. Must configure {@link WriteMode.PROTECTED} or
+   * {@link WriteMode.ALLOWED}.
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 

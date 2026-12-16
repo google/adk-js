@@ -67,9 +67,9 @@ export interface BigQueryToolsetOptions {
   credentialsConfig?: BigQueryCredentialsConfig;
 
   /**
-   * Optional BigQuery tool configuration (such as write mode, query row
-   * limits, application name, compute project ID, and location) shared across
-   * all tools in the toolset.
+   * Optional BigQuery tool configuration (such as write mode,
+   * `maximumBytesBilled`, query row limits, application name, compute project
+   * ID, and location) shared across all tools in the toolset.
    */
   toolConfig?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
