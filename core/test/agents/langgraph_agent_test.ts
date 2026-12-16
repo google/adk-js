@@ -145,11 +145,19 @@ describe('LangGraphAgent', () => {
       expect(mockGraph.invoke).toHaveBeenCalledTimes(1);
       expect(mockGraph.invoke).toHaveBeenCalledWith(
         {messages: expectedMessages},
-        {configurable: {thread_id: 'test_session'}},
+        {
+          configurable: {
+            thread_id:
+              '6560f485fb45d8d4f84e230b57d719ef0b4b3f96228e087356ff7e9c604bfc6e',
+          },
+        },
       );
       if (hasCheckpointer) {
         expect(mockGraph.getState).toHaveBeenCalledWith({
-          configurable: {thread_id: 'test_session'},
+          configurable: {
+            thread_id:
+              '6560f485fb45d8d4f84e230b57d719ef0b4b3f96228e087356ff7e9c604bfc6e',
+          },
         });
       } else {
         expect(mockGraph.getState).not.toHaveBeenCalled();
@@ -205,7 +213,12 @@ describe('LangGraphAgent', () => {
     expect(yieldedEvents).toHaveLength(1);
     expect(mockGraph.invoke).toHaveBeenCalledWith(
       {messages: [{type: 'human', content: 'follow up'}]},
-      {configurable: {thread_id: 'session_existing_state'}},
+      {
+        configurable: {
+          thread_id:
+            '2246ceeac52909f6481d4964c726103259613e5871779eb1e0620b22b11e9468',
+        },
+      },
     );
   });
 
@@ -491,4 +504,114 @@ describe('LangGraphAgent', () => {
       "LangGraphAgent 'missing_get_state_agent' requires graph.getState() when graph.checkpointer is configured.",
     );
   });
+
+  it('isolates checkpointer thread state across distinct appName and userId sharing session.id', async () => {
+    const checkpoints = new Map<string, LangGraphMessageLike[]>();
+    const observedThreadIds: string[] = [];
+
+    const graph: CompiledGraphLike = {
+      checkpointer: checkpoints,
+      getState: async (config) => ({
+        values: {
+          messages: checkpoints.get(config.configurable.thread_id) ?? [],
+        },
+      }),
+      invoke: async ({messages}, config) => {
+        const threadId = config.configurable.thread_id;
+        observedThreadIds.push(threadId);
+        const updated = [
+          ...(checkpoints.get(threadId) ?? []),
+          ...messages,
+          {
+            type: 'ai',
+            content: `reply:${threadId.slice(0, 8)}`,
+          } satisfies LangGraphAIMessage,
+        ];
+        checkpoints.set(threadId, updated);
+        return {messages: updated};
+      },
+    };
+    const agent = new LangGraphAgent({
+      name: 'scopedAgent',
+      instruction: 'Isolated.',
+      graph,
+    });
+
+    for (const [appName, userId] of [
+      ['appAlpha', 'userOne'],
+      ['appBeta', 'userOne'],
+      ['appAlpha', 'userTwo'],
+    ] as const) {
+      const session = createSession({
+        id: 'shared-session',
+        appName,
+        userId,
+        events: createEvents([['user', 'hello']]),
+      });
+      for await (const _ of agent.runAsync(
+        new InvocationContext({
+          invocationId: `inv-${appName}-${userId}`,
+          agent,
+          session,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+    }
+
+    expect(new Set(observedThreadIds).size).toBe(3);
+    for (const threadId of observedThreadIds) {
+      expect(checkpoints.get(threadId)).toHaveLength(3);
+    }
+  });
+
+  it.each([
+    [
+      'delimiter in appName',
+      'a|b',
+      'c',
+      'd',
+      '0d40833dda403aeaac7a4fe6b389a5b75fd2679fa58ea2a748d1e9d8efe0adb4',
+    ],
+    [
+      'delimiter in userId',
+      'a',
+      'b|c',
+      'd',
+      'ffb5aa20e45be5ec8b7ee3582a2aef6ec37133512f67be974a3e206baab17e21',
+    ],
+    [
+      'non-BMP unicode in sessionId',
+      'app',
+      'user',
+      '🚀',
+      '5a132ced155cf5cd058dfd9ff1e90cceb0eae05587268aade390a1658436598e',
+    ],
+  ])(
+    'derives length-prefixed SHA-256 thread_id for %s',
+    async (_label, appName, userId, sessionId, expectedThreadId) => {
+      const invoke = vi.fn().mockResolvedValue({
+        messages: [{type: 'ai', content: 'ok'} satisfies LangGraphAIMessage],
+      });
+      const agent = new LangGraphAgent({
+        name: 'digestAgent',
+        graph: {invoke},
+      });
+      const context = new InvocationContext({
+        invocationId: 'inv-digest',
+        agent,
+        session: createSession({id: sessionId, appName, userId}),
+        pluginManager: new PluginManager(),
+      });
+
+      for await (const _ of agent.runAsync(context)) {
+        // drain
+      }
+
+      expect(invoke).toHaveBeenCalledWith(expect.anything(), {
+        configurable: {thread_id: expectedThreadId},
+      });
+    },
+  );
 });

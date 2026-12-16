@@ -58,11 +58,13 @@ import {
 } from '../artifacts/session_artifact_service.js';
 
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
+import type {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
 import {
   BuiltInCodeExecutor,
   isBuiltInCodeExecutor,
 } from '../code_executors/built_in_code_executor.js';
 import {AlreadyExistsError} from '../errors/already_exists_error.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {InvocationNotFoundError} from '../errors/invocation_not_found_error.js';
 import {SessionNotFoundError} from '../errors/session_not_found_error.js';
 import {buildAbortEvents, isAbortEvent} from '../events/abort_events.js';
@@ -98,6 +100,7 @@ import {
   isInvocationCancellation,
   toError,
 } from '../utils/error_utils.js';
+import {assertAllowedInboundUserParts} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {isGemini2OrAbove} from '../utils/model_name.js';
 import {stringifyWithRedactedInlineData} from '../utils/redact_inline_data.js';
@@ -635,11 +638,10 @@ export class Runner implements AsyncDisposable {
   ): AsyncGenerator<Event, void, undefined> {
     const {userId, sessionId, stateDelta} = params;
     const runConfig = createRunConfig(params.runConfig);
-    let newMessage = params.newMessage;
-    if (newMessage && newMessage.role !== 'user') {
-      newMessage = {...newMessage, role: 'user'};
-    }
-    rejectReservedFunctionCalls(newMessage);
+    const newMessage =
+      params.newMessage != null
+        ? normalizeInboundUserMessage(params.newMessage)
+        : undefined;
 
     // =========================================================================
     // Setup the session and invocation context
@@ -822,6 +824,7 @@ export class Runner implements AsyncDisposable {
   }): InvocationContext {
     const {session, userId, sessionId, runConfig, userContent, abortSignal} =
       params;
+    let codeExecutor: BaseCodeExecutor | undefined;
     if (runConfig.supportCfc && isLlmAgent(this.agent)) {
       const configured = this.agent.configuredModel;
       const modelName =
@@ -835,7 +838,7 @@ export class Runner implements AsyncDisposable {
       }
 
       if (!isBuiltInCodeExecutor(this.agent.codeExecutor)) {
-        this.agent.codeExecutor = new BuiltInCodeExecutor();
+        codeExecutor = new BuiltInCodeExecutor();
       }
     }
 
@@ -864,6 +867,7 @@ export class Runner implements AsyncDisposable {
       resumabilityConfig: this.resumabilityConfig,
       contextCacheConfig: this.contextCacheConfig,
       eventsCompactionConfig: this.eventsCompactionConfig,
+      ...(codeExecutor ? {codeExecutor} : {}),
     });
   }
 
@@ -880,7 +884,6 @@ export class Runner implements AsyncDisposable {
     if (!message.parts?.length) {
       throw new Error('No parts in the newMessage.');
     }
-    rejectReservedFunctionCalls(message);
 
     // Directly saves the artifacts (if applicable) in the user message and
     // replaces the artifact data with a file name placeholder.
@@ -992,8 +995,10 @@ export class Runner implements AsyncDisposable {
 
     let updatedContext = invocationContext;
     if (pluginUserMessage) {
-      message = pluginUserMessage;
+      message = normalizeInboundUserMessage(pluginUserMessage);
       updatedContext = invocationContext.clone({userContent: message});
+    } else {
+      validateInboundUserMessage(message);
     }
 
     await this.appendNewMessageToSession({
@@ -2520,15 +2525,64 @@ function restoreBranchFromHistory({
  * later checks to sort out.
  *
  * @param newMessage The message about to be appended to the session.
- * @throws {Error} If the message contains a reserved function call.
+ * @throws {InputValidationError} If the message contains a reserved function call.
  */
 function rejectReservedFunctionCalls(newMessage: Content | undefined): void {
   const reserved = reservedFunctionCallName(newMessage);
   if (reserved) {
-    throw new Error(
+    throw new InputValidationError(
       `A client message may not contain a '${reserved}' function call: it is ` +
         'raised by the framework, and can only be answered with a function ' +
         'response.',
     );
   }
+}
+
+function isPlainObjectLike(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+function validateInboundUserMessage(message: Content): void {
+  if (Array.isArray(message.parts)) {
+    for (let i = 0; i < message.parts.length; i++) {
+      if (!isPlainObjectLike(message.parts[i])) {
+        throw new InputValidationError(
+          'Each entry in content.parts must be a plain object.',
+        );
+      }
+    }
+    rejectReservedFunctionCalls(message);
+  }
+  assertAllowedInboundUserParts(message);
+}
+
+/**
+ * Shallow-copies an inbound user message and its parts into same-realm plain
+ * objects with `role: 'user'`, then validates reserved calls and allowed parts.
+ */
+function normalizeInboundUserMessage(newMessage: Content): Content {
+  if (!isPlainObjectLike(newMessage)) {
+    throw new InputValidationError('Content must be a plain object.');
+  }
+  const normalized: Content = {...newMessage, role: 'user'};
+  if (Array.isArray(normalized.parts)) {
+    const rawParts = normalized.parts;
+    const parts: Part[] = [];
+    for (let i = 0; i < rawParts.length; i++) {
+      const part: unknown = rawParts[i];
+      if (!isPlainObjectLike(part)) {
+        throw new InputValidationError(
+          'Each entry in content.parts must be a plain object.',
+        );
+      }
+      parts.push({...part});
+    }
+    normalized.parts = parts;
+  }
+  validateInboundUserMessage(normalized);
+  return normalized;
 }
