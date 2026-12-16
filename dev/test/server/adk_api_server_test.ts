@@ -101,6 +101,7 @@ import {
   type UpdateMemoryRequest,
   type UpdateSessionRequest,
 } from '../../src/server/adk_api_server.js';
+import {validateUrlPrefix} from '../../src/server/path_validation_utils.js';
 import type {CreateSessionBody} from '../../src/server/session_event_utils.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
@@ -3021,6 +3022,259 @@ describe('AdkWebServer', () => {
         `${server.url}/dev-ui/assets/config/runtime-config.json`,
       );
       expect(runtimeRes.status).toBe(404);
+    });
+
+    const withPrefixServer = async (
+      options: Partial<ServerOptions>,
+      fn: (srv: AdkApiServer) => Promise<void>,
+    ): Promise<void> => {
+      let prefixServer: AdkApiServer | undefined;
+      try {
+        prefixServer = new AdkApiServer({
+          agentLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+          ...options,
+        });
+        await prefixServer.start();
+        await fn(prefixServer);
+      } finally {
+        await prefixServer?.stop();
+      }
+    };
+
+    const probeWsUpgrade = (
+      serverUrl: string,
+      reqPath: string,
+      headers: Record<string, string> = {},
+    ): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(new URL(reqPath, serverUrl), {
+          headers: {
+            Connection: 'Upgrade',
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Key':
+              Buffer.from('1234567890123456').toString('base64'),
+            'Sec-WebSocket-Version': '13',
+            ...headers,
+          },
+        });
+        req.on('upgrade', (_res, socket) => {
+          socket.on('error', () => {});
+          socket.destroy();
+          resolve(101);
+        });
+        req.on('response', (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+    it('serves dev-ui redirects, runtime-config.json, and prefix-stripped or retained routes for urlPrefix', async () => {
+      const tempStaticDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-url-prefix-static-'),
+      );
+      fs.writeFileSync(
+        path.join(tempStaticDir, 'index.html'),
+        '<app-root>prefix-test</app-root>',
+        'utf-8',
+      );
+      const originalStatic = express.static;
+      const staticSpy = vi
+        .spyOn(express, 'static')
+        .mockImplementation((_root, staticOpts) =>
+          originalStatic(tempStaticDir, staticOpts),
+        );
+      try {
+        await withPrefixServer(
+          {
+            serveDebugUI: true,
+            urlPrefix: '/adk/',
+            logoText: 'ACME',
+            logoImageUrl: 'https://example.com/logo.png',
+          },
+          async (srv) => {
+            for (const pathPrefix of ['', '/adk']) {
+              const rootQueryRes = await fetch(
+                `${srv.url}${pathPrefix || '/'}?app=myApp`,
+                {redirect: 'manual'},
+              );
+              expect(rootQueryRes.status).toBe(302);
+              expect(rootQueryRes.headers.get('location')).toBe(
+                '/adk/dev-ui/?app=myApp',
+              );
+
+              const devUiRes = await fetch(
+                `${srv.url}${pathPrefix}/dev-ui?app=myApp`,
+                {redirect: 'manual'},
+              );
+              expect(devUiRes.status).toBe(302);
+              expect(devUiRes.headers.get('location')).toBe(
+                '/adk/dev-ui/?app=myApp',
+              );
+
+              const devUiSlashRes = await fetch(
+                `${srv.url}${pathPrefix}/dev-ui/`,
+                {redirect: 'manual'},
+              );
+              expect(devUiSlashRes.status).toBe(200);
+              expect(await devUiSlashRes.text()).toContain('prefix-test');
+
+              const runtimeRes = await fetch(
+                `${srv.url}${pathPrefix}/dev-ui/assets/config/runtime-config.json`,
+              );
+              expect(runtimeRes.status).toBe(200);
+              expect(runtimeRes.headers.get('cache-control')).toBe('no-store');
+              expect(await runtimeRes.json()).toEqual({
+                backendUrl: '/adk',
+                logo: {text: 'ACME', imageUrl: 'https://example.com/logo.png'},
+              });
+            }
+            expect((await fetch(`${srv.url}/adk/list-apps`)).status).toBe(200);
+            expect((await fetch(`${srv.url}/ADK/list-apps`)).status).toBe(404);
+            expect((await fetch(`${srv.url}/adk-other/list-apps`)).status).toBe(
+              404,
+            );
+          },
+        );
+
+        await withPrefixServer(
+          {serveDebugUI: true, urlPrefix: ''},
+          async (srv) => {
+            const rootQueryRes = await fetch(`${srv.url}/?app=myApp`, {
+              redirect: 'manual',
+            });
+            expect(rootQueryRes.status).toBe(302);
+            expect(rootQueryRes.headers.get('location')).toBe(
+              '/dev-ui/?app=myApp',
+            );
+
+            const devUiRes = await fetch(`${srv.url}/dev-ui?app=myApp`, {
+              redirect: 'manual',
+            });
+            expect(devUiRes.status).toBe(302);
+            expect(devUiRes.headers.get('location')).toBe('/dev-ui/?app=myApp');
+
+            const runtimeRes = await fetch(
+              `${srv.url}/dev-ui/assets/config/runtime-config.json`,
+            );
+            expect(await runtimeRes.json()).toEqual({backendUrl: ''});
+          },
+        );
+      } finally {
+        staticSpy.mockRestore();
+        fs.rmSync(tempStaticDir, {recursive: true, force: true});
+      }
+    });
+
+    it('routes prefix-retained HTTP, auth, A2A, and /run_live WebSocket requests when serveDebugUI is false', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 'ws1',
+      });
+      await withPrefixServer(
+        {
+          serveDebugUI: false,
+          urlPrefix: '/api/v1/',
+          a2a: true,
+          authToken: 'api-tok',
+          a2aAuthToken: 'a2a-tok',
+        },
+        async (srv) => {
+          expect((await fetch(`${srv.url}/api/v1`)).status).toBe(200);
+          expect((await fetch(`${srv.url}/api/v1/health`)).status).toBe(200);
+
+          for (const cardPath of [
+            `/api/v1/a2a/testApp/${AGENT_CARD_PATH}`,
+            `/a2a/testApp/${AGENT_CARD_PATH}`,
+          ]) {
+            const cardRes = await fetch(`${srv.url}${cardPath}`);
+            expect(cardRes.status).toBe(200);
+            expect(await cardRes.json()).toEqual(
+              expect.objectContaining({
+                url: `${srv.url}/api/v1/a2a/testApp/jsonrpc`,
+                additionalInterfaces: expect.arrayContaining([
+                  {
+                    url: `${srv.url}/api/v1/a2a/testApp/jsonrpc`,
+                    transport: 'JSONRPC',
+                  },
+                  {
+                    url: `${srv.url}/api/v1/a2a/testApp/rest`,
+                    transport: 'HTTP+JSON',
+                  },
+                ]),
+              }),
+            );
+          }
+
+          expect((await fetch(`${srv.url}/api/v1/list-apps`)).status).toBe(401);
+          const apiHeaders = {Authorization: 'Bearer api-tok'};
+          const appsRes = await fetch(`${srv.url}/api/v1/list-apps`, {
+            headers: apiHeaders,
+          });
+          expect(appsRes.status).toBe(200);
+          expect(await appsRes.json()).toEqual(['testApp']);
+          // 400 (from parseStrictVersionParam) rather than 404 (missing artifact)
+          // verifies req.query survives urlPrefix stripping.
+          expect(
+            (
+              await fetch(
+                `${srv.url}/api/v1/apps/testApp/users/u1/sessions/ws1/artifacts/note.txt?version=bad`,
+                {headers: apiHeaders},
+              )
+            ).status,
+          ).toBe(400);
+          expect(
+            (await fetch(`${srv.url}/list-apps`, {headers: apiHeaders})).status,
+          ).toBe(200);
+
+          expect((await sendA2aMessage(`${srv.url}/api/v1`)).status).toBe(401);
+          expect(
+            (await sendA2aMessage(`${srv.url}/api/v1`, 'Bearer a2a-tok'))
+              .status,
+          ).toBe(200);
+          expect((await sendA2aMessage(srv.url, 'Bearer a2a-tok')).status).toBe(
+            200,
+          );
+
+          expect(
+            await probeWsUpgrade(
+              srv.url,
+              '/api/v1/run_live?app_name=testApp&user_id=u1&session_id=ws1',
+              apiHeaders,
+            ),
+          ).toBe(101);
+          expect(
+            await probeWsUpgrade(
+              srv.url,
+              '/run_live?app_name=testApp&user_id=u1&session_id=ws1',
+              apiHeaders,
+            ),
+          ).toBe(101);
+          expect(
+            await probeWsUpgrade(
+              srv.url,
+              '/other/run_live?app_name=testApp&user_id=u1&session_id=ws1',
+              apiHeaders,
+            ),
+          ).toBe(404);
+        },
+      );
+    });
+
+    it('rejects invalid urlPrefix in AdkApiServer constructor even when serveDebugUI is false', () => {
+      expect(
+        () =>
+          new AdkApiServer({
+            agentLoader,
+            serveDebugUI: false,
+            urlPrefix: '//evil.com',
+          }),
+      ).toThrow(InputValidationError);
     });
   });
 
@@ -10980,6 +11234,41 @@ export class CustomFilePlugin {
       } finally {
         releaseRetireClose();
         await slowServer.stop();
+      }
+    });
+  });
+});
+
+describe('path_validation_utils', () => {
+  describe('validateUrlPrefix', () => {
+    it('normalizes valid root-relative prefixes and treats empty values as undefined', () => {
+      expect(validateUrlPrefix(undefined)).toBeUndefined();
+      expect(validateUrlPrefix('')).toBeUndefined();
+      expect(validateUrlPrefix('/')).toBeUndefined();
+      expect(validateUrlPrefix(' /adk ')).toBe('/adk');
+      expect(validateUrlPrefix('/adk/')).toBe('/adk');
+      expect(validateUrlPrefix('/nested/adk/')).toBe('/nested/adk');
+      expect(validateUrlPrefix('/adk%20v1')).toBe('/adk%20v1');
+      expect(validateUrlPrefix('/caf%C3%A9')).toBe('/caf%C3%A9');
+      expect(validateUrlPrefix('/api_v1.2-beta~1')).toBe('/api_v1.2-beta~1');
+    });
+
+    it('rejects non-root-relative, unsafe, traversal, or unencoded prefix values', () => {
+      for (const invalid of [
+        123,
+        '/adk\r\n',
+        '   ',
+        'https://example.com/adk',
+        '//evil.com',
+        '/adk?a=1',
+        '/adk%ff',
+        '/adk/.',
+        '/adk/%2e%2e/evil',
+        '/adk/%2fv1',
+        '/adk/%5cv1',
+        '/adk/%00v1',
+      ]) {
+        expect(() => validateUrlPrefix(invalid)).toThrow(InputValidationError);
       }
     });
   });
