@@ -21,8 +21,25 @@ import {
   ServiceAccount,
   ServiceAccountCredentialExchanger,
 } from '@google/adk';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {GoogleApiSpec} from '../../../src/tools/google_api_tool/googleapi_to_openapi_converter.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createTestServiceAccount(
   scopes: string[] = ['scope1', 'scope2'],
@@ -840,5 +857,74 @@ describe('GoogleApiToolset', () => {
         headers: expect.objectContaining({'developer-token': 'original'}),
       }),
     );
+  });
+
+  it('defaults allowPrivateNetworkAccess to false and forwards true to OpenAPIToolset', async () => {
+    const localSpec: GoogleApiSpec = {
+      ...MOCK_DISCOVERY_SPEC,
+      rootUrl: 'http://127.0.0.1:8080/',
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(localSpec), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(localSpec), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary'}), {status: 200}),
+      );
+    const exchangeSpy = vi
+      .spyOn(ServiceAccountCredentialExchanger.prototype, 'exchange')
+      .mockResolvedValue({
+        credential: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'sa-token'}},
+        },
+        wasExchanged: true,
+      });
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-google-ssrf',
+        agent: new LlmAgent({name: 'googleApiSecurityAgent'}),
+        session: createSession({id: 'session-google-1', appName: 'security'}),
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId: 'call-google-ssrf',
+    });
+
+    const [blockedTool] = await new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+    }).getTools();
+    const blocked = await blockedTool.runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    expect(blocked).toEqual({
+      error:
+        'Tool calendar_calendars_get execution failed. Outbound URL failed ' +
+        'safety validation. Do not retry this request.',
+    });
+    expect(exchangeSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const [allowedTool] = await new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+      allowPrivateNetworkAccess: true,
+    }).getTools();
+    const allowed = await allowedTool.runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    expect(allowed).toEqual({id: 'primary'});
+    expect(exchangeSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 });

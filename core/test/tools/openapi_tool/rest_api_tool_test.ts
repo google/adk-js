@@ -24,8 +24,10 @@ import {
   version,
 } from '@google/adk';
 import {Type} from '@google/genai';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import * as http from 'node:http';
 import {OpenAPIV3} from 'openapi-types';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   applyCredential,
   createApiKeyScheme,
@@ -34,6 +36,24 @@ import {
   prepareRequestBody,
   prepareRequestParams,
 } from '../../../src/tools/openapi_tool/rest_api_tool.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createParityToolContext(): Context {
   return new Context({
@@ -2789,5 +2809,242 @@ describe('setDefaultHeaders', () => {
       'User-Agent': `google-adk/${version} (tool: cookiePrecedenceOp)`,
       cookie: 'fallback=1',
     });
+  });
+});
+
+describe('RestApiTool SSRF and redirect protections', () => {
+  const emptyOperation: OpenAPIV3.OperationObject = {responses: {}};
+  const expectedBlockedError = {
+    error:
+      'Tool blockedTarget execution failed. Outbound URL failed safety ' +
+      'validation. Do not retry this request.',
+  };
+
+  beforeEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it.each<[string, string, string, (() => void)?]>([
+    ['loopback IPv4', 'http://127.0.0.1:8080', '/data'],
+    [
+      'assembled-URL authority smuggling',
+      'https://api.example.com',
+      '@127.0.0.1/secret',
+    ],
+    [
+      'DNS private IP resolution',
+      'https://rebind.example.com',
+      '/data',
+      () =>
+        lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]),
+    ],
+    [
+      'DNS resolution failure',
+      'https://rebind.example.com',
+      '/data',
+      () =>
+        lookupMock.mockRejectedValueOnce(
+          new Error('getaddrinfo ENOTFOUND rebind.example.com'),
+        ),
+    ],
+  ])(
+    'returns a uniform non-retryable error for %s before auth, headerProvider, or fetch',
+    async (_label, baseUrl, path, configureDns) => {
+      configureDns?.();
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const tool = new RestApiTool(
+        'blockedTarget',
+        'Blocked SSRF target',
+        {baseUrl, path, method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {headerProvider},
+      );
+
+      const result = await tool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      });
+
+      expect(result).toEqual(expectedBlockedError);
+      if (configureDns) {
+        expect(lookupMock).toHaveBeenCalledTimes(1);
+      }
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(headerProvider).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards allowPrivateNetworkAccess in createRestApiToolFromJson', async () => {
+    const serialized = JSON.stringify({
+      name: 'jsonPrivateTool',
+      description: 'Serialized private tool',
+      endpoint: {
+        baseUrl: 'http://127.0.0.1:8080',
+        path: '/test',
+        method: 'GET',
+      },
+      operation: emptyOperation,
+      parameters: [],
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({fromJson: true}), {status: 200}),
+      );
+
+    const blockedTool = createRestApiToolFromJson(serialized);
+    const blockedResult = await blockedTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(blockedResult).toEqual({
+      error:
+        'Tool jsonPrivateTool execution failed. Outbound URL failed safety ' +
+        'validation. Do not retry this request.',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const allowedTool = createRestApiToolFromJson(serialized, {
+      allowPrivateNetworkAccess: true,
+    });
+    const allowedResult = await allowedTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(allowedResult).toEqual({fromJson: true});
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it('allows loopback and private targets when allowPrivateNetworkAccess is true on RestApiTool and createRestApiTool', async () => {
+    const headerProvider = vi.fn(() => ({'X-Internal': 'allowed'}));
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({source: 'constructor'}), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({source: 'factory'}), {status: 200}),
+      );
+
+    const directTool = new RestApiTool(
+      'directPrivateTool',
+      'Allows private target via constructor',
+      {baseUrl: 'http://[::1]:8080', path: '/test', method: 'GET'},
+      emptyOperation,
+      undefined,
+      undefined,
+      {allowPrivateNetworkAccess: true, headerProvider},
+    );
+    const factoryTool = createRestApiTool(
+      {
+        name: 'factoryPrivateTool',
+        description: 'Allows private target via factory',
+        endpoint: {baseUrl: 'http://10.0.0.1', path: '/test', method: 'GET'},
+        operation: emptyOperation,
+        parameters: [],
+      },
+      {allowPrivateNetworkAccess: true, headerProvider},
+    );
+
+    const directResult = await directTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    const factoryResult = await factoryTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(directResult).toEqual({source: 'constructor'});
+    expect(factoryResult).toEqual({source: 'factory'});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(headerProvider).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      'http://[::1]:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'http://10.0.0.1/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it('does not follow HTTP 302 redirects or leak credentials to redirect target', async () => {
+    let startRequests = 0;
+    let leakedRequests = 0;
+    let port = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/start') {
+        startRequests++;
+        res.writeHead(302, {Location: `http://127.0.0.1:${port}/leaked`});
+        res.end();
+        return;
+      }
+      if (req.url === '/leaked') {
+        leakedRequests++;
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({leaked: true}));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      throw new Error('Expected TCP server address');
+    }
+    port = address.port;
+
+    try {
+      const tool = new RestApiTool(
+        'localRedirectTool',
+        'Local redirect test tool',
+        {baseUrl: `http://127.0.0.1:${port}`, path: '/start', method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {
+          allowPrivateNetworkAccess: true,
+          headerProvider: () => ({'X-Custom-Secret': 'dynamic-secret'}),
+        },
+      );
+
+      await expect(
+        tool.runAsync({
+          args: {},
+          toolContext: createParityToolContext(),
+        }),
+      ).rejects.toThrow(TypeError);
+      expect(startRequests).toBe(1);
+      expect(leakedRequests).toBe(0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });
