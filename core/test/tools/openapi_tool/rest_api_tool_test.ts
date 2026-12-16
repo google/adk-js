@@ -33,6 +33,7 @@ import {
   createApiKeyScheme,
 } from '../../../src/tools/openapi_tool/auth/auth_helpers.js';
 import {
+  applyRequiredParameterDefaults,
   prepareRequestBody,
   prepareRequestParams,
 } from '../../../src/tools/openapi_tool/rest_api_tool.js';
@@ -1937,8 +1938,22 @@ describe('RestApiTool v0.1.0 parity behaviour', () => {
       error:
         'Tool test_tool execution failed. Analyze this execution error and ' +
         'your inputs. Retry with adjustments if applicable. But make sure ' +
-        "don't retry more than 3 times. Execution Error: " +
+        "don't retry more than 3 times. Execution Error: Status Code: 404, " +
         '{"error":"no such pet"}',
+    });
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(new Response('Internal Server Error', {status: 500}));
+
+    await expect(
+      tool.runAsync({args: {}, toolContext: createParityToolContext()}),
+    ).resolves.toEqual({
+      error:
+        'Tool test_tool execution failed. Analyze this execution error and ' +
+        'your inputs. Retry with adjustments if applicable. But make sure ' +
+        "don't retry more than 3 times. Execution Error: Status Code: 500, " +
+        'Internal Server Error',
     });
   });
 
@@ -3046,5 +3061,134 @@ describe('RestApiTool SSRF and redirect protections', () => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
     }
+  });
+});
+
+describe('RestApiTool required parameter defaults', () => {
+  const endpoint = {
+    baseUrl: 'https://example.com',
+    path: '/users/{user}/messages',
+    method: 'POST',
+  };
+  const user: OpenAPIV3.ParameterObject = {
+    name: 'user',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', default: 'me'},
+  };
+  const query = (
+    name: string,
+    schema: OpenAPIV3.SchemaObject,
+  ): OpenAPIV3.ParameterObject => ({name, in: 'query', required: true, schema});
+  const jsonBody = (
+    required: string[],
+    properties: Record<string, OpenAPIV3.SchemaObject>,
+  ): OpenAPIV3.RequestBodyObject => ({
+    content: {
+      'application/json': {schema: {type: 'object', required, properties}},
+    },
+  });
+  const createTool = (operation: Partial<OpenAPIV3.OperationObject>) =>
+    new RestApiTool('listMessages', 'Lists messages.', endpoint, {
+      responses: {},
+      ...operation,
+    });
+  const mockFetch = () =>
+    vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response('{}'));
+
+  beforeEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it('fills omitted and undefined required parameters with cloned defaults without mutating args', async () => {
+    const tool = createTool({
+      parameters: [
+        user,
+        query('limit', {type: 'integer', default: 0}),
+        query('unread', {type: 'boolean', default: false}),
+      ],
+    });
+    const fetchSpy = mockFetch();
+    const args = {limit: undefined};
+
+    await tool.runAsync({args, toolContext: createParityToolContext()});
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://example.com/users/me/messages?limit=0&unread=false',
+      expect.anything(),
+    );
+    expect(args).toEqual({limit: undefined});
+
+    const defaultTags = ['inbox'];
+    const params: ApiParameter[] = [
+      {
+        originalName: 'tags',
+        name: 'tags',
+        paramLocation: 'body',
+        paramSchema: {type: 'array', items: {}, default: defaultTags},
+        required: true,
+      },
+    ];
+    const first = applyRequiredParameterDefaults(params, {});
+    expect(Array.isArray(first.tags)).toBe(true);
+    if (Array.isArray(first.tags)) {
+      first.tags.push('mutated');
+    }
+    expect(defaultTags).toEqual(['inbox']);
+    expect(applyRequiredParameterDefaults(params, {}).tags).toEqual(['inbox']);
+  });
+
+  it('keeps explicit 0, false, empty string, and null arguments', async () => {
+    const tool = createTool({
+      parameters: [
+        user,
+        query('limit', {type: 'integer', default: 10}),
+        query('unread', {type: 'boolean', default: true}),
+      ],
+      requestBody: jsonBody(['label', 'cursor'], {
+        label: {type: 'string', default: 'inbox'},
+        cursor: {type: 'string', nullable: true, default: 'start'},
+      }),
+    });
+    const fetchSpy = mockFetch();
+
+    await tool.runAsync({
+      args: {user: 'alice', limit: 0, unread: false, label: '', cursor: null},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://example.com/users/alice/messages?limit=0&unread=false',
+      expect.objectContaining({
+        body: JSON.stringify({label: '', cursor: null}),
+      }),
+    );
+  });
+
+  it('does not fill optional parameters or null defaults', async () => {
+    const tool = createTool({
+      parameters: [
+        user,
+        {...query('filter', {type: 'string', default: 'all'}), required: false},
+      ],
+      requestBody: jsonBody(['cursor'], {
+        cursor: {nullable: true, default: null},
+      }),
+    });
+    const fetchSpy = mockFetch();
+
+    await tool.runAsync({args: {}, toolContext: createParityToolContext()});
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://example.com/users/me/messages',
+      expect.objectContaining({body: undefined}),
+    );
   });
 });
