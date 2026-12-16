@@ -839,6 +839,40 @@ describe('VertexAiSessionService', () => {
       expect(session?.events.map((e) => e.id)).toEqual(['e2', 'e3']);
     });
 
+    it('keeps events whose timestamp is newer than session updateTime', async () => {
+      const sessionUpdateTime = '2024-12-12T12:12:12.123456Z';
+      const newerEventTime = '2024-12-12T12:12:13.123456Z';
+
+      mockClient.get.mockResolvedValue({
+        name: 'projects/test-project/locations/test-location/reasoningEngines/12345/sessions/my-session-id',
+        userId: 'testUser',
+        updateTime: sessionUpdateTime,
+      });
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/test-project/locations/test-location/reasoningEngines/12345/sessions/my-session-id/events/newer-event',
+            invocationId: 'inv-newer',
+            author: 'user',
+            timestamp: newerEventTime,
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session?.events).toHaveLength(1);
+      expect(session?.events[0]?.id).toBe('newer-event');
+      expect(session?.events[0]?.timestamp).toBe(Date.parse(newerEventTime));
+      expect(session?.events[0]?.timestamp).toBeGreaterThan(
+        session?.lastUpdateTime ?? 0,
+      );
+    });
+
     it('does not fetch subsequent event pages if session does not belong to user', async () => {
       const loggerSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
       mockClient.get.mockResolvedValue({
