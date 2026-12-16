@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {GenerateContentConfig} from '@google/genai';
+import {isPlainObject} from 'lodash-es';
+
 import {Event} from '../../events/event.js';
 import {isBaseLlm} from '../../models/base_llm.js';
 import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
@@ -29,6 +32,34 @@ export function hasFunctionTools(agent: LlmAgent): boolean {
     ) &&
       hasTransferTargets(agent))
   );
+}
+
+/**
+ * Copies the agent's `generateContentConfig` for a single request.
+ *
+ * A spread copy alone would leave every nested array and object shared with the
+ * agent, so a write while the request is built, such as the `adk_agent_name`
+ * label or an edit in a `beforeModelCallback`, would persist on the agent and
+ * reach its later requests and those of any other agent given the same config.
+ * Each array and plain object is copied one level deep, as in adk-python, and
+ * so are the `httpOptions` headers.
+ */
+function copyRequestScopedFields(
+  config: GenerateContentConfig,
+): GenerateContentConfig {
+  const copy: Record<string, unknown> = {...config};
+  for (const [key, value] of Object.entries(copy)) {
+    if (Array.isArray(value)) {
+      copy[key] = [...value];
+    } else if (isPlainObject(value)) {
+      copy[key] = {...(value as Record<string, unknown>)};
+    }
+  }
+  const requestConfig = copy as GenerateContentConfig;
+  if (requestConfig.httpOptions?.headers) {
+    requestConfig.httpOptions.headers = {...requestConfig.httpOptions.headers};
+  }
+  return requestConfig;
 }
 
 function isStructuredOutputTurn(
@@ -118,7 +149,9 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     // set model string, not model instance.
     llmRequest.model = llm.model;
 
-    llmRequest.config = {...(agent.generateContentConfig ?? {})};
+    llmRequest.config = copyRequestScopedFields(
+      agent.generateContentConfig ?? {},
+    );
     const configured = agent.configuredModel;
     const capabilityModel = isBaseLlm(configured) ? configured : llm;
     // Models that cannot take an output schema alongside tools get the
