@@ -21,7 +21,11 @@ import {
   VertexAiSessionService,
   walkToRootUntilFound,
 } from '@google/adk';
-import {parseLocalFileUri} from '@google/adk/internal';
+import {
+  ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
+  isEnvEnabled,
+  parseLocalFileUri,
+} from '@google/adk/internal';
 import dotenv from 'dotenv';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -134,8 +138,14 @@ function normalizeUriSchemePrefix(uri: string): string {
 /**
  * Walks up from `dir` to find the nearest `.env` file and loads it into
  * `process.env` with override semantics, ignoring missing files or errors.
+ *
+ * Returns early without loading `.env` when `ADK_DISABLE_LOAD_DOTENV` is
+ * enabled.
  */
 export function loadDotenvFromDirectory(dir: string): void {
+  if (isEnvEnabled(ADK_DISABLE_LOAD_DOTENV_ENV_VAR)) {
+    return;
+  }
   try {
     const dotenvFilePath = walkToRootUntilFound(path.resolve(dir));
     if (dotenvFilePath && fs.existsSync(dotenvFilePath)) {

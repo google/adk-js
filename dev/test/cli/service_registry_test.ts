@@ -31,11 +31,13 @@ import {
   type SessionServiceFactory,
   type SessionServiceFactoryOptions,
 } from '@google/adk-devtools';
+import {ADK_DISABLE_LOAD_DOTENV_ENV_VAR} from '@google/adk/internal';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {loadDotenvFromDirectory} from '../../src/cli/service_registry.js';
 
 const {
   vertexAiSessionServiceCalls,
@@ -690,6 +692,41 @@ describe('ServiceRegistry', () => {
           .getServiceRegistry()
           .createSessionService('cross-bundle-session://store'),
       ).toBe(customSession);
+    });
+  });
+
+  describe('loadDotenvFromDirectory', () => {
+    beforeEach(() => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', undefined);
+      fs.writeFileSync(
+        path.join(tempDir, '.env'),
+        'GOOGLE_CLOUD_PROJECT=dotenv-proj\nGOOGLE_CLOUD_LOCATION=us-central1\n',
+        'utf-8',
+      );
+    });
+
+    it('skips loading .env when ADK_DISABLE_LOAD_DOTENV is enabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+
+      loadDotenvFromDirectory(tempDir);
+
+      expect(process.env['GOOGLE_CLOUD_PROJECT']).toBeUndefined();
+      expect(process.env['GOOGLE_CLOUD_LOCATION']).toBeUndefined();
+      expect(() =>
+        getServiceRegistry().createSessionService('agentengine://123', {
+          agentsDir: tempDir,
+        }),
+      ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
+    });
+
+    it('loads .env when ADK_DISABLE_LOAD_DOTENV is disabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '0');
+
+      loadDotenvFromDirectory(tempDir);
+
+      expect(process.env['GOOGLE_CLOUD_PROJECT']).toBe('dotenv-proj');
+      expect(process.env['GOOGLE_CLOUD_LOCATION']).toBe('us-central1');
     });
   });
 });

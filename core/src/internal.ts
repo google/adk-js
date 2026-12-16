@@ -28,6 +28,7 @@ export type {
   CreateEvalManagersOptions,
   EvalManagers,
 } from './cli/eval_storage.js';
+export {ADK_DISABLE_LOAD_DOTENV_ENV_VAR} from './cli/utils/envs.js';
 export {
   isStrictlyInside,
   parseLocalFileUri,
@@ -48,6 +49,7 @@ export {
   isGoogleOAuthCredentialsImpl,
 } from './tools/google_credentials.js';
 export {Aclosing} from './utils/context_utils.js';
+export {isEnvEnabled} from './utils/env_aware_utils.js';
 export {isInvocationCancellation} from './utils/error_utils.js';
 export {JsonPathTracker} from './utils/json_path_tracker.js';
 export {

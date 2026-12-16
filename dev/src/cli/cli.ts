@@ -34,8 +34,10 @@ import {
 } from '@google/adk';
 import {
   Aclosing,
+  ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
   createEvalManagers,
   type EvalManagers,
+  isEnvEnabled,
   resolveEvalStorageUri,
 } from '@google/adk/internal';
 import {Argument, Command, InvalidArgumentError, Option} from 'commander';
@@ -70,7 +72,9 @@ import {
   loadDotenvFromDirectory,
 } from './service_registry.js';
 
-dotenv.config({quiet: true});
+if (!isEnvEnabled(ADK_DISABLE_LOAD_DOTENV_ENV_VAR)) {
+  dotenv.config({quiet: true});
+}
 
 const LOG_LEVEL_MAP: Record<string, LogLevel> = {
   'debug': LogLevel.DEBUG,
@@ -473,6 +477,7 @@ interface ServerCommandOptions {
   enable_dev_routes?: string | boolean;
   reload_agents?: string | boolean;
   extra_plugins?: string[];
+  url_prefix?: string;
 }
 
 interface WebCommandOptions extends ServerCommandOptions {
@@ -699,6 +704,10 @@ const EXTRA_PLUGINS_OPTION = new Option(
   '--extra-plugins, --extra_plugins <string>',
   'Optional. Comma-separated list of extra plugin classes or instances to enable (e.g., @google/adk#LoggingPlugin or ./my_plugin.js#MyPlugin; relative paths resolve against agents_dir, or its parent directory for a single agent file).',
 ).argParser(parseExtraPluginsOption);
+const URL_PREFIX_OPTION = new Option(
+  '--url-prefix, --url_prefix <string>',
+  "Optional. URL path prefix when the application is mounted behind a reverse proxy or API gateway (e.g., '/api/v1', '/adk'). Must start with '/' if provided.",
+);
 const COMPILE_AGENT_FILE = new Option(
   '--compile [boolean]',
   'Optional. Whether to compile ts agent file to js before execution',
@@ -859,6 +868,7 @@ export function createProgram(): Command {
     .addOption(AUTH_TOKEN_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .addOption(EXTRA_PLUGINS_OPTION)
+    .addOption(URL_PREFIX_OPTION)
     .action(
       async (
         agentsDir: string,
@@ -908,6 +918,9 @@ export function createProgram(): Command {
             ...(options.logo_image_url !== undefined
               ? {logoImageUrl: options.logo_image_url}
               : {}),
+            ...(options.url_prefix !== undefined
+              ? {urlPrefix: options.url_prefix}
+              : {}),
           });
 
           await server.start();
@@ -941,6 +954,7 @@ export function createProgram(): Command {
     .addOption(ENABLE_DEV_ROUTES_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .addOption(EXTRA_PLUGINS_OPTION)
+    .addOption(URL_PREFIX_OPTION)
     .action(
       async (
         agentsDir: string,
@@ -984,6 +998,9 @@ export function createProgram(): Command {
             reloadAgents: getBoolean(options.reload_agents),
             ...(options.extra_plugins !== undefined
               ? {extraPlugins: options.extra_plugins}
+              : {}),
+            ...(options.url_prefix !== undefined
+              ? {urlPrefix: options.url_prefix}
               : {}),
           });
           await server.start();

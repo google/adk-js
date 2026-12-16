@@ -27,7 +27,10 @@ import {
   VertexAiRagMemoryService,
   VertexAiSessionService,
 } from '@google/adk';
-import {ADK_EVAL_STORAGE_URI_ENV} from '@google/adk/internal';
+import {
+  ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
+  ADK_EVAL_STORAGE_URI_ENV,
+} from '@google/adk/internal';
 import {Command, CommanderError} from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -4390,6 +4393,7 @@ describe('CLI Entrypoint', () => {
         'port',
         'reload_agents',
         'session_service_uri',
+        'url_prefix',
         'verbose',
       ]);
 
@@ -4451,6 +4455,8 @@ describe('CLI Entrypoint', () => {
         'ACME',
         '--logo_image_url',
         'https://example.com/logo.png',
+        '--url_prefix',
+        '/adk',
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.WARN);
@@ -4485,6 +4491,7 @@ describe('CLI Entrypoint', () => {
         extraPlugins: ['@google/adk#LoggingPlugin'],
         logoText: 'ACME',
         logoImageUrl: 'https://example.com/logo.png',
+        urlPrefix: '/adk',
       });
     });
 
@@ -4512,6 +4519,7 @@ describe('CLI Entrypoint', () => {
         'port',
         'reload_agents',
         'session_service_uri',
+        'url_prefix',
         'verbose',
       ]);
 
@@ -4570,6 +4578,8 @@ describe('CLI Entrypoint', () => {
         'api-auth-token',
         '--enable_dev_routes',
         '--reload_agents',
+        '--url_prefix',
+        '/api-adk',
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.ERROR);
@@ -4603,22 +4613,27 @@ describe('CLI Entrypoint', () => {
         enableDevRoutes: true,
         reloadAgents: true,
         extraPlugins: ['@google/adk#LoggingPlugin'],
+        urlPrefix: '/api-adk',
       });
     });
 
-    it('parses kebab-case auth and dev-route flags without consuming positional agents_dir', async () => {
+    it('parses kebab-case auth, url-prefix, and dev-route flags without consuming positional agents_dir', async () => {
       await parse([
         'api_server',
         '--enable-dev-routes',
         '--auth-token=kebab-api-token',
+        '--url-prefix',
+        '/api-prefix',
         './my-api-agents',
       ]);
 
       expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
         expect.objectContaining({
           agentsDir: path.resolve('my-api-agents'),
+          serveDebugUI: false,
           authToken: 'kebab-api-token',
           enableDevRoutes: true,
+          urlPrefix: '/api-prefix',
         }),
       );
 
@@ -4628,13 +4643,17 @@ describe('CLI Entrypoint', () => {
         'web',
         '--auth-token',
         'kebab-web-token',
+        '--url-prefix',
+        '/web-prefix',
         './my-web-agents',
       ]);
 
       expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
         expect.objectContaining({
           agentsDir: path.resolve('my-web-agents'),
+          serveDebugUI: true,
           authToken: 'kebab-web-token',
+          urlPrefix: '/web-prefix',
         }),
       );
     });
@@ -6517,5 +6536,41 @@ describe('getSessionServiceFromOptions', () => {
         sessionServiceUri: 'custom-opt-sess://store',
       }),
     ).toBe(customSession);
+  });
+});
+
+describe('ADK_DISABLE_LOAD_DOTENV top-level dotenv loading', () => {
+  it('skips top-level dotenv loading when ADK_DISABLE_LOAD_DOTENV is enabled and loads when unset', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-cli-top-dotenv-'),
+    );
+    fs.writeFileSync(
+      path.join(tempDir, '.env'),
+      'ADK_CLI_TOP_LEVEL_DOTENV_TEST=loaded\n',
+      'utf-8',
+    );
+    const originalCwd = process.cwd();
+
+    try {
+      process.chdir(tempDir);
+
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+      vi.stubEnv('ADK_CLI_TOP_LEVEL_DOTENV_TEST', undefined);
+      vi.resetModules();
+      await import('../../src/cli/cli.js');
+      expect(process.env['ADK_CLI_TOP_LEVEL_DOTENV_TEST']).toBeUndefined();
+
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, undefined);
+      vi.stubEnv('ADK_CLI_TOP_LEVEL_DOTENV_TEST', undefined);
+      vi.resetModules();
+      await import('../../src/cli/cli.js');
+      expect(process.env['ADK_CLI_TOP_LEVEL_DOTENV_TEST']).toBe('loaded');
+    } finally {
+      process.chdir(originalCwd);
+      delete process.env['ADK_CLI_TOP_LEVEL_DOTENV_TEST'];
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    }
   });
 });

@@ -30,6 +30,7 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   Event,
+  getA2AAgentCard,
   getFunctionCalls,
   getFunctionResponses,
   getRegisteredEvalMetrics,
@@ -129,6 +130,7 @@ import {
   validateArtifactNameSegment,
   validateLogoConfig,
   validateRequestPathSegment,
+  validateUrlPrefix,
 } from './path_validation_utils.js';
 import {
   createServiceOnlyMiddleware,
@@ -309,6 +311,18 @@ export interface ServerOptions {
    * `serveDebugUI` is `true`.
    */
   logoImageUrl?: string;
+  /**
+   * Optional reverse-proxy root-relative URL path prefix starting with `'/'`
+   * (such as `'/adk'` or `'/api/v1'`). Whitespace is trimmed, trailing slashes
+   * are stripped, and `''` or `'/'` are treated as unset. When non-empty,
+   * `AdkApiServer` strips the prefix from incoming HTTP and A2A requests,
+   * accepts prefixed `/run_live` WebSocket upgrades, and prefixes generated A2A
+   * Agent Card URLs (supporting both prefix-stripping and prefix-retaining
+   * proxies); when `serveDebugUI` is `true`, it also emits `backendUrl` in
+   * `/dev-ui/assets/config/runtime-config.json` and prefixes `/` and `/dev-ui`
+   * redirects.
+   */
+  urlPrefix?: string;
 }
 
 function resolveDirectoryBase(dir?: string): string {
@@ -318,6 +332,11 @@ function resolveDirectoryBase(dir?: string): string {
     return path.dirname(resolved);
   }
   return resolved;
+}
+
+function getQuerySuffix(url: string): string {
+  const queryIndex = url.indexOf('?');
+  return queryIndex !== -1 ? url.slice(queryIndex) : '';
 }
 
 /**
@@ -411,6 +430,7 @@ export class AdkApiServer {
   private readonly extraPlugins: Array<string | BasePlugin>;
   private readonly logoText?: string;
   private readonly logoImageUrl?: string;
+  private readonly urlPrefix?: string;
   private requestHooks?: AgentRuntimeRequestHooks;
   private readonly wss = new WebSocketServer({
     noServer: true,
@@ -448,6 +468,7 @@ export class AdkApiServer {
     this.extraPlugins = options.extraPlugins ? [...options.extraPlugins] : [];
     this.serveDebugUI = options.serveDebugUI ?? false;
     this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
+    this.urlPrefix = validateUrlPrefix(options.urlPrefix);
     if (
       this.serveDebugUI &&
       (options.logoText !== undefined || options.logoImageUrl !== undefined)
@@ -704,20 +725,38 @@ export class AdkApiServer {
           createdRunner = runner;
         }
 
-        await toA2a(agent, {
+        const sharedA2aOptions = {
           protocol: 'http',
           host: this.host,
           port: this.effectivePort,
-          basePath: `/a2a/${appName}`,
-          ...(agentCardPath ? {agentCard: agentCardPath} : {}),
           sessionService: this.sessionService,
           memoryService: this.memoryService,
           artifactService: this.artifactService,
           runner,
-          app: this.app,
           authentication,
           allowUnauthenticated: authentication === undefined,
-        });
+        };
+        if (!agentCardPath && this.urlPrefix) {
+          const advertisedBaseUrl = `http://${this.host}:${this.effectivePort}${this.urlPrefix}/a2a/${appName}`;
+          const agentCard = await getA2AAgentCard(agent, [
+            {url: `${advertisedBaseUrl}/jsonrpc`, transport: 'JSONRPC'},
+            {url: `${advertisedBaseUrl}/rest`, transport: 'HTTP+JSON'},
+          ]);
+          const a2aApp = express();
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            agentCard,
+            app: a2aApp,
+          });
+          this.app.use(`/a2a/${appName}`, a2aApp);
+        } else {
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            basePath: `/a2a/${appName}`,
+            ...(agentCardPath ? {agentCard: agentCardPath} : {}),
+            app: this.app,
+          });
+        }
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
           if (this.runnerCache[appName] === createdRunner) {
@@ -838,6 +877,17 @@ export class AdkApiServer {
       );
     }
 
+    if (this.urlPrefix) {
+      const prefixPath = this.urlPrefix;
+      app.use((req: Request, _res: Response, next: express.NextFunction) => {
+        if (req.path === prefixPath || req.path.startsWith(`${prefixPath}/`)) {
+          const strippedPath = req.path.slice(prefixPath.length) || '/';
+          req.url = `${strippedPath}${getQuerySuffix(req.url)}`;
+        }
+        next();
+      });
+    }
+
     // Registered immediately after CORS and before body parsing or routes so
     // public routes still succeed and unauthenticated callers receive 401 (with
     // CORS headers when `allowOrigins` is configured). CORS preflight requests
@@ -885,8 +935,12 @@ export class AdkApiServer {
     });
 
     if (this.serveDebugUI) {
+      const redirectDevUiUrl = this.urlPrefix
+        ? `${this.urlPrefix}/dev-ui/`
+        : '/dev-ui/';
+
       app.get('/', (req: Request, res: Response) => {
-        res.redirect('/dev-ui/');
+        res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
       });
       // Registered before the static mount below so dynamic runtime config
       // always takes precedence over any bundled runtime-config.json on disk.
@@ -895,7 +949,7 @@ export class AdkApiServer {
         (_req: Request, res: Response) => {
           res.setHeader('Cache-Control', 'no-store');
           res.json({
-            backendUrl: '',
+            backendUrl: this.urlPrefix ?? '',
             ...(this.logoText && this.logoImageUrl
               ? {logo: {text: this.logoText, imageUrl: this.logoImageUrl}}
               : {}),
@@ -911,6 +965,19 @@ export class AdkApiServer {
           logoImageUrl: this.logoImageUrl ?? null,
         });
       });
+      // Match only bare `/dev-ui` (not `/dev-ui/`): Express uses non-strict
+      // routing by default, so an unguarded `/dev-ui` route would intercept
+      // `/dev-ui/` and create an infinite 302 redirect loop.
+      app.get(
+        '/dev-ui',
+        (req: Request, res: Response, next: express.NextFunction) => {
+          if (req.path.toLowerCase() === '/dev-ui') {
+            res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
+            return;
+          }
+          next();
+        },
+      );
       app.use(
         '/dev-ui',
         express.static(getBrowserDir(), {
@@ -3045,7 +3112,13 @@ export class AdkApiServer {
       return;
     }
 
-    if (reqUrl.pathname !== '/run_live') {
+    const prefixedRunLivePath = this.urlPrefix
+      ? `${this.urlPrefix}/run_live`
+      : undefined;
+    if (
+      reqUrl.pathname !== '/run_live' &&
+      reqUrl.pathname !== prefixedRunLivePath
+    ) {
       await rejectUpgrade({
         socket,
         statusLine: '404 Not Found',
