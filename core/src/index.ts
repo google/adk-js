@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {registerDefaultServiceAccountExchanger} from './auth/credential_manager.js';
 import {DiscoveryEngineSearchTool} from './tools/discovery_engine_search_tool.js';
 import {
   createGoogleSearchAgent,
   GoogleSearchAgentTool,
 } from './tools/google_search_agent_tool.js';
 import {registerGoogleSearchAgentToolFactory} from './tools/google_search_tool.js';
+import {ServiceAccountCredentialExchanger} from './tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
 import {registerDiscoveryEngineSearchTool} from './tools/vertex_ai_search_tool.js';
 import {installNodeLogger} from './utils/logger_node.js';
 
@@ -20,9 +22,13 @@ import {installNodeLogger} from './utils/logger_node.js';
 // must log through the `logger` facade instead of holding the result of
 // `getLogger()`.
 installNodeLogger();
-// Register search wrapper factories so bundled runtimes resolve them without
-// dynamic imports (keeping `index_web.ts` free of `google-auth-library` and
-// avoiding a static `LlmAgent` <-> `AgentTool` cycle).
+// Register Node-only and search wrapper factories so bundled runtimes
+// resolve them without dynamic imports (keeping `index_web.ts` free of
+// `node:crypto` and `google-auth-library` and avoiding a static
+// `LlmAgent` <-> `AgentTool` cycle).
+registerDefaultServiceAccountExchanger(
+  () => new ServiceAccountCredentialExchanger(),
+);
 registerDiscoveryEngineSearchTool(DiscoveryEngineSearchTool);
 registerGoogleSearchAgentToolFactory(
   (model) =>
@@ -36,6 +42,14 @@ registerGoogleSearchAgentToolFactory(
 export * from './a2a/index.js';
 export {InvocationContext} from './agents/invocation_context.js';
 export type {WorkflowInstructionScope} from './agents/invocation_context.js';
+export {
+  isMcpInstructionProvider,
+  McpInstructionProvider,
+} from './agents/mcp_instruction_provider.js';
+export type {
+  McpInstructionProviderOptions,
+  McpPromptArgumentsProvider,
+} from './agents/mcp_instruction_provider.js';
 export {FileArtifactService} from './artifacts/file_artifact_service.js';
 export {GcsArtifactService} from './artifacts/gcs_artifact_service.js';
 export {getArtifactServiceFromUri} from './artifacts/registry.js';
@@ -237,6 +251,7 @@ export {
 export {RunSkillScriptTool} from './tools/skill/run_skill_script_tool.js';
 export {SkillToolset} from './tools/skill/skill_toolset.js';
 export type {JsonObject} from './utils/json_utils.js';
+export {validatePathSegment} from './utils/resource_name_validation.js';
 
 export * from './integrations/agent_registry/agent_registry.js';
 export {runWithAgentEngineContext} from './telemetry/export/agent_engine.js';
@@ -296,6 +311,8 @@ export type {
   RunEvalsOptions,
   SaveEvalSetResultParams,
 } from './cli/cli_eval.js';
+export {getEvalSetsManager} from './cli/eval_storage.js';
+export type {GetEvalSetsManagerOptions} from './cli/eval_storage.js';
 export {
   createGcsEvalManagersFromUri,
   GcsEvalSetResultsManager,
@@ -309,7 +326,4 @@ export {
   setupAdkLogger,
 } from './cli/utils/logs.js';
 export type {LogToTmpFolderOptions} from './cli/utils/logs.js';
-export {isStrictlyInside} from './cli/utils/path_validation.js';
 export * from './tools/mcp/index.js';
-export {assertSafeOutboundUrl} from './utils/resource_name_validation.js';
-export type {AssertSafeOutboundUrlOptions} from './utils/resource_name_validation.js';

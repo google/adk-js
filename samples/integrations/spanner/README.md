@@ -6,7 +6,7 @@ This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `Span
 
 `spannerDataAssistant` is an `LlmAgent` configured with:
 
-1. `SpannerCredentialsConfig` for OAuth2 client credentials and default `SPANNER_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/spanner.admin` and `https://www.googleapis.com/auth/spanner.data`), caching credentials under `SPANNER_TOKEN_CACHE_KEY` (`'__adk_internal_spanner_token_cache'`).
+1. `SpannerCredentialsConfig` for OAuth2 client credentials and default `SPANNER_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/spanner.admin` and `https://www.googleapis.com/auth/spanner.data`), caching credentials under `'__adk_internal_spanner_token_cache'`.
 2. `SpannerToolSettings` enabling `SpannerCapabilities.DATA_READ` and capping query results at `50` rows (`maxExecutedQueryResultRows`).
 3. `SpannerToolset` exposing `list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, `execute_sql`, and `similarity_search` (prefixed with `spanner_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
 4. Two custom `GoogleTool` instances using `executeSpannerQuery`:
@@ -77,5 +77,5 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Spanner toolset](../../../docs/guides/integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `executeSpannerQuery`, and `getSpannerClient`.
+- [Spanner toolset](../../../docs/guides/integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, and `executeSpannerQuery`.
 - [Tools](../../../docs/guides/tools/index.md) - `BaseTool`, `FunctionTool`, `GoogleTool`, and `BaseToolset`.

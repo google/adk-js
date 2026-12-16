@@ -12,6 +12,7 @@ import {
   REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from '../agents/framework_function_calls.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
+import {filterRewoundEvents} from '../agents/processors/content_processor_utils.js';
 import {
   getCompactionRanges,
   hasVisibleCompactedParts,
@@ -362,7 +363,7 @@ export async function* runCompactionForSlidingWindowConfig({
   }
 
   const normalizedConfig = createEventsCompactionConfig(config);
-  const events = session.events.filter(
+  const events = filterRewoundEvents(session.events).filter(
     (event) => event.isolationScope === undefined,
   );
   if (events.length === 0) {

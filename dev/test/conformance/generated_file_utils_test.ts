@@ -382,6 +382,32 @@ describe('generated_file_utils', () => {
       }
       expect(Object.hasOwn(Object.prototype, 'pollutedProp')).toBe(false);
     });
+
+    it('warns and returns undefined when actions.rewind_before_invocation_id is not a string', async () => {
+      const stderrMessages: string[] = [];
+      vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+        stderrMessages.push(String(chunk));
+        return true;
+      });
+      await fs.writeFile(
+        path.join(tempDir, 'generated-session.yaml'),
+        [
+          'id: sess-invalid-rewind',
+          'app_name: rewindApp',
+          'user_id: user-1',
+          'events:',
+          '  - author: user',
+          '    actions:',
+          '      rewind_before_invocation_id: 123',
+        ].join('\n'),
+        'utf-8',
+      );
+
+      await expect(
+        loadRecordedSession(tempDir, StreamingMode.NONE),
+      ).resolves.toBeUndefined();
+      expect(stderrMessages.join('')).toContain('Failed to parse session data');
+    });
   });
 
   describe('saveRecordedSession', () => {
@@ -551,6 +577,37 @@ describe('generated_file_utils', () => {
       const reloaded = await loadRecordedSession(tempDir, StreamingMode.SSE);
       expect(reloaded?.state).toEqual({});
       expect(reloaded?.events).toEqual([]);
+    });
+
+    it('round-trips actions.rewindBeforeInvocationId as rewind_before_invocation_id', async () => {
+      const originalSession = createSession({
+        id: 'sess-rewind',
+        appName: 'rewindApp',
+        userId: 'user-1',
+        events: [
+          createEvent({
+            id: 'evt-rewind',
+            author: 'user',
+            invocationId: 'inv-2',
+            actions: createEventActions({
+              rewindBeforeInvocationId: 'inv-1',
+            }),
+          }),
+        ],
+      });
+
+      const savedPath = await saveRecordedSession(
+        tempDir,
+        originalSession,
+        StreamingMode.NONE,
+      );
+      const rawYaml = await fs.readFile(savedPath, 'utf-8');
+      expect(rawYaml).toContain('rewind_before_invocation_id: inv-1');
+
+      const reloaded = await loadRecordedSession(tempDir, StreamingMode.NONE);
+      expect(reloaded?.events[0]?.actions.rewindBeforeInvocationId).toBe(
+        'inv-1',
+      );
     });
   });
 });

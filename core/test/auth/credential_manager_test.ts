@@ -33,11 +33,14 @@ import {
   type OpenIdConnectWithConfig,
   ServiceAccountCredentialExchanger,
   createSession,
-  tempInternalStateKey,
 } from '@google/adk';
 import {logger} from '@google/adk/utils/logger.js';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import {registerDefaultServiceAccountExchanger} from '../../src/auth/credential_manager.js';
+import {
+  getRegisteredDefaultServiceAccountExchanger,
+  registerDefaultServiceAccountExchanger,
+} from '../../src/auth/credential_manager.js';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 import {
   TEST_RSA_PRIVATE_KEY,
   createServiceAccountCredentialFixture,
@@ -741,6 +744,7 @@ describe('CredentialManager', () => {
   });
 
   it('uses the registered default ServiceAccountCredentialExchanger factory before falling back to dynamic import', async () => {
+    const previous = getRegisteredDefaultServiceAccountExchanger();
     const stubBearer: AuthCredential = {
       authType: AuthCredentialTypes.HTTP,
       http: {
@@ -782,11 +786,100 @@ describe('CredentialManager', () => {
       );
       expect(fetchMock).toHaveBeenCalledTimes(1);
     } finally {
-      registerDefaultServiceAccountExchanger(
-        () => new ServiceAccountCredentialExchanger(),
-      );
+      registerDefaultServiceAccountExchanger(previous);
     }
   });
+
+  it('stores the default ServiceAccountCredentialExchanger factory on globalThis via Symbol.for', () => {
+    const factorySymbol = Symbol.for(
+      'google.adk.defaultServiceAccountExchangerFactory',
+    );
+    const previous = getRegisteredDefaultServiceAccountExchanger();
+    const stubExchanger = new FakeExchanger(async () => ({
+      credential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'unused'}},
+      },
+      wasExchanged: true,
+    }));
+    const stubFactory = () => stubExchanger;
+
+    try {
+      expect(previous).toBeTypeOf('function');
+      expect(Reflect.get(globalThis, factorySymbol)).toBe(previous);
+
+      registerDefaultServiceAccountExchanger(stubFactory);
+      expect(Reflect.get(globalThis, factorySymbol)).toBe(stubFactory);
+      expect(getRegisteredDefaultServiceAccountExchanger()).toBe(stubFactory);
+
+      registerDefaultServiceAccountExchanger(undefined);
+      expect(Reflect.get(globalThis, factorySymbol)).toBeUndefined();
+      expect(getRegisteredDefaultServiceAccountExchanger()).toBeUndefined();
+    } finally {
+      registerDefaultServiceAccountExchanger(previous);
+    }
+  });
+
+  it.each([
+    {
+      label: 'a Web Worker without window or process',
+      windowValue: undefined,
+      processValue: undefined,
+    },
+    {
+      label: 'a browser without process.versions.node',
+      windowValue: {},
+      processValue: {env: {}},
+    },
+  ])(
+    'requires a registered exchanger in $label',
+    async ({windowValue, processValue}) => {
+      const previous = getRegisteredDefaultServiceAccountExchanger();
+      const originalProcess = globalThis.process;
+      const stubBearer: AuthCredential = {
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'bearer',
+          credentials: {token: 'custom-non-node-token'},
+        },
+      };
+
+      try {
+        registerDefaultServiceAccountExchanger(undefined);
+        vi.stubGlobal('window', windowValue);
+        vi.stubGlobal('process', processValue);
+
+        await expect(
+          new CredentialManager({
+            credentialKey: 'sa-non-node-missing',
+            authScheme: CLIENT_CREDENTIALS_SCHEME,
+            rawAuthCredential: createServiceAccountCredential(),
+          }).getAuthCredential(createToolContext()),
+        ).rejects.toThrow(
+          'Default service account credential exchange requires Node.js; register a SERVICE_ACCOUNT credential exchanger.',
+        );
+
+        const manager = new CredentialManager({
+          credentialKey: 'sa-non-node-custom',
+          authScheme: CLIENT_CREDENTIALS_SCHEME,
+          rawAuthCredential: createServiceAccountCredential(),
+        });
+        manager.registerCredentialExchanger(
+          AuthCredentialTypes.SERVICE_ACCOUNT,
+          new FakeExchanger(async () => ({
+            credential: stubBearer,
+            wasExchanged: true,
+          })),
+        );
+        expect(await manager.getAuthCredential(createToolContext())).toEqual(
+          stubBearer,
+        );
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+        registerDefaultServiceAccountExchanger(previous);
+      }
+    },
+  );
 
   it.each([
     {

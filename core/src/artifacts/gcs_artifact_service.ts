@@ -5,14 +5,25 @@
  */
 
 import type {Bucket, File, StorageOptions} from '@google-cloud/storage';
-import {createPartFromBase64, createPartFromText, Part} from '@google/genai';
+import {
+  createPartFromBase64,
+  createPartFromText,
+  type FileData,
+  type Part,
+} from '@google/genai';
+import {isInputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
 import {
   assertSafeArtifactSegment,
   buildGcsArtifactKey,
 } from '../utils/resource_name_validation.js';
-
+import {
+  isRewindTombstone,
+  MAX_ARTIFACT_REFERENCE_DEPTH,
+  resolveArtifactReference,
+  validateArtifactPayload,
+} from './artifact_util.js';
 import {
   ArtifactVersion,
   BaseArtifactService,
@@ -27,6 +38,19 @@ const GCS_FILE_URI_METADATA_KEY = 'adkFileUri';
 const GCS_FILE_MIME_TYPE_METADATA_KEY = 'adkFileMimeType';
 const GCS_DISPLAY_NAME_METADATA_KEY = 'adkDisplayName';
 const GCS_IS_TEXT_METADATA_KEY = 'adkIsText';
+const LEGACY_GCS_FILE_URI_METADATA_KEY = 'file_uri';
+
+/**
+ * Blob metadata keys reserved for internal bookkeeping. Filtered out of caller
+ * `customMetadata` on save and read.
+ */
+const INTERNAL_METADATA_KEYS: ReadonlySet<string> = new Set([
+  GCS_DISPLAY_NAME_METADATA_KEY,
+  GCS_IS_TEXT_METADATA_KEY,
+  GCS_FILE_URI_METADATA_KEY,
+  GCS_FILE_MIME_TYPE_METADATA_KEY,
+  LEGACY_GCS_FILE_URI_METADATA_KEY,
+]);
 
 export class GcsArtifactService implements BaseArtifactService {
   private readonly bucketName: string;
@@ -59,13 +83,13 @@ export class GcsArtifactService implements BaseArtifactService {
       sessionId: request.sessionId,
       filename: request.filename,
     });
-    if (
-      !request.artifact.inlineData &&
-      request.artifact.text == null &&
-      !request.artifact.fileData
-    ) {
-      throw new Error('Artifact must have either inlineData or text content.');
-    }
+
+    const validated = validateArtifactPayload({
+      artifact: request.artifact,
+      appName: request.appName,
+      userId: request.userId,
+      sessionId: request.sessionId,
+    });
 
     const versions = await this.listVersions(request);
     const version = versions.length > 0 ? Math.max(...versions) + 1 : 0;
@@ -82,49 +106,58 @@ export class GcsArtifactService implements BaseArtifactService {
 
     const customMetadata = stringifyMetadataValues(request.customMetadata);
 
-    if (request.artifact.inlineData) {
-      if (request.artifact.inlineData.displayName) {
-        customMetadata[GCS_DISPLAY_NAME_METADATA_KEY] =
-          request.artifact.inlineData.displayName;
-      }
-      await file.save(
-        Buffer.from(request.artifact.inlineData.data || '', 'base64'),
-        {
-          contentType: request.artifact.inlineData.mimeType,
+    switch (validated.kind) {
+      case 'inlineData': {
+        if (validated.displayName) {
+          customMetadata[GCS_DISPLAY_NAME_METADATA_KEY] = validated.displayName;
+        }
+        await file.save(Buffer.from(validated.data, 'base64'), {
+          contentType: validated.mimeType,
           metadata: {metadata: customMetadata},
-        },
-      );
-
-      return version;
-    } else if (request.artifact.text != null) {
-      await file.save(request.artifact.text, {
-        contentType: 'text/plain',
-        metadata: {
-          metadata: {...customMetadata, [GCS_IS_TEXT_METADATA_KEY]: 'true'},
-        },
-      });
-
-      return version;
-    } else {
-      const fileData = request.artifact.fileData;
-      const fileUri = fileData?.fileUri;
-      if (!fileUri) {
-        throw new Error('Artifact fileData must have a fileUri.');
+        });
+        return version;
       }
-      // Store the URI and mime_type (if any) as blob metadata; no content to upload.
-      customMetadata[GCS_FILE_URI_METADATA_KEY] = fileUri;
-      if (fileData.mimeType) {
-        customMetadata[GCS_FILE_MIME_TYPE_METADATA_KEY] = fileData.mimeType;
+      case 'text': {
+        await file.save(validated.text, {
+          contentType: 'text/plain',
+          metadata: {
+            metadata: {...customMetadata, [GCS_IS_TEXT_METADATA_KEY]: 'true'},
+          },
+        });
+        return version;
       }
-      await file.save('', {
-        contentType: fileData.mimeType || undefined,
-        metadata: {metadata: customMetadata},
-      });
-      return version;
+      case 'fileData': {
+        // Store the URI, mimeType, and displayName as blob metadata; no content to upload.
+        customMetadata[GCS_FILE_URI_METADATA_KEY] = validated.fileUri;
+        if (validated.mimeType) {
+          customMetadata[GCS_FILE_MIME_TYPE_METADATA_KEY] = validated.mimeType;
+        }
+        if (validated.displayName) {
+          customMetadata[GCS_DISPLAY_NAME_METADATA_KEY] = validated.displayName;
+        }
+        await file.save('', {
+          contentType: validated.mimeType || undefined,
+          metadata: {metadata: customMetadata},
+        });
+        return version;
+      }
+      default: {
+        const exhaustive: never = validated;
+        throw new Error(
+          `Unsupported artifact payload: ${JSON.stringify(exhaustive)}`,
+        );
+      }
     }
   }
 
   async loadArtifact(request: LoadArtifactRequest): Promise<Part | undefined> {
+    return this.loadArtifactWithDepth(request, MAX_ARTIFACT_REFERENCE_DEPTH);
+  }
+
+  private async loadArtifactWithDepth(
+    request: LoadArtifactRequest,
+    remainingDepth: number,
+  ): Promise<Part | undefined> {
     const validatedKey = buildGcsArtifactKey({
       appName: request.appName,
       userId: request.userId,
@@ -153,44 +186,83 @@ export class GcsArtifactService implements BaseArtifactService {
 
       const file = (await this.getBucket()).file(objectKey);
       const [metadata] = await file.getMetadata();
-      const customMeta = (metadata.metadata ?? {}) as Record<string, unknown>;
-      const fileUri = customMeta[GCS_FILE_URI_METADATA_KEY] as
-        string | undefined;
+      const customMeta = metadata.metadata;
+      const fileUri =
+        getOptionalNonEmptyString(customMeta?.[GCS_FILE_URI_METADATA_KEY]) ??
+        getOptionalNonEmptyString(
+          customMeta?.[LEGACY_GCS_FILE_URI_METADATA_KEY],
+        );
+      const displayName = getOptionalNonEmptyString(
+        customMeta?.[GCS_DISPLAY_NAME_METADATA_KEY],
+      );
 
       if (fileUri) {
+        if (fileUri.startsWith('artifact://')) {
+          const parsedUri = resolveArtifactReference({
+            fileUri,
+            appName: request.appName,
+            userId: request.userId,
+            sessionId: request.sessionId,
+            remainingDepth,
+          });
+          return await this.loadArtifactWithDepth(
+            {
+              appName: parsedUri.appName,
+              userId: parsedUri.userId,
+              sessionId: parsedUri.sessionId,
+              filename: parsedUri.filename,
+              version: parsedUri.version,
+            },
+            remainingDepth - 1,
+          );
+        }
+
         const mimeType =
-          (customMeta[GCS_FILE_MIME_TYPE_METADATA_KEY] as string | undefined) ??
-          metadata.contentType ??
-          undefined;
-        return {fileData: {fileUri, mimeType}};
+          getOptionalNonEmptyString(
+            customMeta?.[GCS_FILE_MIME_TYPE_METADATA_KEY],
+          ) ?? getOptionalNonEmptyString(metadata.contentType);
+        const fileData: FileData = {fileUri};
+        if (mimeType !== undefined) {
+          fileData.mimeType = mimeType;
+        }
+        if (displayName !== undefined) {
+          fileData.displayName = displayName;
+        }
+        return {fileData};
       }
 
       const [rawDataBuffer] = await file.download();
 
-      const displayName = customMeta[GCS_DISPLAY_NAME_METADATA_KEY] as
-        string | undefined;
+      if (customMeta?.[GCS_IS_TEXT_METADATA_KEY] === 'true') {
+        return createPartFromText(rawDataBuffer.toString('utf-8'));
+      }
+
+      const base64Data = rawDataBuffer.toString('base64');
       if (displayName) {
         return {
           inlineData: {
-            data: rawDataBuffer.toString('base64'),
-            mimeType: metadata.contentType,
+            data: base64Data,
+            ...(metadata.contentType ? {mimeType: metadata.contentType} : {}),
             displayName,
           },
         };
       }
 
-      if (
-        customMeta[GCS_IS_TEXT_METADATA_KEY] === 'true' ||
-        metadata.contentType === 'text/plain'
-      ) {
+      if (metadata.contentType === 'text/plain') {
         return createPartFromText(rawDataBuffer.toString('utf-8'));
       }
 
-      return createPartFromBase64(
-        rawDataBuffer.toString('base64'),
-        metadata.contentType!,
-      );
-    } catch (e) {
+      const artifact: Part = metadata.contentType
+        ? createPartFromBase64(base64Data, metadata.contentType)
+        : {inlineData: {data: base64Data}};
+      if (isRewindTombstone(artifact)) {
+        return undefined;
+      }
+      return artifact;
+    } catch (e: unknown) {
+      if (isInputValidationError(e)) {
+        throw e;
+      }
       logger.warn(
         `[GcsArtifactService] loadArtifact: Failed to load artifact ${request.filename}`,
         e,
@@ -284,20 +356,19 @@ export class GcsArtifactService implements BaseArtifactService {
     request: ListVersionsRequest,
   ): Promise<ArtifactVersion[]> {
     const versions = await this.listVersions(request);
-    const artifactVersions: ArtifactVersion[] = [];
+    const artifactVersions = await Promise.all(
+      versions.map((version) =>
+        this.getArtifactVersion({
+          ...request,
+          version,
+        }),
+      ),
+    );
 
-    for (const version of versions) {
-      const artifactVersion = await this.getArtifactVersion({
-        ...request,
-        version,
-      });
-
-      if (artifactVersion) {
-        artifactVersions.push(artifactVersion);
-      }
-    }
-
-    return artifactVersions;
+    return artifactVersions.filter(
+      (artifactVersion): artifactVersion is ArtifactVersion =>
+        artifactVersion !== undefined,
+    );
   }
 
   async getArtifactVersion(
@@ -333,13 +404,26 @@ export class GcsArtifactService implements BaseArtifactService {
 
       const [metadata] = await file.getMetadata();
 
+      const parsedCreateTime =
+        typeof metadata.timeCreated === 'string'
+          ? Date.parse(metadata.timeCreated)
+          : Number.NaN;
+      const createTime = Number.isFinite(parsedCreateTime)
+        ? parsedCreateTime
+        : undefined;
+      const mimeType =
+        getOptionalNonEmptyString(
+          metadata.metadata?.[GCS_FILE_MIME_TYPE_METADATA_KEY],
+        ) ?? getOptionalNonEmptyString(metadata.contentType);
+
       return {
         version,
-        mimeType: metadata.contentType,
-        customMetadata: metadata.metadata as Record<string, unknown>,
+        ...(mimeType !== undefined ? {mimeType} : {}),
+        ...(createTime !== undefined ? {createTime} : {}),
+        customMetadata: getUserMetadata(metadata.metadata),
         canonicalUri: file.publicUrl(),
       };
-    } catch (e) {
+    } catch (e: unknown) {
       logger.warn(
         `[GcsArtifactService] getArtifactVersion: Failed to get artifact version for userId: ${request.userId} sessionId: ${request.sessionId} filename: ${request.filename} version: ${request.version}`,
         e,
@@ -349,19 +433,35 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 }
 
+function getOptionalNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function getUserMetadata(
+  blobMetadata: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!blobMetadata) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(blobMetadata).filter(
+      ([key]) => !INTERNAL_METADATA_KEYS.has(key),
+    ),
+  );
+}
+
 /**
- * Coerces every custom metadata value to a string, mirroring
- * `adk-python`'s GCS artifact service. GCS object custom metadata is a
- * `map<string, string>`, so a number or a boolean is not a storable value.
+ * Coerces every caller-supplied custom metadata value to a string while stripping
+ * internal bookkeeping keys. GCS object custom metadata is a `map<string, string>`,
+ * so a number or boolean is not a storable value.
  */
 function stringifyMetadataValues(
   customMetadata: Record<string, unknown> | undefined,
 ): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(customMetadata ?? {}).map(([key, value]) => [
-      key,
-      String(value),
-    ]),
+    Object.entries(customMetadata ?? {})
+      .filter(([key]) => !INTERNAL_METADATA_KEYS.has(key))
+      .map(([key, value]) => [key, String(value)]),
   );
 }
 

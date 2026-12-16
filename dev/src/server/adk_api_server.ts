@@ -5,10 +5,10 @@
  */
 
 import {
-  Aclosing,
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
+  AlreadyExistsError,
   App,
   type AuthenticatedCaller,
   type AuthRequestLike,
@@ -30,6 +30,7 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   Event,
+  getA2AAgentCard,
   getFunctionCalls,
   getFunctionResponses,
   getRegisteredEvalMetrics,
@@ -39,8 +40,6 @@ import {
   InMemorySessionService,
   InputValidationError,
   isApp,
-  isCallerAllowedStateKey,
-  isStrictlyInside,
   isUserAuthorizedForTarget,
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
@@ -56,7 +55,6 @@ import {
   NotFoundError,
   publicEvent,
   publicSession,
-  publicState,
   RunConfig,
   RunEvalRequest,
   type RunEvalResponse,
@@ -73,6 +71,12 @@ import {
   toA2aUserBuilder,
   validatePathSegment,
 } from '@google/adk';
+import {
+  Aclosing,
+  isCallerAllowedStateKey,
+  isStrictlyInside,
+  publicState,
+} from '@google/adk/internal';
 import {Content, type Modality} from '@google/genai';
 import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';
@@ -126,6 +130,7 @@ import {
   validateArtifactNameSegment,
   validateLogoConfig,
   validateRequestPathSegment,
+  validateUrlPrefix,
 } from './path_validation_utils.js';
 import {
   createServiceOnlyMiddleware,
@@ -306,6 +311,18 @@ export interface ServerOptions {
    * `serveDebugUI` is `true`.
    */
   logoImageUrl?: string;
+  /**
+   * Optional reverse-proxy root-relative URL path prefix starting with `'/'`
+   * (such as `'/adk'` or `'/api/v1'`). Whitespace is trimmed, trailing slashes
+   * are stripped, and `''` or `'/'` are treated as unset. When non-empty,
+   * `AdkApiServer` strips the prefix from incoming HTTP and A2A requests,
+   * accepts prefixed `/run_live` WebSocket upgrades, and prefixes generated A2A
+   * Agent Card URLs (supporting both prefix-stripping and prefix-retaining
+   * proxies); when `serveDebugUI` is `true`, it also emits `backendUrl` in
+   * `/dev-ui/assets/config/runtime-config.json` and prefixes `/` and `/dev-ui`
+   * redirects.
+   */
+  urlPrefix?: string;
 }
 
 function resolveDirectoryBase(dir?: string): string {
@@ -315,6 +332,11 @@ function resolveDirectoryBase(dir?: string): string {
     return path.dirname(resolved);
   }
   return resolved;
+}
+
+function getQuerySuffix(url: string): string {
+  const queryIndex = url.indexOf('?');
+  return queryIndex !== -1 ? url.slice(queryIndex) : '';
 }
 
 /**
@@ -408,6 +430,7 @@ export class AdkApiServer {
   private readonly extraPlugins: Array<string | BasePlugin>;
   private readonly logoText?: string;
   private readonly logoImageUrl?: string;
+  private readonly urlPrefix?: string;
   private requestHooks?: AgentRuntimeRequestHooks;
   private readonly wss = new WebSocketServer({
     noServer: true,
@@ -445,6 +468,7 @@ export class AdkApiServer {
     this.extraPlugins = options.extraPlugins ? [...options.extraPlugins] : [];
     this.serveDebugUI = options.serveDebugUI ?? false;
     this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
+    this.urlPrefix = validateUrlPrefix(options.urlPrefix);
     if (
       this.serveDebugUI &&
       (options.logoText !== undefined || options.logoImageUrl !== undefined)
@@ -694,27 +718,45 @@ export class AdkApiServer {
         const agentFile = await this.agentLoader.getAgentFile(appName);
         await using _bundleLease = agentFile.retain();
         const loaded = await agentFile.load();
-        const agent = isApp(loaded) ? loaded.rootAgent : loaded;
+        const agent = extractRootAgent(loaded);
         const adkApp = isApp(loaded) ? loaded : undefined;
         const runner = await this.getRunner(adkApp ?? agent, appName);
         if (!hadCachedRunner) {
           createdRunner = runner;
         }
 
-        await toA2a(agent, {
+        const sharedA2aOptions = {
           protocol: 'http',
           host: this.host,
           port: this.effectivePort,
-          basePath: `/a2a/${appName}`,
-          ...(agentCardPath ? {agentCard: agentCardPath} : {}),
           sessionService: this.sessionService,
           memoryService: this.memoryService,
           artifactService: this.artifactService,
           runner,
-          app: this.app,
           authentication,
           allowUnauthenticated: authentication === undefined,
-        });
+        };
+        if (!agentCardPath && this.urlPrefix) {
+          const advertisedBaseUrl = `http://${this.host}:${this.effectivePort}${this.urlPrefix}/a2a/${appName}`;
+          const agentCard = await getA2AAgentCard(agent, [
+            {url: `${advertisedBaseUrl}/jsonrpc`, transport: 'JSONRPC'},
+            {url: `${advertisedBaseUrl}/rest`, transport: 'HTTP+JSON'},
+          ]);
+          const a2aApp = express();
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            agentCard,
+            app: a2aApp,
+          });
+          this.app.use(`/a2a/${appName}`, a2aApp);
+        } else {
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            basePath: `/a2a/${appName}`,
+            ...(agentCardPath ? {agentCard: agentCardPath} : {}),
+            app: this.app,
+          });
+        }
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
           if (this.runnerCache[appName] === createdRunner) {
@@ -835,6 +877,17 @@ export class AdkApiServer {
       );
     }
 
+    if (this.urlPrefix) {
+      const prefixPath = this.urlPrefix;
+      app.use((req: Request, _res: Response, next: express.NextFunction) => {
+        if (req.path === prefixPath || req.path.startsWith(`${prefixPath}/`)) {
+          const strippedPath = req.path.slice(prefixPath.length) || '/';
+          req.url = `${strippedPath}${getQuerySuffix(req.url)}`;
+        }
+        next();
+      });
+    }
+
     // Registered immediately after CORS and before body parsing or routes so
     // public routes still succeed and unauthenticated callers receive 401 (with
     // CORS headers when `allowOrigins` is configured). CORS preflight requests
@@ -882,8 +935,12 @@ export class AdkApiServer {
     });
 
     if (this.serveDebugUI) {
+      const redirectDevUiUrl = this.urlPrefix
+        ? `${this.urlPrefix}/dev-ui/`
+        : '/dev-ui/';
+
       app.get('/', (req: Request, res: Response) => {
-        res.redirect('/dev-ui/');
+        res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
       });
       // Registered before the static mount below so dynamic runtime config
       // always takes precedence over any bundled runtime-config.json on disk.
@@ -892,7 +949,7 @@ export class AdkApiServer {
         (_req: Request, res: Response) => {
           res.setHeader('Cache-Control', 'no-store');
           res.json({
-            backendUrl: '',
+            backendUrl: this.urlPrefix ?? '',
             ...(this.logoText && this.logoImageUrl
               ? {logo: {text: this.logoText, imageUrl: this.logoImageUrl}}
               : {}),
@@ -908,6 +965,19 @@ export class AdkApiServer {
           logoImageUrl: this.logoImageUrl ?? null,
         });
       });
+      // Match only bare `/dev-ui` (not `/dev-ui/`): Express uses non-strict
+      // routing by default, so an unguarded `/dev-ui` route would intercept
+      // `/dev-ui/` and create an infinite 302 redirect loop.
+      app.get(
+        '/dev-ui',
+        (req: Request, res: Response, next: express.NextFunction) => {
+          if (req.path.toLowerCase() === '/dev-ui') {
+            res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
+            return;
+          }
+          next();
+        },
+      );
       app.use(
         '/dev-ui',
         express.static(getBrowserDir(), {
@@ -1141,7 +1211,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
 
             const workflowHighlights = getWorkflowHighlights(
               sessionEvents,
@@ -1380,12 +1450,12 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions/:sessionId',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          // Session services trim the ID they store, so the existence check
-          // must use the trimmed ID too.
-          const sessionId = req.params['sessionId'].trim();
+          // Session services trim the ID they store, so preserve trimmed ID.
+          sessionId = req.params['sessionId'].trim();
           if (!sessionId) {
             throw new InputValidationError('Session ID cannot be empty.');
           }
@@ -1395,43 +1465,16 @@ export class AdkApiServer {
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
 
-          const existingSession = await this.sessionService.getSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
             sessionId,
-          });
-
-          if (existingSession) {
-            res
-              .status(400)
-              .json({error: `Session already exists: ${sessionId}`});
-            return;
-          }
-
-          const createdSession = await this.sessionService.createSession({
-            appName,
-            userId,
             state,
-            sessionId,
+            events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1439,53 +1482,30 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          const {state, sessionId, events} = parseCreateSessionBody(
+          const parsedBody = parseCreateSessionBody(
             req.body,
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
+          sessionId = parsedBody.sessionId;
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
-            const existingSession = await this.sessionService.getSession({
-              appName,
-              userId,
-              sessionId,
-            });
-            if (existingSession) {
-              res
-                .status(400)
-                .json({error: `Session already exists: ${sessionId}`});
-              return;
-            }
           }
 
-          const createdSession = await this.sessionService.createSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
-            state,
-            ...(sessionId ? {sessionId} : {}),
+            sessionId,
+            state: parsedBody.state,
+            events: parsedBody.events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1932,7 +1952,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
             const initialSessionState = createEmptyState(
               rootAgent,
               filterCallerAllowedState(session.state),
@@ -2781,6 +2801,10 @@ export class AdkApiServer {
           res.status(400).json({error: e.message});
           return;
         }
+        if (!runStarted && e instanceof AlreadyExistsError) {
+          res.status(409).json({error: e.message});
+          return;
+        }
         if (events.length === 0 && e instanceof SessionNotFoundError) {
           res.status(404).json({error: getErrorMessage(e)});
           return;
@@ -2860,6 +2884,10 @@ export class AdkApiServer {
         } catch (e: unknown) {
           if (!runStarted && e instanceof InputValidationError) {
             res.status(400).json({error: e.message});
+            return;
+          }
+          if (!runStarted && e instanceof AlreadyExistsError) {
+            res.status(409).json({error: e.message});
             return;
           }
           if (!streaming && e instanceof SessionNotFoundError) {
@@ -3084,7 +3112,13 @@ export class AdkApiServer {
       return;
     }
 
-    if (reqUrl.pathname !== '/run_live') {
+    const prefixedRunLivePath = this.urlPrefix
+      ? `${this.urlPrefix}/run_live`
+      : undefined;
+    if (
+      reqUrl.pathname !== '/run_live' &&
+      reqUrl.pathname !== prefixedRunLivePath
+    ) {
       await rejectUpgrade({
         socket,
         statusLine: '404 Not Found',
@@ -3616,7 +3650,61 @@ export class AdkApiServer {
     await using _bundleLease = agentFile.retain();
     const loaded = await agentFile.load();
 
-    return isApp(loaded) ? loaded.rootAgent : loaded;
+    return extractRootAgent(loaded);
+  }
+
+  private async createSession({
+    appName,
+    userId,
+    sessionId,
+    state,
+    events,
+  }: {
+    appName: string;
+    userId: string;
+    sessionId?: string;
+    state: Record<string, unknown>;
+    events: Event[];
+  }): Promise<Session> {
+    const createdSession = await this.sessionService.createSession({
+      appName,
+      userId,
+      state,
+      ...(sessionId !== undefined ? {sessionId} : {}),
+    });
+    this.logger.debug(`New session created: ${createdSession.id}`);
+
+    for (const event of events) {
+      await this.sessionService.appendEvent({
+        session: createdSession,
+        event: markRestored(event),
+      });
+    }
+
+    return publicSession(createdSession);
+  }
+
+  private handleCreateSessionError(
+    res: Response,
+    e: unknown,
+    sessionId?: string,
+  ): void {
+    if (e instanceof InputValidationError) {
+      res.status(400).json({error: e.message});
+      return;
+    }
+    if (e instanceof AlreadyExistsError) {
+      res.status(409).json({
+        error:
+          sessionId !== undefined
+            ? `Session already exists: ${sessionId}`
+            : getErrorMessage(e),
+      });
+      return;
+    }
+    const error = `Failed to create session: ${getErrorMessage(e)}`;
+    res.status(500).json({error});
+    this.logger.error(error);
   }
 
   /**
@@ -3791,7 +3879,7 @@ export class AdkApiServer {
       this.loadAgentDotenv(appName);
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
-      const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+      const rootAgent = extractRootAgent(loaded);
       if (!('subAgents' in rootAgent)) {
         res.status(400).json({
           error: 'Evaluation requires a BaseAgent rootAgent.',
@@ -3900,6 +3988,13 @@ export class AdkApiServer {
       await this.endRunnerRun(runner);
     }
   }
+}
+
+/**
+ * Extracts the root agent or workflow node from a loaded agent or {@link App}.
+ */
+function extractRootAgent(loaded: RunnableRoot | App): RunnableRoot {
+  return isApp(loaded) ? loaded.rootAgent : loaded;
 }
 
 /**

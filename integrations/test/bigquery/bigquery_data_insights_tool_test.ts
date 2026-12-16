@@ -13,22 +13,22 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
-  ASK_DATA_INSIGHTS_DESCRIPTION,
   askDataInsights,
   type AskDataInsightsArgs,
-  askDataInsightsParameters,
   type AskDataInsightsResult,
   type AskDataInsightsSuccessResult,
   type BigQueryAuthClient,
   BigQueryCredentialsConfig,
   BigQueryToolConfig,
-  type GoogleAuthLibraryCredentials,
   type GoogleOAuthCredentials,
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {type GoogleAuthLibraryCredentials} from '../../src/bigquery/bigquery_credentials.js';
 
 import {
+  ASK_DATA_INSIGHTS_DESCRIPTION,
+  askDataInsightsParameters,
   extractDataResult,
   formatDataRetrieved,
   getStream,
@@ -1148,6 +1148,175 @@ describe('askDataInsights and GDA stream helpers', () => {
         status: 'ERROR',
         error_details: 'ask_data_insights requires a valid access token.',
       });
+    });
+
+    it.each([
+      {
+        label: 'settings',
+        extraArgs: {
+          settings: new BigQueryToolConfig({
+            computeProjectId: 'allowed-project',
+          }),
+        },
+      },
+      {
+        label: 'deprecated config',
+        extraArgs: {
+          config: {computeProjectId: 'allowed-project'},
+        },
+      },
+    ])(
+      'blocks mismatched explicit project_id when computeProjectId is set via $label before table validation, auth, or fetch',
+      async ({extraArgs}) => {
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockRejectedValue(new Error('Unexpected fetch call'));
+        const getRequestHeadersSpy = vi.fn(async () => ({
+          Authorization: 'Bearer should-not-be-requested',
+        }));
+
+        const result = await askDataInsights({
+          project_id: 'other-project',
+          user_query_with_context: 'test query',
+          table_references: [
+            {projectId: 'bad:proj', datasetId: 'sales', tableId: 'orders'},
+          ],
+          credentials: {getRequestHeaders: getRequestHeadersSpy},
+          ...extraArgs,
+        });
+
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details:
+            'Cannot execute query in the project other-project, as the tool ' +
+            'is restricted to execute queries only in the project allowed-project.',
+        });
+        expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {
+        label: 'omitted',
+        projectId: undefined,
+      },
+      {
+        label: 'empty',
+        projectId: '',
+      },
+    ])(
+      'blocks $label project_id on env mismatch when computeProjectId is configured',
+      async ({projectId}) => {
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockRejectedValue(new Error('Unexpected fetch call'));
+        const getRequestHeadersSpy = vi.fn(async () => ({
+          Authorization: 'Bearer should-not-be-requested',
+        }));
+
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-other-project');
+        const result = await askDataInsights({
+          project_id: projectId,
+          user_query_with_context: 'test query',
+          table_references: [],
+          credentials: {getRequestHeaders: getRequestHeadersSpy},
+          settings: new BigQueryToolConfig({
+            computeProjectId: 'allowed-project',
+          }),
+        });
+
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details:
+            'Cannot execute query in the project env-other-project, as the tool ' +
+            'is restricted to execute queries only in the project allowed-project.',
+        });
+        expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows empty project_id on env match when computeProjectId is configured', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+          status: 200,
+        }),
+      );
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer fake-token',
+      }));
+
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'allowed-project');
+      const result = await askDataInsights({
+        project_id: '',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+        settings: new BigQueryToolConfig({
+          computeProjectId: 'allowed-project',
+        }),
+      });
+
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        response: [{text: {parts: ['ok']}}],
+      });
+      expect(getRequestHeadersSpy).toHaveBeenCalledOnce();
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+        'https://geminidataanalytics.googleapis.com/v1/projects/allowed-project/locations/global:chat',
+      );
+    });
+
+    it('allows matching project_id with computeProjectId while preserving cross-project table_references', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+          status: 200,
+        }),
+      );
+
+      const result = await askDataInsights({
+        project_id: 'allowed-project',
+        user_query_with_context: 'test query',
+        table_references: [
+          {
+            projectId: 'data-source-project',
+            datasetId: 'sales',
+            tableId: 'orders',
+          },
+        ],
+        credentials: {token: 'fake-token', valid: true},
+        settings: new BigQueryToolConfig({computeProjectId: 'allowed-project'}),
+      });
+
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        response: [{text: {parts: ['ok']}}],
+      });
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      const [requestUrl, requestInit] = fetchSpy.mock.calls[0] ?? [];
+      expect(requestUrl).toBe(
+        'https://geminidataanalytics.googleapis.com/v1/projects/allowed-project/locations/global:chat',
+      );
+      const parsedBody: {
+        inlineContext?: {
+          datasourceReferences?: {
+            bq?: {tableReferences?: unknown};
+          };
+        };
+      } = JSON.parse(
+        typeof requestInit?.body === 'string' ? requestInit.body : '{}',
+      );
+      expect(
+        parsedBody.inlineContext?.datasourceReferences?.bq?.tableReferences,
+      ).toEqual([
+        {
+          projectId: 'data-source-project',
+          datasetId: 'sales',
+          tableId: 'orders',
+        },
+      ]);
     });
 
     it('resolves Authorization header from GoogleAuthLibraryCredentials', async () => {

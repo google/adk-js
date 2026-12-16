@@ -36,10 +36,27 @@ import {
   HttpOptions,
   Modality,
   Part,
+  type SpeechConfig,
   type Tool,
   Type,
 } from '@google/genai';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {context, trace} from '@opentelemetry/api';
+import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {generateCacheFingerprint} from '../../src/models/gemini_context_cache_manager.js';
 import {
   buildRequestLog,
@@ -182,6 +199,21 @@ describe('GoogleLlm', () => {
         }),
       }),
     );
+  });
+
+  it('stores speechConfig when provided and leaves it undefined when omitted', () => {
+    const speechConfig: SpeechConfig = {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: 'Kore',
+        },
+      },
+    };
+    const configured = new Gemini({apiKey: 'test-key', speechConfig});
+    const unconfigured = new Gemini({apiKey: 'test-key'});
+
+    expect(configured.speechConfig).toEqual(speechConfig);
+    expect(unconfigured.speechConfig).toBeUndefined();
   });
 
   it('should initialize liveApiClient with only tracking headers and apiVersion', () => {
@@ -2194,6 +2226,71 @@ describe('GoogleLlm', () => {
         }),
       );
     });
+
+    function voiceConfig(voiceName: string): SpeechConfig {
+      return {
+        voiceConfig: {
+          prebuiltVoiceConfig: {voiceName},
+        },
+      };
+    }
+
+    it.each<{
+      label: string;
+      geminiVoice?: string;
+      requestVoice?: string;
+      expectedVoice?: string;
+    }>([
+      {
+        label:
+          'uses Gemini speechConfig when liveConnectConfig.speechConfig is unset',
+        geminiVoice: 'Kore',
+        expectedVoice: 'Kore',
+      },
+      {
+        label:
+          'uses liveConnectConfig.speechConfig when Gemini speechConfig is unset',
+        requestVoice: 'Kore',
+        expectedVoice: 'Kore',
+      },
+      {
+        label:
+          'overrides liveConnectConfig.speechConfig with Gemini speechConfig when both are set',
+        geminiVoice: 'Puck',
+        requestVoice: 'Zephyr',
+        expectedVoice: 'Puck',
+      },
+      {
+        label:
+          'leaves liveConnectConfig.speechConfig undefined when neither Gemini nor request sets it',
+      },
+    ])('$label', async ({geminiVoice, requestVoice, expectedVoice}) => {
+      const llm = new TestGemini({
+        apiKey: 'test-key',
+        ...(geminiVoice ? {speechConfig: voiceConfig(geminiVoice)} : {}),
+      });
+      const request: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [],
+        liveConnectConfig: requestVoice
+          ? {speechConfig: voiceConfig(requestVoice)}
+          : {},
+        config: {},
+        toolsDict: {},
+      };
+
+      const connection = await llm.connect(request);
+
+      expect(connection).toBeDefined();
+      const connectMock = vi.mocked(llm.liveApiClient.live.connect);
+      expect(connectMock).toHaveBeenCalledTimes(1);
+      expect(connectMock.mock.calls[0]?.[0]?.config?.speechConfig).toEqual(
+        expectedVoice ? voiceConfig(expectedVoice) : undefined,
+      );
+      expect(request.liveConnectConfig.speechConfig).toEqual(
+        requestVoice ? voiceConfig(requestVoice) : undefined,
+      );
+    });
   });
 
   describe('liveApiVersion', () => {
@@ -3826,5 +3923,174 @@ describe('sanitizeForJson', () => {
     expect(() =>
       sanitizeForJson(throwingToJson, {mode: 'functionResponse'}),
     ).toThrow('toJSON boom');
+  });
+});
+
+describe('Gemini context caching telemetry', () => {
+  const spanExporter = new InMemorySpanExporter();
+  const contextManager = new AsyncLocalStorageContextManager();
+  const tracerProvider = new BasicTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+  });
+
+  beforeAll(() => {
+    context.setGlobalContextManager(contextManager.enable());
+    trace.setGlobalTracerProvider(tracerProvider);
+  });
+
+  afterAll(async () => {
+    await tracerProvider.shutdown();
+    trace.disable();
+    context.disable();
+    contextManager.disable();
+  });
+
+  beforeEach(() => {
+    spanExporter.reset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function createCachingRequest(
+    cacheMetadata?: LlmRequest['cacheMetadata'],
+  ): LlmRequest {
+    return {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user', parts: [{text: 'Earlier question'}]},
+        {role: 'model', parts: [{text: 'Earlier answer'}]},
+        {role: 'user', parts: [{text: 'Current question'}]},
+      ],
+      config: {
+        systemInstruction: 'You are a helpful assistant.',
+        tools: [
+          {functionDeclarations: [{name: 'lookup', description: 'Lookup'}]},
+        ],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig({
+        cacheIntervals: 10,
+        ttlSeconds: 1800,
+        minTokens: 100,
+      }),
+      cacheMetadata,
+    };
+  }
+
+  function createStubbedGemini(useInteractionsApi = false): Gemini {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+      useInteractionsApi,
+    });
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+    return gemini;
+  }
+
+  it('emits fingerprint_only on turn 1 and nests create_cache under active_cache handle_context_caching on turn 2', async () => {
+    const gemini = createStubbedGemini();
+    const createdCacheName =
+      'projects/test/locations/us-central1/cachedContents/created123';
+    gemini.apiClient.caches.create = vi
+      .fn()
+      .mockResolvedValue({name: createdCacheName});
+
+    const turn1Responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      createCachingRequest(),
+      false,
+    )) {
+      turn1Responses.push(response);
+    }
+
+    const turn1HandleSpans = spanExporter
+      .getFinishedSpans()
+      .filter((span) => span.name === 'handle_context_caching');
+    expect(turn1HandleSpans).toHaveLength(1);
+    expect(turn1HandleSpans[0].attributes['cache_action']).toBe(
+      'fingerprint_only',
+    );
+    expect(turn1HandleSpans[0].attributes).not.toHaveProperty('cache_name');
+    expect(
+      spanExporter
+        .getFinishedSpans()
+        .filter((span) => span.name === 'create_cache'),
+    ).toHaveLength(0);
+
+    spanExporter.reset();
+    const turn2Request = createCachingRequest(turn1Responses[0]?.cacheMetadata);
+    turn2Request.cacheableContentsTokenCount = 30_000;
+
+    for await (const _ of gemini.generateContentAsync(turn2Request, false)) {
+      // consume response
+    }
+
+    const spans = spanExporter.getFinishedSpans();
+    const handleSpans = spans.filter(
+      (span) => span.name === 'handle_context_caching',
+    );
+    const createSpans = spans.filter((span) => span.name === 'create_cache');
+    expect(handleSpans).toHaveLength(1);
+    expect(createSpans).toHaveLength(1);
+    expect(handleSpans[0].attributes['cache_action']).toBe('active_cache');
+    expect(handleSpans[0].attributes['cache_name']).toBe(createdCacheName);
+    expect(createSpans[0].parentSpanContext?.spanId).toBe(
+      handleSpans[0].spanContext().spanId,
+    );
+    expect(createSpans[0].attributes['cache_contents_count']).toBe(2);
+    expect(createSpans[0].attributes['model']).toBe('gemini-2.5-flash');
+    expect(createSpans[0].attributes['ttl_seconds']).toBe(1800);
+    expect(createSpans[0].attributes['cache_name']).toBe(createdCacheName);
+  });
+
+  it('does not emit handle_context_caching when cacheConfig is unset or useInteractionsApi is true', async () => {
+    const gemini = createStubbedGemini();
+    const requestWithoutCacheConfig: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    for await (const _ of gemini.generateContentAsync(
+      requestWithoutCacheConfig,
+      false,
+    )) {
+      // consume response
+    }
+
+    const interactionsGemini = createStubbedGemini(true);
+    Reflect.set(
+      interactionsGemini.apiClient.interactions,
+      'create',
+      vi.fn().mockResolvedValue({
+        id: 'inter-1',
+        status: 'completed',
+        steps: [{type: 'model_output', content: [{type: 'text', text: 'ok'}]}],
+      }),
+    );
+    for await (const _ of interactionsGemini.generateContentAsync(
+      createCachingRequest(),
+      false,
+    )) {
+      // consume response
+    }
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(
+      spans.filter((span) => span.name === 'handle_context_caching'),
+    ).toHaveLength(0);
+    expect(spans.filter((span) => span.name === 'create_cache')).toHaveLength(
+      0,
+    );
   });
 });

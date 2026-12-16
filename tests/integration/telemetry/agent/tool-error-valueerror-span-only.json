@@ -58,7 +58,7 @@
               "gen_ai.response.finish_reasons": ["stop"],
               "gen_ai.system_instructions": [
                 {
-                  "content": "You are an agent. Your internal name is \"some_root_agent\".\n\nThe description about you is \"A sample root agent.\"\n\nyou are helpful",
+                  "content": "You are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".\n\nyou are helpful",
                   "type": "text"
                 }
               ],
@@ -190,7 +190,7 @@
               "gen_ai.response.finish_reasons": ["stop"],
               "gen_ai.system_instructions": [
                 {
-                  "content": "You are an agent. Your internal name is \"some_root_agent\".\n\nThe description about you is \"A sample root agent.\"\n\nyou are helpful",
+                  "content": "You are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".\n\nyou are helpful",
                   "type": "text"
                 }
               ],

@@ -25,6 +25,8 @@ const MODEL_PATH_PREFIX =
 describe('isGemini2OrAbove', () => {
   describe('valid models', () => {
     const validModels = [
+      'gemini-2.9-experimental',
+      'gemini-3.0-pro',
       'gemini-3-flash-preview',
       'gemini-3-pro-preview',
       'gemini-3-pro-image-preview',
@@ -34,6 +36,7 @@ describe('isGemini2OrAbove', () => {
       'gemini-2.5-flash-preview-09-2025',
       'gemini-2.5-flash-lite',
       'gemini-2.5-flash-lite-preview-09-2025',
+      'gemini-2.0-flash',
       'gemini-2.0-flash-001',
       'gemini-2.0-flash-lite-001',
     ];
@@ -60,6 +63,7 @@ describe('isGemini2OrAbove', () => {
       'qwen3-next-80b-a3b-instruct-maas',
       'gemini-1.5-pro',
       'gemini-1.0-pro',
+      'claude-3-sonnet',
     ];
 
     for (const model of invalidModels) {
@@ -212,6 +216,21 @@ describe('extractModelName', () => {
   });
 
   it.each([
+    ['models/gemini-2.5-pro', 'gemini-2.5-pro'],
+    ['models/gemini-1.5-flash', 'gemini-1.5-flash'],
+    ['models/claude-3-sonnet', 'claude-3-sonnet'],
+    ['models/', ''],
+  ])('strips the models/ prefix from %s', (input, expected) => {
+    expect(extractModelName(input)).toBe(expected);
+  });
+
+  it('leaves a non-leading models/ segment unchanged', () => {
+    expect(extractModelName('foo/models/gemini-2.5-pro')).toBe(
+      'foo/models/gemini-2.5-pro',
+    );
+  });
+
+  it.each([
     'projects/invalid/path/format',
     'invalid/path/format',
     'projects/123/locations/us-central1/models/gemini-2.0-flash',
@@ -350,8 +369,10 @@ describe('model name predicates together', () => {
     'gemini-1.5-flash',
     'gemini-2.0-flash',
     'gemini-2.5-pro',
+    'gemini-3.0-pro',
     `${MODEL_PATH_PREFIX}gemini-1.5-pro`,
     `${MODEL_PATH_PREFIX}gemini-2.0-flash`,
+    `${MODEL_PATH_PREFIX}gemini-3.0-pro`,
   ])('puts %s in exactly one Gemini generation', (model) => {
     expect(isGeminiModel(model)).toBe(true);
     expect(isGemini1Model(model)).not.toBe(isGemini2OrAbove(model));
@@ -370,6 +391,7 @@ describe('model name predicates together', () => {
     'gemini-1.5-flash',
     'gemini-2.0-flash',
     'gemini-2.5-pro',
+    'gemini-3.0-pro',
     'claude-3-sonnet',
   ])('classifies %s and its full model path the same way', (model) => {
     const path = `${MODEL_PATH_PREFIX}${model}`;
@@ -377,6 +399,19 @@ describe('model name predicates together', () => {
     expect(isGeminiModel(path)).toBe(isGeminiModel(model));
     expect(isGemini1Model(path)).toBe(isGemini1Model(model));
     expect(isGemini2OrAbove(path)).toBe(isGemini2OrAbove(model));
+  });
+
+  it.each([
+    'models/gemini-2.5-pro',
+    'models/gemini-1.5-flash',
+    'models/claude-3-sonnet',
+  ])('classifies %s identically to its unprefixed name', (prefixed) => {
+    const bare = prefixed.slice('models/'.length);
+
+    expect(isGeminiModel(prefixed)).toBe(isGeminiModel(bare));
+    expect(isGemini1Model(prefixed)).toBe(isGemini1Model(bare));
+    expect(isGemini2OrAbove(prefixed)).toBe(isGemini2OrAbove(bare));
+    expect(getGeminiMajorVersion(prefixed)).toBe(getGeminiMajorVersion(bare));
   });
 });
 

@@ -9,7 +9,10 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-import {InputValidationError} from '../errors/input_validation_error.js';
+import {
+  InputValidationError,
+  isInputValidationError,
+} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
 import {SAFE_ARTIFACT_SEGMENT_RE} from '../utils/resource_name_validation.js';
 
@@ -33,13 +36,6 @@ function isErrorWithCode(e: unknown, ...codes: readonly string[]): boolean {
     'code' in e &&
     typeof e.code === 'string' &&
     codes.includes(e.code)
-  );
-}
-
-function isInputValidationError(e: unknown): e is InputValidationError {
-  return (
-    e instanceof InputValidationError ||
-    (e instanceof Error && e.name === 'InputValidationError')
   );
 }
 
@@ -788,10 +784,10 @@ export class FileArtifactService implements BaseArtifactService {
 
 /**
  * Validates that a segment (`userId` or `sessionId`) matches
- * {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ * `SAFE_ARTIFACT_SEGMENT_RE`.
  *
  * @throws {InputValidationError} If `value` is not a non-empty string matching
- *     {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ *     `SAFE_ARTIFACT_SEGMENT_RE`.
  */
 export function assertSafeSegment(value: string, label: string): void {
   if (

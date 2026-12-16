@@ -1,6 +1,6 @@
 # Spanner toolset (`SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `executeSpannerQuery`)
 
-`SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `getSpannerClient`, and `executeSpannerQuery` in `@google/adk-integrations` equip an ADK `LlmAgent` with first-party tools for inspecting Cloud Spanner database schemas, running read-only SQL queries, performing vector similarity search, and building custom `GoogleTool` instances with template or parameterized SQL.
+`SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, and `executeSpannerQuery` in `@google/adk-integrations` equip an ADK `LlmAgent` with first-party tools for inspecting Cloud Spanner database schemas, running read-only SQL queries, performing vector similarity search, and building custom `GoogleTool` instances with template or parameterized SQL.
 
 ## Introduction
 
@@ -14,7 +14,7 @@ The Spanner integration provides seven built-in tools wrapped in `GoogleTool`:
 - `execute_sql` (`executeSpannerSql`): executes a read-only SQL query and returns `{status: 'SUCCESS', rows}` with up to `maxExecutedQueryResultRows` positional rows (default `50`), setting `result_is_likely_truncated: true` when `maxExecutedQueryResultRows` rows are returned. Included only when `SpannerCapabilities.DATA_READ` is enabled.
 - `similarity_search` (`similaritySearch`): embeds a text `query` and runs exact kNN or approximate ANN vector similarity search on a table column, returning `{status: 'SUCCESS', rows}` with selected columns followed by the `distance` column. Included only when `SpannerCapabilities.DATA_READ` is enabled.
 
-`SpannerCredentialsConfig` extends `BaseGoogleCredentialsConfig` with `SPANNER_TOKEN_CACHE_KEY` (`internalStateKey('spanner_token_cache')`, `'__adk_internal_spanner_token_cache'`) and defaults `scopes` to `SPANNER_DEFAULT_SCOPE` (`['https://www.googleapis.com/auth/spanner.admin', 'https://www.googleapis.com/auth/spanner.data']`).
+`SpannerCredentialsConfig` extends `BaseGoogleCredentialsConfig` with default token cache key `'__adk_internal_spanner_token_cache'` and defaults `scopes` to `SPANNER_DEFAULT_SCOPE` (`['https://www.googleapis.com/auth/spanner.admin', 'https://www.googleapis.com/auth/spanner.data']`).
 
 `SpannerToolSettings` configures `capabilities` (defaulting to `[SpannerCapabilities.DATA_READ]`) and `maxExecutedQueryResultRows` (defaulting to `50`).
 
@@ -157,7 +157,7 @@ export const searchHotelsTool = new GoogleTool({
 | `clientId` | `string` | `undefined` | OAuth2 client ID for interactive user authorization. Required with `clientSecret` when `credentials` and `externalAccessTokenKey` are omitted. |
 | `clientSecret` | `string` | `undefined` | OAuth2 client secret for interactive user authorization. |
 | `scopes` | `readonly string[]` | `SPANNER_DEFAULT_SCOPE` | OAuth2 scopes requested during authorization. Defaults to `['https://www.googleapis.com/auth/spanner.admin', 'https://www.googleapis.com/auth/spanner.data']` when omitted or empty (including when `credentials` carries an empty `scopes` array). |
-| `tokenCacheKey` | `string` | `SPANNER_TOKEN_CACHE_KEY` | Session state key used to cache serialized OAuth2 credentials (`internalStateKey('spanner_token_cache')`, `'__adk_internal_spanner_token_cache'`, by default; `client_secret` is omitted from cached state). Requires an ADK-internal state key (`internalStateKey(...)`, `user:__adk_internal_...`, or `temp:__adk_internal_...`) and rejects `app:`-prefixed keys, non-internal keys, empty/whitespace strings, and reserved prototype keys (`'__proto__'`, `'constructor'`, `'prototype'`). |
+| `tokenCacheKey` | `string` | `'__adk_internal_spanner_token_cache'` | Session state key used to cache serialized OAuth2 credentials (`'__adk_internal_spanner_token_cache'` by default; `client_secret` is omitted from cached state). Requires an ADK-internal state key (`__adk_internal_*`, `user:__adk_internal_...`, or `temp:__adk_internal_...`) and rejects `app:`-prefixed keys, non-internal keys, empty/whitespace strings, and reserved prototype keys (`'__proto__'`, `'constructor'`, `'prototype'`). |
 
 ### `SpannerToolSettingsOptions`
 
@@ -171,22 +171,13 @@ export const searchHotelsTool = new GoogleTool({
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `toolFilter` | `ToolPredicate \| readonly string[]` | `undefined` | Selects which enabled tools to expose. Following `BaseToolset` semantics, omitting `toolFilter` or passing an empty array `[]` exposes all enabled tools. Unknown tool names are skipped. |
-| `toolNamePrefix` | `string` | `'spanner'` (`DEFAULT_SPANNER_TOOL_NAME_PREFIX`) | Prefix prepended as `${toolNamePrefix}_<toolName>` when `getToolsWithPrefix()` is called (used by `LlmAgent` and `SkillToolset`). Pass `''` to disable prefixing. |
+| `toolNamePrefix` | `string` | `'spanner'` | Prefix prepended as `${toolNamePrefix}_<toolName>` when `getToolsWithPrefix()` is called (used by `LlmAgent` and `SkillToolset`). Pass `''` to disable prefixing. |
 | `credentialsConfig` | `SpannerCredentialsConfig` | `undefined` | Credentials configuration shared across all tools in the toolset. |
 | `spannerToolSettings` | `SpannerToolSettings \| SpannerToolSettingsOptions` | `new SpannerToolSettings()` | Tool settings shared across all tools in the toolset. |
 
-### `GetSpannerClientOptions`
-
-| Option | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `projectId` | `string` | `process.env['GOOGLE_CLOUD_PROJECT']` | Google Cloud project ID. Falls back to `GOOGLE_CLOUD_PROJECT` when omitted or empty. |
-| `credentials` | `GoogleCredentials` | `undefined` | Credentials passed to `@google-cloud/spanner`. `GoogleAuthClient` instances are wrapped in a prototype-preserving `Proxy` normalizing `getRequestHeaders()` and nested `getClient()` results to `Headers`; bearer-token `GoogleOAuthCredentials` are wrapped with `{getRequestHeaders, getAccessToken}`. Uses Application Default Credentials when omitted. |
-| `userAgent` | `string \| Array<string \| undefined \| null>` | `SPANNER_USER_AGENT` | Optional custom user-agent string(s) appended to `SPANNER_USER_AGENT` (`adk-spanner-tool google-adk/<version>`). |
-| `disableBuiltInMetrics` | `boolean` | `true` | Disables `@google-cloud/spanner`'s built-in Cloud Monitoring metrics exporter by default. |
-
 ### `SimilaritySearchArgs`, `SimilaritySearchEmbeddingOptions`, and `SimilaritySearchOptions`
 
-`similaritySearch` accepts `SimilaritySearchArgs` (and validates model-provided inputs against `similaritySearchParameters` plus SQL-identifier and `additional_filter` allowlist rules). Calls through `GoogleTool` require JSON integers for `output_dimensionality`, `top_k`, and `num_leaves_to_search` (emitting `Type.INTEGER` schemas), while direct JavaScript calls to `similaritySearch` also accept base-10 integer strings:
+`similaritySearch` accepts `SimilaritySearchArgs` (and validates model-provided inputs against SQL-identifier and `additional_filter` allowlist rules). Calls through `GoogleTool` require JSON integers for `output_dimensionality`, `top_k`, and `num_leaves_to_search` (emitting `Type.INTEGER` schemas), while direct JavaScript calls to `similaritySearch` also accept base-10 integer strings:
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -220,18 +211,15 @@ export const searchHotelsTool = new GoogleTool({
 ### Helper functions and type guards
 
 - `executeSpannerQuery(args, toolContext?)`: executes a read-only GoogleSQL query with optional `params`, `types`, and `paramTypes`, enforces `maxExecutedQueryResultRows`, validates that any defined `params`, `types`, or `paramTypes` value is a plain object, rejects PostgreSQL databases with `{status: 'ERROR', error_details}`, and propagates `AbortSignal` cancellations. Built-in `executeSpannerSql` delegates to `executeSpannerQuery` while restricting the model-facing `execute_sql` tool to `{project_id, instance_id, database_id, query}` (without accepting `params`, `types`, or `paramTypes`).
-- `getSpannerClient(options?)`: constructs a `SpannerClient` wrapping the lazily imported `@google-cloud/spanner` SDK. `SpannerQueryOptions.types` accepts `SpannerQueryParameterType` values (`string` or `{type, child}` array descriptors such as `{type: 'array', child: {type: 'float64'}}`).
-- `getExecuteSpannerSqlDescription(settings?)`: returns the model-facing description for `execute_sql`, interpolating `maxExecutedQueryResultRows` with singular/plural agreement.
-- `resolveMaxExecutedQueryResultRows(value?)`: validates a positive integer row limit or returns `50`.
-- `isSpannerClient`, `isSpannerCredentialsConfig`, `isSpannerToolSettings`, and `isSpannerToolset`: symbol-based type guards.
+- `isSpannerCredentialsConfig`, `isSpannerToolSettings`, and `isSpannerToolset`: symbol-based type guards.
 
 ## How it works
 
 1. **Prefixing (`getTools()` vs `getToolsWithPrefix()`)**: `toolset.getTools()` returns unprefixed `GoogleTool` names (`list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, `execute_sql`, and `similarity_search`). `LlmAgent` and `SkillToolset` call `getToolsWithPrefix()`, resolving `spanner_list_table_names`, `spanner_execute_sql`, `spanner_similarity_search`, and sibling `spanner_*` names without mutating `getTools()`.
-2. **Key casing**: TypeScript classes and type names (`SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `GetSpannerClientOptions`, `SpannerDatabaseTarget`, `ExecuteSpannerQueryArgs`, `ExecuteSpannerQuerySuccessResult`, `ExecuteSpannerQueryResult`, `SimilaritySearchArgs`, `SimilaritySearchEmbeddingOptions`, `SimilaritySearchOptions`) use `PascalCase`, and TypeScript functions, methods, and client options (`getSpannerClient`, `executeSpannerQuery`, `paramTypes`, `similaritySearch`, `projectId`, `maxExecutedQueryResultRows`) use `camelCase`. Model-facing tool arguments (including fields on `SimilaritySearchArgs` and nested keys inside `embedding_options` and `search_options`, such as `vertex_ai_embedding_model_name`, `output_dimensionality`, `top_k`, `distance_type`, `nearest_neighbors_algorithm`, `num_leaves_to_search`) and response payloads (`status`, `rows`, `error_details`, `result_is_likely_truncated`) use `snake_case` to match `@google/adk` built-in tools.
-3. **Resource cleanup**: `SpannerClient.withDatabase` and `withSnapshot` release snapshots, database handles, and SDK clients in `finally` blocks, logging close failures at `warn` level without masking results or errors.
+2. **Key casing**: TypeScript classes and type names (`SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `ExecuteSpannerQueryArgs`, `ExecuteSpannerQuerySuccessResult`, `ExecuteSpannerQueryResult`, `SimilaritySearchArgs`, `SimilaritySearchEmbeddingOptions`, `SimilaritySearchOptions`) use `PascalCase`, and TypeScript functions, methods, and options (`executeSpannerQuery`, `paramTypes`, `similaritySearch`, `maxExecutedQueryResultRows`) use `camelCase`. Model-facing tool arguments (including fields on `SimilaritySearchArgs` and nested keys inside `embedding_options` and `search_options`, such as `vertex_ai_embedding_model_name`, `output_dimensionality`, `top_k`, `distance_type`, `nearest_neighbors_algorithm`, `num_leaves_to_search`) and response payloads (`status`, `rows`, `error_details`, `result_is_likely_truncated`) use `snake_case` to match `@google/adk` built-in tools.
+3. **Resource cleanup**: Spanner tools release snapshots, database handles, and SDK clients in `finally` blocks, logging close failures at `warn` level without masking results or errors.
 4. **PostgreSQL dialect handling**: `list_table_names` supports both GoogleSQL and PostgreSQL via `INFORMATION_SCHEMA.TABLES`. `similarity_search` supports PostgreSQL exact kNN (`spanner.cosine_distance`, `spanner.euclidean_distance`, `spanner.dot_product`) using either `vertex_ai_embedding_model_name` or `spanner_postgresql_vertex_ai_embedding_model_endpoint`, and returns `{status: 'ERROR', error_details}` for `APPROXIMATE_NEAREST_NEIGHBORS`. `get_table_schema`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, and `execute_sql` return `{status: 'ERROR', error_details: 'PostgreSQL dialect is not supported.'}` on PostgreSQL databases.
-5. **Non-JSON inspection and numeric safety**: `@google-cloud/spanner` `Int`, `Float`, `Float32`, and `Struct` wrappers are unwrapped in query results; `Int` values outside `Number.isSafeInteger` remain strings so 64-bit integers do not lose precision. `similarity_search` binds query embedding vectors as pre-encoded protobuf `listValue` `numberValue` parameters without `paramTypes` so exact integer coordinates (such as `0` or `1`) stay numeric on the wire while Cloud Spanner infers `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` from the embedding column. When callers of `SpannerClient` pass explicit `float64` or `float32` descriptors in `SpannerQueryOptions.types`, finite numbers are wrapped with `Spanner.float` / `Spanner.float32` so integer coordinates encode as `numberValue`. Values containing `BigInt` or circular references fall back to `node:util` `inspect` serialization.
+5. **Non-JSON inspection and numeric safety**: `@google-cloud/spanner` `Int`, `Float`, `Float32`, and `Struct` wrappers are unwrapped in query results; `Int` values outside `Number.isSafeInteger` remain strings so 64-bit integers do not lose precision. `similarity_search` binds query embedding vectors as pre-encoded protobuf `listValue` `numberValue` parameters without `paramTypes` so exact integer coordinates (such as `0` or `1`) stay numeric on the wire while Cloud Spanner infers `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` from the embedding column, and `executeSpannerQuery` wraps finite numbers for explicit `float64` or `float32` `types` descriptors with `Spanner.float` / `Spanner.float32`. Values containing `BigInt` or circular references fall back to `node:util` `inspect` serialization.
 6. **`AbortSignal` propagation**: All seven tools and `executeSpannerQuery` inspect `toolContext?.abortSignal` (or `args.toolContext?.abortSignal`), check for cancellation before SDK import, during dialect resolution, during `@google/genai` `embedContent`, before snapshot acquisition, and mid-stream (destroying active streams), and rethrow cancellation errors so `GoogleTool` propagates invocation aborts instead of converting them into `{status: 'ERROR', error_details}`.
 
 ## Related guides

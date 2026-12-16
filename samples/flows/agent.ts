@@ -5,7 +5,7 @@
  */
 
 /**
- * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, `saveLiveBlob`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, and `staticInstruction`)
+ * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `outputSchema` with tools, `saveLiveBlob`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, and `staticInstruction`)
  * ../../docs/guides/flows/index.md
  *
  * Demonstrates seven core parts of the ADK LLM flow subsystem without requiring
@@ -25,9 +25,8 @@
  *    without replaying history.
  * 4. Compositional Function Calling (`runConfig.supportCfc: true`), routing
  *    `LlmAgent.runAsync` through `runLiveFlow` with `StreamingMode.NONE`.
- * 5. `outputSchema` combined with tools (`SetModelResponseTool`),
- *    `isAgentTransferLlmRequestProcessor`, and deterministic `Aclosing` stream
- *    consumption.
+ * 5. `outputSchema` combined with tools (`set_model_response`) during
+ *    `LlmAgent` flow execution.
  * 6. Live audio storage in `Runner.runLive` via
  *    `createRunConfig({saveLiveBlob: true})` and an artifact service, saving
  *    the user audio and the model audio of a turn as artifacts and yielding
@@ -45,7 +44,6 @@
  */
 
 import {
-  Aclosing,
   AsyncQueue,
   BaseLlm,
   BaseLlmConnection,
@@ -65,7 +63,6 @@ import {
   LlmResponse,
   PluginManager,
   Runner,
-  SET_MODEL_RESPONSE_TOOL_NAME,
   StreamingMode,
   appendInstructions,
   createCacheMetadata,
@@ -77,7 +74,6 @@ import {
   getFunctionCalls,
   getFunctionResponses,
   handleFunctionCallsLive,
-  isAgentTransferLlmRequestProcessor,
   isContextCacheRequestProcessor,
   stringifyContent,
 } from '@google/adk';
@@ -614,9 +610,7 @@ async function runSupportCfcDemo(): Promise<void> {
 }
 
 async function runStructuredToolsDemo(): Promise<void> {
-  process.stdout.write(
-    '\n=== 5. Structured Output with Tools (SetModelResponseTool & Aclosing) ===\n',
-  );
+  process.stdout.write('\n=== 5. Structured Output with Tools ===\n');
 
   class StructuredToolsDemoLlm extends BaseLlm {
     constructor() {
@@ -651,9 +645,7 @@ async function runStructuredToolsDemo(): Promise<void> {
             finishReason: FinishReason.STOP,
           },
         ];
-      } else if (
-        Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
-      ) {
+      } else if (Object.hasOwn(llmRequest.toolsDict, 'set_model_response')) {
         rawResponse.candidates = [
           {
             content: {
@@ -662,7 +654,7 @@ async function runStructuredToolsDemo(): Promise<void> {
                 {
                   functionCall: {
                     id: 'call-smr-1',
-                    name: SET_MODEL_RESPONSE_TOOL_NAME,
+                    name: 'set_model_response',
                     args: {
                       region: 'us-central1',
                       quotaAvailable: true,
@@ -725,28 +717,19 @@ async function runStructuredToolsDemo(): Promise<void> {
     outputKey: 'quotaReport',
   });
 
-  const hasTransferProcessor = structuredAgent.requestProcessors.some(
-    isAgentTransferLlmRequestProcessor,
-  );
-  process.stdout.write(
-    `Has AgentTransferLlmRequestProcessor: ${hasTransferProcessor}\n`,
-  );
-
   const appName = 'flows-sample-app';
   const userId = 'user-1';
   const runner = new InMemoryRunner({agent: structuredAgent, appName});
   const session = await runner.sessionService.createSession({appName, userId});
 
-  for await (const event of new Aclosing(
-    runner.runAsync({
-      userId,
-      sessionId: session.id,
-      newMessage: {
-        role: 'user',
-        parts: [{text: 'Check quota for us-central1.'}],
-      },
-    }),
-  )) {
+  for await (const event of runner.runAsync({
+    userId,
+    sessionId: session.id,
+    newMessage: {
+      role: 'user',
+      parts: [{text: 'Check quota for us-central1.'}],
+    },
+  })) {
     const quotaReport = event.actions.stateDelta['quotaReport'];
     if (quotaReport !== undefined) {
       process.stdout.write(

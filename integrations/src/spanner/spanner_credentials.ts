@@ -7,9 +7,9 @@
 import {
   BaseGoogleCredentialsConfig,
   type BaseGoogleCredentialsConfigOptions,
-  internalStateKey,
   isGoogleAuthClient,
 } from '@google/adk';
+import {internalStateKey} from '@google/adk/internal';
 
 /**
  * Session state key used to cache serialized Spanner OAuth2 credentials inside

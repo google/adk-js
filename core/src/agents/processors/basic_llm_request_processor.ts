@@ -168,6 +168,8 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
         runConfig.sessionResumption
           ? {...runConfig.sessionResumption}
           : undefined;
+      llmRequest.liveConnectConfig.contextWindowCompression =
+        runConfig.contextWindowCompression;
     }
   }
 }

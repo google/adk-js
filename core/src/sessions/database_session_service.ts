@@ -12,7 +12,9 @@ import type {
 } from '@mikro-orm/core';
 import type {MikroORMOptions as MikroDBOptions} from './db/operations.js';
 
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
+import {createEventActions} from '../events/event_actions.js';
 import {formatError} from '../utils/error_utils.js';
 import {newId} from '../utils/id_provider.js';
 import {logger} from '../utils/logger.js';
@@ -29,6 +31,7 @@ import {
 } from './base_session_service.js';
 import {defineStateProperty, withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
+import {extractStateDelta} from './session_util.js';
 import {StaleSessionError} from './stale_session_error.js';
 import {State} from './state.js';
 import {
@@ -287,38 +290,13 @@ function isUnsafeStorageKey(key: string): boolean {
   );
 }
 
-interface ExtractedStateDeltas {
-  appDelta: Record<string, unknown>;
-  userDelta: Record<string, unknown>;
-  sessionDelta: Record<string, unknown>;
-}
-
-function extractStateDeltas(state: unknown): ExtractedStateDeltas {
-  const appDelta = createEmptyStateMap();
-  const userDelta = createEmptyStateMap();
-  const sessionDelta = createEmptyStateMap();
-
-  if (!isStateRecord(state)) {
-    return {appDelta, userDelta, sessionDelta};
-  }
-
-  for (const [key, value] of Object.entries(state)) {
-    if (key.startsWith(State.APP_PREFIX)) {
-      const stripped = key.slice(State.APP_PREFIX.length);
-      if (stripped !== '__proto__') {
-        appDelta[stripped] = value;
-      }
-    } else if (key.startsWith(State.USER_PREFIX)) {
-      const stripped = key.slice(State.USER_PREFIX.length);
-      if (stripped !== '__proto__') {
-        userDelta[stripped] = value;
-      }
-    } else if (!key.startsWith(State.TEMP_PREFIX) && key !== '__proto__') {
-      sessionDelta[key] = value;
-    }
-  }
-
-  return {appDelta, userDelta, sessionDelta};
+function isUniqueConstraintViolation(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    error.name === 'UniqueConstraintViolationException'
+  );
 }
 
 function mergeStateMaps(
@@ -389,6 +367,17 @@ function prepareEventForStorage(event: Event): Event {
       ...event.actions,
       stateDelta: cleanedDelta,
     },
+  };
+}
+
+function storageEventToEvent(storageEvent: StorageEventEntity): Event {
+  const event = storageEvent.eventData;
+  if (!isPlainStateRecord(event)) {
+    return event;
+  }
+  return {
+    ...event,
+    actions: createEventActions(event.actions),
   };
 }
 
@@ -645,7 +634,7 @@ async function reloadStaleSessionEvents(
       },
       {orderBy: {timestamp: 'ASC'}},
     );
-    session.events = storageEvents.map((se) => se.eventData);
+    session.events = storageEvents.map(storageEventToEvent);
     upsertSessionEvent(session, event);
     const lastRev = getStorageRevisionMarker(session);
     if (lastRev) {
@@ -898,7 +887,11 @@ export class DatabaseSessionService extends BaseSessionService {
     sessionId,
   }: CreateSessionRequest): Promise<Session> {
     await this.init();
-    const em = this.orm!.em.fork();
+    const orm = this.orm;
+    if (!orm) {
+      throw new Error('Database ORM is not initialized.');
+    }
+    const em = orm.em.fork();
 
     const id = sessionId || newId();
     const now = new Date();
@@ -908,7 +901,7 @@ export class DatabaseSessionService extends BaseSessionService {
       userId,
     });
     if (existing) {
-      throw new Error(`Session with id ${id} already exists.`);
+      throw new AlreadyExistsError(`Session with id ${id} already exists.`);
     }
 
     let appStateModel = await em.findOne(StorageAppState, {appName});
@@ -933,10 +926,11 @@ export class DatabaseSessionService extends BaseSessionService {
 
     const cleanedState = withoutInternalState(state);
     const {
-      appDelta: appStateDelta,
-      userDelta: userStateDelta,
-      sessionDelta: sessionState,
-    } = extractStateDeltas(cleanedState);
+      app: appStateDelta,
+      user: userStateDelta,
+      session: sessionStateDelta,
+    } = extractStateDelta(cleanedState);
+    const sessionState = mergeStateMaps(undefined, sessionStateDelta);
 
     if (Object.keys(appStateDelta).length > 0) {
       appStateModel.state = mergeStateMaps(appStateModel.state, appStateDelta);
@@ -958,7 +952,21 @@ export class DatabaseSessionService extends BaseSessionService {
     });
     em.persist(storageSession);
 
-    await em.flush();
+    try {
+      await em.flush();
+    } catch (error: unknown) {
+      if (isUniqueConstraintViolation(error)) {
+        const existingSession = await orm.em.fork().findOne(StorageSession, {
+          id,
+          appName,
+          userId,
+        });
+        if (existingSession) {
+          throw new AlreadyExistsError(`Session with id ${id} already exists.`);
+        }
+      }
+      throw error;
+    }
 
     const mergedState = mergeStates(
       asPlainStateRecord(appStateModel.state),
@@ -1039,7 +1047,7 @@ export class DatabaseSessionService extends BaseSessionService {
       appName,
       userId,
       state: mergedState,
-      events: storageEvents.map((se) => se.eventData),
+      events: storageEvents.map(storageEventToEvent),
       lastUpdateTime: storageSession.updateTime.getTime(),
     });
     const eventsComplete =
@@ -1343,8 +1351,11 @@ export class DatabaseSessionService extends BaseSessionService {
 
           const rejectedStorageKeys = new Set<string>();
           if (trimmedDelta) {
-            const {appDelta, userDelta, sessionDelta} =
-              extractStateDeltas(trimmedDelta);
+            const {
+              app: appDelta,
+              user: userDelta,
+              session: sessionDelta,
+            } = extractStateDelta(trimmedDelta);
 
             filterScopedDelta(
               appDelta,

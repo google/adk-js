@@ -126,6 +126,8 @@ describe('LlmAgent Auth Integration', () => {
       endpoint,
       operation,
       authScheme,
+      undefined,
+      {allowPrivateNetworkAccess: true},
     );
 
     // 2. Setup Agent and LLM

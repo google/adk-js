@@ -16,10 +16,10 @@ import {
   LlmAgent,
   LlmRequest,
   LlmResponse,
-  internalStateKey,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {CONTEXT_KEY} from '../../src/code_executors/code_executor_context.js';
+import {internalStateKey} from '../../src/sessions/internal_state.js';
 import {logger} from '../../src/utils/logger.js';
 
 describe('AgentEngineSandboxCodeExecutor', () => {

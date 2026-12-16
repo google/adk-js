@@ -39,10 +39,9 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Runner,
   Session,
-  SET_MODEL_RESPONSE_TOOL_NAME,
-  SetModelResponseTool,
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
+  type SingleOnToolErrorCallback,
   ToolConfirmation,
 } from '@google/adk';
 import {Content, FunctionCall, FunctionResponse, Type} from '@google/genai';
@@ -69,6 +68,10 @@ import {
   getDeltaWriteStamp,
   getStateWriteStamp,
 } from '../../src/sessions/state_write_order.js';
+import {
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../../src/tools/set_model_response_tool.js';
 import {logger} from '../../src/utils/logger.js';
 import {Task} from '../../src/utils/task.js';
 
@@ -1190,6 +1193,172 @@ describe('handleFunctionCallList', () => {
     expect(event?.content?.parts?.[0].functionResponse?.response).toEqual({
       recoveredFrom: "Error in tool 'errorTool': tool error message content",
     });
+  });
+
+  it('returns default error response and logs warning when agent onToolErrorCallback returns undefined for an unresolvable tool', async () => {
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(() => undefined);
+
+    const event = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [
+        {id: 'call-missing-1', name: 'missingTool', args: {x: 1}},
+      ],
+      toolsDict,
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [onToolError],
+    });
+
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    const callArg = onToolError.mock.calls[0][0];
+    expect(isToolNotFound(callArg.tool)).toBe(true);
+    expect(callArg.args).toEqual({x: 1});
+    expect(callArg.error.message).toBe(
+      'Function missingTool is not found in the toolsDict.',
+    );
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(event?.content?.parts?.[0]?.functionResponse?.response).toEqual({
+      error: 'Function missingTool is not found in the toolsDict.',
+    });
+  });
+
+  it('replaces unresolvable tool response and suppresses warning when agent onToolErrorCallback returns an object', async () => {
+    const originalArgs = {query: 'lookup'};
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(({tool, args}) => {
+      args['mutated'] = true;
+      return isToolNotFound(tool)
+        ? {result: 'recoveredMissingTool'}
+        : undefined;
+    });
+
+    const event = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [
+        {id: 'call-missing-2', name: 'missingTool', args: originalArgs},
+      ],
+      toolsDict,
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [onToolError],
+    });
+
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    expect(originalArgs).toEqual({query: 'lookup'});
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(event?.content?.parts?.[0]?.functionResponse?.response).toEqual({
+      result: 'recoveredMissingTool',
+    });
+  });
+
+  it('returns default error message when agent onToolErrorCallback returns undefined after tool throws', async () => {
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(async () => undefined);
+
+    const event = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [callFor(errorTool)],
+      toolsDict: {errorTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [onToolError],
+    });
+
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    expect(onToolError.mock.calls[0][0].tool).toBe(errorTool);
+    expect(onToolError.mock.calls[0][0].error.message).toBe(
+      "Error in tool 'errorTool': tool error message content",
+    );
+    expect(event?.content?.parts?.[0]?.functionResponse?.response).toEqual({
+      error: "Error in tool 'errorTool': tool error message content",
+    });
+  });
+
+  it('replaces thrown tool error via async agent onToolErrorCallback and runs afterToolCallbacks', async () => {
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(async ({tool}) => ({
+      recoveredFor: tool.name,
+    }));
+    const afterCb = vi.fn<SingleAfterToolCallback>(async ({response}) => ({
+      ...response,
+      taggedByAfter: true,
+    }));
+
+    const event = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [callFor(errorTool)],
+      toolsDict: {errorTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [afterCb],
+      onToolErrorCallbacks: [onToolError],
+    });
+
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    expect(afterCb).toHaveBeenCalledTimes(1);
+    expect(afterCb.mock.calls[0][0].response).toEqual({
+      recoveredFor: 'errorTool',
+    });
+    expect(event?.content?.parts?.[0]?.functionResponse?.response).toEqual({
+      recoveredFor: 'errorTool',
+      taggedByAfter: true,
+    });
+  });
+
+  it('short-circuits agent onToolErrorCallback array on the first non-nullish return value including an empty object', async () => {
+    const first = vi.fn<SingleOnToolErrorCallback>(() => undefined);
+    const second = vi.fn<SingleOnToolErrorCallback>(() => ({}));
+    const third = vi.fn<SingleOnToolErrorCallback>(() => ({
+      shouldNotRun: true,
+    }));
+
+    const event = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [callFor(errorTool)],
+      toolsDict: {errorTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [first, second, third],
+    });
+
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(third).not.toHaveBeenCalled();
+    expect(event?.content?.parts?.[0]?.functionResponse?.response).toEqual({});
+  });
+
+  it('runs plugin onToolErrorCallback before agent onToolErrorCallbacks and falls through on undefined', async () => {
+    const plugin = new TestPlugin('errorPlugin');
+    plugin.onToolErrorCallbackResponse = {source: 'plugin'};
+    pluginManager.registerPlugin(plugin);
+    const agentErrorCb = vi.fn<SingleOnToolErrorCallback>(() => ({
+      source: 'agent',
+    }));
+
+    const pluginHandledEvent = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [callFor(errorTool)],
+      toolsDict: {errorTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [agentErrorCb],
+    });
+
+    expect(agentErrorCb).not.toHaveBeenCalled();
+    expect(
+      pluginHandledEvent?.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({source: 'plugin'});
+
+    plugin.onToolErrorCallbackResponse = undefined;
+    const fallthroughEvent = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [callFor(errorTool)],
+      toolsDict: {errorTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [agentErrorCb],
+    });
+
+    expect(agentErrorCb).toHaveBeenCalledTimes(1);
+    expect(
+      fallthroughEvent?.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({source: 'agent'});
   });
 });
 
@@ -3618,23 +3787,45 @@ describe('OAuth2 credential request and response flows', () => {
     });
   });
 
-  it('stores exchanged OAuth2 accessToken and refreshToken and resumes the waiting tool via AUTH_PREPROCESSOR', async () => {
-    const protectedTool = createProtectedTool();
+  async function runAuthResume({
+    tool,
+    agentName = 'auth_agent',
+    model = 'gemini-2.0-flash',
+    callId,
+    authCallId,
+    invocationId,
+    sessionId,
+    userId,
+    appName,
+    onToolErrorCallback,
+  }: {
+    tool: BaseTool;
+    agentName?: string;
+    model?: string;
+    callId: string;
+    authCallId: string;
+    invocationId: string;
+    sessionId: string;
+    userId: string;
+    appName: string;
+    onToolErrorCallback?: SingleOnToolErrorCallback;
+  }): Promise<Event[]> {
     const agent = new LlmAgent({
-      name: 'auth_agent',
-      model: 'gemini-2.0-flash',
-      tools: [protectedTool],
+      name: agentName,
+      model,
+      tools: [tool],
+      onToolErrorCallback,
     });
     const originalCallEvent = createEvent({
-      invocationId: 'inv-euc-2',
-      author: 'auth_agent',
+      invocationId,
+      author: agentName,
       content: {
         role: 'model',
         parts: [
           {
             functionCall: {
-              id: 'fc-protected-2',
-              name: 'protectedTool',
+              id: callId,
+              name: tool.name,
               args: {query: 'secret-report'},
             },
           },
@@ -3642,17 +3833,17 @@ describe('OAuth2 credential request and response flows', () => {
       },
     });
     const authRequestEvent = createEvent({
-      invocationId: 'inv-euc-2',
-      author: 'auth_agent',
+      invocationId,
+      author: agentName,
       content: {
         role: 'model',
         parts: [
           {
             functionCall: {
-              id: 'fc-auth-req-2',
+              id: authCallId,
               name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
               args: {
-                functionCallId: 'fc-protected-2',
+                functionCallId: callId,
                 authConfig: oauth2AuthConfig,
               },
             },
@@ -3661,14 +3852,14 @@ describe('OAuth2 credential request and response flows', () => {
       },
     });
     const userAuthResponseEvent = createEvent({
-      invocationId: 'inv-euc-2',
+      invocationId,
       author: 'user',
       content: {
         role: 'user',
         parts: [
           {
             functionResponse: {
-              id: 'fc-auth-req-2',
+              id: authCallId,
               name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
               response: {
                 exchangedAuthCredential: {
@@ -3687,13 +3878,13 @@ describe('OAuth2 credential request and response flows', () => {
       },
     });
     const session = createSession({
-      id: 'sess-euc-2',
-      userId: 'user-euc-2',
-      appName: 'app-euc-2',
+      id: sessionId,
+      userId,
+      appName,
       events: [originalCallEvent, authRequestEvent, userAuthResponseEvent],
     });
     const invocationContext = new InvocationContext({
-      invocationId: 'inv-euc-2',
+      invocationId,
       agent,
       session,
       pluginManager: new PluginManager(),
@@ -3703,6 +3894,19 @@ describe('OAuth2 credential request and response flows', () => {
     for await (const event of AUTH_PREPROCESSOR.runAsync(invocationContext)) {
       events.push(event);
     }
+    return events;
+  }
+
+  it('stores exchanged OAuth2 accessToken and refreshToken and resumes the waiting tool via AUTH_PREPROCESSOR', async () => {
+    const events = await runAuthResume({
+      tool: createProtectedTool(),
+      callId: 'fc-protected-2',
+      authCallId: 'fc-auth-req-2',
+      invocationId: 'inv-euc-2',
+      sessionId: 'sess-euc-2',
+      userId: 'user-euc-2',
+      appName: 'app-euc-2',
+    });
 
     expect(events).toHaveLength(1);
     expect(events[0].content?.parts?.[0]?.functionResponse).toEqual({
@@ -3713,6 +3917,41 @@ describe('OAuth2 credential request and response flows', () => {
         accessToken: 'exchanged-access-token',
         refreshToken: 'exchanged-refresh-token',
       },
+    });
+  });
+
+  it('invokes agent onToolErrorCallback when a tool resumed by AUTH_PREPROCESSOR throws', async () => {
+    const throwingProtectedTool = new FunctionTool({
+      name: 'protectedFailingTool',
+      description: 'protected tool that throws after credentials arrive',
+      parameters: z.object({query: z.string()}),
+      execute: async () => {
+        throw new Error('upstream auth failure');
+      },
+    });
+    const onToolError = vi.fn<SingleOnToolErrorCallback>(() => ({
+      recoveredFromAuthResume: true,
+    }));
+
+    const events = await runAuthResume({
+      tool: throwingProtectedTool,
+      agentName: 'authErrorAgent',
+      model: 'gemini-flash-latest',
+      callId: 'fc-protected-err',
+      authCallId: 'fc-auth-req-err',
+      invocationId: 'inv-euc-err',
+      sessionId: 'sess-euc-err',
+      userId: 'user-euc-err',
+      appName: 'app-euc-err',
+      onToolErrorCallback: onToolError,
+    });
+
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    expect(events).toHaveLength(1);
+    expect(events[0].content?.parts?.[0]?.functionResponse).toEqual({
+      id: 'fc-protected-err',
+      name: 'protectedFailingTool',
+      response: {recoveredFromAuthResume: true},
     });
   });
 });

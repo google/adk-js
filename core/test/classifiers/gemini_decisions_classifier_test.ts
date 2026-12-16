@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {PartMediaResolutionLevel} from '@google/genai';
-import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   createBinary,
   createBinaryAnswer,
@@ -17,7 +15,9 @@ import {
   GeminiDecisionsClassifier,
   isGeminiDecisionsClassifier,
   Question,
-} from '../../src/index.js';
+} from '@google/adk/labs/classifiers';
+import {PartMediaResolutionLevel} from '@google/genai';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {classifierClientLabel} from '../../src/utils/client_labels.js';
 
 const ROUTE = createChoice({

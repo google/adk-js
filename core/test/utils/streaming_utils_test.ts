@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {JsonPathTracker} from '@google/adk';
 import {
   Candidate,
   FinishReason,
@@ -13,6 +12,7 @@ import {
   Part,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
+import {JsonPathTracker} from '../../src/utils/json_path_tracker.js';
 import {
   GeminiStreamingResponseAggregator,
   isEmptyContentPart,
@@ -1442,5 +1442,138 @@ describe('JsonPathTracker and GeminiStreamingResponseAggregator interoperability
     const args = await aggregateTrackedJson('reportTool', chunks);
 
     expect(args).toEqual(JSON.parse(chunks.join('')));
+  });
+});
+
+describe('GeminiStreamingResponseAggregator modelVersion propagation', () => {
+  it.each([false, true])(
+    'preserves modelVersion on partial chunks, close, and suppressed empty STOP chunks (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const chunk1 = createResponse({
+        content: {parts: [{text: 'Hello '}]},
+      });
+      chunk1.modelVersion = 'gemini-flash-latest';
+
+      const chunk2 = createResponse({
+        content: {parts: [{text: ''}]},
+        finishReason: FinishReason.STOP,
+        groundingMetadata: {groundingChunks: []},
+      });
+      chunk2.modelVersion = 'gemini-flash-latest-001';
+
+      const partials = [];
+      for await (const res of aggregator.processResponse(chunk1)) {
+        partials.push(res);
+      }
+      for await (const res of aggregator.processResponse(chunk2)) {
+        partials.push(res);
+      }
+
+      expect(partials).toHaveLength(1);
+      expect(partials[0]?.modelVersion).toBe('gemini-flash-latest');
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello '}]);
+      expect(closed?.modelVersion).toBe('gemini-flash-latest-001');
+    },
+  );
+
+  it('preserves modelVersion on non-progressive flushed text and function call responses', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+
+    const textChunk = createResponse({
+      content: {parts: [{text: 'Checking '}]},
+    });
+    textChunk.modelVersion = 'gemini-flash-latest';
+
+    const fcChunk = createResponse({
+      content: {
+        parts: [
+          {
+            functionCall: {
+              name: 'getWeather',
+              args: {city: 'Seattle'},
+            },
+          },
+        ],
+      },
+      finishReason: FinishReason.STOP,
+    });
+    fcChunk.modelVersion = 'gemini-flash-latest';
+
+    const emitted = [];
+    for await (const res of aggregator.processResponse(textChunk)) {
+      emitted.push(res);
+    }
+    for await (const res of aggregator.processResponse(fcChunk)) {
+      emitted.push(res);
+    }
+
+    expect(emitted).toHaveLength(3);
+    expect(emitted[0]?.modelVersion).toBe('gemini-flash-latest');
+    expect(emitted[1]?.partial).toBe(false);
+    expect(emitted[1]?.content?.parts).toEqual([{text: 'Checking '}]);
+    expect(emitted[1]?.modelVersion).toBe('gemini-flash-latest');
+    expect(emitted[2]?.content?.parts?.[0]?.functionCall?.name).toBe(
+      'getWeather',
+    );
+    expect(emitted[2]?.modelVersion).toBe('gemini-flash-latest');
+    expect(aggregator.close()).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    'retains modelVersion from a non-empty chunk on close when trailing suppressed STOP chunk omits it (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const chunk1 = createResponse({
+        content: {parts: [{text: 'Hello'}]},
+      });
+      chunk1.modelVersion = 'gemini-flash-latest';
+
+      const chunk2 = createResponse({
+        content: {parts: [{text: ''}]},
+        finishReason: FinishReason.STOP,
+      });
+
+      for await (const res of aggregator.processResponse(chunk1)) {
+        void res;
+      }
+      for await (const res of aggregator.processResponse(chunk2)) {
+        void res;
+      }
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello'}]);
+      expect(closed?.modelVersion).toBe('gemini-flash-latest');
+    },
+  );
+
+  it('returns undefined from close for an empty stream carrying only modelVersion', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+
+    const emptyChunk = createResponse({
+      content: {parts: [{text: ''}]},
+      finishReason: FinishReason.STOP,
+    });
+    emptyChunk.modelVersion = 'gemini-flash-latest';
+
+    for await (const res of aggregator.processResponse(emptyChunk)) {
+      void res;
+    }
+
+    expect(aggregator.close()).toBeUndefined();
   });
 });

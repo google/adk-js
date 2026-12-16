@@ -56,8 +56,7 @@ export interface SpannerToolsetOptions {
   toolFilter?: ToolPredicate | readonly string[];
 
   /**
-   * Prefix prepended by `getToolsWithPrefix()`. Defaults to
-   * {@link DEFAULT_SPANNER_TOOL_NAME_PREFIX} (`'spanner'`).
+   * Prefix prepended by `getToolsWithPrefix()`. Defaults to `'spanner'`.
    */
   toolNamePrefix?: string;
 

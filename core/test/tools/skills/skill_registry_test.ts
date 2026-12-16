@@ -631,7 +631,7 @@ Instruction body`;
         vi.restoreAllMocks();
       });
 
-      it.each(['constructor', 'toString', '__proto__'])(
+      it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
         'does not filter registry result named %s as a local conflict',
         async (key) => {
           const mockRegistry = {
@@ -804,6 +804,20 @@ Instruction body`;
 
       await toolset.close();
     });
+
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+      'getOrFetchSkill asks the registry for %s',
+      async (name) => {
+        const mockRegistry = {
+          getSkill: vi.fn().mockResolvedValue(undefined),
+          searchSkills: vi.fn(),
+        };
+        const toolset = new SkillToolset([], {registry: mockRegistry});
+
+        expect(await toolset.getOrFetchSkill(name)).toBeUndefined();
+        expect(mockRegistry.getSkill).toHaveBeenCalledWith(name);
+      },
+    );
 
     it('getOrFetchSkill rethrows registry fetch errors', async () => {
       const mockRegistry = {

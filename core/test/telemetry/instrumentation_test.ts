@@ -56,6 +56,7 @@ import {
 import {
   BaseLlm,
   BaseLlmConnection,
+  type CacheMetadata,
   createEvent,
   createEventActions,
   createSession,
@@ -82,7 +83,9 @@ import {
   type McpFetch,
   propagateTraceContext,
   recordAgentInvocation,
+  recordCacheCreation,
   recordCompaction,
+  recordContextCaching,
   recordInference,
   recordInvocation,
   recordMergedToolCalls,
@@ -104,6 +107,7 @@ import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
 const CAPTURE_ENV = 'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT';
+const LEGACY_CAPTURE_ENV = 'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS';
 const INFERENCE_EVENT = 'gen_ai.client.inference.operation.details';
 const INVOCATION_ID = 'invocation-1';
 const SESSION_ID = 'session-1';
@@ -170,6 +174,7 @@ beforeEach(async () => {
   logExporter.reset();
   await metricReader.collect();
   vi.stubEnv(CAPTURE_ENV, undefined);
+  vi.stubEnv(LEGACY_CAPTURE_ENV, undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY_FEATURES', undefined);
   vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
@@ -2056,6 +2061,153 @@ describe('recordCompaction', () => {
   });
 });
 
+describe('recordContextCaching', () => {
+  it('records active_cache and cache_name when active CacheMetadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/c1',
+      expireTime: 2000,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 2,
+    };
+
+    const result = await recordContextCaching(async () => metadata);
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes['cache_action']).toBe('active_cache');
+    expect(span.attributes['cache_name']).toBe(metadata.cacheName);
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('records fingerprint_only without cache_name when fingerprint-only metadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      fingerprint: 'fp123',
+      contentsCount: 3,
+    };
+
+    const result = await recordContextCaching(async () => metadata);
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes['cache_action']).toBe('fingerprint_only');
+    expect(span.attributes).not.toHaveProperty('cache_name');
+  });
+
+  it('omits cache_action and cache_name when undefined is returned', async () => {
+    const result = await recordContextCaching(async () => undefined);
+
+    expect(result).toBeUndefined();
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes).not.toHaveProperty('cache_action');
+    expect(span.attributes).not.toHaveProperty('cache_name');
+  });
+
+  it('records exception and error status before rethrowing when the callback rejects', async () => {
+    const boom = new TypeError('cache lookup failed');
+
+    await expect(
+      recordContextCaching(async () => {
+        throw boom;
+      }),
+    ).rejects.toThrow(boom);
+
+    const span = onlySpan('handle_context_caching');
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('TypeError');
+    expect(span.events.some((event) => event.name === 'exception')).toBe(true);
+  });
+});
+
+describe('recordCacheCreation', () => {
+  it('records request attributes and cache_name when active CacheMetadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/created1',
+      expireTime: 2800,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 4,
+      createdAt: 1000,
+    };
+
+    const result = await recordCacheCreation(
+      {cacheContentsCount: 4, model: 'gemini-2.5-flash', ttlSeconds: 1800},
+      async () => metadata,
+    );
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(4);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(1800);
+    expect(span.attributes['cache_name']).toBe(metadata.cacheName);
+  });
+
+  it('records request attributes without cache_name when undefined is returned', async () => {
+    const result = await recordCacheCreation(
+      {cacheContentsCount: 2, model: 'gemini-2.5-flash', ttlSeconds: 600},
+      async () => undefined,
+    );
+
+    expect(result).toBeUndefined();
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(2);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(600);
+    expect(span.attributes).not.toHaveProperty('cache_name');
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('retains request attributes and records error status when creation rejects', async () => {
+    const failure = new RangeError('cache create failed');
+
+    await expect(
+      recordCacheCreation(
+        {cacheContentsCount: 5, model: 'gemini-2.5-flash', ttlSeconds: 900},
+        async () => {
+          throw failure;
+        },
+      ),
+    ).rejects.toThrow(failure);
+
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(5);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(900);
+    expect(span.attributes).not.toHaveProperty('cache_name');
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('RangeError');
+    expect(span.events.some((event) => event.name === 'exception')).toBe(true);
+  });
+
+  it('nests create_cache under handle_context_caching when invoked inside recordContextCaching', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/nested1',
+      expireTime: 2800,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: 1000,
+    };
+
+    await recordContextCaching(() =>
+      recordCacheCreation(
+        {cacheContentsCount: 1, model: 'gemini-2.5-flash', ttlSeconds: 1800},
+        async () => metadata,
+      ),
+    );
+
+    const handleSpan = onlySpan('handle_context_caching');
+    const createSpan = onlySpan('create_cache');
+    expect(createSpan.parentSpanContext?.spanId).toBe(
+      handleSpan.spanContext().spanId,
+    );
+    expect(createSpan.spanContext().traceId).toBe(
+      handleSpan.spanContext().traceId,
+    );
+  });
+});
+
 describe('recordSendData', () => {
   it('sets invocation_id, event_id and the serialized content list', async () => {
     const data: Content[] = [{role: 'user', parts: [{text: 'hi'}]}];
@@ -2104,6 +2256,119 @@ describe('recordSendData', () => {
       parsed[0].parts[0].functionResponse.response['nonSerializableBigInt'],
     ).toBe('<not serializable>');
   });
+
+  async function runSendData({
+    env,
+    ignoreRunConfig,
+    telemetry,
+  }: {
+    env?: string;
+    ignoreRunConfig?: string;
+    telemetry?: TelemetryConfig;
+  }): Promise<{span: ReadableSpan; data: Content[]}> {
+    vi.stubEnv(LEGACY_CAPTURE_ENV, env);
+    if (ignoreRunConfig !== undefined) {
+      vi.stubEnv('ADK_TELEMETRY_IGNORE_RUN_CONFIG', ignoreRunConfig);
+    }
+    const invocationContext = createInvocationContext();
+    if (telemetry !== undefined) {
+      invocationContext.runConfig = {telemetry};
+    }
+    const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+    await recordSendData(
+      {invocationContext, eventId: EVENT_ID, data},
+      async () => {},
+    );
+    return {span: onlySpan('send_data'), data};
+  }
+
+  it.each([
+    {name: 'env is "false"', env: 'false', captures: false},
+    {name: 'env is "FALSE"', env: 'FALSE', captures: false},
+    {name: 'env is "0"', env: '0', captures: false},
+    {name: 'env is " false "', env: ' false ', captures: false},
+    {name: 'env is " 0 "', env: ' 0 ', captures: false},
+    {name: 'env is unset', env: undefined, captures: true},
+    {name: 'env is ""', env: '', captures: true},
+    {name: 'env is "true"', env: 'true', captures: true},
+    {name: 'env is "TRUE"', env: 'TRUE', captures: true},
+    {name: 'env is " true "', env: ' true ', captures: true},
+    {name: 'env is "1"', env: '1', captures: true},
+    {name: 'env is "yes"', env: 'yes', captures: true},
+    {
+      name: 'run sets NO_CONTENT over env "true"',
+      env: 'true',
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: false,
+    },
+    {
+      name: 'run sets EVENT_ONLY over env "true"',
+      env: 'true',
+      telemetry: {captureMessageContent: 'EVENT_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'run sets NO_CONTENT over unset env',
+      env: undefined,
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: false,
+    },
+    {
+      name: 'run sets EVENT_ONLY over unset env',
+      env: undefined,
+      telemetry: {captureMessageContent: 'EVENT_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'run sets SPAN_ONLY over env "false"',
+      env: 'false',
+      telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      captures: true,
+    },
+    {
+      name: 'run sets SPAN_AND_EVENT over env "0"',
+      env: '0',
+      telemetry: {captureMessageContent: 'SPAN_AND_EVENT'},
+      captures: true,
+    },
+    {
+      name: 'run omits captureMessageContent with env "false"',
+      env: 'false',
+      telemetry: {adkExperimentalTelemetryOptIn: true},
+      captures: false,
+    },
+    {
+      name: 'ADK_TELEMETRY_IGNORE_RUN_CONFIG keeps env "false" over SPAN_ONLY',
+      env: 'false',
+      ignoreRunConfig: 'true',
+      telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'ADK_TELEMETRY_IGNORE_RUN_CONFIG keeps unset env over NO_CONTENT',
+      env: undefined,
+      ignoreRunConfig: 'true',
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: true,
+    },
+  ] satisfies Array<{
+    name: string;
+    env?: string;
+    ignoreRunConfig?: string;
+    telemetry?: TelemetryConfig;
+    captures: boolean;
+  }>)(
+    'controls gcp.vertex.agent.data capture when $name',
+    async ({captures, ...options}) => {
+      const {span, data} = await runSendData(options);
+
+      if (captures) {
+        expect(parseJsonAttribute(span, 'gcp.vertex.agent.data')).toEqual(data);
+      } else {
+        expect(span.attributes['gcp.vertex.agent.data']).toBe('{}');
+      }
+    },
+  );
 });
 
 describe('metrics', () => {

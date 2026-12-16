@@ -5,7 +5,7 @@
  */
 
 /**
- * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `SetModelResponseTool`, `LongRunningFunctionTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
+ * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `LongRunningFunctionTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
  * ../../docs/guides/tools/index.md
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
@@ -16,8 +16,6 @@
  * - `GoogleTool` with `BaseGoogleCredentialsConfig`, injected `credentials` /
  *   `settings`, and internal parameter stripping
  * - `BaseToolset` with `toolNamePrefix`, `getToolsWithPrefix()`, and default `close()`
- * - `SetModelResponseTool` validating structured output into
- *   `EventActions.setModelResponse`
  * - `LongRunningFunctionTool` with `isLongRunning: true`
  * - `AgentTool` wrapping a child `LlmAgent` configured with `inputSchema` and
  *   `outputSchema` (removing nullish fields on both input and output)
@@ -77,7 +75,6 @@ import {
   LlmResponse,
   LongRunningFunctionTool,
   RunAsyncAuthenticatedToolRequest,
-  SetModelResponseTool,
   stringifyContent,
   ToolboxToolset,
   ToolContext,
@@ -473,20 +470,12 @@ class SampleBillingToolset extends BaseToolset {
 
 const billingToolset = new SampleBillingToolset();
 
-const structuredSummaryTool = new SetModelResponseTool(
-  z.object({
-    sku: z.string(),
-    status: z.enum(['ready', 'pending']),
-    notes: z.string().optional(),
-  }),
-);
-
 class ToolsShowcaseAgent extends BaseAgent {
   constructor() {
     super({
       name: 'tools_showcase_agent',
       description:
-        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, SetModelResponseTool, LongRunningFunctionTool, AgentTool, GoogleSearchAgentTool, createGoogleSearchAgent, DiscoveryEngineSearchTool, GoogleMapsGroundingTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
+        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, LongRunningFunctionTool, AgentTool, GoogleSearchAgentTool, createGoogleSearchAgent, DiscoveryEngineSearchTool, GoogleMapsGroundingTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
     });
   }
 
@@ -614,11 +603,6 @@ class ToolsShowcaseAgent extends BaseAgent {
     });
     await billingToolset.close();
 
-    const structuredResult = await structuredSummaryTool.runAsync({
-      args: {sku, status: 'ready', notes: null},
-      toolContext,
-    });
-
     const mapsRequest: LlmRequest = {
       model: 'gemini-flash-latest',
       contents: [],
@@ -660,8 +644,6 @@ class ToolsShowcaseAgent extends BaseAgent {
       googleQuotaResult,
       prefixedBillingToolName: prefixedBillingTool.name,
       billingResult,
-      structuredResult,
-      capturedSetModelResponse: toolContext.actions.setModelResponse,
       googleMapsGroundingTools: mapsRequest.config?.tools ?? [],
       exitLoopActions: {
         escalate: exitLoopContext.actions.escalate,

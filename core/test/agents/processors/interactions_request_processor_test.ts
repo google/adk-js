@@ -17,6 +17,7 @@ import {
   LlmAgent,
   LlmRequest,
   PluginManager,
+  RESTORED_EVENT_KEY,
   Session,
 } from '@google/adk';
 import {FinishReason} from '@google/genai';
@@ -42,6 +43,7 @@ function createMockEvent(
   author: string,
   branch: string,
   interactionId?: string,
+  customMetadata?: Record<string, unknown>,
 ): Event {
   return {
     id,
@@ -49,6 +51,7 @@ function createMockEvent(
     author,
     branch,
     interactionId,
+    customMetadata,
     actions: {} as EventActions,
     timestamp: Date.now(),
   };
@@ -58,6 +61,7 @@ function createMockInvocationContext(
   events: Event[],
   model: any,
   agentName = 'test_agent',
+  branch?: string,
 ): InvocationContext {
   const session = {
     id: 'test-session',
@@ -74,6 +78,7 @@ function createMockInvocationContext(
   return new InvocationContext({
     invocationId: 'test-invocation',
     agent: agent as BaseAgent,
+    branch,
     session,
     pluginManager: new PluginManager([]),
   });
@@ -306,5 +311,103 @@ describe('InteractionsRequestProcessor', () => {
     }
 
     expect(llmRequest.previousInteractionId).toBeUndefined();
+  });
+
+  it.each<{
+    label: string;
+    events: Event[];
+    expected: string | undefined;
+  }>([
+    {
+      label: 'restored newest event without interactionId stops scan',
+      events: [
+        createMockEvent('1', 'testAgent', 'main', 'int-live'),
+        createMockEvent('2', 'testAgent', 'main', undefined, {
+          [RESTORED_EVENT_KEY]: true,
+        }),
+      ],
+      expected: undefined,
+    },
+    {
+      label: 'restored newest event with interactionId stops scan',
+      events: [
+        createMockEvent('1', 'testAgent', 'main', 'int-live'),
+        createMockEvent('2', 'testAgent', 'main', 'int-restored', {
+          [RESTORED_EVENT_KEY]: true,
+        }),
+      ],
+      expected: undefined,
+    },
+    {
+      label: 'live event after restored event chains to new interactionId',
+      events: [
+        createMockEvent('1', 'testAgent', 'main', 'int-old'),
+        createMockEvent('2', 'testAgent', 'main', 'int-restored', {
+          [RESTORED_EVENT_KEY]: true,
+        }),
+        createMockEvent('3', 'testAgent', 'main', 'int-new'),
+      ],
+      expected: 'int-new',
+    },
+    {
+      label: 'restored events on other author or branch do not block scan',
+      events: [
+        createMockEvent('1', 'testAgent', 'main', 'int-live'),
+        createMockEvent('2', 'otherAgent', 'main', undefined, {
+          [RESTORED_EVENT_KEY]: true,
+        }),
+        createMockEvent('3', 'testAgent', 'other-branch', undefined, {
+          [RESTORED_EVENT_KEY]: true,
+        }),
+      ],
+      expected: 'int-live',
+    },
+    {
+      label:
+        'non-restored agent event without interactionId scans to prior live event',
+      events: [
+        createMockEvent('1', 'testAgent', 'main', 'int-live'),
+        createMockEvent('2', 'testAgent', 'main', undefined),
+      ],
+      expected: 'int-live',
+    },
+    {
+      label:
+        'non-restored agent event after restored event stops at restored boundary',
+      events: [
+        createMockEvent('1', 'testAgent', 'main', 'int-live'),
+        createMockEvent('2', 'testAgent', 'main', 'int-restored', {
+          [RESTORED_EVENT_KEY]: true,
+        }),
+        createMockEvent('3', 'testAgent', 'main', undefined),
+      ],
+      expected: undefined,
+    },
+  ])('$label', async ({events, expected}) => {
+    const geminiModel = new Gemini({
+      model: 'gemini-2.5-flash',
+      apiKey: 'dummy',
+      useInteractionsApi: true,
+    });
+    const invocationContext = createMockInvocationContext(
+      events,
+      geminiModel,
+      'testAgent',
+      'main',
+    );
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    for await (const _ of INTERACTIONS_REQUEST_PROCESSOR.runAsync(
+      invocationContext,
+      llmRequest,
+    )) {
+      // intentionally empty
+    }
+
+    expect(llmRequest.previousInteractionId).toBe(expected);
   });
 });

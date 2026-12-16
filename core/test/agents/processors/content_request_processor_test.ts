@@ -26,6 +26,7 @@ import {
 } from '@google/adk';
 import type {Content} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import {filterRewoundEvents} from '../../../src/agents/processors/content_processor_utils.js';
 import {addInstructionsToUserContent} from '../../../src/agents/processors/content_request_processor.js';
 import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/instructions_llm_request_processor.js';
 import {isTransientUserContent} from '../../../src/models/llm_request.js';
@@ -1341,5 +1342,303 @@ describe('ContentRequestProcessor', () => {
       {role: 'model', parts: [{text: 'Range summary 200-300'}]},
       {role: 'user', parts: [{text: 'Trailing message'}]},
     ]);
+  });
+
+  describe('rewind event filtering', () => {
+    async function runContentProcessor(
+      events: Event[],
+      includeContents: 'default' | 'none' = 'default',
+    ): Promise<Content[]> {
+      const agent = new LlmAgent({
+        name: 'rewindAgent',
+        model: 'gemini-flash-latest',
+        includeContents,
+      });
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-current',
+        agent,
+        session: createSession({
+          id: 'sess-rewind',
+          appName: 'test-app',
+          userId: 'test-user',
+          events,
+        }),
+        pluginManager: new PluginManager([]),
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+        invocationContext,
+        llmRequest,
+      )) {
+        // intentionally empty
+      }
+      return llmRequest.contents;
+    }
+
+    it('drops events from the target invocation through the rewind marker', async () => {
+      const contents = await runContentProcessor([
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'First message'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'rewindAgent',
+          content: {role: 'model', parts: [{text: 'First response'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Second message'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'rewindAgent',
+          content: {role: 'model', parts: [{text: 'Second response'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-rewind',
+          author: 'rewindAgent',
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+        }),
+        createEvent({
+          invocationId: 'inv-3',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Third message'}]},
+        }),
+      ]);
+
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'First message'}]},
+        {role: 'model', parts: [{text: 'First response'}]},
+        {role: 'user', parts: [{text: 'Third message'}]},
+      ]);
+    });
+
+    it('handles nested and disjoint multiple rewinds', async () => {
+      const contents = await runContentProcessor([
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Keep 1'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Drop 2'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2-rewind',
+          author: 'user',
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+        }),
+        createEvent({
+          invocationId: 'inv-3',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Drop 3 by outer'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-4',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Drop 4 by inner'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-4-rewind',
+          author: 'user',
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-4'}),
+        }),
+        createEvent({
+          invocationId: 'inv-3-rewind',
+          author: 'user',
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-3'}),
+        }),
+        createEvent({
+          invocationId: 'inv-5',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Keep 5'}]},
+        }),
+      ]);
+
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'Keep 1'}]},
+        {role: 'user', parts: [{text: 'Keep 5'}]},
+      ]);
+    });
+
+    it('drops only the rewind marker when target invocation is unknown or appears later', async () => {
+      const events = [
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Message 1'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-rewind-unknown',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [{text: 'Rewind marker for missing invocation'}],
+          },
+          actions: createEventActions({
+            rewindBeforeInvocationId: 'inv-missing',
+          }),
+        }),
+        createEvent({
+          invocationId: 'inv-rewind-future',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [{text: 'Rewind marker for future invocation'}],
+          },
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Message 2'}]},
+        }),
+      ];
+
+      expect(filterRewoundEvents(events).map((e) => e.invocationId)).toEqual([
+        'inv-1',
+        'inv-2',
+      ]);
+
+      const contents = await runContentProcessor(events);
+
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'Message 1'}]},
+        {role: 'user', parts: [{text: 'Message 2'}]},
+      ]);
+    });
+
+    it('anchors includeContents none before a rewound turn rather than a rewound user event', async () => {
+      const contents = await runContentProcessor(
+        [
+          createEvent({
+            invocationId: 'inv-1',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'Surviving user turn'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-1',
+            author: 'rewindAgent',
+            content: {role: 'model', parts: [{text: 'Surviving model reply'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-2',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'Rewound user turn'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-rewind',
+            author: 'user',
+            actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+          }),
+        ],
+        'none',
+      );
+
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'Surviving user turn'}]},
+        {role: 'model', parts: [{text: 'Surviving model reply'}]},
+      ]);
+    });
+
+    it('annuls a compaction summary created inside a rewound range', async () => {
+      const contents = await runContentProcessor([
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          timestamp: 100,
+          content: {role: 'user', parts: [{text: 'Early surviving turn'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          timestamp: 200,
+          content: {role: 'user', parts: [{text: 'Rewound turn'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          timestamp: 250,
+          actions: createEventActions({
+            compaction: {
+              startTimestamp: 100,
+              endTimestamp: 200,
+              compactedContent: {
+                role: 'model',
+                parts: [{text: 'Rewound summary'}],
+              },
+            },
+          }),
+        }),
+        createEvent({
+          invocationId: 'inv-rewind',
+          author: 'user',
+          timestamp: 300,
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+        }),
+        createEvent({
+          invocationId: 'inv-3',
+          author: 'user',
+          timestamp: 400,
+          content: {role: 'user', parts: [{text: 'Latest turn'}]},
+        }),
+      ]);
+
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'Early surviving turn'}]},
+        {role: 'user', parts: [{text: 'Latest turn'}]},
+      ]);
+    });
+
+    it('rewinds prototype-named invocationIds safely without colliding with Object.prototype', async () => {
+      const protoInvocationId = '__proto__';
+      const constructorInvocationId = 'constructor';
+      const contents = await runContentProcessor([
+        createEvent({
+          invocationId: 'inv-keep',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Keep me'}]},
+        }),
+        createEvent({
+          invocationId: protoInvocationId,
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Drop proto'}]},
+        }),
+        createEvent({
+          invocationId: constructorInvocationId,
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Drop constructor'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-rewind-proto',
+          author: 'user',
+          actions: createEventActions({
+            rewindBeforeInvocationId: protoInvocationId,
+          }),
+        }),
+        createEvent({
+          invocationId: 'inv-rewind-to-string',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [{text: 'Rewind marker for toString'}],
+          },
+          actions: createEventActions({
+            rewindBeforeInvocationId: 'toString',
+          }),
+        }),
+      ]);
+
+      expect(contents).toEqual([{role: 'user', parts: [{text: 'Keep me'}]}]);
+    });
   });
 });

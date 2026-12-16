@@ -26,7 +26,7 @@ You give an agent a code executor through the `codeExecutor` field of
 
 | Executor                         | Where the code runs                      | What it needs                                                              | Isolation                                                                  |
 | :------------------------------- | :--------------------------------------- | :------------------------------------------------------------------------- | :------------------------------------------------------------------------- |
-| `BuiltInCodeExecutor`            | Gemini, server-side                      | A versioned Gemini 2 or later model name                                   | Managed by Gemini                                                          |
+| `BuiltInCodeExecutor`            | Gemini, server-side                      | A Gemini model name (or `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` enabled)       | Managed by Gemini                                                          |
 | `UnsafeLocalCodeExecutor`        | A subprocess on your host                | `python3` on `PATH`, `python` on Windows                                   | None                                                                       |
 | `ContainerCodeExecutor`          | A Docker container                       | A Docker daemon, the optional `dockerode` package, an image                | Container, network off by default                                          |
 | `GkeCodeExecutor`                | A gVisor-sandboxed Kubernetes Job on GKE | A GKE cluster with gVisor nodes, `@kubernetes/client-node`, and RBAC roles | Ephemeral gVisor pod, non-root, read-only rootfs, no service account token |
@@ -37,8 +37,9 @@ You give an agent a code executor through the `codeExecutor` field of
 Choose server-side execution when a Gemini model is acceptable and you do not
 need control over the runtime. `BuiltInCodeExecutor` needs no interpreter, no
 container and no cloud resource, and the model writes, runs and reads the code
-within one call. In exchange, Gemini decides what the runtime contains, and ADK
-receives no files from it.
+within one call. In exchange, Gemini decides what the runtime contains, and
+`CodeExecutionResponseProcessor` saves generated `image/*` inline data as
+session artifacts.
 
 Choose client-side execution when you need to control the runtime: the
 packages in it, the network access, the files it can read, or the model that
@@ -49,16 +50,16 @@ in the table above before you choose an executor.
 
 ## Get started
 
-This agent uses Gemini's built-in code execution. The model name must carry a
-Gemini version of 2 or later, for the reason in
-[BuiltInCodeExecutor](#builtincodeexecutor).
+This agent uses Gemini's built-in code execution. See
+[BuiltInCodeExecutor](#builtincodeexecutor) for supported model names and
+artifact handling.
 
 ```ts
 import {BuiltInCodeExecutor, LlmAgent} from '@google/adk';
 
 export const rootAgent = new LlmAgent({
   name: 'calculator_agent',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-flash-latest',
   instruction:
     'Answer numeric questions by writing and running Python. Print every result.',
   codeExecutor: new BuiltInCodeExecutor(),
@@ -78,19 +79,23 @@ for an agent without a `codeExecutor`.
 
 ### BuiltInCodeExecutor
 
-`BuiltInCodeExecutor` is the only executor that does its work in the request
-processor. Before each model call it adds the `codeExecution` tool to the
-request, and Gemini decides when to call it. Its `executeCode` method returns an
-empty result, and the response processor skips it, because ADK never runs the
-code itself.
+`BuiltInCodeExecutor` adds the `codeExecution` tool to each request in the
+request processor, and Gemini decides when to call it. Its `executeCode` method
+returns an empty result, because ADK never runs the code itself. When a
+non-partial model response includes `image/*` `inlineData` parts,
+`CodeExecutionResponseProcessor` saves each image as a session artifact to
+`artifactService` (using a valid session-scoped `displayName` or falling back to
+a timestamped filename, and deduplicating colliding names in the same response
+with `_1`, `_2`, ...), replaces each image part with
+`Saved as artifact: <fileName>. `, and emits an `artifactDelta` event only when
+at least one image was saved.
 
 The executor reads the model name and throws
-`Gemini code execution tool is not supported for model <name>` unless it finds
-a Gemini version of 2 or later. It parses the version from the text after
-`gemini-`, so `gemini-2.5-flash` works and an alias such as
-`gemini-flash-latest` fails. A full Vertex AI resource name such as
-`projects/<project>/locations/<location>/publishers/google/models/gemini-2.5-flash`
-also works, because the executor reads the model name after `models/`.
+`Gemini code execution tool is not supported for model <name>` unless it finds a
+`gemini-*` model name (including aliases such as `gemini-flash-latest` and full
+Vertex AI resource paths such as
+`projects/<project>/locations/<location>/publishers/google/models/gemini-2.5-flash`),
+or `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled.
 
 The code runs in Google's environment as part of the model call, not on your
 machine.
@@ -248,8 +253,9 @@ You can point it at an existing sandbox with `sandboxResourceName`, or at an
 Agent Engine with `agentEngineResourceName`. The project and location in a
 resource name override the other settings. With neither, the executor creates
 an Agent Engine on first use. When there is no fixed sandbox, it creates one
-per language and stores its name in session state under
-`sandbox_name_<language>`, so later runs in the same session reuse it.
+per `(appName, userId, sessionId, language)` tuple and caches its name in a
+bounded process-local LRU map on the executor instance (up to 1024 entries), so
+later runs in the same session reuse it.
 
 The sandbox supports Python and JavaScript, and it returns files the code
 writes as output files. The code runs in Google Cloud, not on your machine.
@@ -295,11 +301,16 @@ output as ordinary text in the formats it is told to use.
 
 ### What the response processor does
 
-The response processor runs after each complete model response. For a
-client-side executor it finds the first code block in the response and runs
-it. If you pass your own `responseProcessors` to `LlmAgent`, the list replaces
-the defaults. Add a `CodeExecutionResponseProcessor` to that list to keep
-client-side execution.
+The response processor runs after each complete model response. For
+`BuiltInCodeExecutor`, it persists generated `image/*` `inlineData` parts to
+`artifactService` (throwing `Artifact service is not initialized.` if missing
+when an image is returned), replaces each image part with
+`Saved as artifact: <fileName>. `, and emits one `artifactDelta` event only when
+at least one image was saved. For a client-side executor it finds the first
+code block in the response and runs it. If you pass your own `responseProcessors`
+to `LlmAgent`, the list replaces the defaults. Add a
+`CodeExecutionResponseProcessor` to that list to keep client-side execution or
+built-in image artifact persistence.
 
 ```ts
 import {
@@ -561,9 +572,10 @@ Code execution in this release has these limits.
   to `LlmAgent` cannot include it. Without it, `BuiltInCodeExecutor` adds no
   tool, and earlier code and results stay as parts in the history. Leave
   `requestProcessors` unset on an agent with a code executor.
-- **`BuiltInCodeExecutor` rejects model aliases.** It needs a Gemini version
-  in the model name, so `gemini-flash-latest` and other `-latest` aliases throw.
-  Use a versioned name such as `gemini-2.5-flash`.
+- **`BuiltInCodeExecutor` requires a Gemini model and saves only image artifacts.**
+  `BuiltInCodeExecutor` throws for non-`gemini-*` model names unless
+  `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled, and persists only `image/*`
+  inline outputs via `CodeExecutionResponseProcessor`.
 - **There is no Vertex AI Code Interpreter executor.** adk-python has a
   `VertexAiCodeExecutor` that calls the Vertex AI Code Interpreter extension.
   Neither `@google-cloud/vertexai` nor `@google/genai` has a client for Vertex

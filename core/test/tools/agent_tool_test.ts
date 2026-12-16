@@ -22,7 +22,6 @@ import {
   InMemoryCredentialService,
   InMemoryRunner,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   LlmAgent,
   type LlmRequest,
@@ -30,10 +29,13 @@ import {
   PluginManager,
   Runner,
   State,
-  tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 import {z} from 'zod/v4';
 

@@ -24,6 +24,7 @@ import type {BaseAgent} from '../../agents/base_agent.js';
 import type {InvocationContext} from '../../agents/invocation_context.js';
 import type {RunConfig} from '../../agents/run_config.js';
 import type {Event} from '../../events/event.js';
+import type {CacheMetadata} from '../../models/cache_metadata.js';
 import type {LlmRequest} from '../../models/llm_request.js';
 import type {LlmResponse} from '../../models/llm_response.js';
 import type {ContextCompactionTrigger} from '../../plugins/base_plugin.js';
@@ -39,6 +40,7 @@ import {
   openWorkflowFrame,
 } from './internal/common/accumulators.js';
 import {
+  ContextCacheAttr,
   GcpAttr,
   GenAiAttr,
   USER_ID_ATTR,
@@ -891,6 +893,83 @@ export async function recordCompaction<T>(
       span.end();
     }
   });
+}
+
+/**
+ * Wraps Gemini context-cache handling in an active `handle_context_caching`
+ * span and records the resulting cache action and name.
+ */
+export async function recordContextCaching(
+  fn: () => Promise<CacheMetadata | undefined>,
+): Promise<CacheMetadata | undefined> {
+  return getTracer().startActiveSpan('handle_context_caching', async (span) => {
+    try {
+      const cacheMetadata = await fn();
+      if (cacheMetadata) {
+        if (cacheMetadata.cacheName) {
+          span.setAttributes({
+            [ContextCacheAttr.CACHE_ACTION]: 'active_cache',
+            [ContextCacheAttr.CACHE_NAME]: cacheMetadata.cacheName,
+          });
+        } else {
+          span.setAttribute(ContextCacheAttr.CACHE_ACTION, 'fingerprint_only');
+        }
+      }
+      return cacheMetadata;
+    } catch (error: unknown) {
+      setSpanError(span, error);
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
+}
+
+/** Parameters for recording a `create_cache` span with {@link recordCacheCreation}. */
+export interface RecordCacheCreationParams {
+  /** Number of leading request contents stored in the cache. */
+  readonly cacheContentsCount: number;
+  /** Target model identifier for the cached content. */
+  readonly model: string;
+  /** Requested time-to-live in seconds. */
+  readonly ttlSeconds: number;
+}
+
+/**
+ * Wraps explicit Gemini cache creation in an active `create_cache` span and
+ * records request attributes and the created cache name.
+ */
+export async function recordCacheCreation(
+  {cacheContentsCount, model, ttlSeconds}: RecordCacheCreationParams,
+  fn: () => Promise<CacheMetadata | undefined>,
+): Promise<CacheMetadata | undefined> {
+  return getTracer().startActiveSpan(
+    'create_cache',
+    {
+      attributes: {
+        [ContextCacheAttr.CACHE_CONTENTS_COUNT]: cacheContentsCount,
+        [ContextCacheAttr.MODEL]: model,
+        [ContextCacheAttr.TTL_SECONDS]: ttlSeconds,
+      },
+    },
+    async (span) => {
+      try {
+        const cacheMetadata = await fn();
+        if (cacheMetadata?.cacheName) {
+          span.setAttribute(
+            ContextCacheAttr.CACHE_NAME,
+            cacheMetadata.cacheName,
+          );
+        }
+        return cacheMetadata;
+      } catch (error: unknown) {
+        setSpanError(span, error);
+        throw error;
+      } finally {
+        span.end();
+      }
+    },
+  );
 }
 
 /** A `fetch` as the MCP HTTP transports call it. */

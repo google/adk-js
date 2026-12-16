@@ -19,7 +19,6 @@ import {
   InMemorySessionService,
   InvocationContext,
   isAuthCredential,
-  isInternalStateKey,
   LlmAgent,
   OAuth2BearerExchanger,
   OAuth2CredentialRefresher,
@@ -33,6 +32,7 @@ import {
 } from '@google/adk';
 import {GoogleAuth, OAuth2Client} from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {isInternalStateKey} from '../../../src/sessions/internal_state.js';
 import {State} from '../../../src/sessions/state.js';
 import {AutoAuthCredentialExchanger} from '../../../src/tools/openapi_tool/auth/credential_exchangers/auto_auth_credential_exchanger.js';
 import {logger} from '../../../src/utils/logger.js';

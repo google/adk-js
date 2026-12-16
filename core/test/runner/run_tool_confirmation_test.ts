@@ -8,6 +8,7 @@ import {
   App,
   BaseLlm,
   type BaseLlmConnection,
+  createBaseAgentState,
   createResumabilityConfig,
   createSequentialAgentState,
   type Event,
@@ -17,6 +18,7 @@ import {
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
+  ParallelAgent,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   SequentialAgent,
 } from '@google/adk';
@@ -627,5 +629,247 @@ describe('Runner tool confirmation', () => {
     expect(resumedEvents[1]?.content?.parts).toEqual([
       {text: 'test llm response after final tool call'},
     ]);
+  });
+
+  it('pauses and resumes a ParallelAgent inside a resumable App across branch-scoped tool confirmations', async () => {
+    const confirmationTool = new FunctionTool({
+      name: 'requestConfirmationAction',
+      description: 'Requests confirmation before returning its status.',
+      execute: (_input, toolContext) => {
+        if (!toolContext?.toolConfirmation) {
+          toolContext?.requestConfirmation({
+            hint: 'test hint for requestConfirmation',
+          });
+          return {error: 'test error for requestConfirmation'};
+        }
+        return {
+          result: `confirmed=${toolContext.toolConfirmation.confirmed}`,
+        };
+      },
+    });
+    const model1 = new ScriptedLlm([
+      {functionCall: {name: confirmationTool.name, args: {}}},
+      'test llm response after tool call',
+    ]);
+    const model2 = new ScriptedLlm([
+      {functionCall: {name: confirmationTool.name, args: {}}},
+      'test llm response after tool call',
+    ]);
+    const subAgent1 = new LlmAgent({
+      name: 'agent1',
+      model: model1,
+      tools: [confirmationTool],
+    });
+    const subAgent2 = new LlmAgent({
+      name: 'agent2',
+      model: model2,
+      tools: [confirmationTool],
+    });
+    const rootAgent = new ParallelAgent({
+      name: 'rootAgent',
+      subAgents: [subAgent1, subAgent2],
+    });
+    const app = new App({
+      name: 'resumableParallelApp',
+      rootAgent,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    await using runner = new InMemoryRunner({app});
+    const session = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+    });
+
+    const pausedEvents = await runTurn(runner, session.id, {
+      role: 'user',
+      parts: [{text: 'test user query'}],
+    });
+
+    expect(model1.callCount).toBe(1);
+    expect(model2.callCount).toBe(1);
+
+    const rootEvents = pausedEvents.filter((event) => !event.branch);
+    const branch1Events = pausedEvents.filter(
+      (event) => event.branch === `${rootAgent.name}.${subAgent1.name}`,
+    );
+    const branch2Events = pausedEvents.filter(
+      (event) => event.branch === `${rootAgent.name}.${subAgent2.name}`,
+    );
+
+    expect(rootEvents).toHaveLength(1);
+    expect(rootEvents[0]?.author).toBe(rootAgent.name);
+    expect(rootEvents[0]?.actions.agentState).toEqual({
+      ...createBaseAgentState(),
+    });
+    expect(rootEvents[0]?.actions.endOfAgent).toBeUndefined();
+
+    expect(branch1Events).toHaveLength(2);
+    expect(branch1Events[0]?.author).toBe(subAgent1.name);
+    expect(branch1Events[0]?.content?.parts).toEqual([
+      {
+        functionCall: {
+          id: expect.any(String),
+          name: confirmationTool.name,
+          args: {},
+        },
+      },
+    ]);
+    const confirmationCall1 = getFunctionCalls(branch1Events[1])[0];
+    expect(branch1Events[1]?.author).toBe(subAgent1.name);
+    expect(confirmationCall1).toEqual({
+      id: expect.any(String),
+      name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+      args: {
+        originalFunctionCall: {
+          name: confirmationTool.name,
+          id: branch1Events[0]?.content?.parts?.[0]?.functionCall?.id,
+          args: {},
+        },
+        toolConfirmation: expect.objectContaining({
+          hint: 'test hint for requestConfirmation',
+          confirmed: false,
+        }),
+      },
+    });
+    expect(branch1Events[1]?.actions.endOfAgent).toBeUndefined();
+
+    expect(branch2Events).toHaveLength(2);
+    expect(branch2Events[0]?.author).toBe(subAgent2.name);
+    expect(branch2Events[0]?.content?.parts).toEqual([
+      {
+        functionCall: {
+          id: expect.any(String),
+          name: confirmationTool.name,
+          args: {},
+        },
+      },
+    ]);
+    const confirmationCall2 = getFunctionCalls(branch2Events[1])[0];
+    expect(branch2Events[1]?.author).toBe(subAgent2.name);
+    expect(confirmationCall2).toEqual({
+      id: expect.any(String),
+      name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+      args: {
+        originalFunctionCall: {
+          name: confirmationTool.name,
+          id: branch2Events[0]?.content?.parts?.[0]?.functionCall?.id,
+          args: {},
+        },
+        toolConfirmation: expect.objectContaining({
+          hint: 'test hint for requestConfirmation',
+          confirmed: false,
+        }),
+      },
+    });
+    expect(branch2Events[1]?.actions.endOfAgent).toBeUndefined();
+
+    const invocationId = branch1Events[1]?.invocationId;
+    expect(typeof invocationId).toBe('string');
+    expect(branch2Events[1]?.invocationId).toBe(invocationId);
+
+    const resumedBranch1Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      invocationId,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall1?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      resumedBranch1Events.push(event);
+    }
+
+    expect(model1.callCount).toBe(2);
+    expect(model2.callCount).toBe(1);
+    for (const event of resumedBranch1Events) {
+      expect(event.invocationId).toBe(invocationId);
+    }
+
+    expect(resumedBranch1Events.filter((event) => !event.branch)).toHaveLength(
+      0,
+    );
+    expect(
+      resumedBranch1Events.filter(
+        (event) => event.branch === `${rootAgent.name}.${subAgent2.name}`,
+      ),
+    ).toHaveLength(0);
+
+    const agent1Resumed = resumedBranch1Events.filter(
+      (event) => event.branch === `${rootAgent.name}.${subAgent1.name}`,
+    );
+    expect(agent1Resumed).toHaveLength(3);
+    expect(agent1Resumed[0]?.author).toBe(subAgent1.name);
+    expect(agent1Resumed[0]?.content?.parts).toEqual([
+      {
+        functionResponse: {
+          id: branch1Events[0]?.content?.parts?.[0]?.functionCall?.id,
+          name: confirmationTool.name,
+          response: {result: 'confirmed=true'},
+        },
+      },
+    ]);
+    expect(agent1Resumed[1]?.author).toBe(subAgent1.name);
+    expect(agent1Resumed[1]?.content?.parts).toEqual([
+      {text: 'test llm response after tool call'},
+    ]);
+    expect(agent1Resumed[2]?.author).toBe(subAgent1.name);
+    expect(agent1Resumed[2]?.actions.endOfAgent).toBe(true);
+
+    const resumedBranch2Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      invocationId,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall2?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      resumedBranch2Events.push(event);
+    }
+
+    expect(model1.callCount).toBe(2);
+    expect(model2.callCount).toBe(2);
+    for (const event of resumedBranch2Events) {
+      expect(event.invocationId).toBe(invocationId);
+    }
+
+    expect(resumedBranch2Events).toHaveLength(4);
+    expect(resumedBranch2Events[0]?.author).toBe(subAgent2.name);
+    expect(resumedBranch2Events[0]?.content?.parts).toEqual([
+      {
+        functionResponse: {
+          id: branch2Events[0]?.content?.parts?.[0]?.functionCall?.id,
+          name: confirmationTool.name,
+          response: {result: 'confirmed=true'},
+        },
+      },
+    ]);
+    expect(resumedBranch2Events[1]?.author).toBe(subAgent2.name);
+    expect(resumedBranch2Events[1]?.content?.parts).toEqual([
+      {text: 'test llm response after tool call'},
+    ]);
+    expect(resumedBranch2Events[2]?.author).toBe(subAgent2.name);
+    expect(resumedBranch2Events[2]?.actions.endOfAgent).toBe(true);
+    expect(resumedBranch2Events[3]?.author).toBe(rootAgent.name);
+    expect(resumedBranch2Events[3]?.actions.endOfAgent).toBe(true);
   });
 });

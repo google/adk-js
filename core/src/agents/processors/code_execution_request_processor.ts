@@ -7,7 +7,10 @@
 import {Content, Part} from '@google/genai';
 import {cloneDeep} from 'lodash-es';
 
-import {isBaseCodeExecutor} from '../../code_executors/base_code_executor.js';
+import {
+  type BaseCodeExecutor,
+  isBaseCodeExecutor,
+} from '../../code_executors/base_code_executor.js';
 import {isBuiltInCodeExecutor} from '../../code_executors/built_in_code_executor.js';
 import {
   buildCodeExecutionResultPart,
@@ -29,12 +32,20 @@ import {Aclosing} from '../../utils/context_utils.js';
 import {base64Decode, base64Encode} from '../../utils/env_aware_utils.js';
 import {formatError} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
+import {isSafeSessionArtifactFilename} from '../../utils/resource_name_validation.js';
 import {InvocationContext, requireAgent} from '../invocation_context.js';
-import {isLlmAgent} from '../llm_agent.js';
+import {isLlmAgent, type LlmAgent} from '../llm_agent.js';
 import {
   BaseLlmRequestProcessor,
   BaseLlmResponseProcessor,
 } from './base_llm_processor.js';
+
+function resolveCodeExecutor(
+  invocationContext: InvocationContext,
+  agent: LlmAgent,
+): BaseCodeExecutor | undefined {
+  return invocationContext.codeExecutor ?? agent.codeExecutor;
+}
 
 /**
  * Processes code execution requests.
@@ -44,11 +55,13 @@ export class CodeExecutionRequestProcessor extends BaseLlmRequestProcessor {
     invocationContext: InvocationContext,
     llmRequest: LlmRequest,
   ): AsyncGenerator<Event, void, void> {
-    if (!isLlmAgent(invocationContext.agent)) {
+    const agent = invocationContext.agent;
+    if (!isLlmAgent(agent)) {
       return;
     }
 
-    if (!invocationContext.agent.codeExecutor) {
+    const codeExecutor = resolveCodeExecutor(invocationContext, agent);
+    if (!codeExecutor) {
       return;
     }
 
@@ -58,20 +71,20 @@ export class CodeExecutionRequestProcessor extends BaseLlmRequestProcessor {
       yield event;
     }
 
-    if (!isBaseCodeExecutor(invocationContext.agent.codeExecutor)) {
+    if (!isBaseCodeExecutor(codeExecutor)) {
       return;
     }
 
     for (const content of llmRequest.contents) {
-      const delimiters: [string, string] = invocationContext.agent.codeExecutor
-        .codeBlockDelimiters.length
-        ? invocationContext.agent.codeExecutor.codeBlockDelimiters[0]
+      const delimiters: [string, string] = codeExecutor.codeBlockDelimiters
+        .length
+        ? codeExecutor.codeBlockDelimiters[0]
         : ['', ''];
 
       convertCodeExecutionParts(
         content,
         delimiters,
-        invocationContext.agent.codeExecutor.executionResultDelimiters,
+        codeExecutor.executionResultDelimiters,
       );
     }
   }
@@ -252,7 +265,7 @@ async function* runPreProcessor(
     return;
   }
 
-  const codeExecutor = agent.codeExecutor;
+  const codeExecutor = resolveCodeExecutor(invocationContext, agent);
 
   if (!codeExecutor || !isBaseCodeExecutor(codeExecutor)) {
     return;
@@ -338,6 +351,7 @@ async function* runPreProcessor(
         executionId,
       },
     });
+    logger.debug(`Executed code:\n\`\`\`\n${codeStr}\n\`\`\``);
 
     // Update the processing results to code executor context
     activeContext.updateCodeExecutionResult({
@@ -361,9 +375,139 @@ async function* runPreProcessor(
   }
 }
 
+const SAFE_IMAGE_EXTENSION_PATTERN =
+  /^(?!.*\.\.)[A-Za-z0-9](?:[A-Za-z0-9.+-]{0,62}[A-Za-z0-9])?$/;
+
+function formatLocalTimestamp(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  const seconds = String(date.getSeconds()).padStart(2, '0');
+  return `${year}${month}${day}_${hours}${minutes}${seconds}`;
+}
+
+function extractImageExtension(mimeType: string): string {
+  const subtype = mimeType.slice('image/'.length).split(';', 1)[0].trim();
+  return SAFE_IMAGE_EXTENSION_PATTERN.test(subtype) ? subtype : 'bin';
+}
+
+function splitFileExtension(fileName: string): [string, string] {
+  const lastDot = fileName.lastIndexOf('.');
+  if (lastDot <= 0) {
+    return [fileName, ''];
+  }
+  return [fileName.slice(0, lastDot), fileName.slice(lastDot)];
+}
+
+function uniqueFileName(fileName: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(fileName)) {
+    return fileName;
+  }
+  const [stem, ext] = splitFileExtension(fileName);
+  let n = 1;
+  while (taken.has(`${stem}_${n}${ext}`)) {
+    n++;
+  }
+  return `${stem}_${n}${ext}`;
+}
+
+async function saveBuiltInCodeExecutorImages({
+  invocationContext,
+  agentName,
+  parts,
+}: {
+  invocationContext: InvocationContext;
+  agentName: string;
+  parts: Part[];
+}): Promise<Event | undefined> {
+  const imageParts: Array<{
+    index: number;
+    inlineData: NonNullable<Part['inlineData']>;
+    mimeType: string;
+  }> = [];
+
+  for (let i = 0; i < parts.length; i++) {
+    const inlineData = parts[i].inlineData;
+    const mimeType = inlineData?.mimeType;
+    if (
+      inlineData &&
+      typeof mimeType === 'string' &&
+      mimeType.toLowerCase().startsWith('image/')
+    ) {
+      imageParts.push({index: i, inlineData, mimeType});
+    }
+  }
+
+  if (imageParts.length === 0) {
+    return undefined;
+  }
+
+  const artifactService = invocationContext.artifactService;
+  if (!artifactService) {
+    throw new Error('Artifact service is not initialized.');
+  }
+
+  for (const {inlineData} of imageParts) {
+    if (typeof inlineData.data !== 'string') {
+      throw new TypeError(
+        'Generated image artifact data must be a base64 string.',
+      );
+    }
+  }
+
+  const eventActions = createEventActions();
+  const savedNames = new Set<string>();
+  const replacements: Array<{index: number; fileName: string}> = [];
+
+  for (const {index, inlineData, mimeType} of imageParts) {
+    const baseName = isSafeSessionArtifactFilename(inlineData.displayName)
+      ? inlineData.displayName
+      : `${formatLocalTimestamp(new Date())}.${extractImageExtension(mimeType)}`;
+    const fileName = uniqueFileName(baseName, savedNames);
+
+    const version = await artifactService.saveArtifact({
+      filename: fileName,
+      artifact: {
+        inlineData: {
+          data: inlineData.data,
+          mimeType,
+        },
+      },
+    });
+
+    savedNames.add(fileName);
+    Object.defineProperty(eventActions.artifactDelta, fileName, {
+      value: version,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    replacements.push({index, fileName});
+  }
+
+  // Replace slots with new Part objects instead of mutating in place so
+  // previously yielded partial events retain their original inlineData.
+  for (const {index, fileName} of replacements) {
+    const {inlineData: _removed, ...rest} = parts[index];
+    parts[index] = {
+      ...rest,
+      text: `Saved as artifact: ${fileName}. `,
+    };
+  }
+
+  return createEvent({
+    invocationId: invocationContext.invocationId,
+    author: agentName,
+    branch: invocationContext.branch,
+    actions: eventActions,
+  });
+}
+
 /**
- * Post-processes the model response by extracting and executing the first code
- * block.
+ * Post-processes the model response by saving built-in executor images as
+ * artifacts or extracting and executing the first code block.
  *
  * @param invocationContext The invocation context
  * @param llmResponse The LLM response to process
@@ -379,7 +523,7 @@ async function* runPostProcessor(
     return;
   }
 
-  const codeExecutor = agent.codeExecutor;
+  const codeExecutor = resolveCodeExecutor(invocationContext, agent);
 
   if (!codeExecutor || !isBaseCodeExecutor(codeExecutor)) {
     return;
@@ -390,6 +534,14 @@ async function* runPostProcessor(
   }
 
   if (isBuiltInCodeExecutor(codeExecutor)) {
+    const artifactEvent = await saveBuiltInCodeExecutorImages({
+      invocationContext,
+      agentName: agent.name,
+      parts: llmResponse.content.parts ?? [],
+    });
+    if (artifactEvent) {
+      yield artifactEvent;
+    }
     return;
   }
 
@@ -441,6 +593,7 @@ async function* runPostProcessor(
       executionId,
     },
   });
+  logger.debug(`Executed code:\n\`\`\`\n${codeStr}\n\`\`\``);
 
   activeContext.updateCodeExecutionResult({
     invocationId: invocationContext.invocationId,
@@ -548,7 +701,10 @@ function getOrSetExecutionId(
 ): string | undefined {
   const agent = invocationContext.agent;
 
-  if (!isLlmAgent(agent) || !agent.codeExecutor?.stateful) {
+  if (
+    !isLlmAgent(agent) ||
+    !resolveCodeExecutor(invocationContext, agent)?.stateful
+  ) {
     return undefined;
   }
 

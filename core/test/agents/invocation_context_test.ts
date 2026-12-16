@@ -1625,4 +1625,156 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
       ),
     ).toEqual({isPaused: false, hasUserEventAfterCall: true});
   });
+
+  it('resets states of sibling and nested sub-agents without clearing root state or failing on missing agents', () => {
+    const subSubAgent1 = new LoopAgent({name: 'subSubAgent1'});
+    const subAgent1 = new LoopAgent({
+      name: 'subAgent1',
+      subAgents: [subSubAgent1],
+    });
+    const subAgent2 = new LoopAgent({name: 'subAgent2'});
+    const rootAgent = new LoopAgent({
+      name: 'rootAgent',
+      subAgents: [subAgent1, subAgent2],
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-reset-sub',
+      agent: rootAgent,
+      session: createSession({id: 'sess-reset-sub', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 0}});
+    ctx.setAgentState('subAgent1', {agentState: {step: 1}});
+    ctx.setAgentState('subAgent2', {endOfAgent: true});
+    ctx.setAgentState('subSubAgent1', {agentState: {step: 2}});
+
+    ctx.resetSubAgentStates('rootAgent');
+
+    expect(Object.hasOwn(ctx.agentStates, 'rootAgent')).toBe(true);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subSubAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subSubAgent1')).toBe(false);
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 3}});
+    ctx.resetSubAgentStates('unknownAgent');
+    expect(ctx.agentStates['rootAgent']).toEqual({step: 3});
+
+    const agentLessCtx = new InvocationContext({
+      invocationId: 'inv-no-agent',
+      session: createSession({id: 'sess-no-agent', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    expect(() => agentLessCtx.resetSubAgentStates('rootAgent')).not.toThrow();
+  });
+
+  it('excludes rewound events from getEvents, getUnresolvedLongRunningCallIds, and pause-state helpers', () => {
+    const inv1Call = createEvent({
+      id: 'evt-inv1-call',
+      invocationId: 'inv-1',
+      author: 'worker',
+      branch: 'branchA',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-lro-1', name: 'longTask', args: {}}}],
+      },
+      longRunningToolIds: ['fc-lro-1'],
+    });
+    const inv2BranchCall = createEvent({
+      id: 'evt-inv2-branch-call',
+      invocationId: 'inv-2',
+      author: 'worker',
+      branch: 'branchA',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-rewound', name: 'toolA', args: {}}}],
+      },
+    });
+    const inv2EndOfAgent = createEvent({
+      id: 'evt-inv2-end',
+      invocationId: 'inv-1',
+      author: 'worker',
+      branch: 'branchA',
+      content: {role: 'model', parts: [{text: 'completed wrong'}]},
+      actions: createEventActions({endOfAgent: true}),
+    });
+    const inv2SubBranchUser = createEvent({
+      id: 'evt-inv2-sub-user',
+      invocationId: 'inv-2',
+      author: 'user',
+      branch: 'agent.nodeTool@fc-lro-1',
+      content: {role: 'user', parts: [{text: 'rewound sub-branch input'}]},
+    });
+    const rewindMarker = createEvent({
+      id: 'evt-rewind-marker',
+      invocationId: 'inv-rewind',
+      author: 'user',
+      actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+    });
+    const inv3UserResponseForRewoundCall = createEvent({
+      id: 'evt-inv3-user-fr',
+      invocationId: 'inv-3',
+      author: 'user',
+      branch: 'branchA',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-rewound',
+              name: 'toolA',
+              response: {ok: true},
+            },
+          },
+        ],
+      },
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-1',
+      branch: 'branchA',
+      session: createSession({
+        id: 'sess-rewind-ctx',
+        appName: 'rewind-ctx-app',
+        events: [
+          inv1Call,
+          inv2BranchCall,
+          inv2EndOfAgent,
+          inv2SubBranchUser,
+          rewindMarker,
+          inv3UserResponseForRewoundCall,
+        ],
+      }),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    expect(ctx.getEvents()).toEqual([inv1Call, inv3UserResponseForRewoundCall]);
+    expect(ctx.getEvents({currentInvocation: true})).toEqual([inv1Call]);
+    expect(ctx.getEvents({currentBranch: true})).toEqual([inv1Call]);
+    expect(
+      ctx.getEvents({currentInvocation: true, currentBranch: true}),
+    ).toEqual([inv1Call]);
+
+    ctx.populateInvocationAgentStates();
+    expect(Object.hasOwn(ctx.endOfAgents, 'worker')).toBe(true);
+    expect(ctx.endOfAgents['worker']).toBe(false);
+
+    expect(ctx.getUnresolvedLongRunningCallIds(inv1Call)).toEqual(['fc-lro-1']);
+    expect(ctx.shouldPauseInvocation(inv1Call)).toBe(true);
+
+    const rootCtx = ctx.clone({branch: undefined});
+    expect(getTrailingCallPauseState(ctx)).toEqual({
+      isPaused: true,
+      hasUserEventAfterCall: false,
+    });
+    expect(hasPausedTrailingEvent(ctx)).toBe(true);
+    expect(isLastBranchEventPaused(rootCtx)).toBe(true);
+  });
 });

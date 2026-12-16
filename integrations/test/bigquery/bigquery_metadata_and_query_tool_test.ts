@@ -14,30 +14,32 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
-  ANALYZE_CONTRIBUTION_DESCRIPTION,
   analyzeContribution,
   type AnalyzeContributionArgs,
-  analyzeContributionParameters,
   BIGQUERY_USER_AGENT,
   type BigQueryAuthClient,
   BigQueryClient,
   type BigQueryConnectionProperty,
   BigQueryCredentialsConfig,
   type BigQueryDryRunResult,
+  type BigQueryJobReference,
   BigQueryToolConfig,
   type BigQueryToolConfigOptions,
+  detectAnomalies,
+  type DetectAnomaliesArgs,
   executeSql,
   type ExecuteSqlDryRunResult,
   type ExecuteSqlDryRunSuccessResult,
   type ExecuteSqlQueryResult,
   forecast,
-  FORECAST_DESCRIPTION,
   type ForecastArgs,
-  forecastParameters,
   getBigQueryClient,
   getDatasetInfo,
   getExecuteSql,
   getExecuteSqlDescription,
+  getJobInfo,
+  type GetJobInfoArgs,
+  getJobInfoParameters,
   getTableInfo,
   type GoogleOAuthCredentials,
   listDatasetIds,
@@ -46,12 +48,21 @@ import {
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  ANALYZE_CONTRIBUTION_DESCRIPTION,
+  analyzeContributionParameters,
+  DETECT_ANOMALIES_DESCRIPTION,
+  detectAnomaliesParameters,
+  FORECAST_DESCRIPTION,
+  forecastParameters,
+} from '../../src/bigquery/query_tool.js';
 
-import type {
-  BigQuerySdkClient,
-  BigQuerySdkJob,
-  BigQuerySdkModule,
-  InternalGetBigQueryClientOptions,
+import {
+  assertSafeBigQueryJobId,
+  type BigQuerySdkClient,
+  type BigQuerySdkJob,
+  type BigQuerySdkModule,
+  type InternalGetBigQueryClientOptions,
 } from '../../src/bigquery/client.js';
 
 function createSessionToolContext(
@@ -1048,6 +1059,91 @@ describe('getBigQueryClient and BigQueryClient', () => {
       expect(capturedProjectIds).toEqual(['override-proj', 'client-proj']);
     },
   );
+
+  it('validates job IDs and delegates getJob with overrides and fallbacks', async () => {
+    const projects: unknown[] = [];
+    const mk = (
+      job?: BigQuerySdkClient['job'],
+      location?: string,
+      sdkLoader?: InternalGetBigQueryClientOptions['sdkLoader'],
+    ) => {
+      class Fake implements BigQuerySdkClient {
+        constructor(o: Record<string, unknown>) {
+          projects.push(o['projectId']);
+        }
+        getDatasets = async (): Promise<[[]]> => [[]];
+        dataset = () => ({});
+        query = async (): Promise<[[]]> => [[]];
+        createQueryJob = async (): Promise<[BigQuerySdkJob]> => [{id: 'j'}];
+        job = job;
+      }
+      const opts: InternalGetBigQueryClientOptions = {
+        projectId: 'p0',
+        location,
+        sdkLoader: sdkLoader ?? (async () => ({BigQuery: Fake})),
+      };
+      return getBigQueryClient(opts);
+    };
+
+    expect(assertSafeBigQueryJobId('bquxjob_1234')).toBe('bquxjob_1234');
+    expect(assertSafeBigQueryJobId('j'.repeat(1024))).toBe('j'.repeat(1024));
+    const badIds = [
+      '',
+      'j'.repeat(1025),
+      ...'job.1|.|..|p:US.j|j:cancel|j/1|j\\1|j?x=1|j#f|j%20|j 1|j\x001|j\n1|j\x7f1'.split(
+        '|',
+      ),
+      123,
+      null,
+      undefined,
+    ];
+    for (const bad of badIds)
+      expect(() => assertSafeBigQueryJobId(bad, 'job_id')).toThrow(
+        InputValidationError,
+      );
+
+    const jobs: Record<string, BigQuerySdkJob> = {
+      api: {get: async () => [{metadata: {id: 'r'}}, {id: 'api'}]},
+      resolved: {get: async () => [{metadata: {id: 'r'}}]},
+      meta: {getMetadata: async () => [{id: 'm'}, {statusCode: 200}]},
+      static: {metadata: {id: 's'}},
+      empty: {},
+    };
+    const jobSpy = vi.fn((id: string) => jobs[id] ?? {});
+    const client = mk(jobSpy, 'US');
+    const ref: BigQueryJobReference = {
+      projectId: 'p2',
+      jobId: 'api',
+      location: 'EU',
+    };
+    const cases: Array<[BigQueryJobReference, Record<string, unknown>]> = [
+      [ref, {id: 'api'}],
+      [{jobId: 'resolved', location: ''}, {id: 'r'}],
+      [{jobId: 'meta'}, {id: 'm'}],
+      [{jobId: 'static'}, {id: 's'}],
+      [{jobId: 'empty'}, {}],
+    ];
+    for (const [r, exp] of cases) expect(await client.getJob(r)).toEqual(exp);
+    expect(projects).toEqual(['p2', 'p0']);
+    expect(jobSpy).toHaveBeenNthCalledWith(1, 'api', {location: 'EU'});
+    expect(jobSpy).toHaveBeenNthCalledWith(2, 'resolved', {location: 'US'});
+    const noLoc = vi.fn(() => ({metadata: {id: 's'}}));
+    expect(await mk(noLoc).getJob({jobId: 'j1'})).toEqual({id: 's'});
+    expect(noLoc).toHaveBeenCalledWith('j1', undefined);
+    await expect(mk().getJob({jobId: 'j1'})).rejects.toThrow(
+      'does not support job().',
+    );
+    const sdkLoader = vi.fn();
+    const guarded = mk(undefined, 'US', sdkLoader);
+    for (const r of [
+      {projectId: 'p:bad', jobId: 'j'},
+      {location: 'bad loc', jobId: 'j'},
+      {jobId: 'p:US.j'},
+    ]) {
+      await expect(guarded.getJob(r)).rejects.toThrow(InputValidationError);
+    }
+    expect(sdkLoader).not.toHaveBeenCalled();
+  });
 });
 
 describe('BigQuery metadata tools', () => {
@@ -1237,6 +1333,7 @@ describe('BigQuery metadata tools', () => {
       const getDatasetSpy = vi.spyOn(BigQueryClient.prototype, 'getDataset');
       const listTablesSpy = vi.spyOn(BigQueryClient.prototype, 'listTables');
       const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+      const getJobSpy = vi.spyOn(BigQueryClient.prototype, 'getJob');
 
       const results = await Promise.all([
         listDatasetIds({
@@ -1259,6 +1356,11 @@ describe('BigQuery metadata tools', () => {
           table_id: 'valid_tbl',
           credentials: mockCredentials,
         }),
+        getJobInfo({
+          project_id: invalidProjectId,
+          job_id: 'valid_job',
+          credentials: mockCredentials,
+        }),
       ]);
 
       for (const result of results) {
@@ -1271,6 +1373,7 @@ describe('BigQuery metadata tools', () => {
       expect(getDatasetSpy).not.toHaveBeenCalled();
       expect(listTablesSpy).not.toHaveBeenCalled();
       expect(getTableSpy).not.toHaveBeenCalled();
+      expect(getJobSpy).not.toHaveBeenCalled();
     },
   );
 
@@ -1435,6 +1538,16 @@ describe('BigQuery metadata tools', () => {
         );
         return {id: 'tbl1'};
       });
+    const getJobSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getJob')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.projectId).toBe('my_project_id');
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent get_job_info`,
+        );
+        return {id: 'job1'};
+      });
 
     await expect(
       listDatasetIds({
@@ -1468,11 +1581,20 @@ describe('BigQuery metadata tools', () => {
         settings,
       }),
     ).resolves.toEqual({id: 'tbl1'});
+    await expect(
+      getJobInfo({
+        project_id: 'my_project_id',
+        job_id: 'job1',
+        credentials: mockCredentials,
+        settings,
+      }),
+    ).resolves.toEqual({id: 'job1'});
 
     expect(listDatasetsSpy).toHaveBeenCalledOnce();
     expect(getDatasetSpy).toHaveBeenCalledOnce();
     expect(listTablesSpy).toHaveBeenCalledOnce();
     expect(getTableSpy).toHaveBeenCalledOnce();
+    expect(getJobSpy).toHaveBeenCalledOnce();
   });
 
   it('prefers settings over deprecated config and validates plain metadata tool options', async () => {
@@ -1560,6 +1682,58 @@ describe('BigQuery metadata tools', () => {
     });
     expect(result).toEqual(['ds1']);
     expect(listDatasetsSpy).toHaveBeenCalledOnce();
+  });
+
+  it('exports getJobInfoParameters, gets job metadata with env fallback, and handles errors/abort', async () => {
+    expect(
+      getJobInfoParameters.parse({project_id: 'p', job_id: 'j'}).job_id,
+    ).toBe('j');
+    expect(() => getJobInfoParameters.parse({project_id: 'p'})).toThrow();
+    const seen: Array<string | undefined> = [];
+    const spy = vi
+      .spyOn(BigQueryClient.prototype, 'getJob')
+      .mockImplementation(
+        async (r) => (
+          seen.push(r.projectId),
+          {id: `${r.projectId ?? 'none'}:${r.jobId}`}
+        ),
+      );
+    try {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-p');
+      const args: GetJobInfoArgs = {
+        project_id: 'p',
+        job_id: 'j1',
+        credentials: mockCredentials,
+      };
+      expect(await getJobInfo(args)).toEqual({id: 'p:j1'});
+      expect(await getJobInfo({job_id: 'j2'})).toEqual({id: 'env-p:j2'});
+      expect(await getJobInfo({project_id: '', job_id: 'j3'})).toEqual({
+        id: 'env-p:j3',
+      });
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+      expect(await getJobInfo({job_id: 'j4'})).toEqual({id: 'none:j4'});
+      expect(seen).toEqual(['p', 'env-p', 'env-p', undefined]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const invalid = await getJobInfo({project_id: 'p', job_id: 'p:US.j'});
+    expect(invalid).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringMatching(/job_id/),
+    });
+    expect(spy).toHaveBeenCalledTimes(4);
+    spy.mockRejectedValueOnce(new Error('Not found'));
+    expect(await getJobInfo({project_id: 'p', job_id: 'm'})).toEqual({
+      status: 'ERROR',
+      error_details: 'Not found',
+    });
+    const ctl = new AbortController();
+    const reason = new DOMException('Aborted', 'AbortError');
+    spy.mockImplementationOnce(async () => (ctl.abort(reason), {}));
+    const ctx = createSessionToolContext('ja', {}, {abortSignal: ctl.signal});
+    await expect(getJobInfo({project_id: 'p', job_id: 'j1'}, ctx)).rejects.toBe(
+      reason,
+    );
   });
 });
 
@@ -5678,5 +5852,253 @@ ${inputData}
       ),
     ).rejects.toBe(insightsReason);
     expect(querySpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('detectAnomalies query tool', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  const baseArgs: DetectAnomaliesArgs = {
+    project_id: 'test-project',
+    history_data: 'test-dataset.test-table',
+    times_series_timestamp_col: 'ts_timestamp',
+    times_series_data_col: 'ts_data',
+    credentials: {token: 'test-token', valid: true},
+    settings: new BigQueryToolConfig({writeMode: WriteMode.PROTECTED}),
+  };
+  const anomalyArgs = (overrides: Partial<DetectAnomaliesArgs> = {}) => ({
+    ...baseArgs,
+    ...overrides,
+  });
+  const runAnomaly = (
+    overrides: Partial<DetectAnomaliesArgs> = {},
+    sid = 'anomaly',
+    abortSignal?: AbortSignal,
+  ) =>
+    detectAnomalies(
+      anomalyArgs(overrides),
+      createSessionToolContext(sid, {}, {abortSignal}),
+    );
+
+  const mockProtectedSessionDryRun = (sessionId: string) =>
+    vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (o) => ({
+        statementType:
+          o.createSession || !o.query.includes('CREATE TEMP MODEL')
+            ? 'SELECT'
+            : 'CREATE_MODEL',
+        ...(o.createSession ? {sessionInfo: {sessionId}} : {}),
+        destinationTable: {datasetId: '_anonymous_dataset'},
+      }));
+
+  const modelNameOf = (q: string) =>
+    /CREATE TEMP MODEL (detect_anomalies_model_[0-9a-f_]+)\b/.exec(q)?.[1] ??
+    '';
+
+  it('exports DETECT_ANOMALIES_DESCRIPTION and validates detectAnomaliesParameters', () => {
+    expect(DETECT_ANOMALIES_DESCRIPTION).toContain('ML.DETECT_ANOMALIES');
+    expect(
+      detectAnomaliesParameters.parse(anomalyArgs({horizon: 1000})).horizon,
+    ).toBe(1000);
+    expect(() =>
+      detectAnomaliesParameters.parse({...anomalyArgs(), horizon: 0}),
+    ).toThrow();
+  });
+
+  it('builds CREATE TEMP MODEL with default horizon 1000 and ML.DETECT_ANOMALIES for subquery and table history_data', async () => {
+    const rows = [{ts_timestamp: '2025-01-01', is_anomaly: true}];
+    const dryRunSpy = mockProtectedSessionDryRun('s1');
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(rows)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(rows);
+    const q = (i: number) => querySpy.mock.calls[i]?.[0].query ?? '';
+    const hq = 'SELECT * FROM `test-dataset.test-table`';
+    expect(await runAnomaly({history_data: hq}, 'sub')).toEqual({
+      status: 'SUCCESS',
+      rows,
+    });
+    const m1 = modelNameOf(q(0));
+    expect(m1).toMatch(/^detect_anomalies_model_/);
+    expect(querySpy).toHaveBeenNthCalledWith(1, {
+      query: `\n  CREATE TEMP MODEL ${m1}\n    OPTIONS (MODEL_TYPE = 'ARIMA_PLUS', TIME_SERIES_TIMESTAMP_COL = 'ts_timestamp', TIME_SERIES_DATA_COL = 'ts_data', HORIZON = 1000)\n  AS (\n${hq}\n)\n  `,
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [{key: 'session_id', value: 's1'}],
+    });
+    expect(q(1)).toBe(
+      `\n  SELECT * FROM ML.DETECT_ANOMALIES(MODEL ${m1}, STRUCT(0.95 AS anomaly_prob_threshold)) ORDER BY \`ts_timestamp\`\n  `,
+    );
+    expect(await runAnomaly({}, 'tbl')).toEqual({status: 'SUCCESS', rows});
+    const m2 = modelNameOf(q(2));
+    expect(q(2)).toBe(
+      `\n  CREATE TEMP MODEL ${m2}\n    OPTIONS (MODEL_TYPE = 'ARIMA_PLUS', TIME_SERIES_TIMESTAMP_COL = 'ts_timestamp', TIME_SERIES_DATA_COL = 'ts_data', HORIZON = 1000)\n  AS SELECT * FROM \`test-dataset.test-table\`\n  `,
+    );
+    expect(dryRunSpy).toHaveBeenCalledTimes(5);
+  });
+
+  it('supports custom horizon, hyphenated backticks, target_data modes, zero threshold, and settings forwarding', async () => {
+    mockProtectedSessionDryRun('s-custom');
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} app detect_anomalies`,
+        );
+        return [];
+      });
+    const q = (i: number) => querySpy.mock.calls[i]?.[0].query ?? '';
+    const settings = new BigQueryToolConfig({
+      writeMode: WriteMode.PROTECTED,
+      applicationName: 'app',
+      location: 'us-central1',
+    });
+    const hq = 'SELECT * FROM `ds.h`';
+    const tq = 'SELECT * FROM `ds.t`';
+    expect(
+      await runAnomaly(
+        {
+          history_data: hq,
+          times_series_timestamp_col: 'event-ts',
+          times_series_data_col: 'event-val',
+          times_series_id_cols: ['store-id', 'dim2'],
+          horizon: 20,
+          target_data: tq,
+          anomaly_prob_threshold: 0.8,
+          settings,
+        },
+        'custom',
+      ),
+    ).toEqual({status: 'SUCCESS', rows: []});
+    const m1 = modelNameOf(q(0));
+    expect(q(0)).toBe(
+      `\n  CREATE TEMP MODEL ${m1}\n    OPTIONS (MODEL_TYPE = 'ARIMA_PLUS', TIME_SERIES_TIMESTAMP_COL = 'event-ts', TIME_SERIES_DATA_COL = 'event-val', HORIZON = 20, TIME_SERIES_ID_COL = ['store-id', 'dim2'])\n  AS (\n${hq}\n)\n  `,
+    );
+    expect(q(1)).toBe(
+      `\n  SELECT * FROM ML.DETECT_ANOMALIES(MODEL ${m1}, STRUCT(0.8 AS anomaly_prob_threshold), (\n${tq}\n)) ORDER BY \`store-id\`, \`dim2\`, \`event-ts\`\n  `,
+    );
+
+    expect(
+      await runAnomaly(
+        {
+          times_series_id_cols: [],
+          target_data: 'ds.t',
+          anomaly_prob_threshold: 0,
+          settings,
+        },
+        'tt',
+      ),
+    ).toEqual({
+      status: 'SUCCESS',
+      rows: [],
+    });
+    expect(q(2)).not.toContain('TIME_SERIES_ID_COL');
+    expect(q(3)).toBe(
+      `\n  SELECT * FROM ML.DETECT_ANOMALIES(MODEL ${modelNameOf(q(2))}, STRUCT(0.0 AS anomaly_prob_threshold), (SELECT * FROM \`ds.t\`)) ORDER BY \`ts_timestamp\`\n  `,
+    );
+    expect(await runAnomaly({target_data: '', settings}, 'te')).toEqual({
+      status: 'SUCCESS',
+      rows: [],
+    });
+    expect(q(5)).toBe(
+      `\n  SELECT * FROM ML.DETECT_ANOMALIES(MODEL ${modelNameOf(q(4))}, STRUCT(0.95 AS anomaly_prob_threshold)) ORDER BY \`ts_timestamp\`\n  `,
+    );
+  });
+
+  it('returns target_data subquery validation error and rejects invalid inputs before executing queries', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValueOnce({statementType: 'SCRIPT'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+    expect(
+      await runAnomaly(
+        {target_data: 'SELECT 1) ; DROP TABLE ds.t; SELECT * FROM (SELECT 1'},
+        'bad-t',
+      ),
+    ).toEqual({
+      status: 'ERROR',
+      error_details: 'Subquery must be a SELECT statement.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    dryRunSpy.mockClear();
+    const blocked = new BigQueryToolConfig({writeMode: WriteMode.BLOCKED});
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{target_data: 'bad; drop'}, 'Invalid BigQuery identifier'],
+      [{target_data: 123}, 'Invalid BigQuery identifier: 123'],
+      [{times_series_timestamp_col: 'ds:col'}, 'Invalid BigQuery identifier'],
+      [{times_series_data_col: null}, 'Invalid BigQuery identifier: null'],
+      [{times_series_id_cols: ['valid', 'tbl.col']}, 'valid identifiers'],
+      [{times_series_id_cols: ['dim1', 123]}, 'must be strings'],
+      [{anomaly_prob_threshold: 'bad'}, 'must be a number'],
+      [{anomaly_prob_threshold: Number.NaN}, 'must be a number'],
+      [{anomaly_prob_threshold: -0.1}, 'in [0, 1)'],
+      [{anomaly_prob_threshold: 1}, 'in [0, 1)'],
+      [
+        {history_data: 'SELECT 1', target_data: 'SELECT 1', settings: blocked},
+        'not allowed',
+      ],
+    ];
+    for (const [overrides, expected] of cases) {
+      expect(
+        await detectAnomalies(Object.assign({...baseArgs}, overrides)),
+      ).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining(expected),
+      });
+    }
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('copies WriteMode.ALLOWED to PROTECTED, handles training error, and propagates abortSignal', async () => {
+    const dryRunSpy = mockProtectedSessionDryRun('s-allowed');
+    const twoRows = [{is_anomaly: true}, {is_anomaly: false}];
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(twoRows);
+    const cfg = new BigQueryToolConfig({
+      writeMode: WriteMode.ALLOWED,
+      maxQueryResultRows: 2,
+      applicationName: 'app',
+      computeProjectId: 'p',
+      location: 'EU',
+    });
+    expect(
+      await runAnomaly({project_id: 'p', settings: cfg}, 'allowed'),
+    ).toEqual({
+      status: 'SUCCESS',
+      rows: twoRows,
+      result_is_likely_truncated: true,
+    });
+    expect(cfg.writeMode).toBe(WriteMode.ALLOWED);
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(querySpy).toHaveBeenNthCalledWith(2, {
+      query: expect.stringContaining('ML.DETECT_ANOMALIES('),
+      projectId: 'p',
+      maxResults: 2,
+      connectionProperties: [{key: 'session_id', value: 's-allowed'}],
+    });
+    querySpy
+      .mockClear()
+      .mockRejectedValueOnce(new Error('Model training failed'));
+    expect(await runAnomaly({}, 'fail')).toEqual({
+      status: 'ERROR',
+      error_details: 'Model training failed',
+    });
+    expect(querySpy).toHaveBeenCalledOnce();
+    const ctl = new AbortController();
+    const reason = new DOMException('Aborted', 'AbortError');
+    querySpy
+      .mockClear()
+      .mockImplementationOnce(async () => (ctl.abort(reason), []));
+    await expect(runAnomaly({}, 'abort', ctl.signal)).rejects.toBe(reason);
   });
 });

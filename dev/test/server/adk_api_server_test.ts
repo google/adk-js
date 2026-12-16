@@ -7,6 +7,7 @@
 import {AGENT_CARD_PATH, AgentCard} from '@a2a-js/sdk';
 import * as adk from '@google/adk';
 import {
+  AlreadyExistsError,
   App,
   BaseAgent,
   BaseArtifactService,
@@ -100,6 +101,7 @@ import {
   type UpdateMemoryRequest,
   type UpdateSessionRequest,
 } from '../../src/server/adk_api_server.js';
+import {validateUrlPrefix} from '../../src/server/path_validation_utils.js';
 import type {CreateSessionBody} from '../../src/server/session_event_utils.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
@@ -729,20 +731,24 @@ describe('AdkWebServer', () => {
       expect(response.data?.state).toEqual({foo: 'bar'});
     });
 
-    it('should return 400 if session with given id already exists', async () => {
+    it('returns 409 if session with given id already exists', async () => {
       await sessionService.createSession({
         appName: 'testApp',
         userId: 'testUser',
         sessionId: 'sessionId',
       });
 
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
       try {
-        await client.post(
-          '/apps/testApp/users/testUser/sessions/sessionId',
-          {},
-        );
-      } catch (e: unknown) {
-        expect((e as {response: {status: number}}).response.status).toBe(400);
+        await expect(
+          client.post('/apps/testApp/users/testUser/sessions/sessionId', {}),
+        ).rejects.toMatchObject({
+          response: {status: 409},
+          message: 'Session already exists: sessionId',
+        });
+        expect(getSessionSpy).not.toHaveBeenCalled();
+      } finally {
+        getSessionSpy.mockRestore();
       }
     });
 
@@ -1026,7 +1032,7 @@ describe('AdkWebServer', () => {
           state: {},
         }),
       ).rejects.toMatchObject({
-        response: {status: 400},
+        response: {status: 409},
         message: expect.stringContaining('Session already exists'),
       });
     });
@@ -1045,7 +1051,7 @@ describe('AdkWebServer', () => {
           state: {overwritten: true},
         }),
       ).rejects.toMatchObject({
-        response: {status: 400},
+        response: {status: 409},
         message: expect.stringContaining('Session already exists: existing'),
       });
 
@@ -1053,6 +1059,71 @@ describe('AdkWebServer', () => {
         appName: 'testApp',
         userId: 'testUser',
         sessionId: 'existing',
+      });
+      expect(stored?.state).toEqual({original: true});
+    });
+
+    it('returns 409 when POST /sessions/:sessionId creates a duplicate without pre-checking getSession', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-path-id',
+        state: {original: true},
+      });
+
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+
+      try {
+        await expect(
+          client.post('/apps/testApp/users/testUser/sessions/race-path-id', {
+            state: {overwritten: true},
+          }),
+        ).rejects.toMatchObject({
+          response: {status: 409},
+          message: 'Session already exists: race-path-id',
+        });
+        expect(getSessionSpy).not.toHaveBeenCalled();
+      } finally {
+        getSessionSpy.mockRestore();
+      }
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-path-id',
+      });
+      expect(stored?.state).toEqual({original: true});
+    });
+
+    it('returns 409 when POST /sessions creates a duplicate without pre-checking getSession', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-body-id',
+        state: {original: true},
+      });
+
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+
+      try {
+        await expect(
+          client.post('/apps/testApp/users/testUser/sessions', {
+            sessionId: 'race-body-id',
+            state: {overwritten: true},
+          }),
+        ).rejects.toMatchObject({
+          response: {status: 409},
+          message: 'Session already exists: race-body-id',
+        });
+        expect(getSessionSpy).not.toHaveBeenCalled();
+      } finally {
+        getSessionSpy.mockRestore();
+      }
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-body-id',
       });
       expect(stored?.state).toEqual({original: true});
     });
@@ -2952,6 +3023,259 @@ describe('AdkWebServer', () => {
       );
       expect(runtimeRes.status).toBe(404);
     });
+
+    const withPrefixServer = async (
+      options: Partial<ServerOptions>,
+      fn: (srv: AdkApiServer) => Promise<void>,
+    ): Promise<void> => {
+      let prefixServer: AdkApiServer | undefined;
+      try {
+        prefixServer = new AdkApiServer({
+          agentLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+          ...options,
+        });
+        await prefixServer.start();
+        await fn(prefixServer);
+      } finally {
+        await prefixServer?.stop();
+      }
+    };
+
+    const probeWsUpgrade = (
+      serverUrl: string,
+      reqPath: string,
+      headers: Record<string, string> = {},
+    ): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(new URL(reqPath, serverUrl), {
+          headers: {
+            Connection: 'Upgrade',
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Key':
+              Buffer.from('1234567890123456').toString('base64'),
+            'Sec-WebSocket-Version': '13',
+            ...headers,
+          },
+        });
+        req.on('upgrade', (_res, socket) => {
+          socket.on('error', () => {});
+          socket.destroy();
+          resolve(101);
+        });
+        req.on('response', (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+    it('serves dev-ui redirects, runtime-config.json, and prefix-stripped or retained routes for urlPrefix', async () => {
+      const tempStaticDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-url-prefix-static-'),
+      );
+      fs.writeFileSync(
+        path.join(tempStaticDir, 'index.html'),
+        '<app-root>prefix-test</app-root>',
+        'utf-8',
+      );
+      const originalStatic = express.static;
+      const staticSpy = vi
+        .spyOn(express, 'static')
+        .mockImplementation((_root, staticOpts) =>
+          originalStatic(tempStaticDir, staticOpts),
+        );
+      try {
+        await withPrefixServer(
+          {
+            serveDebugUI: true,
+            urlPrefix: '/adk/',
+            logoText: 'ACME',
+            logoImageUrl: 'https://example.com/logo.png',
+          },
+          async (srv) => {
+            for (const pathPrefix of ['', '/adk']) {
+              const rootQueryRes = await fetch(
+                `${srv.url}${pathPrefix || '/'}?app=myApp`,
+                {redirect: 'manual'},
+              );
+              expect(rootQueryRes.status).toBe(302);
+              expect(rootQueryRes.headers.get('location')).toBe(
+                '/adk/dev-ui/?app=myApp',
+              );
+
+              const devUiRes = await fetch(
+                `${srv.url}${pathPrefix}/dev-ui?app=myApp`,
+                {redirect: 'manual'},
+              );
+              expect(devUiRes.status).toBe(302);
+              expect(devUiRes.headers.get('location')).toBe(
+                '/adk/dev-ui/?app=myApp',
+              );
+
+              const devUiSlashRes = await fetch(
+                `${srv.url}${pathPrefix}/dev-ui/`,
+                {redirect: 'manual'},
+              );
+              expect(devUiSlashRes.status).toBe(200);
+              expect(await devUiSlashRes.text()).toContain('prefix-test');
+
+              const runtimeRes = await fetch(
+                `${srv.url}${pathPrefix}/dev-ui/assets/config/runtime-config.json`,
+              );
+              expect(runtimeRes.status).toBe(200);
+              expect(runtimeRes.headers.get('cache-control')).toBe('no-store');
+              expect(await runtimeRes.json()).toEqual({
+                backendUrl: '/adk',
+                logo: {text: 'ACME', imageUrl: 'https://example.com/logo.png'},
+              });
+            }
+            expect((await fetch(`${srv.url}/adk/list-apps`)).status).toBe(200);
+            expect((await fetch(`${srv.url}/ADK/list-apps`)).status).toBe(404);
+            expect((await fetch(`${srv.url}/adk-other/list-apps`)).status).toBe(
+              404,
+            );
+          },
+        );
+
+        await withPrefixServer(
+          {serveDebugUI: true, urlPrefix: ''},
+          async (srv) => {
+            const rootQueryRes = await fetch(`${srv.url}/?app=myApp`, {
+              redirect: 'manual',
+            });
+            expect(rootQueryRes.status).toBe(302);
+            expect(rootQueryRes.headers.get('location')).toBe(
+              '/dev-ui/?app=myApp',
+            );
+
+            const devUiRes = await fetch(`${srv.url}/dev-ui?app=myApp`, {
+              redirect: 'manual',
+            });
+            expect(devUiRes.status).toBe(302);
+            expect(devUiRes.headers.get('location')).toBe('/dev-ui/?app=myApp');
+
+            const runtimeRes = await fetch(
+              `${srv.url}/dev-ui/assets/config/runtime-config.json`,
+            );
+            expect(await runtimeRes.json()).toEqual({backendUrl: ''});
+          },
+        );
+      } finally {
+        staticSpy.mockRestore();
+        fs.rmSync(tempStaticDir, {recursive: true, force: true});
+      }
+    });
+
+    it('routes prefix-retained HTTP, auth, A2A, and /run_live WebSocket requests when serveDebugUI is false', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 'ws1',
+      });
+      await withPrefixServer(
+        {
+          serveDebugUI: false,
+          urlPrefix: '/api/v1/',
+          a2a: true,
+          authToken: 'api-tok',
+          a2aAuthToken: 'a2a-tok',
+        },
+        async (srv) => {
+          expect((await fetch(`${srv.url}/api/v1`)).status).toBe(200);
+          expect((await fetch(`${srv.url}/api/v1/health`)).status).toBe(200);
+
+          for (const cardPath of [
+            `/api/v1/a2a/testApp/${AGENT_CARD_PATH}`,
+            `/a2a/testApp/${AGENT_CARD_PATH}`,
+          ]) {
+            const cardRes = await fetch(`${srv.url}${cardPath}`);
+            expect(cardRes.status).toBe(200);
+            expect(await cardRes.json()).toEqual(
+              expect.objectContaining({
+                url: `${srv.url}/api/v1/a2a/testApp/jsonrpc`,
+                additionalInterfaces: expect.arrayContaining([
+                  {
+                    url: `${srv.url}/api/v1/a2a/testApp/jsonrpc`,
+                    transport: 'JSONRPC',
+                  },
+                  {
+                    url: `${srv.url}/api/v1/a2a/testApp/rest`,
+                    transport: 'HTTP+JSON',
+                  },
+                ]),
+              }),
+            );
+          }
+
+          expect((await fetch(`${srv.url}/api/v1/list-apps`)).status).toBe(401);
+          const apiHeaders = {Authorization: 'Bearer api-tok'};
+          const appsRes = await fetch(`${srv.url}/api/v1/list-apps`, {
+            headers: apiHeaders,
+          });
+          expect(appsRes.status).toBe(200);
+          expect(await appsRes.json()).toEqual(['testApp']);
+          // 400 (from parseStrictVersionParam) rather than 404 (missing artifact)
+          // verifies req.query survives urlPrefix stripping.
+          expect(
+            (
+              await fetch(
+                `${srv.url}/api/v1/apps/testApp/users/u1/sessions/ws1/artifacts/note.txt?version=bad`,
+                {headers: apiHeaders},
+              )
+            ).status,
+          ).toBe(400);
+          expect(
+            (await fetch(`${srv.url}/list-apps`, {headers: apiHeaders})).status,
+          ).toBe(200);
+
+          expect((await sendA2aMessage(`${srv.url}/api/v1`)).status).toBe(401);
+          expect(
+            (await sendA2aMessage(`${srv.url}/api/v1`, 'Bearer a2a-tok'))
+              .status,
+          ).toBe(200);
+          expect((await sendA2aMessage(srv.url, 'Bearer a2a-tok')).status).toBe(
+            200,
+          );
+
+          expect(
+            await probeWsUpgrade(
+              srv.url,
+              '/api/v1/run_live?app_name=testApp&user_id=u1&session_id=ws1',
+              apiHeaders,
+            ),
+          ).toBe(101);
+          expect(
+            await probeWsUpgrade(
+              srv.url,
+              '/run_live?app_name=testApp&user_id=u1&session_id=ws1',
+              apiHeaders,
+            ),
+          ).toBe(101);
+          expect(
+            await probeWsUpgrade(
+              srv.url,
+              '/other/run_live?app_name=testApp&user_id=u1&session_id=ws1',
+              apiHeaders,
+            ),
+          ).toBe(404);
+        },
+      );
+    });
+
+    it('rejects invalid urlPrefix in AdkApiServer constructor even when serveDebugUI is false', () => {
+      expect(
+        () =>
+          new AdkApiServer({
+            agentLoader,
+            serveDebugUI: false,
+            urlPrefix: '//evil.com',
+          }),
+      ).toThrow(InputValidationError);
+    });
   });
 
   describe('Debug Trace', () => {
@@ -3200,6 +3524,54 @@ describe('AdkWebServer', () => {
         );
       } catch (e: unknown) {
         expect((e as {response: {status: number}}).response.status).toBe(404);
+      }
+    });
+
+    it('unwraps App instances before building the event graph', async () => {
+      class GraphAppAgent extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      }
+      const rootAgent = new GraphAppAgent({name: 'wrappedGraphAgent'});
+      const appInstance = new App({name: 'wrappedApp', rootAgent});
+      const appSessionService = new InMemorySessionService();
+      const created = await appSessionService.createSession({
+        appName: 'wrappedApp',
+        userId: 'testUser',
+        sessionId: 'appGraphSession',
+      });
+      const event = createEvent({
+        id: 'appGraphEvent',
+        author: 'wrappedGraphAgent',
+      });
+      await appSessionService.appendEvent({session: created, event});
+
+      const appServer = new AdkApiServer({
+        agentLoader: new MapAgentLoader(new Map([['wrappedApp', appInstance]])),
+        sessionService: appSessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+      });
+      await appServer.start();
+      const appClient = new HttpClient(appServer.url);
+
+      try {
+        const response = await appClient.get<{dotSrc: string}>(
+          '/apps/wrappedApp/users/testUser/sessions/appGraphSession/events/appGraphEvent/graph',
+        );
+        expect(response.status).toBe(200);
+        expect(response.data?.dotSrc).toContain('wrappedGraphAgent');
+      } finally {
+        await appServer.stop();
       }
     });
   });
@@ -4425,6 +4797,65 @@ describe('AdkWebServer', () => {
         expect(response.data?.output.state).toEqual({count: 1});
       });
 
+      it.each(['async_create_session', 'create_session'])(
+        'returns 409 when %s receives a duplicate session_id',
+        async (classMethod) => {
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'dup-engine-id',
+            state: {original: true},
+          });
+
+          await expect(
+            client.post('/api/reasoning_engine', {
+              class_method: classMethod,
+              input: {
+                user_id: 'u1',
+                session_id: 'dup-engine-id',
+                state: {overwritten: true},
+              },
+            }),
+          ).rejects.toMatchObject({
+            response: {status: 409},
+            message: 'Session with id dup-engine-id already exists.',
+          });
+
+          const stored = await sessionService.getSession({
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'dup-engine-id',
+          });
+          expect(stored?.state).toEqual({original: true});
+        },
+      );
+
+      it('returns 500 when AlreadyExistsError is thrown after an agent run starts on /api/reasoning_engine', async () => {
+        const runAsyncSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementationOnce(() => {
+            throw new AlreadyExistsError('resource conflict during run');
+          });
+
+        try {
+          await expect(
+            client.post('/api/reasoning_engine', {
+              class_method: 'query',
+              input: {
+                user_id: 'u1',
+                session_id: 'run-conflict-id',
+                message: 'hi',
+              },
+            }),
+          ).rejects.toMatchObject({
+            response: {status: 500},
+            message: expect.stringContaining('resource conflict during run'),
+          });
+        } finally {
+          runAsyncSpy.mockRestore();
+        }
+      });
+
       it('gets a session with async_get_session', async () => {
         await sessionService.createSession({
           appName: 'testApp',
@@ -4844,6 +5275,70 @@ describe('AdkWebServer', () => {
           }
         },
       );
+
+      it('returns 409 when getOrCreateSession throws AlreadyExistsError before streaming', async () => {
+        const getOrCreateSpy = vi
+          .spyOn(sessionService, 'getOrCreateSession')
+          .mockRejectedValueOnce(
+            new AlreadyExistsError(
+              'Session with id dup-stream-id already exists.',
+            ),
+          );
+
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'async_stream_query',
+              input: {
+                user_id: 'u1',
+                session_id: 'dup-stream-id',
+                message: 'Hello',
+              },
+            }),
+          });
+
+          expect(res.status).toBe(409);
+          expect(await res.json()).toEqual({
+            error: 'Session with id dup-stream-id already exists.',
+          });
+        } finally {
+          getOrCreateSpy.mockRestore();
+        }
+      });
+
+      it('returns 500 when AlreadyExistsError is thrown after an agent run starts on /api/stream_reasoning_engine', async () => {
+        const runAsyncSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementationOnce(() => {
+            throw new AlreadyExistsError('resource conflict during stream run');
+          });
+
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'async_stream_query',
+              input: {
+                user_id: 'u1',
+                session_id: 'run-conflict-stream-id',
+                message: 'Hello',
+              },
+            }),
+          });
+
+          expect(res.status).toBe(500);
+          expect(await res.json()).toEqual({
+            error: expect.stringContaining(
+              'resource conflict during stream run',
+            ),
+          });
+        } finally {
+          runAsyncSpy.mockRestore();
+        }
+      });
     });
   });
 
@@ -6460,10 +6955,10 @@ describe('AdkWebServer', () => {
         expect(getCaseRes.data?.evalId).toBe('case_1');
         expect(getCaseRes.data?.conversation).toHaveLength(1);
         expect(
-          getCaseRes.data?.conversation[0].userContent.parts[0]?.text,
+          getCaseRes.data?.conversation?.[0]?.userContent.parts[0]?.text,
         ).toBe('Hi');
         expect(
-          getCaseRes.data?.conversation[0].finalResponse?.parts[0]?.text,
+          getCaseRes.data?.conversation?.[0]?.finalResponse?.parts[0]?.text,
         ).toBe('Event 2');
 
         // 6b. Return 404 when getting a missing eval case or missing eval set
@@ -6999,6 +7494,174 @@ describe('AdkWebServer', () => {
         }
       },
     );
+
+    it('unwraps App instances in add-session and eval run endpoints', async () => {
+      class AppEvalAgent extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'App eval reply'}]},
+          });
+        }
+
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield* this.runAsyncImpl(ctx);
+        }
+      }
+
+      const placeholderSubAgent = new LlmAgent({
+        name: 'helperSub',
+        model: 'gemini-flash-latest',
+        instruction: 'Use {topic}.',
+      });
+      const rootAgent = new AppEvalAgent({
+        name: 'wrappedEvalAgent',
+        subAgents: [placeholderSubAgent],
+      });
+      const appInstance = new App({name: 'wrappedEvalApp', rootAgent});
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-app-eval-test-'),
+      );
+      const appSessionService = new InMemorySessionService();
+      const appServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader: new MapAgentLoader(
+          new Map([['wrappedEvalApp', appInstance]]),
+        ),
+        sessionService: appSessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+      });
+      await appServer.start();
+      const appClient = new HttpClient(appServer.url);
+
+      try {
+        await appClient.post('/apps/wrappedEvalApp/eval-sets', {
+          evalSet: {evalSetId: 'appSet', evalCases: []},
+        });
+
+        const sess = await appSessionService.createSession({
+          appName: 'wrappedEvalApp',
+          userId: 'testUser',
+          sessionId: 'appSess1',
+        });
+        await appSessionService.appendEvent({
+          session: sess,
+          event: createEvent({
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'Hello'}]},
+          }),
+        });
+        await appSessionService.appendEvent({
+          session: sess,
+          event: createEvent({
+            author: 'wrappedEvalAgent',
+            content: {role: 'model', parts: [{text: 'App eval reply'}]},
+          }),
+        });
+
+        const addRes = await appClient.post(
+          '/apps/wrappedEvalApp/eval-sets/appSet/add-session',
+          {
+            evalId: 'appCase1',
+            sessionId: 'appSess1',
+            userId: 'testUser',
+          },
+        );
+        expect(addRes.status).toBe(200);
+
+        const storedCase = await appClient.get<EvalCase>(
+          '/apps/wrappedEvalApp/eval-sets/appSet/eval-cases/appCase1',
+        );
+        expect(storedCase.data?.sessionInput?.state).toEqual({topic: ''});
+
+        const runRes = await appClient.post<RunEvalResponse>(
+          '/apps/wrappedEvalApp/eval-sets/appSet/run',
+          {
+            evalCaseIds: ['appCase1'],
+            evalMetrics: [
+              {metric_name: 'response_match_score', threshold: 0.8},
+            ],
+          },
+        );
+        expect(runRes.status).toBe(200);
+        expect(runRes.data?.runEvalResults).toHaveLength(1);
+        expect(runRes.data?.runEvalResults[0]?.finalEvalStatus).toBe(
+          EvalStatus.PASSED,
+        );
+      } finally {
+        await appServer.stop();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
+
+    it('returns HTTP 400 when running evals on a scenario-only EvalCase', async () => {
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-scenario-eval-400-'),
+      );
+      const scenarioEvalSetsManager = new LocalEvalSetsManager(tempAgentsDir);
+      scenarioEvalSetsManager.createEvalSet('testApp', 'scenarioOnlySet');
+      scenarioEvalSetsManager.addEvalCase('testApp', 'scenarioOnlySet', {
+        evalId: 'scenarioOnlyCase',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Ask for status',
+        },
+      });
+      const scenarioServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        evalSetsManager: scenarioEvalSetsManager,
+        enableDevRoutes: true,
+      });
+      await scenarioServer.start();
+      const scenarioClient = new HttpClient(scenarioServer.url);
+
+      try {
+        await expect(
+          scenarioClient.post('/apps/testApp/eval-sets/scenarioOnlySet/run', {
+            evalCaseIds: ['scenarioOnlyCase'],
+          }),
+        ).rejects.toMatchObject({
+          response: {
+            status: 400,
+            data: {
+              error:
+                "EvalCase 'scenarioOnlyCase' uses conversationScenario without a static conversation, which is not yet supported by runEvals.",
+            },
+          },
+        });
+
+        await expect(
+          scenarioClient.post(
+            '/apps/testApp/eval_sets/scenarioOnlySet/run_eval',
+            {
+              evalIds: ['scenarioOnlyCase'],
+            },
+          ),
+        ).rejects.toMatchObject({
+          response: {
+            status: 400,
+            data: {
+              error:
+                "EvalCase 'scenarioOnlyCase' uses conversationScenario without a static conversation, which is not yet supported by runEvals.",
+            },
+          },
+        });
+      } finally {
+        await scenarioServer.stop();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
 
     it.each(['/apps/testApp', '/dev/apps/testApp'])(
       'evaluates bundled web UI run payload with snake_case keys and camelCase metricName at %s/eval-sets/setOne/run',
@@ -10571,6 +11234,41 @@ export class CustomFilePlugin {
       } finally {
         releaseRetireClose();
         await slowServer.stop();
+      }
+    });
+  });
+});
+
+describe('path_validation_utils', () => {
+  describe('validateUrlPrefix', () => {
+    it('normalizes valid root-relative prefixes and treats empty values as undefined', () => {
+      expect(validateUrlPrefix(undefined)).toBeUndefined();
+      expect(validateUrlPrefix('')).toBeUndefined();
+      expect(validateUrlPrefix('/')).toBeUndefined();
+      expect(validateUrlPrefix(' /adk ')).toBe('/adk');
+      expect(validateUrlPrefix('/adk/')).toBe('/adk');
+      expect(validateUrlPrefix('/nested/adk/')).toBe('/nested/adk');
+      expect(validateUrlPrefix('/adk%20v1')).toBe('/adk%20v1');
+      expect(validateUrlPrefix('/caf%C3%A9')).toBe('/caf%C3%A9');
+      expect(validateUrlPrefix('/api_v1.2-beta~1')).toBe('/api_v1.2-beta~1');
+    });
+
+    it('rejects non-root-relative, unsafe, traversal, or unencoded prefix values', () => {
+      for (const invalid of [
+        123,
+        '/adk\r\n',
+        '   ',
+        'https://example.com/adk',
+        '//evil.com',
+        '/adk?a=1',
+        '/adk%ff',
+        '/adk/.',
+        '/adk/%2e%2e/evil',
+        '/adk/%2fv1',
+        '/adk/%5cv1',
+        '/adk/%00v1',
+      ]) {
+        expect(() => validateUrlPrefix(invalid)).toThrow(InputValidationError);
       }
     });
   });

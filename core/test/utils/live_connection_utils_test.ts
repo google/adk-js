@@ -8,7 +8,10 @@ import {
   GroundingMetadata,
   LiveServerGoAway,
   type LiveServerMessage,
+  MediaModality,
   type Part,
+  TrafficType,
+  type UsageMetadata,
 } from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import type {LlmResponse} from '../../src/models/llm_response.js';
@@ -33,6 +36,99 @@ describe('LiveResponseAggregator', () => {
       {
         usageMetadata,
         modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+  });
+
+  it('remaps all live usage metadata fields including zero values without mutating input', () => {
+    const aggregator = new LiveResponseAggregator('gemini-flash-latest');
+    const rawUsage: UsageMetadata = {
+      promptTokenCount: 0,
+      cachedContentTokenCount: 0,
+      responseTokenCount: 0,
+      totalTokenCount: 0,
+      thoughtsTokenCount: 3,
+      toolUsePromptTokenCount: 4,
+      promptTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 0}],
+      cacheTokensDetails: [{modality: MediaModality.AUDIO, tokenCount: 0}],
+      responseTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 0}],
+      toolUsePromptTokensDetails: [
+        {modality: MediaModality.TEXT, tokenCount: 4},
+      ],
+      trafficType: TrafficType.ON_DEMAND,
+    };
+
+    const results = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          usageMetadata: rawUsage,
+          serverContent: {
+            modelTurn: {role: 'model', parts: [{text: 'hello'}]},
+          },
+        }),
+      ),
+    );
+
+    expect(results).toEqual([
+      {
+        usageMetadata: {
+          promptTokenCount: 0,
+          cachedContentTokenCount: 0,
+          candidatesTokenCount: 0,
+          totalTokenCount: 0,
+          thoughtsTokenCount: 3,
+          toolUsePromptTokenCount: 4,
+          promptTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 0}],
+          cacheTokensDetails: [{modality: MediaModality.AUDIO, tokenCount: 0}],
+          candidatesTokensDetails: [
+            {modality: MediaModality.TEXT, tokenCount: 0},
+          ],
+          toolUsePromptTokensDetails: [
+            {modality: MediaModality.TEXT, tokenCount: 4},
+          ],
+          trafficType: TrafficType.ON_DEMAND,
+        },
+        modelVersion: 'gemini-flash-latest',
+      },
+      {
+        content: {role: 'model', parts: [{text: 'hello'}]},
+        partial: true,
+        modelVersion: 'gemini-flash-latest',
+      },
+    ]);
+    expect('responseTokenCount' in (results[0]?.usageMetadata ?? {})).toBe(
+      false,
+    );
+    expect('responseTokensDetails' in (results[0]?.usageMetadata ?? {})).toBe(
+      false,
+    );
+    expect(rawUsage.responseTokenCount).toBe(0);
+    expect('candidatesTokenCount' in rawUsage).toBe(false);
+  });
+
+  it('preserves pre-populated candidate token fields when response token fields are absent and prefers responseTokenCount when present', () => {
+    const aggregator = new LiveResponseAggregator('gemini-flash-latest');
+    const usageMetadata = {
+      promptTokenCount: 5,
+      responseTokenCount: 0,
+      candidatesTokenCount: 12,
+      candidatesTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 12}],
+    };
+
+    const results = Array.from(
+      aggregator.processMessage(liveServerMessage({usageMetadata})),
+    );
+
+    expect(results).toEqual([
+      {
+        usageMetadata: {
+          promptTokenCount: 5,
+          candidatesTokenCount: 0,
+          candidatesTokensDetails: [
+            {modality: MediaModality.TEXT, tokenCount: 12},
+          ],
+        },
+        modelVersion: 'gemini-flash-latest',
       },
     ]);
   });

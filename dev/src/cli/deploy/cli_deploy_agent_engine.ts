@@ -7,15 +7,14 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 import {Client} from '@google-cloud/vertexai';
+import {InputValidationError, validatePathSegment} from '@google/adk';
 import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
-  InputValidationError,
   parseReasoningEngineResourceName,
   validateGcpResourcePath,
-  validatePathSegment,
-} from '@google/adk';
+} from '@google/adk/internal';
 import dotenv from 'dotenv';
 
 import {

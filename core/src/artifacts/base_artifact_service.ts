@@ -26,10 +26,16 @@ export interface ListArtifactKeysRequest extends Omit<
 export interface SaveArtifactRequest extends ListArtifactKeysRequest {
   /** The filename of the artifact. */
   filename: string;
-  /** The artifact to save. */
+  /**
+   * The artifact to save. If the artifact consists of `fileData`, the
+   * artifact service assumes its content has been uploaded separately (or
+   * references an existing artifact via an `artifact://` URI) and associates
+   * the `fileData` reference with this version.
+   */
   artifact: Part;
   /**
-   * Optional custom metadata to save with the artifact.
+   * Optional custom metadata to save with the artifact; values must be
+   * structured-cloneable.
    */
   customMetadata?: Record<string, unknown>;
 }
@@ -73,6 +79,11 @@ export interface ArtifactVersion {
   canonicalUri?: string;
   /** Custom metadata associated with the artifact. */
   customMetadata?: Record<string, unknown>;
+  /**
+   * Unix timestamp in milliseconds when the version record was created. Other
+   * ADK language implementations may store seconds instead.
+   */
+  createTime?: number;
   /** The MIME type of the artifact. */
   mimeType?: string;
 }

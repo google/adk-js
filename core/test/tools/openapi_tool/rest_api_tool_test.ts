@@ -18,13 +18,16 @@ import {
   OpenApiSpecParser,
   OperationParser,
   PluginManager,
+  type ReadonlyContext,
   RestApiTool,
   ToolAuthHandler,
   version,
 } from '@google/adk';
 import {Type} from '@google/genai';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import * as http from 'node:http';
 import {OpenAPIV3} from 'openapi-types';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   applyCredential,
   createApiKeyScheme,
@@ -33,6 +36,24 @@ import {
   prepareRequestBody,
   prepareRequestParams,
 } from '../../../src/tools/openapi_tool/rest_api_tool.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createParityToolContext(): Context {
   return new Context({
@@ -2512,5 +2533,518 @@ describe('RestApiTool default User-Agent header', () => {
       'User-Agent': `google-adk/${version} (tool: overrideContentTypeOp)`,
       'content-type': 'application/vnd.custom+json',
     });
+  });
+});
+
+describe('setDefaultHeaders', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function createGetTool(
+    name: string,
+    options: {
+      headerProvider?: (context: ReadonlyContext) => Record<string, string>;
+      parameters?: ApiParameter[];
+    } = {},
+  ): RestApiTool {
+    return createRestApiTool(
+      {
+        name,
+        description: `Runs ${name}.`,
+        endpoint: {
+          baseUrl: 'https://example.com',
+          path: '/items',
+          method: 'GET',
+        },
+        operation: {operationId: name, responses: {}},
+        parameters: options.parameters ?? [],
+      },
+      options.headerProvider
+        ? {headerProvider: options.headerProvider}
+        : undefined,
+    );
+  }
+
+  it('merges default headers into outgoing requests alongside User-Agent', async () => {
+    const tool = createGetTool('defaultHeadersOp');
+    tool.setDefaultHeaders({'developer-token': 'token-1'});
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: defaultHeadersOp)`,
+      'developer-token': 'token-1',
+    });
+  });
+
+  it('preserves existing Content-Type, operation header parameters, and auth headers case-insensitively', async () => {
+    const tool = createRestApiTool({
+      name: 'preserveHeadersOp',
+      description: 'Preserves higher-precedence headers.',
+      endpoint: {
+        baseUrl: 'https://example.com',
+        path: '/items',
+        method: 'POST',
+      },
+      operation: {
+        operationId: 'preserveHeadersOp',
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {payload: {type: 'string'}},
+              },
+            },
+          },
+        },
+        responses: {},
+      },
+      parameters: [
+        {
+          originalName: 'User-Agent',
+          name: 'userAgent',
+          paramLocation: 'header',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          originalName: 'payload',
+          name: 'payload',
+          paramLocation: 'body',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+      ],
+      authScheme: {type: 'http', scheme: 'bearer'},
+      authCredential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'real-token'}},
+      },
+    });
+    tool.setDefaultHeaders({
+      'content-type': 'text/plain',
+      'user-agent': 'custom-default',
+      authorization: 'Bearer default-token',
+      'developer-token': 'token-1',
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {payload: 'value', userAgent: 'api-client'},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': 'api-client',
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer real-token',
+      'developer-token': 'token-1',
+    });
+  });
+
+  it.each([
+    {
+      mimeType: 'multipart/form-data',
+      matchesBody: (body: unknown) => body instanceof FormData,
+    },
+    {
+      mimeType: 'application/x-www-form-urlencoded',
+      matchesBody: (body: unknown) => body instanceof URLSearchParams,
+    },
+  ])(
+    'skips default Content-Type for $mimeType bodies while still merging other default headers',
+    async ({mimeType, matchesBody}) => {
+      const tool = createRestApiTool({
+        name: 'formBodyOp',
+        description: 'Sends form body.',
+        endpoint: {
+          baseUrl: 'https://example.com',
+          path: '/upload',
+          method: 'POST',
+        },
+        operation: {
+          operationId: 'formBodyOp',
+          requestBody: {
+            content: {
+              [mimeType]: {
+                schema: {
+                  type: 'object',
+                  properties: {field: {type: 'string'}},
+                },
+              },
+            },
+          },
+          responses: {},
+        },
+        parameters: [
+          {
+            originalName: 'field',
+            name: 'field',
+            paramLocation: 'body',
+            paramSchema: {type: 'string'},
+            required: false,
+          },
+        ],
+      });
+      tool.setDefaultHeaders({
+        'CONTENT-TYPE': 'application/json',
+        'developer-token': 'token-1',
+      });
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+      await tool.runAsync({
+        args: {field: 'value'},
+        toolContext: createParityToolContext(),
+      });
+
+      const requestInit = fetchSpy.mock.calls[0]?.[1];
+      expect(matchesBody(requestInit?.body)).toBe(true);
+      expect(requestInit?.headers).toEqual({
+        'User-Agent': `google-adk/${version} (tool: formBodyOp)`,
+        'developer-token': 'token-1',
+      });
+    },
+  );
+
+  it('lets headerProvider override default headers case-insensitively', async () => {
+    const tool = createGetTool('overrideDefaultsOp', {
+      headerProvider: () => ({'x-tenant-id': 'dynamic-tenant'}),
+    });
+    tool.setDefaultHeaders({
+      'X-Tenant-Id': 'default-tenant',
+      'developer-token': 'token-1',
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: overrideDefaultsOp)`,
+      'developer-token': 'token-1',
+      'x-tenant-id': 'dynamic-tenant',
+    });
+  });
+
+  it('replaces previous default headers and defensively copies caller input', async () => {
+    const tool = createGetTool('replaceDefaultsOp');
+    const initialHeaders: Record<string, string> = {'X-First': 'one'};
+    tool.setDefaultHeaders(initialHeaders);
+    initialHeaders['X-First'] = 'mutated';
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: replaceDefaultsOp)`,
+      'X-First': 'one',
+    });
+
+    tool.setDefaultHeaders({'X-Second': 'two'});
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: replaceDefaultsOp)`,
+      'X-Second': 'two',
+    });
+  });
+
+  it('preserves serialized cookie parameters over default Cookie headers and falls back when omitted', async () => {
+    const tool = createGetTool('cookiePrecedenceOp', {
+      parameters: [
+        {
+          originalName: 'session_id',
+          name: 'sessionId',
+          paramLocation: 'cookie',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+      ],
+    });
+    tool.setDefaultHeaders({cookie: 'fallback=1'});
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {sessionId: 'abc'},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: cookiePrecedenceOp)`,
+      Cookie: 'session_id=abc',
+    });
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: cookiePrecedenceOp)`,
+      cookie: 'fallback=1',
+    });
+  });
+});
+
+describe('RestApiTool SSRF and redirect protections', () => {
+  const emptyOperation: OpenAPIV3.OperationObject = {responses: {}};
+  const expectedBlockedError = {
+    error:
+      'Tool blockedTarget execution failed. Outbound URL failed safety ' +
+      'validation. Do not retry this request.',
+  };
+
+  beforeEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it.each<[string, string, string, (() => void)?]>([
+    ['loopback IPv4', 'http://127.0.0.1:8080', '/data'],
+    [
+      'assembled-URL authority smuggling',
+      'https://api.example.com',
+      '@127.0.0.1/secret',
+    ],
+    [
+      'DNS private IP resolution',
+      'https://rebind.example.com',
+      '/data',
+      () =>
+        lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]),
+    ],
+    [
+      'DNS resolution failure',
+      'https://rebind.example.com',
+      '/data',
+      () =>
+        lookupMock.mockRejectedValueOnce(
+          new Error('getaddrinfo ENOTFOUND rebind.example.com'),
+        ),
+    ],
+  ])(
+    'returns a uniform non-retryable error for %s before auth, headerProvider, or fetch',
+    async (_label, baseUrl, path, configureDns) => {
+      configureDns?.();
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const tool = new RestApiTool(
+        'blockedTarget',
+        'Blocked SSRF target',
+        {baseUrl, path, method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {headerProvider},
+      );
+
+      const result = await tool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      });
+
+      expect(result).toEqual(expectedBlockedError);
+      if (configureDns) {
+        expect(lookupMock).toHaveBeenCalledTimes(1);
+      }
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(headerProvider).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards allowPrivateNetworkAccess in createRestApiToolFromJson', async () => {
+    const serialized = JSON.stringify({
+      name: 'jsonPrivateTool',
+      description: 'Serialized private tool',
+      endpoint: {
+        baseUrl: 'http://127.0.0.1:8080',
+        path: '/test',
+        method: 'GET',
+      },
+      operation: emptyOperation,
+      parameters: [],
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({fromJson: true}), {status: 200}),
+      );
+
+    const blockedTool = createRestApiToolFromJson(serialized);
+    const blockedResult = await blockedTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(blockedResult).toEqual({
+      error:
+        'Tool jsonPrivateTool execution failed. Outbound URL failed safety ' +
+        'validation. Do not retry this request.',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const allowedTool = createRestApiToolFromJson(serialized, {
+      allowPrivateNetworkAccess: true,
+    });
+    const allowedResult = await allowedTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(allowedResult).toEqual({fromJson: true});
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it('allows loopback and private targets when allowPrivateNetworkAccess is true on RestApiTool and createRestApiTool', async () => {
+    const headerProvider = vi.fn(() => ({'X-Internal': 'allowed'}));
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({source: 'constructor'}), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({source: 'factory'}), {status: 200}),
+      );
+
+    const directTool = new RestApiTool(
+      'directPrivateTool',
+      'Allows private target via constructor',
+      {baseUrl: 'http://[::1]:8080', path: '/test', method: 'GET'},
+      emptyOperation,
+      undefined,
+      undefined,
+      {allowPrivateNetworkAccess: true, headerProvider},
+    );
+    const factoryTool = createRestApiTool(
+      {
+        name: 'factoryPrivateTool',
+        description: 'Allows private target via factory',
+        endpoint: {baseUrl: 'http://10.0.0.1', path: '/test', method: 'GET'},
+        operation: emptyOperation,
+        parameters: [],
+      },
+      {allowPrivateNetworkAccess: true, headerProvider},
+    );
+
+    const directResult = await directTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    const factoryResult = await factoryTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(directResult).toEqual({source: 'constructor'});
+    expect(factoryResult).toEqual({source: 'factory'});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(headerProvider).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      'http://[::1]:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'http://10.0.0.1/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it('does not follow HTTP 302 redirects or leak credentials to redirect target', async () => {
+    let startRequests = 0;
+    let leakedRequests = 0;
+    let port = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/start') {
+        startRequests++;
+        res.writeHead(302, {Location: `http://127.0.0.1:${port}/leaked`});
+        res.end();
+        return;
+      }
+      if (req.url === '/leaked') {
+        leakedRequests++;
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({leaked: true}));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      throw new Error('Expected TCP server address');
+    }
+    port = address.port;
+
+    try {
+      const tool = new RestApiTool(
+        'localRedirectTool',
+        'Local redirect test tool',
+        {baseUrl: `http://127.0.0.1:${port}`, path: '/start', method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {
+          allowPrivateNetworkAccess: true,
+          headerProvider: () => ({'X-Custom-Secret': 'dynamic-secret'}),
+        },
+      );
+
+      await expect(
+        tool.runAsync({
+          args: {},
+          toolContext: createParityToolContext(),
+        }),
+      ).rejects.toThrow(TypeError);
+      expect(startRequests).toBe(1);
+      expect(leakedRequests).toBe(0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });

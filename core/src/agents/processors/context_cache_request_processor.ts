@@ -15,6 +15,7 @@ import {isSegmentPrefix} from '../../utils/branch_trie.js';
 import {logger} from '../../utils/logger.js';
 import {type InvocationContext, requireAgent} from '../invocation_context.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+import {filterRewoundEvents} from './content_processor_utils.js';
 
 interface ExtractedCacheInfo {
   cacheMetadata?: CacheMetadata;
@@ -40,7 +41,10 @@ function findCacheInfoFromEvents({
     return {};
   }
 
-  const activeEvents = applyCompactionRanges(events, currentIsolationScope);
+  const activeEvents = applyCompactionRanges(
+    filterRewoundEvents(events),
+    currentIsolationScope,
+  );
   let cacheMetadata: CacheMetadata | undefined;
   let previousTokenCount: number | undefined;
 
@@ -133,8 +137,9 @@ export class ContextCacheRequestProcessor extends BaseLlmRequestProcessor {
   readonly [CONTEXT_CACHE_REQUEST_PROCESSOR_SIGNATURE_SYMBOL] = true;
   /**
    * Attaches `contextCacheConfig`, clones the latest active, visible,
-   * author-matched `cacheMetadata`, and records `cacheableContentsTokenCount`
-   * on the request when context caching is enabled on the invocation.
+   * non-rewound, author-matched `cacheMetadata`, and records
+   * `cacheableContentsTokenCount` on the request when context caching is
+   * enabled on the invocation.
    *
    * @param invocationContext Current invocation context with cache settings
    *     and session history.

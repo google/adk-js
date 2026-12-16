@@ -19,11 +19,13 @@ import {
   LiveServerMessage,
   type Part,
   type PartUnion,
+  type SpeechConfig,
   Tool,
   type ToolListUnion,
   type ToolUnion,
 } from '@google/genai';
 
+import {recordContextCaching} from '../telemetry/api/instrumentation.js';
 import {adaptComputerUseTool} from '../tools/computer_use/computer_use_toolset.js';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {AsyncQueue} from '../utils/async_queue.js';
@@ -91,6 +93,11 @@ export interface GeminiParams {
    * Allow Gemini to retry failed responses.
    */
   retryOptions?: HttpRetryOptions;
+  /**
+   * Speech configuration for live connections, overriding any request-level
+   * `SpeechConfig`.
+   */
+  speechConfig?: SpeechConfig;
 }
 
 const GEMINI_MODEL_SYMBOL = Symbol.for('google.adk.geminiModel');
@@ -121,6 +128,7 @@ export class Gemini extends BaseLlm {
   private readonly headers?: Record<string, string>;
   readonly useInteractionsApi: boolean;
   readonly retryOptions?: HttpRetryOptions;
+  readonly speechConfig?: SpeechConfig;
 
   /**
    * @param params The parameters for creating a Gemini instance.
@@ -134,6 +142,7 @@ export class Gemini extends BaseLlm {
     headers,
     useInteractionsApi,
     retryOptions,
+    speechConfig,
   }: GeminiParams) {
     if (!model) {
       model = 'gemini-2.5-flash';
@@ -160,6 +169,7 @@ export class Gemini extends BaseLlm {
     this.vertexai = !!params.vertexai;
     this.useInteractionsApi = !!useInteractionsApi;
     this.retryOptions = retryOptions;
+    this.speechConfig = speechConfig;
   }
 
   /**
@@ -228,12 +238,12 @@ export class Gemini extends BaseLlm {
         contents: [...llmRequest.contents],
         config: llmRequest.config ? {...llmRequest.config} : undefined,
       };
-      cacheManager = new GeminiContextCacheManager({
+      const activeCacheManager = new GeminiContextCacheManager({
         genaiClient: this.apiClient,
       });
-      cacheMetadata = await cacheManager.handleContextCaching(
-        requestToSend,
-        abortSignal,
+      cacheManager = activeCacheManager;
+      cacheMetadata = await recordContextCaching(() =>
+        activeCacheManager.handleContextCaching(requestToSend, abortSignal),
       );
     } else if (requestToSend.config?.cachedContent !== undefined) {
       validateCachedContentName(
@@ -443,22 +453,28 @@ export class Gemini extends BaseLlm {
    * @returns BaseLlmConnection, the connection to the Gemini model.
    */
   override async connect(llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    const liveConnectConfig = {...llmRequest.liveConnectConfig};
+
     // add tracking headers to custom headers and set api_version given
     // the customized http options will override the one set in the api client
     // constructor
-    if (llmRequest.liveConnectConfig?.httpOptions) {
-      if (!llmRequest.liveConnectConfig.httpOptions.headers) {
-        llmRequest.liveConnectConfig.httpOptions.headers = {};
-      }
-      Object.assign(
-        llmRequest.liveConnectConfig.httpOptions.headers,
-        this.trackingHeaders,
-      );
-      llmRequest.liveConnectConfig.httpOptions.apiVersion = this.liveApiVersion;
+    if (liveConnectConfig.httpOptions) {
+      liveConnectConfig.httpOptions = {
+        ...liveConnectConfig.httpOptions,
+        headers: {
+          ...liveConnectConfig.httpOptions.headers,
+          ...this.trackingHeaders,
+        },
+        apiVersion: this.liveApiVersion,
+      };
+    }
+
+    if (this.speechConfig != null) {
+      liveConnectConfig.speechConfig = this.speechConfig;
     }
 
     if (llmRequest.config?.systemInstruction) {
-      llmRequest.liveConnectConfig.systemInstruction = {
+      liveConnectConfig.systemInstruction = {
         role: 'system',
         // TODO - b/425992518: validate type casting works well.
         parts: [
@@ -467,17 +483,18 @@ export class Gemini extends BaseLlm {
       };
     }
 
-    llmRequest.liveConnectConfig.tools = llmRequest.config?.tools;
+    liveConnectConfig.tools = llmRequest.config?.tools;
 
     // Gemini API (AI Studio) rejects `sessionResumption.transparent`; it is a
     // Vertex-only flag. Strip it so callers can set a uniform resumption config
     // regardless of backend.
-    if (this.apiBackend === GoogleLLMVariant.GEMINI_API) {
-      const resumption = llmRequest.liveConnectConfig.sessionResumption as
-        {transparent?: boolean} | undefined;
-      if (resumption) {
-        delete resumption.transparent;
-      }
+    if (
+      this.apiBackend === GoogleLLMVariant.GEMINI_API &&
+      liveConnectConfig.sessionResumption
+    ) {
+      const {transparent: _transparent, ...resumption} =
+        liveConnectConfig.sessionResumption;
+      liveConnectConfig.sessionResumption = resumption;
     }
 
     const modelVersion = llmRequest.model ?? this.model;
@@ -485,7 +502,7 @@ export class Gemini extends BaseLlm {
 
     const liveSession = await this.liveApiClient.live.connect({
       model: modelVersion,
-      config: llmRequest.liveConnectConfig,
+      config: liveConnectConfig,
       callbacks: {
         onmessage: (message) => {
           messageQueue.push(message);
