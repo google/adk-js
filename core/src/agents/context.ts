@@ -139,7 +139,8 @@ export class Context extends ReadonlyContext {
    *
    * @param filename The filename of the artifact.
    * @param artifact The artifact to save.
-   * @param customMetadata Optional custom metadata for this artifact version.
+   * @param customMetadata Optional custom metadata to associate with the
+   *     artifact.
    * @return A promise that resolves to the version of the saved artifact.
    */
   async saveArtifact(
