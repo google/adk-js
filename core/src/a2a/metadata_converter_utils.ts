@@ -124,6 +124,7 @@ export enum A2AMetadataKeys {
   TRANSFER_TO_AGENT = `${ADK_METADATA_KEY_PREFIX}transfer_to_agent`,
   IS_LONG_RUNNING = `${ADK_METADATA_KEY_PREFIX}is_long_running`,
   THOUGHT = `${ADK_METADATA_KEY_PREFIX}thought`,
+  THOUGHT_SIGNATURE = `${ADK_METADATA_KEY_PREFIX}thought_signature`,
   ERROR_CODE = `${ADK_METADATA_KEY_PREFIX}error_code`,
   ERROR_MESSAGE = `${ADK_METADATA_KEY_PREFIX}error_message`,
   CITATION_METADATA = `${ADK_METADATA_KEY_PREFIX}citation_metadata`,

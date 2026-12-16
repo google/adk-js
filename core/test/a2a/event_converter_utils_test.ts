@@ -1565,5 +1565,50 @@ describe('event_converter_utils', () => {
       ]);
       expect(partialArtifactIds.size).toBe(0);
     });
+
+    it('round trips thoughtSignature parts including signature-only parts through toAdkEvent', () => {
+      const message: Message = {
+        kind: 'message',
+        messageId: 'msg-signed',
+        role: 'agent',
+        parts: [
+          {
+            kind: 'data',
+            data: {id: 'call-1', name: 'lookup', args: {key: 'x'}},
+            metadata: {
+              adk_type: 'function_call',
+              adk_thought_signature: 'sig-call',
+            },
+          },
+          {
+            kind: 'text',
+            text: 'summary',
+            metadata: {adk_thought_signature: 'sig-text'},
+          },
+          {
+            kind: 'data',
+            data: {},
+            metadata: {
+              adk_type: 'thought_signature',
+              adk_thought_signature: 'sig-only',
+            },
+          },
+        ],
+      };
+
+      const adkEvent = toAdkEvent(message, 'inv-1', 'remote_agent');
+
+      expect(adkEvent?.content).toEqual({
+        role: 'model',
+        parts: [
+          {
+            functionCall: {id: 'call-1', name: 'lookup', args: {key: 'x'}},
+            thoughtSignature: 'sig-call',
+          },
+          {text: 'summary', thought: false, thoughtSignature: 'sig-text'},
+          {thoughtSignature: 'sig-only'},
+        ],
+      });
+    });
   });
 });
