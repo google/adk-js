@@ -318,6 +318,8 @@ describe('OAuth2CredentialRefresher', () => {
       'http://169.254.169.254/computeMetadata/v1/',
       'https://localhost/token',
       'http://localhost/token',
+      'https://service.local/token',
+      'https://intranet.internal/token',
       'https://10.0.0.1/token',
       'https://127.0.0.1/token',
     ])(
@@ -407,8 +409,7 @@ describe('OAuth2CredentialRefresher', () => {
       );
     });
 
-    it('allows hostname-based HTTPS token refresh in browser environments without Node DNS', async () => {
-      vi.stubGlobal('window', {});
+    it('allows hostname-based HTTPS token refresh in non-Node browsers without Node DNS', async () => {
       lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
       const refresher = new OAuth2CredentialRefresher();
       const authCredential = {
@@ -429,7 +430,15 @@ describe('OAuth2CredentialRefresher', () => {
         accessToken: 'browser-refreshed-token',
       });
 
-      const result = await refresher.refresh(authCredential, authScheme);
+      const originalProcess = globalThis.process;
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', {env: {}});
+      let result;
+      try {
+        result = await refresher.refresh(authCredential, authScheme);
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+      }
 
       expect(result.oauth2?.accessToken).toBe('browser-refreshed-token');
       expect(lookupMock).not.toHaveBeenCalled();

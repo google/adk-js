@@ -24,6 +24,7 @@ import type {BaseAgent} from '../../agents/base_agent.js';
 import type {InvocationContext} from '../../agents/invocation_context.js';
 import type {RunConfig} from '../../agents/run_config.js';
 import type {Event} from '../../events/event.js';
+import type {CacheMetadata} from '../../models/cache_metadata.js';
 import type {LlmRequest} from '../../models/llm_request.js';
 import type {LlmResponse} from '../../models/llm_response.js';
 import type {ContextCompactionTrigger} from '../../plugins/base_plugin.js';
@@ -39,6 +40,7 @@ import {
   openWorkflowFrame,
 } from './internal/common/accumulators.js';
 import {
+  ContextCacheAttr,
   GcpAttr,
   GenAiAttr,
   USER_ID_ATTR,
@@ -329,7 +331,10 @@ export interface RecordInferenceParams {
 interface Inference {
   /** The context carrying the `generate_content` span. */
   readonly context: Context;
-  /** Records a response; ends the span when it reports a finish reason. */
+  /**
+   * Records a response; ends the span when a non-partial response reports a
+   * finish reason.
+   */
   record(llmResponse: LlmResponse): void;
   /** Ends the call, once: ends the span if still open and accumulates totals. */
   finish(failure?: {error: unknown}): void;
@@ -354,8 +359,10 @@ function startInference({
   notifyInferenceStart();
   const requestDetails = buildRequestOperationDetails(llmRequest);
   const outputMessages: AnyValueMap[] = [];
+  const partialOutputMessages: AnyValueMap[] = [];
   let responseAttributes: Attributes = {};
   let newestUsage: GenerateContentResponseUsageMetadata | undefined;
+  let newestCacheCreation: number | undefined;
   let spanEnded = false;
   let finished = false;
 
@@ -367,9 +374,11 @@ function startInference({
     if (failure) {
       setSpanError(span, failure.error);
     }
+    const finalOutputMessages =
+      outputMessages.length > 0 ? outputMessages : partialOutputMessages;
     const details: OperationDetails =
-      outputMessages.length > 0
-        ? {...requestDetails, [GenAiAttr.OUTPUT_MESSAGES]: outputMessages}
+      finalOutputMessages.length > 0
+        ? {...requestDetails, [GenAiAttr.OUTPUT_MESSAGES]: finalOutputMessages}
         : requestDetails;
     const captureContent = shouldAddContentToLogs(config);
     emitInferenceOperationDetails(span, {
@@ -388,6 +397,8 @@ function startInference({
     context: trace.setSpan(context.active(), span),
     record(llmResponse: LlmResponse): void {
       newestUsage = llmResponse.usageMetadata ?? newestUsage;
+      newestCacheCreation =
+        llmResponse.cacheCreationTokenCount ?? newestCacheCreation;
       if (spanEnded) {
         return;
       }
@@ -398,13 +409,21 @@ function startInference({
       };
       const outputMessage = buildOutputMessage(llmResponse);
       if (outputMessage) {
-        outputMessages.push(outputMessage);
+        if (llmResponse.partial === true) {
+          partialOutputMessages.push(outputMessage);
+        } else {
+          outputMessages.push(outputMessage);
+        }
       }
-      // The call ends at the response that says why generation stopped, which
-      // the model sets on its last response. Ending here, before the response
-      // reaches the caller, keeps what the caller does with it (such as
-      // running the tool the model asked for) outside the span.
-      if (isReportedFinishReason(llmResponse.finishReason)) {
+      // The call ends at the first non-partial response that says why
+      // generation stopped, which closes the span after aggregated content and
+      // usage arrive and before the response reaches the caller (keeping
+      // downstream tool execution outside the span). Partial chunks never run
+      // tools and are often followed by a final non-partial aggregate.
+      if (
+        llmResponse.partial !== true &&
+        isReportedFinishReason(llmResponse.finishReason)
+      ) {
         endSpan();
       }
     },
@@ -416,7 +435,7 @@ function startInference({
       endSpan(failure);
       accumulators.addInferenceCall();
       if (newestUsage !== undefined) {
-        const usage = new TokenUsage(newestUsage);
+        const usage = new TokenUsage(newestUsage, newestCacheCreation);
         if (usage.input !== undefined || usage.output !== undefined) {
           accumulators.addTokens(usage);
         }
@@ -431,9 +450,9 @@ function startInference({
  *
  * Returns the model's responses unchanged. The span is current only while the
  * model stream is being pulled, never while the caller handles a response, and
- * it ends at the first response that reports a finish reason, before that
- * response is returned. If the stream ends, fails or is closed before one
- * arrives, the span ends then. Each call emits exactly one log record, while
+ * it ends at the first non-partial response that reports a finish reason,
+ * before that response is returned. If the stream ends, fails or is closed before
+ * one arrives, the span ends then. Each call emits exactly one log record, while
  * the span is still open.
  */
 export function recordInference(
@@ -874,6 +893,83 @@ export async function recordCompaction<T>(
       span.end();
     }
   });
+}
+
+/**
+ * Wraps Gemini context-cache handling in an active `handle_context_caching`
+ * span and records the resulting cache action and name.
+ */
+export async function recordContextCaching(
+  fn: () => Promise<CacheMetadata | undefined>,
+): Promise<CacheMetadata | undefined> {
+  return getTracer().startActiveSpan('handle_context_caching', async (span) => {
+    try {
+      const cacheMetadata = await fn();
+      if (cacheMetadata) {
+        if (cacheMetadata.cacheName) {
+          span.setAttributes({
+            [ContextCacheAttr.CACHE_ACTION]: 'active_cache',
+            [ContextCacheAttr.CACHE_NAME]: cacheMetadata.cacheName,
+          });
+        } else {
+          span.setAttribute(ContextCacheAttr.CACHE_ACTION, 'fingerprint_only');
+        }
+      }
+      return cacheMetadata;
+    } catch (error: unknown) {
+      setSpanError(span, error);
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
+}
+
+/** Parameters for recording a `create_cache` span with {@link recordCacheCreation}. */
+export interface RecordCacheCreationParams {
+  /** Number of leading request contents stored in the cache. */
+  readonly cacheContentsCount: number;
+  /** Target model identifier for the cached content. */
+  readonly model: string;
+  /** Requested time-to-live in seconds. */
+  readonly ttlSeconds: number;
+}
+
+/**
+ * Wraps explicit Gemini cache creation in an active `create_cache` span and
+ * records request attributes and the created cache name.
+ */
+export async function recordCacheCreation(
+  {cacheContentsCount, model, ttlSeconds}: RecordCacheCreationParams,
+  fn: () => Promise<CacheMetadata | undefined>,
+): Promise<CacheMetadata | undefined> {
+  return getTracer().startActiveSpan(
+    'create_cache',
+    {
+      attributes: {
+        [ContextCacheAttr.CACHE_CONTENTS_COUNT]: cacheContentsCount,
+        [ContextCacheAttr.MODEL]: model,
+        [ContextCacheAttr.TTL_SECONDS]: ttlSeconds,
+      },
+    },
+    async (span) => {
+      try {
+        const cacheMetadata = await fn();
+        if (cacheMetadata?.cacheName) {
+          span.setAttribute(
+            ContextCacheAttr.CACHE_NAME,
+            cacheMetadata.cacheName,
+          );
+        }
+        return cacheMetadata;
+      } catch (error: unknown) {
+        setSpanError(span, error);
+        throw error;
+      } finally {
+        span.end();
+      }
+    },
+  );
 }
 
 /** A `fetch` as the MCP HTTP transports call it. */

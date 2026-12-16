@@ -6,7 +6,10 @@
 
 import {Client} from '@google-cloud/vertexai';
 import {InputValidationError} from '../errors/input_validation_error.js';
-import {describeValueType, formatError} from '../utils/error_utils.js';
+import {
+  formatError,
+  formatUntrustedValueForError,
+} from '../utils/error_utils.js';
 import {experimental} from '../utils/experimental.js';
 import {
   assertSafeGcpLocation,
@@ -17,43 +20,7 @@ import {loadSkillFromZipBuffer} from './loader.js';
 import {Frontmatter, Skill} from './skill.js';
 import {SkillRegistry} from './skill_registry.js';
 
-const MAX_SKILL_NAME_LENGTH = 128;
-const MAX_SKILL_NAME_ERROR_PREVIEW_LENGTH = 64;
-const UNSAFE_ERROR_CHAR_PATTERN = /[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu;
-
-function escapeCodePointForJson(ch: string): string {
-  let out = '';
-  for (let i = 0; i < ch.length; i++) {
-    out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
-  }
-  return out;
-}
-
-function safeDescribeValueType(value: unknown): string {
-  try {
-    return describeValueType(value);
-  } catch {
-    return 'object';
-  }
-}
-
-/**
- * Formats an untrusted skill name candidate into a truncated, JSON-escaped
- * preview safe for error messages without throwing on symbols, BigInt,
- * circular objects, or null-prototype objects.
- */
-function formatSkillNameForError(value: unknown): string {
-  const raw =
-    typeof value === 'string' ? value : `<${safeDescribeValueType(value)}>`;
-  const truncated =
-    raw.length > MAX_SKILL_NAME_ERROR_PREVIEW_LENGTH
-      ? `${raw.slice(0, MAX_SKILL_NAME_ERROR_PREVIEW_LENGTH)}...`
-      : raw;
-  return JSON.stringify(truncated).replace(
-    UNSAFE_ERROR_CHAR_PATTERN,
-    escapeCodePointForJson,
-  );
-}
+const MAX_SKILL_NAME_LENGTH = 256;
 
 export interface GCPSkillRegistryOptions {
   projectId?: string;
@@ -104,7 +71,7 @@ export class GCPSkillRegistry implements SkillRegistry {
       });
     } catch (err: unknown) {
       throw new InputValidationError(
-        `Invalid skill name ${formatSkillNameForError(name)}: ${formatError(err)}`,
+        `Invalid skill name ${formatUntrustedValueForError(name)}: ${formatError(err)}`,
         {cause: err},
       );
     }

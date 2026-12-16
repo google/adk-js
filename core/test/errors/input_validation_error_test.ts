@@ -6,6 +6,7 @@
 
 import {InputValidationError, NotFoundError} from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {isInputValidationError} from '../../src/errors/input_validation_error.js';
 
 describe('InputValidationError', () => {
   it('defaults the message when none is supplied', () => {
@@ -43,5 +44,14 @@ describe('InputValidationError', () => {
     expect(() => {
       throw new InputValidationError('boom');
     }).toThrow(InputValidationError);
+  });
+
+  it('detects InputValidationError instances and name-matched Error objects', () => {
+    expect(isInputValidationError(new InputValidationError('bad'))).toBe(true);
+    const foreignError = new Error('foreign');
+    foreignError.name = 'InputValidationError';
+    expect(isInputValidationError(foreignError)).toBe(true);
+    expect(isInputValidationError(new Error('other'))).toBe(false);
+    expect(isInputValidationError('InputValidationError')).toBe(false);
   });
 });

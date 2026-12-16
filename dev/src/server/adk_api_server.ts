@@ -5,21 +5,24 @@
  */
 
 import {
-  Aclosing,
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
+  AlreadyExistsError,
   App,
   type AuthenticatedCaller,
   type AuthRequestLike,
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
+  BasePlugin,
   BaseSessionService,
   bearerTokenAuthenticator,
   closeRunners,
   convertSessionToEvalInvocations,
   createEmptyState,
+  createEvent,
+  createEventActions,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -27,6 +30,7 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   Event,
+  getA2AAgentCard,
   getFunctionCalls,
   getFunctionResponses,
   getRegisteredEvalMetrics,
@@ -36,12 +40,11 @@ import {
   InMemorySessionService,
   InputValidationError,
   isApp,
-  isCallerAllowedStateKey,
-  isStrictlyInside,
   isUserAuthorizedForTarget,
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
+  LiveRequestQueue,
   loadDotenvForAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
@@ -52,7 +55,6 @@ import {
   NotFoundError,
   publicEvent,
   publicSession,
-  publicState,
   RunConfig,
   RunEvalRequest,
   type RunEvalResponse,
@@ -62,20 +64,30 @@ import {
   Runner,
   runWithAgentEngineContext,
   type Session,
+  SessionNotFoundError,
+  State,
   StreamingMode,
   toA2a,
   toA2aUserBuilder,
   validatePathSegment,
 } from '@google/adk';
+import {
+  Aclosing,
+  isCallerAllowedStateKey,
+  isStrictlyInside,
+  publicState,
+} from '@google/adk/internal';
 import {Content, type Modality} from '@google/genai';
 import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';
 import cors from 'cors';
 import express, {Request, Response} from 'express';
+import {randomUUID} from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import {Duplex} from 'node:stream';
+import {type RawData, WebSocket, WebSocketServer} from 'ws';
 import {version} from '../version.js';
 
 export type {AddSessionToEvalSetRequest, RunEvalRequest, RunEvalResult};
@@ -83,8 +95,10 @@ export type {AddSessionToEvalSetRequest, RunEvalRequest, RunEvalResult};
 import {AgentChangeEventHandler} from '../utils/agent_change_handler.js';
 import {AgentFileOptions, AgentLoader} from '../utils/agent_loader.js';
 import type {BaseAgentLoader} from '../utils/base_agent_loader.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {formatHeaderForLog} from '../utils/log_utils.js';
 import {AdkLogger} from '../utils/logger.js';
+import {loadExtraPlugins} from '../utils/plugin_loader.js';
 import {SharedValue} from '../utils/shared_value.js';
 import {
   ApiServerSpanExporter,
@@ -112,8 +126,11 @@ import {
   parseAllowedOrigins,
 } from './origin_check.js';
 import {
+  hasControlChar,
   validateArtifactNameSegment,
+  validateLogoConfig,
   validateRequestPathSegment,
+  validateUrlPrefix,
 } from './path_validation_utils.js';
 import {
   createServiceOnlyMiddleware,
@@ -126,23 +143,28 @@ import {
 } from './server_auth_middleware.js';
 import {
   assertCallerAllowedStateKeys,
+  type CallerStateKeyOptions,
   parseCreateSessionBody,
 } from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
 import {
-  BoundedLiveRequestQueue,
-  computeWebSocketAcceptKey,
-  encodeWsCloseFrame,
-  endSocketWithTimeout,
+  closeWebSocketWithTimeout,
+  DeferredCloseWebSocket,
   isAllowedLiveModality,
   isLiveRequestObject,
+  MAX_WS_INBOUND_QUEUE_BYTES,
+  MAX_WS_INBOUND_QUEUE_MESSAGES,
+  MAX_WS_PAYLOAD_BYTES,
   parseUpgradeRequestUrl,
+  rawDataToBuffer,
   rejectUpgrade,
-  tryWriteWsPong,
-  tryWriteWsText,
-  validateWebSocketHandshakeHeaders,
-  WebSocketFrameParser,
+  sendWebSocketPong,
+  sendWebSocketText,
+  WS_INBOUND_QUEUE_HIGH_WATER_BYTES,
+  WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
 } from './websocket_utils.js';
+
+const WS_KEY_REGEX = /^[+/0-9A-Za-z]{22}==$/;
 
 /**
  * Environment variable holding the shared bearer token used to authenticate
@@ -157,6 +179,41 @@ export const AUTH_TOKEN_ENV_VAR = 'ADK_AUTH_TOKEN';
  * command line.
  */
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
+
+/**
+ * HTTP request body for `POST /apps/:appName/users/:userId/sessions` in
+ * `@google/adk-devtools`.
+ *
+ * Named `ApiCreateSessionRequest` to avoid colliding with `@google/adk`'s
+ * session-service `CreateSessionRequest`, where `appName` and `userId` are
+ * passed in the request object rather than the URL path.
+ */
+export interface ApiCreateSessionRequest {
+  /** The ID of the session to create. A random ID is generated if omitted. */
+  sessionId?: string;
+  /** The initial state of the session. */
+  state?: Record<string, unknown>;
+  /** Events to initialize the session with. */
+  events?: Event[];
+}
+
+/**
+ * Request body for `PATCH /apps/:appName/users/:userId/memory` to ingest a
+ * session into memory.
+ */
+export interface UpdateMemoryRequest {
+  /** The ID of the session to add to memory. */
+  sessionId: string;
+}
+
+/**
+ * Request body for `PATCH /apps/:appName/users/:userId/sessions/:sessionId`
+ * to update session state without running an agent.
+ */
+export interface UpdateSessionRequest {
+  /** The state changes to apply to the session. */
+  stateDelta: Record<string, unknown>;
+}
 
 /**
  * Configuration options for {@link AdkApiServer}.
@@ -204,12 +261,6 @@ export interface ServerOptions {
    */
   authToken?: string;
   /**
-   * Explicit escape hatch allowing the server to bind to a non-loopback host
-   * without request authentication configured. Logs a security warning on
-   * startup when enabled. Defaults to `false`.
-   */
-  allowUnauthenticated?: boolean;
-  /**
    * Comma-separated list of origins allowed to send cross-origin requests.
    * More than a CORS header: an entry both allows that origin at the request
    * gate and adds its host to the DNS-rebinding allowlist. Each entry must be
@@ -239,31 +290,53 @@ export interface ServerOptions {
    */
   a2aAuthToken?: string;
   reloadAgents?: boolean;
+  /**
+   * Extra plugins to attach to every agent {@link Runner} created by this
+   * server. Accepts pre-instantiated {@link BasePlugin} objects or module
+   * specifiers (`<moduleSpecifier>#<exportName>` or `<moduleSpecifier>`).
+   */
+  extraPlugins?: ReadonlyArray<string | BasePlugin>;
   registerProcessors?: (tracerProvider: TracerProvider) => void;
+  /**
+   * Text to display in the logo of the Web UI. Must be a non-empty trimmed
+   * string without control characters and paired with `logoImageUrl` when
+   * `serveDebugUI` is `true`.
+   */
+  logoText?: string;
+  /**
+   * URL of an image to display in the logo of the Web UI. Must be a non-empty
+   * trimmed `http:` / `https:` URL (without embedded credentials or
+   * backslashes) or safe relative path (without `//`, `\\`, or traversal
+   * segments) without control characters, and paired with `logoText` when
+   * `serveDebugUI` is `true`.
+   */
+  logoImageUrl?: string;
+  /**
+   * Optional reverse-proxy root-relative URL path prefix starting with `'/'`
+   * (such as `'/adk'` or `'/api/v1'`). Whitespace is trimmed, trailing slashes
+   * are stripped, and `''` or `'/'` are treated as unset. When non-empty,
+   * `AdkApiServer` strips the prefix from incoming HTTP and A2A requests,
+   * accepts prefixed `/run_live` WebSocket upgrades, and prefixes generated A2A
+   * Agent Card URLs (supporting both prefix-stripping and prefix-retaining
+   * proxies); when `serveDebugUI` is `true`, it also emits `backendUrl` in
+   * `/dev-ui/assets/config/runtime-config.json` and prefixes `/` and `/dev-ui`
+   * redirects.
+   */
+  urlPrefix?: string;
 }
 
-/**
- * Returns a readable message for a thrown value. Reads a string `message`
- * property when present, so plain error objects do not print as
- * "[object Object]".
- */
-function getErrorMessage(e: unknown): string {
-  if (
-    typeof e === 'object' &&
-    e !== null &&
-    'message' in e &&
-    typeof e.message === 'string'
-  ) {
-    return e.message;
+function resolveDirectoryBase(dir?: string): string {
+  const target = dir ?? process.cwd();
+  const resolved = path.resolve(target);
+  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    return path.dirname(resolved);
   }
-  if (typeof e === 'string') {
-    return e;
-  }
-  try {
-    return JSON.stringify(e) ?? String(e);
-  } catch {
-    return String(e);
-  }
+  return resolved;
+}
+
+function getQuerySuffix(url: string): string {
+  const queryIndex = url.indexOf('?');
+  return queryIndex !== -1 ? url.slice(queryIndex) : '';
 }
 
 /**
@@ -321,6 +394,7 @@ export class AdkApiServer {
    * aliases `Object.prototype` on write.
    */
   private readonly runnerCache: Record<string, Runner> = Object.create(null);
+  private readonly runnerLocks = new Map<string, Promise<void>>();
   private readonly retiredRunners = new Set<Runner>();
   private readonly activeRunCounts = new Map<Runner, number>();
   private readonly closingRetiredRunners = new Set<Promise<void>>();
@@ -332,7 +406,6 @@ export class AdkApiServer {
   private readonly evalSetResultsManager: EvalSetResultsManager;
   private readonly serveDebugUI: boolean;
   private readonly enableDevRoutes: boolean;
-  private readonly allowUnauthenticated: boolean;
   private readonly authenticator?: AdkRequestAuthenticator;
   private readonly a2aAuthenticator?: AdkRequestAuthenticator;
   private readonly authenticatedCallers = new WeakMap<
@@ -354,7 +427,24 @@ export class AdkApiServer {
   private memoryExporter: InMemoryExporter;
   private readonly logger: Logger;
   private readonly a2a: boolean;
+  private readonly extraPlugins: Array<string | BasePlugin>;
+  private readonly logoText?: string;
+  private readonly logoImageUrl?: string;
+  private readonly urlPrefix?: string;
   private requestHooks?: AgentRuntimeRequestHooks;
+  private readonly wss = new WebSocketServer({
+    noServer: true,
+    autoPong: false,
+    handleProtocols: () => false,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+    clientTracking: false,
+    WebSocket: DeferredCloseWebSocket,
+  });
+  private readonly wsClientErrorEndRequests = new WeakMap<
+    Duplex,
+    () => Promise<void>
+  >();
 
   constructor(options: ServerOptions) {
     this.host = options.host ?? 'localhost';
@@ -367,12 +457,7 @@ export class AdkApiServer {
       options.artifactService ?? new InMemoryArtifactService();
     this.credentialService =
       options.credentialService ?? new InMemoryCredentialService();
-    const configuredAgentsDir = options.agentsDir ?? process.cwd();
-    const evalBaseDir =
-      fs.existsSync(configuredAgentsDir) &&
-      fs.statSync(configuredAgentsDir).isFile()
-        ? path.dirname(path.resolve(configuredAgentsDir))
-        : path.resolve(configuredAgentsDir);
+    const evalBaseDir = resolveDirectoryBase(options.agentsDir);
     this.evalSetsManager =
       options.evalSetsManager ?? new LocalEvalSetsManager(evalBaseDir);
     this.evalSetResultsManager =
@@ -380,6 +465,21 @@ export class AdkApiServer {
       new LocalEvalSetResultsManager(evalBaseDir);
     this.ownsAgentLoader = options.agentLoader === undefined;
     this.reloadAgents = options.reloadAgents ?? false;
+    this.extraPlugins = options.extraPlugins ? [...options.extraPlugins] : [];
+    this.serveDebugUI = options.serveDebugUI ?? false;
+    this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
+    this.urlPrefix = validateUrlPrefix(options.urlPrefix);
+    if (
+      this.serveDebugUI &&
+      (options.logoText !== undefined || options.logoImageUrl !== undefined)
+    ) {
+      const validatedLogo = validateLogoConfig(
+        options.logoText,
+        options.logoImageUrl,
+      );
+      this.logoText = validatedLogo.logoText;
+      this.logoImageUrl = validatedLogo.logoImageUrl;
+    }
     this.agentLoader =
       options.agentLoader ??
       new AgentLoader(
@@ -387,9 +487,6 @@ export class AdkApiServer {
         options.agentFileLoadOptions,
         this.reloadAgents,
       );
-    this.serveDebugUI = options.serveDebugUI ?? false;
-    this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
-    this.allowUnauthenticated = options.allowUnauthenticated === true;
     // A browser sends one Origin per request, so a comma-separated
     // `--allow_origins` must become a list: `cors` never matches the joined
     // string, and the DNS-rebinding guard reads only its first host from it.
@@ -465,25 +562,33 @@ export class AdkApiServer {
     }
 
     if (!isLoopbackAddress(this.host) && this.authenticator === undefined) {
-      if (this.allowUnauthenticated) {
-        this.logger.warn(
-          `SECURITY WARNING: Starting AdkApiServer on non-loopback host "${this.host}" ` +
-            'WITHOUT authentication because `allowUnauthenticated: true` was set. ' +
-            'All API endpoints (and A2A when enabled) are exposed to network-reachable ' +
-            'callers. Configure `authentication`, `authToken`, or the ' +
-            `${AUTH_TOKEN_ENV_VAR} environment variable for non-loopback deployments.`,
-        );
-      } else {
-        throw new Error(
-          `AdkApiServer: refusing to bind to non-loopback host "${this.host}" ` +
-            'without authentication. Configure `authentication`, `authToken`, or ' +
-            `the ${AUTH_TOKEN_ENV_VAR} environment variable, or explicitly pass ` +
-            '`allowUnauthenticated: true` to opt out.',
-        );
-      }
+      this.logger.warn(
+        `SECURITY WARNING: ADK server is binding to a non-loopback address (${this.host}) ` +
+          'and has no authentication: any client that can reach it can read, ' +
+          "modify, and delete any user's sessions and artifacts. Do not expose " +
+          'it to untrusted networks without an authenticating proxy, or ' +
+          'configure `authentication`, `authToken`, or the ' +
+          `${AUTH_TOKEN_ENV_VAR} environment variable.`,
+      );
     }
 
     this.app = express();
+    this.wss.on('wsClientError', (_error: Error, socket: Duplex) => {
+      const endRequest = this.wsClientErrorEndRequests.get(socket);
+      this.wsClientErrorEndRequests.delete(socket);
+      void rejectUpgrade({
+        socket,
+        statusLine: '400 Bad Request',
+        endRequest: endRequest ?? (() => Promise.resolve()),
+      }).catch((err: unknown) => {
+        this.logger.debug(
+          `Failed to reject invalid WebSocket handshake: ${getErrorMessage(err)}`,
+        );
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+      });
+    });
   }
 
   private async setupTelemetry(): Promise<
@@ -558,6 +663,40 @@ export class AdkApiServer {
     return true;
   }
 
+  private getCallerStateOptions(req: Request): CallerStateKeyOptions {
+    return {
+      allowAppState:
+        this.authenticator === undefined ||
+        this.authenticatedCallers.get(req)?.kind === 'service',
+    };
+  }
+
+  private parseAndAuthorizeRunRequest(
+    req: Request,
+    res: Response,
+  ): ParsedRunAgentRequest | undefined {
+    try {
+      const parsed = parseRunAgentRequest(req.body);
+      if (!this.authorizeTargetUser(req, res, parsed.userId)) {
+        return undefined;
+      }
+      if (parsed.stateDelta !== undefined) {
+        assertCallerAllowedStateKeys(
+          parsed.stateDelta,
+          'stateDelta',
+          this.getCallerStateOptions(req),
+        );
+      }
+      return parsed;
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        res.status(400).json({error: e.message});
+        return undefined;
+      }
+      throw e;
+    }
+  }
+
   private async initA2A() {
     const appNames = await this.agentLoader.listAgents();
     const effectiveA2aAuth = this.a2aAuthenticator ?? this.authenticator;
@@ -566,9 +705,6 @@ export class AdkApiServer {
           (req) => this.authenticatedCallers.get(req) ?? effectiveA2aAuth(req),
         )
       : undefined;
-    const allowUnauthenticatedA2a =
-      authentication === undefined &&
-      (isLoopbackAddress(this.host) || this.allowUnauthenticated);
 
     for (const appName of appNames) {
       const hadCachedRunner = appName in this.runnerCache;
@@ -582,27 +718,45 @@ export class AdkApiServer {
         const agentFile = await this.agentLoader.getAgentFile(appName);
         await using _bundleLease = agentFile.retain();
         const loaded = await agentFile.load();
-        const agent = isApp(loaded) ? loaded.rootAgent : loaded;
+        const agent = extractRootAgent(loaded);
         const adkApp = isApp(loaded) ? loaded : undefined;
         const runner = await this.getRunner(adkApp ?? agent, appName);
         if (!hadCachedRunner) {
           createdRunner = runner;
         }
 
-        await toA2a(agent, {
+        const sharedA2aOptions = {
           protocol: 'http',
           host: this.host,
           port: this.effectivePort,
-          basePath: `/a2a/${appName}`,
-          ...(agentCardPath ? {agentCard: agentCardPath} : {}),
           sessionService: this.sessionService,
           memoryService: this.memoryService,
           artifactService: this.artifactService,
           runner,
-          app: this.app,
           authentication,
-          allowUnauthenticated: allowUnauthenticatedA2a,
-        });
+          allowUnauthenticated: authentication === undefined,
+        };
+        if (!agentCardPath && this.urlPrefix) {
+          const advertisedBaseUrl = `http://${this.host}:${this.effectivePort}${this.urlPrefix}/a2a/${appName}`;
+          const agentCard = await getA2AAgentCard(agent, [
+            {url: `${advertisedBaseUrl}/jsonrpc`, transport: 'JSONRPC'},
+            {url: `${advertisedBaseUrl}/rest`, transport: 'HTTP+JSON'},
+          ]);
+          const a2aApp = express();
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            agentCard,
+            app: a2aApp,
+          });
+          this.app.use(`/a2a/${appName}`, a2aApp);
+        } else {
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            basePath: `/a2a/${appName}`,
+            ...(agentCardPath ? {agentCard: agentCardPath} : {}),
+            app: this.app,
+          });
+        }
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
           if (this.runnerCache[appName] === createdRunner) {
@@ -688,6 +842,7 @@ export class AdkApiServer {
           req.headers.host,
           this.host,
           this.allowedRequestHosts,
+          req.rawHeaders,
         )
       ) {
         this.logger.warn(
@@ -720,6 +875,17 @@ export class AdkApiServer {
           credentials: true,
         }),
       );
+    }
+
+    if (this.urlPrefix) {
+      const prefixPath = this.urlPrefix;
+      app.use((req: Request, _res: Response, next: express.NextFunction) => {
+        if (req.path === prefixPath || req.path.startsWith(`${prefixPath}/`)) {
+          const strippedPath = req.path.slice(prefixPath.length) || '/';
+          req.url = `${strippedPath}${getQuerySuffix(req.url)}`;
+        }
+        next();
+      });
     }
 
     // Registered immediately after CORS and before body parsing or routes so
@@ -769,9 +935,49 @@ export class AdkApiServer {
     });
 
     if (this.serveDebugUI) {
+      const redirectDevUiUrl = this.urlPrefix
+        ? `${this.urlPrefix}/dev-ui/`
+        : '/dev-ui/';
+
       app.get('/', (req: Request, res: Response) => {
-        res.redirect('/dev-ui/');
+        res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
       });
+      // Registered before the static mount below so dynamic runtime config
+      // always takes precedence over any bundled runtime-config.json on disk.
+      app.get(
+        '/dev-ui/assets/config/runtime-config.json',
+        (_req: Request, res: Response) => {
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            backendUrl: this.urlPrefix ?? '',
+            ...(this.logoText && this.logoImageUrl
+              ? {logo: {text: this.logoText, imageUrl: this.logoImageUrl}}
+              : {}),
+          });
+        },
+      );
+      // Intentionally returns camelCase keys to match AdkApiServer's JSON
+      // wire format rather than adk-python's snake_case (`logo_text` /
+      // `logo_image_url`); the bundled Web UI reads runtime-config.json.
+      app.get('/dev-ui/config', (_req: Request, res: Response) => {
+        res.json({
+          logoText: this.logoText ?? null,
+          logoImageUrl: this.logoImageUrl ?? null,
+        });
+      });
+      // Match only bare `/dev-ui` (not `/dev-ui/`): Express uses non-strict
+      // routing by default, so an unguarded `/dev-ui` route would intercept
+      // `/dev-ui/` and create an infinite 302 redirect loop.
+      app.get(
+        '/dev-ui',
+        (req: Request, res: Response, next: express.NextFunction) => {
+          if (req.path.toLowerCase() === '/dev-ui') {
+            res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
+            return;
+          }
+          next();
+        },
+      );
       app.use(
         '/dev-ui',
         express.static(getBrowserDir(), {
@@ -1005,7 +1211,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
 
             const workflowHighlights = getWorkflowHighlights(
               sessionEvents,
@@ -1239,58 +1445,36 @@ export class AdkApiServer {
       },
     );
 
+    // Deprecated: use `POST /apps/:appName/users/:userId/sessions` with
+    // `ApiCreateSessionRequest` instead.
     app.post(
       '/apps/:appName/users/:userId/sessions/:sessionId',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          // Session services trim the ID they store, so the existence check
-          // must use the trimmed ID too.
-          const sessionId = req.params['sessionId'].trim();
+          // Session services trim the ID they store, so preserve trimmed ID.
+          sessionId = req.params['sessionId'].trim();
           if (!sessionId) {
             throw new InputValidationError('Session ID cannot be empty.');
           }
           validatePathSegment(sessionId, 'sessionId');
-          const {state, events} = parseCreateSessionBody(req.body);
+          const {state, events} = parseCreateSessionBody(
+            req.body,
+            this.getCallerStateOptions(req),
+          ) satisfies ApiCreateSessionRequest;
 
-          const existingSession = await this.sessionService.getSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
             sessionId,
-          });
-
-          if (existingSession) {
-            res
-              .status(400)
-              .json({error: `Session already exists: ${sessionId}`});
-            return;
-          }
-
-          const createdSession = await this.sessionService.createSession({
-            appName,
-            userId,
             state,
-            sessionId,
+            events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1298,50 +1482,30 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          const {state, sessionId, events} = parseCreateSessionBody(req.body);
+          const parsedBody = parseCreateSessionBody(
+            req.body,
+            this.getCallerStateOptions(req),
+          ) satisfies ApiCreateSessionRequest;
+          sessionId = parsedBody.sessionId;
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
-            const existingSession = await this.sessionService.getSession({
-              appName,
-              userId,
-              sessionId,
-            });
-            if (existingSession) {
-              res
-                .status(400)
-                .json({error: `Session already exists: ${sessionId}`});
-              return;
-            }
           }
 
-          const createdSession = await this.sessionService.createSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
-            state,
-            ...(sessionId ? {sessionId} : {}),
+            sessionId,
+            state: parsedBody.state,
+            events: parsedBody.events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1378,6 +1542,54 @@ export class AdkApiServer {
             return;
           }
           const error = `Failed to delete session: ${e}`;
+
+          res.status(500).json({error});
+          this.logger.error(error);
+        }
+      },
+    );
+
+    app.patch(
+      '/apps/:appName/users/:userId/sessions/:sessionId',
+      async (req: Request, res: Response) => {
+        try {
+          const appName = req.params['appName'];
+          const userId = req.params['userId'];
+          const sessionId = req.params['sessionId'];
+          const {stateDelta} = parseUpdateSessionRequest(
+            req.body,
+            this.getCallerStateOptions(req),
+          );
+
+          const session = await this.sessionService.getSession({
+            appName,
+            userId,
+            sessionId,
+          });
+
+          if (!session) {
+            res.status(404).json({error: `Session not found: ${sessionId}`});
+            return;
+          }
+
+          const stateUpdateEvent = createEvent({
+            invocationId: `p-${randomUUID()}`,
+            author: 'user',
+            actions: createEventActions({stateDelta}),
+          });
+
+          await this.sessionService.appendEvent({
+            session,
+            event: stateUpdateEvent,
+          });
+
+          res.json(publicSession(session));
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          const error = `Failed to update session: ${getErrorMessage(e)}`;
 
           res.status(500).json({error});
           this.logger.error(error);
@@ -1559,6 +1771,40 @@ export class AdkApiServer {
       },
     );
 
+    // ------------------------ Memory related endpoints -----------------------
+    app.patch(
+      '/apps/:appName/users/:userId/memory',
+      async (req: Request, res: Response) => {
+        try {
+          const appName = req.params['appName'];
+          const userId = req.params['userId'];
+          const {sessionId} = parseUpdateMemoryRequest(req.body);
+
+          const session = await this.sessionService.getSession({
+            appName,
+            userId,
+            sessionId,
+          });
+          if (!session) {
+            res.status(404).json({error: `Session not found: ${sessionId}`});
+            return;
+          }
+
+          await this.memoryService.addSessionToMemory(session);
+          res.status(200).json({});
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          const error = `Failed to add session to memory: ${getErrorMessage(e)}`;
+
+          res.status(500).json({error});
+          this.logger.error(error);
+        }
+      },
+    );
+
     // --------------------- Eval Sets related endpoints -----------------------
     if (this.enableDevRoutes) {
       app.post(
@@ -1673,9 +1919,6 @@ export class AdkApiServer {
               rawBody['userId'] ?? rawBody['user_id'],
               'userId',
             );
-            if (!this.authorizeTargetUser(req, res, userId)) {
-              return;
-            }
 
             // `addEvalCase` validates the eval ID format below.
             const existingEvalSet = await this.evalSetsManager.getEvalSet(
@@ -1709,7 +1952,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
             const initialSessionState = createEmptyState(
               rootAgent,
               filterCallerAllowedState(session.state),
@@ -1865,6 +2108,7 @@ export class AdkApiServer {
               assertCallerAllowedStateKeys(
                 updatedEvalCase.sessionInput.state,
                 'sessionInput.state',
+                this.getCallerStateOptions(req),
               );
             }
             await this.evalSetsManager.updateEvalCase(
@@ -2066,30 +2310,19 @@ export class AdkApiServer {
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
+      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      if (!parsed) {
+        return;
+      }
       const {
         appName,
         userId,
         sessionId,
         newMessage,
+        invocationId,
         stateDelta,
         customMetadata,
-      } = req.body ?? {};
-      const validationError =
-        getAppNameError(appName) ??
-        getPathSegmentError(userId, 'userId') ??
-        getPathSegmentError(sessionId, 'sessionId') ??
-        getCallerStateError(stateDelta, 'stateDelta');
-      if (validationError) {
-        res.status(400).json({error: validationError});
-        return;
-      }
-      if (typeof userId !== 'string') {
-        res.status(400).json({error: 'userId must be a string.'});
-        return;
-      }
-      if (!this.authorizeTargetUser(req, res, userId)) {
-        return;
-      }
+      } = parsed;
       let session: Session | undefined;
       try {
         session = await this.sessionService.getSession({
@@ -2133,6 +2366,7 @@ export class AdkApiServer {
             userId,
             sessionId,
             newMessage,
+            invocationId,
             stateDelta,
             customMetadata,
             abortSignal: abortController.signal,
@@ -2144,6 +2378,11 @@ export class AdkApiServer {
         responseCompleted = true;
         res.json(events);
       } catch (e: unknown) {
+        if (events.length === 0 && e instanceof SessionNotFoundError) {
+          responseCompleted = true;
+          res.status(404).json({error: getErrorMessage(e)});
+          return;
+        }
         const error = `Failed to run agent: ${e}`;
 
         res.status(500).json({error, events});
@@ -2341,8 +2580,9 @@ export class AdkApiServer {
 
     const resolveReasoningEngineRequest = async (
       body: Record<string, unknown>,
-      caller?: AuthenticatedCaller,
+      req: Request,
     ): Promise<ReasoningEngineRequest> => {
+      const caller = this.authenticatedCallers.get(req);
       const input = isJsonRecord(body['input']) ? body['input'] : {};
       const sources = [input, body];
 
@@ -2400,8 +2640,13 @@ export class AdkApiServer {
         return {status: 403, error: 'Forbidden'};
       }
 
+      const stateOptions = this.getCallerStateOptions(req);
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
-      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      const stateDeltaError = getCallerStateError(
+        stateDelta,
+        'stateDelta',
+        stateOptions,
+      );
       if (stateDeltaError) {
         return {status: 400, error: stateDeltaError};
       }
@@ -2411,7 +2656,7 @@ export class AdkApiServer {
       ]);
       const rawRunConfig = pickField(sources, ['run_config', 'runConfig']);
       const state = pickField([input], ['state']);
-      const stateError = getCallerStateError(state, 'state');
+      const stateError = getCallerStateError(state, 'state', stateOptions);
       if (stateError) {
         return {status: 400, error: stateError};
       }
@@ -2444,10 +2689,7 @@ export class AdkApiServer {
       const events: Event[] = [];
       let runStarted = false;
       try {
-        const request = await resolveReasoningEngineRequest(
-          body,
-          this.authenticatedCallers.get(req),
-        );
+        const request = await resolveReasoningEngineRequest(body, req);
         if (request.status !== undefined) {
           res.status(request.status).json({error: request.error});
           return;
@@ -2544,7 +2786,7 @@ export class AdkApiServer {
             sessionId: effectiveSessionId,
             // `Runner.runAsync` accepts a run with no new message, which this
             // route has always allowed.
-            newMessage: request.newMessage as Content,
+            newMessage: request.newMessage,
             stateDelta: request.stateDelta,
             customMetadata: request.customMetadata,
             runConfig: request.runConfig,
@@ -2557,6 +2799,14 @@ export class AdkApiServer {
       } catch (e: unknown) {
         if (!runStarted && e instanceof InputValidationError) {
           res.status(400).json({error: e.message});
+          return;
+        }
+        if (!runStarted && e instanceof AlreadyExistsError) {
+          res.status(409).json({error: e.message});
+          return;
+        }
+        if (events.length === 0 && e instanceof SessionNotFoundError) {
+          res.status(404).json({error: getErrorMessage(e)});
           return;
         }
         const error = `Failed to run agent via Reasoning Engine API: ${e}`;
@@ -2575,10 +2825,7 @@ export class AdkApiServer {
         let streaming = false;
         let runStarted = false;
         try {
-          const request = await resolveReasoningEngineRequest(
-            body,
-            this.authenticatedCallers.get(req),
-          );
+          const request = await resolveReasoningEngineRequest(body, req);
           if (request.status !== undefined) {
             res.status(request.status).json({error: request.error});
             return;
@@ -2622,7 +2869,7 @@ export class AdkApiServer {
               userId,
               sessionId: session.id,
               // `Runner.runAsync` accepts a run with no new message.
-              newMessage: request.newMessage as Content,
+              newMessage: request.newMessage,
               stateDelta: request.stateDelta,
               customMetadata: request.customMetadata,
               runConfig: request.runConfig,
@@ -2639,6 +2886,14 @@ export class AdkApiServer {
             res.status(400).json({error: e.message});
             return;
           }
+          if (!runStarted && e instanceof AlreadyExistsError) {
+            res.status(409).json({error: e.message});
+            return;
+          }
+          if (!streaming && e instanceof SessionNotFoundError) {
+            res.status(404).json({error: getErrorMessage(e)});
+            return;
+          }
           const error = `Failed to run agent via Reasoning Engine API: ${e}`;
           this.logger.error(error);
           if (!streaming) {
@@ -2651,31 +2906,20 @@ export class AdkApiServer {
     );
 
     app.post('/run_sse', async (req: Request, res: Response) => {
+      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      if (!parsed) {
+        return;
+      }
       const {
         appName,
         userId,
         sessionId,
         newMessage,
+        invocationId,
         streaming,
         stateDelta,
         customMetadata,
-      } = req.body ?? {};
-      const validationError =
-        getAppNameError(appName) ??
-        getPathSegmentError(userId, 'userId') ??
-        getPathSegmentError(sessionId, 'sessionId') ??
-        getCallerStateError(stateDelta, 'stateDelta');
-      if (validationError) {
-        res.status(400).json({error: validationError});
-        return;
-      }
-      if (typeof userId !== 'string') {
-        res.status(400).json({error: 'userId must be a string.'});
-        return;
-      }
-      if (!this.authorizeTargetUser(req, res, userId)) {
-        return;
-      }
+      } = parsed;
 
       let session: Session | undefined;
       try {
@@ -2727,6 +2971,7 @@ export class AdkApiServer {
             userId,
             sessionId,
             newMessage,
+            invocationId,
             stateDelta,
             customMetadata,
             runConfig: {
@@ -2752,6 +2997,10 @@ export class AdkApiServer {
             }
           }
         } else {
+          if (e instanceof SessionNotFoundError) {
+            res.status(404).json({error: getErrorMessage(e)});
+            return;
+          }
           const error = `Failed to run agent: ${e}`;
 
           res.status(500).json({error});
@@ -2863,7 +3112,13 @@ export class AdkApiServer {
       return;
     }
 
-    if (reqUrl.pathname !== '/run_live') {
+    const prefixedRunLivePath = this.urlPrefix
+      ? `${this.urlPrefix}/run_live`
+      : undefined;
+    if (
+      reqUrl.pathname !== '/run_live' &&
+      reqUrl.pathname !== prefixedRunLivePath
+    ) {
       await rejectUpgrade({
         socket,
         statusLine: '404 Not Found',
@@ -2877,6 +3132,7 @@ export class AdkApiServer {
         req.headers.host,
         this.host,
         this.allowedRequestHosts,
+        req.rawHeaders,
       )
     ) {
       this.logger.warn(
@@ -2940,8 +3196,17 @@ export class AdkApiServer {
       return;
     }
 
-    const wsKey = validateWebSocketHandshakeHeaders(req.headers);
-    if (wsKey === null) {
+    const wsUpgrade = req.headers.upgrade;
+    const wsKey = req.headers['sec-websocket-key'];
+    const wsVersion = req.headers['sec-websocket-version'];
+    if (
+      typeof wsUpgrade !== 'string' ||
+      wsUpgrade.toLowerCase() !== 'websocket' ||
+      typeof wsKey !== 'string' ||
+      !WS_KEY_REGEX.test(wsKey) ||
+      typeof wsVersion !== 'string' ||
+      wsVersion.trim() !== '13'
+    ) {
       await rejectUpgrade({
         socket,
         statusLine: '400 Bad Request',
@@ -3044,196 +3309,224 @@ export class AdkApiServer {
       return;
     }
 
-    const acceptKey = computeWebSocketAcceptKey(wsKey);
-    socket.write(
-      'HTTP/1.1 101 Switching Protocols\r\n' +
-        'Upgrade: websocket\r\n' +
-        'Connection: Upgrade\r\n' +
-        `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
-    );
-
     const abortController = new AbortController();
-    const frameParser = new WebSocketFrameParser();
-    let clientRequestedClose = false;
+    let activeWs: DeferredCloseWebSocket | undefined;
+    let closeHandshakeStarted = false;
     let protocolClosed = false;
-    const liveRequestQueue = new BoundedLiveRequestQueue({
+    let pendingProtocolClose: Promise<void> | null = null;
+    const liveRequestQueue = new LiveRequestQueue({
+      maxSize: MAX_WS_INBOUND_QUEUE_MESSAGES,
+      maxBytes: MAX_WS_INBOUND_QUEUE_BYTES,
+      highWaterMark: WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
+      highWaterBytes: WS_INBOUND_QUEUE_HIGH_WATER_BYTES,
       onPause: () => {
-        if (!socket.destroyed) {
-          socket.pause();
+        if (
+          activeWs &&
+          !protocolClosed &&
+          !closeHandshakeStarted &&
+          activeWs.readyState === WebSocket.OPEN
+        ) {
+          activeWs.pause();
         }
       },
       onResume: () => {
-        if (!protocolClosed && !clientRequestedClose && !socket.destroyed) {
-          socket.resume();
+        if (
+          activeWs &&
+          !protocolClosed &&
+          !closeHandshakeStarted &&
+          activeWs.readyState === WebSocket.OPEN
+        ) {
+          activeWs.resume();
         }
       },
     });
 
-    let closeFrameSent = false;
+    const abortSession = (targetWs: DeferredCloseWebSocket): void => {
+      protocolClosed = true;
+      targetWs.pause();
+      liveRequestQueue.clearAndClose();
+      abortController.abort();
+    };
+
+    const terminateForOutboundLimit = (
+      targetWs: DeferredCloseWebSocket,
+    ): void => {
+      this.logger.warn(
+        'Closing run_live WebSocket: outbound buffer limit exceeded.',
+      );
+      abortSession(targetWs);
+      targetWs.terminate();
+    };
+
+    const flushAndClose = (code: number, reason: string): Promise<void> => {
+      pendingProtocolClose ??= (async () => {
+        await endRequest();
+        activeWs?.releaseCloseGate();
+        if (activeWs) {
+          closeWebSocketWithTimeout({ws: activeWs, code, reason});
+        }
+      })();
+      return pendingProtocolClose;
+    };
+
+    const flushAndReleaseDeferredClose = (): Promise<void> => {
+      pendingProtocolClose ??= (async () => {
+        await endRequest();
+        if (
+          activeWs &&
+          !activeWs.flushDeferredClose() &&
+          activeWs.readyState === WebSocket.OPEN
+        ) {
+          activeWs.terminate();
+        }
+      })();
+      return pendingProtocolClose;
+    };
+
+    const ws = await new Promise<DeferredCloseWebSocket | null>((resolve) => {
+      let settled = false;
+      const onSocketClose = () => {
+        this.wsClientErrorEndRequests.delete(socket);
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      };
+      socket.once('close', onSocketClose);
+      this.wsClientErrorEndRequests.set(socket, endRequest);
+
+      this.wss.handleUpgrade(req, socket, head, (upgradedWs) => {
+        this.wsClientErrorEndRequests.delete(socket);
+        socket.off('close', onSocketClose);
+        activeWs = upgradedWs;
+
+        // Attach handlers synchronously inside handleUpgrade so pipelined
+        // `head` frames cannot emit unhandled 'error' events or bypass hooks.
+        upgradedWs.on('error', (error: unknown) => {
+          this.logger.debug(
+            `run_live WebSocket error: ${getErrorMessage(error)}`,
+          );
+          abortSession(upgradedWs);
+          if (upgradedWs.hasDeferredClose) {
+            void flushAndReleaseDeferredClose();
+          } else if (upgradedWs.readyState !== WebSocket.CLOSED) {
+            upgradedWs.terminate();
+          }
+        });
+
+        upgradedWs.setCloseHooks(() => {
+          // Fires on both peer Close frames (`receiverOnConclude`) and
+          // ws-detected frame errors (`receiverOnError`). Answer after
+          // `endRequest()` finishes so telemetry flushes before close.
+          closeHandshakeStarted = true;
+          liveRequestQueue.close();
+          abortController.abort();
+        });
+
+        upgradedWs.on('ping', (data: Buffer) => {
+          if (
+            protocolClosed ||
+            closeHandshakeStarted ||
+            upgradedWs.readyState !== WebSocket.OPEN
+          ) {
+            return;
+          }
+          if (!sendWebSocketPong({ws: upgradedWs, data})) {
+            terminateForOutboundLimit(upgradedWs);
+          }
+        });
+
+        upgradedWs.on('message', (data: RawData) => {
+          if (
+            protocolClosed ||
+            closeHandshakeStarted ||
+            upgradedWs.readyState !== WebSocket.OPEN
+          ) {
+            return;
+          }
+          const payload = rawDataToBuffer(data);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(payload.toString('utf-8'));
+          } catch {
+            this.logger.warn('Invalid WebSocket LiveRequest JSON payload.');
+            abortSession(upgradedWs);
+            void flushAndClose(1007, 'Invalid live request');
+            return;
+          }
+          // Valid non-object JSON (primitives, arrays) is logged and ignored to
+          // preserve backwards compatibility; only malformed JSON closes with 1007.
+          if (!isLiveRequestObject(parsed)) {
+            this.logger.warn(
+              'Ignoring non-object WebSocket LiveRequest payload.',
+            );
+            return;
+          }
+          if (!liveRequestQueue.trySend(parsed, payload.byteLength)) {
+            if (!liveRequestQueue.closed) {
+              this.logger.warn(
+                'Closing run_live WebSocket: inbound message queue limit exceeded.',
+              );
+              abortSession(upgradedWs);
+              void flushAndClose(1009, 'Inbound message queue limit exceeded');
+            }
+          }
+        });
+
+        // `ws`'s `socketOnEnd` transitions to CLOSING without emitting 'close'
+        // or arming a timer when outbound bytes remain buffered, so abort the
+        // session here and let `finally` arm the bounded close timeout.
+        socket.once('end', () => {
+          closeHandshakeStarted = true;
+          liveRequestQueue.close();
+          abortController.abort();
+        });
+
+        upgradedWs.on('close', () => {
+          liveRequestQueue.clearAndClose();
+          abortController.abort();
+        });
+
+        if (!settled) {
+          settled = true;
+          resolve(upgradedWs);
+        }
+      });
+    });
+
+    if (ws === null) {
+      await endRequest();
+      return;
+    }
+
     const sendWsText = (text: string): boolean => {
       if (
-        closeFrameSent ||
-        clientRequestedClose ||
         protocolClosed ||
-        socket.destroyed ||
-        !socket.writable
+        closeHandshakeStarted ||
+        ws.readyState !== WebSocket.OPEN
       ) {
         return false;
       }
-      if (!tryWriteWsText({socket, text})) {
-        this.logger.warn(
-          'Closing run_live WebSocket: outbound buffer limit exceeded.',
-        );
-        protocolClosed = true;
-        socket.pause();
-        frameParser.close();
-        liveRequestQueue.clearAndClose();
-        abortController.abort();
-        socket.destroy();
+      if (!sendWebSocketText({ws, text})) {
+        terminateForOutboundLimit(ws);
         return false;
       }
       return true;
     };
 
-    const sendWsClose = (code = 1000, reason = '') => {
-      if (closeFrameSent) {
-        return;
-      }
-      closeFrameSent = true;
-      endSocketWithTimeout({
-        socket,
-        payload: encodeWsCloseFrame(code, reason),
-      });
-    };
-
-    let pendingProtocolClose: Promise<void> | null = null;
-    const flushAndSendWsClose = (
-      code: number,
-      reason: string,
-    ): Promise<void> => {
-      pendingProtocolClose ??= (async () => {
-        await endRequest();
-        sendWsClose(code, reason);
-      })();
-      return pendingProtocolClose;
-    };
-
-    const processIncomingChunk = (chunk: Buffer) => {
-      if (protocolClosed || clientRequestedClose) {
-        return;
-      }
-      const events = frameParser.push(chunk);
-      for (const event of events) {
-        switch (event.type) {
-          case 'close':
-            liveRequestQueue.close();
-            abortController.abort();
-            // The close frame is answered in the `finally` block below, after
-            // the request-end hook finishes, so telemetry is flushed while the
-            // connection still holds the CPU.
-            clientRequestedClose = true;
-            return;
-          case 'ping':
-            if (!closeFrameSent && !clientRequestedClose && !protocolClosed) {
-              tryWriteWsPong({socket, payload: event.payload});
-            }
-            break;
-          case 'pong':
-            break;
-          case 'error':
-            protocolClosed = true;
-            socket.pause();
-            frameParser.close();
-            liveRequestQueue.clearAndClose();
-            abortController.abort();
-            void flushAndSendWsClose(event.code, event.reason);
-            return;
-          case 'message': {
-            let parsed: unknown;
-            try {
-              parsed = JSON.parse(event.payload.toString('utf-8'));
-            } catch (e: unknown) {
-              this.logger.error(
-                `Invalid WebSocket LiveRequest payload: ${getErrorMessage(e)}`,
-              );
-              break;
-            }
-            if (!isLiveRequestObject(parsed)) {
-              this.logger.warn(
-                'Ignoring non-object WebSocket LiveRequest payload.',
-              );
-              break;
-            }
-            const enqueueResult = liveRequestQueue.tryEnqueue(
-              parsed,
-              event.payload.length,
-            );
-            if (enqueueResult === 'overflow') {
-              this.logger.warn(
-                'Closing run_live WebSocket: inbound message queue limit exceeded.',
-              );
-              protocolClosed = true;
-              socket.pause();
-              frameParser.close();
-              liveRequestQueue.clearAndClose();
-              abortController.abort();
-              void flushAndSendWsClose(
-                1009,
-                'Inbound message queue limit exceeded',
-              );
-              return;
-            }
-            break;
-          }
-          default: {
-            const exhaustive: never = event;
-            throw new Error(
-              `Unknown WebSocket event: ${JSON.stringify(exhaustive)}`,
-            );
-          }
-        }
-      }
-    };
-
-    socket.on('data', (chunk: Buffer) => {
-      processIncomingChunk(chunk);
-    });
-    socket.on('end', () => {
-      liveRequestQueue.close();
-      abortController.abort();
-    });
-    socket.on('close', () => {
-      frameParser.close();
-      liveRequestQueue.clearAndClose();
-      abortController.abort();
-    });
-    socket.on('error', () => {
-      frameParser.close();
-      liveRequestQueue.clearAndClose();
-      abortController.abort();
-    });
-
-    if (head.length > 0) {
-      processIncomingChunk(head);
-    }
-    if (protocolClosed) {
-      if (pendingProtocolClose !== null) {
-        await pendingProtocolClose;
-      } else {
-        await endRequest();
-        if (!socket.destroyed && !socket.writableEnded) {
-          socket.destroy();
-        }
-      }
-      return;
-    }
-    if (clientRequestedClose) {
-      await endRequest();
-      sendWsClose(1000);
-      return;
-    }
-
     try {
+      if (head.length > 0 || socket.readableLength > 0) {
+        // `ws` unshifts `head` and resumes the socket on nextTick, so yield
+        // one turn to drain buffered bad/close frames before loading.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      if (
+        protocolClosed ||
+        closeHandshakeStarted ||
+        abortController.signal.aborted
+      ) {
+        return;
+      }
       // Resolve the app through the loader first, so an unknown app name
       // never reaches the `.env` lookup.
       const agentFile = await this.agentLoader.getAgentFile(appName);
@@ -3244,7 +3537,7 @@ export class AdkApiServer {
       const runner = await this.getRunner(loaded, appName);
       if (
         protocolClosed ||
-        clientRequestedClose ||
+        closeHandshakeStarted ||
         abortController.signal.aborted
       ) {
         return;
@@ -3263,7 +3556,7 @@ export class AdkApiServer {
             abortSignal: abortController.signal,
           }),
         )) {
-          if (protocolClosed || clientRequestedClose) {
+          if (protocolClosed || closeHandshakeStarted) {
             break;
           }
           if (!sendWsText(JSON.stringify(publicEvent(event)))) {
@@ -3274,10 +3567,10 @@ export class AdkApiServer {
         await this.endRunnerRun(runner);
       }
     } catch (e: unknown) {
-      if (!protocolClosed && !clientRequestedClose) {
+      if (!protocolClosed && !closeHandshakeStarted) {
+        protocolClosed = true;
         this.logger.error(`Error in run_live WebSocket: ${getErrorMessage(e)}`);
-        await endRequest();
-        sendWsClose(1011, 'Internal server error');
+        await flushAndClose(1011, 'Internal server error');
       }
     } finally {
       liveRequestQueue.clearAndClose();
@@ -3285,13 +3578,11 @@ export class AdkApiServer {
         await pendingProtocolClose;
       } else {
         await endRequest();
-      }
-      if (clientRequestedClose && !protocolClosed) {
-        sendWsClose(1000);
-      }
-      frameParser.close();
-      if (!socket.destroyed && !socket.writableEnded) {
-        socket.destroy();
+        if (pendingProtocolClose !== null) {
+          await pendingProtocolClose;
+        } else if (!ws.flushDeferredClose() && !protocolClosed) {
+          closeWebSocketWithTimeout({ws, code: 1000});
+        }
       }
     }
   }
@@ -3299,6 +3590,9 @@ export class AdkApiServer {
   async stop(): Promise<void> {
     this.agentChangeWatcher?.close();
     this.agentChangeWatcher = undefined;
+    if (this.runnerLocks.size > 0) {
+      await Promise.allSettled([...this.runnerLocks.values()]);
+    }
     const runners = [
       ...Object.values(this.runnerCache),
       ...this.retiredRunners,
@@ -3356,7 +3650,61 @@ export class AdkApiServer {
     await using _bundleLease = agentFile.retain();
     const loaded = await agentFile.load();
 
-    return isApp(loaded) ? loaded.rootAgent : loaded;
+    return extractRootAgent(loaded);
+  }
+
+  private async createSession({
+    appName,
+    userId,
+    sessionId,
+    state,
+    events,
+  }: {
+    appName: string;
+    userId: string;
+    sessionId?: string;
+    state: Record<string, unknown>;
+    events: Event[];
+  }): Promise<Session> {
+    const createdSession = await this.sessionService.createSession({
+      appName,
+      userId,
+      state,
+      ...(sessionId !== undefined ? {sessionId} : {}),
+    });
+    this.logger.debug(`New session created: ${createdSession.id}`);
+
+    for (const event of events) {
+      await this.sessionService.appendEvent({
+        session: createdSession,
+        event: markRestored(event),
+      });
+    }
+
+    return publicSession(createdSession);
+  }
+
+  private handleCreateSessionError(
+    res: Response,
+    e: unknown,
+    sessionId?: string,
+  ): void {
+    if (e instanceof InputValidationError) {
+      res.status(400).json({error: e.message});
+      return;
+    }
+    if (e instanceof AlreadyExistsError) {
+      res.status(409).json({
+        error:
+          sessionId !== undefined
+            ? `Session already exists: ${sessionId}`
+            : getErrorMessage(e),
+      });
+      return;
+    }
+    const error = `Failed to create session: ${getErrorMessage(e)}`;
+    res.status(500).json({error});
+    this.logger.error(error);
   }
 
   /**
@@ -3414,30 +3762,76 @@ export class AdkApiServer {
     await closePromise;
   }
 
+  private resolvePluginBaseDir(): string {
+    return resolveDirectoryBase(this.agentsDir);
+  }
+
+  private async withRunnerLock<T>(
+    appName: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.runnerLocks.get(appName) ?? Promise.resolve();
+    let release: () => void = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.runnerLocks.set(appName, current);
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      if (this.runnerLocks.get(appName) === current) {
+        this.runnerLocks.delete(appName);
+      }
+      release();
+    }
+  }
+
   private async getRunner(
     agentOrApp: RunnableRoot | App,
     appName: string,
   ): Promise<Runner> {
-    const isAppInstance = isApp(agentOrApp);
-    const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
-    const shouldClean = this.runnersToClean.delete(appName);
-    const previousRunner = this.runnerCache[appName];
-    if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
-      this.runnerCache[appName] = new Runner({
-        app: isAppInstance ? agentOrApp : undefined,
-        appName,
-        agent,
-        memoryService: this.memoryService,
-        sessionService: this.sessionService,
-        artifactService: this.artifactService,
-        credentialService: this.credentialService,
-      });
-      if (previousRunner) {
-        await this.retireRunner(previousRunner);
+    let retirePromise: Promise<void> | undefined;
+    const runner = await this.withRunnerLock(appName, async () => {
+      const isAppInstance = isApp(agentOrApp);
+      const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
+      const shouldClean = this.runnersToClean.delete(appName);
+      const previousRunner = this.runnerCache[appName];
+      if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
+        const appPlugins = isAppInstance ? (agentOrApp.plugins ?? []) : [];
+        const extraPluginInstances =
+          this.extraPlugins.length > 0
+            ? await loadExtraPlugins(this.extraPlugins, {
+                baseDir: this.resolvePluginBaseDir(),
+                logger: this.logger,
+                existingPluginNames: appPlugins.map((plugin) => plugin.name),
+              })
+            : [];
+        this.runnerCache[appName] = new Runner({
+          app: isAppInstance ? agentOrApp : undefined,
+          appName,
+          agent,
+          ...(extraPluginInstances.length > 0
+            ? {plugins: extraPluginInstances}
+            : {}),
+          memoryService: this.memoryService,
+          sessionService: this.sessionService,
+          artifactService: this.artifactService,
+          credentialService: this.credentialService,
+        });
+        if (previousRunner) {
+          // Start retiring before releasing the lock so stop() tracks it, then
+          // await outside so concurrent cache hits do not wait on cleanup.
+          retirePromise = this.retireRunner(previousRunner);
+        }
       }
-    }
 
-    return this.runnerCache[appName];
+      return this.runnerCache[appName];
+    });
+    if (retirePromise) {
+      await retirePromise;
+    }
+    return runner;
   }
 
   private async listEvalSetIds(appName: string): Promise<string[]> {
@@ -3485,7 +3879,7 @@ export class AdkApiServer {
       this.loadAgentDotenv(appName);
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
-      const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+      const rootAgent = extractRootAgent(loaded);
       if (!('subAgents' in rootAgent)) {
         res.status(400).json({
           error: 'Evaluation requires a BaseAgent rootAgent.',
@@ -3556,7 +3950,8 @@ export class AdkApiServer {
     appName: string;
     userId: string;
     sessionId: string;
-    newMessage: Content;
+    newMessage?: Content;
+    invocationId?: string;
     stateDelta?: Record<string, unknown>;
     customMetadata?: Record<string, unknown>;
     runConfig?: RunConfig;
@@ -3580,6 +3975,7 @@ export class AdkApiServer {
           userId: options.userId,
           sessionId: options.sessionId,
           newMessage: options.newMessage,
+          invocationId: options.invocationId,
           runConfig: options.runConfig,
           stateDelta: options.stateDelta,
           customMetadata: options.customMetadata,
@@ -3592,6 +3988,13 @@ export class AdkApiServer {
       await this.endRunnerRun(runner);
     }
   }
+}
+
+/**
+ * Extracts the root agent or workflow node from a loaded agent or {@link App}.
+ */
+function extractRootAgent(loaded: RunnableRoot | App): RunnableRoot {
+  return isApp(loaded) ? loaded.rootAgent : loaded;
 }
 
 /**
@@ -3620,6 +4023,179 @@ function parseEvalSetIdFromCreateBody(rawBody: unknown): string {
   }
   const rawEvalSetId = rawEvalSet['evalSetId'] ?? rawEvalSet['eval_set_id'];
   return assertPathSegmentParam(rawEvalSetId, 'evalSetId');
+}
+
+/**
+ * Validates and normalizes an incoming `PATCH .../memory` request body into
+ * an {@link UpdateMemoryRequest}, accepting `sessionId` or `session_id` at the
+ * JSON wire boundary.
+ */
+function parseUpdateMemoryRequest(rawBody: unknown): UpdateMemoryRequest {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError('Update memory request is invalid.');
+  }
+  const rawSessionId =
+    Object.hasOwn(rawBody, 'sessionId') && rawBody['sessionId'] !== undefined
+      ? rawBody['sessionId']
+      : Object.hasOwn(rawBody, 'session_id')
+        ? rawBody['session_id']
+        : undefined;
+  if (rawSessionId === undefined || rawSessionId === null) {
+    throw new InputValidationError('Update memory request is invalid.');
+  }
+  return {
+    sessionId: assertPathSegmentParam(rawSessionId, 'sessionId'),
+  };
+}
+
+/**
+ * Validates and normalizes an incoming `PATCH .../sessions/:sessionId`
+ * request body into an {@link UpdateSessionRequest}, accepting `stateDelta` or
+ * `state_delta` at the JSON wire boundary and rejecting conflicting aliases or
+ * disallowed state keys.
+ */
+function parseUpdateSessionRequest(
+  rawBody: unknown,
+  options?: CallerStateKeyOptions,
+): UpdateSessionRequest {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError('Update session request is invalid.');
+  }
+  const hasCamel =
+    Object.hasOwn(rawBody, 'stateDelta') && rawBody['stateDelta'] !== undefined;
+  const hasSnake =
+    Object.hasOwn(rawBody, 'state_delta') &&
+    rawBody['state_delta'] !== undefined;
+  if (hasCamel && hasSnake) {
+    throw new InputValidationError(
+      'Update session request cannot specify both stateDelta and state_delta.',
+    );
+  }
+  const rawStateDelta = hasCamel
+    ? rawBody['stateDelta']
+    : hasSnake
+      ? rawBody['state_delta']
+      : undefined;
+  if (rawStateDelta === undefined || rawStateDelta === null) {
+    throw new InputValidationError('Update session request is invalid.');
+  }
+  assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta', options);
+  return {stateDelta: rawStateDelta};
+}
+
+interface ParsedRunAgentRequest {
+  appName: string;
+  userId: string;
+  sessionId: string;
+  newMessage?: Content;
+  streaming: boolean;
+  stateDelta?: Record<string, unknown>;
+  customMetadata?: Record<string, unknown>;
+  invocationId?: string;
+}
+
+/**
+ * Validates an optional invocation ID that may be omitted (`undefined` or
+ * `null`), requiring a safe single path segment without control characters or
+ * leading/trailing whitespace.
+ */
+function parseOptionalInvocationId(
+  value: unknown,
+  fieldName: string,
+): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const validated = assertPathSegmentParam(value, fieldName);
+  if (hasControlChar(validated)) {
+    throw new InputValidationError(
+      `${fieldName} must not contain control characters.`,
+    );
+  }
+  if (validated !== validated.trim()) {
+    throw new InputValidationError(
+      `${fieldName} must not have leading or trailing whitespace.`,
+    );
+  }
+  return validated;
+}
+
+/**
+ * Validates and normalizes the JSON body for `POST /run` and `POST /run_sse`,
+ * ensuring safe path segments, plain-object `stateDelta`, valid optional
+ * `invocationId`, and at least one of `newMessage` or `invocationId`.
+ * Caller `stateDelta` key policy is validated after user authorization in
+ * `parseAndAuthorizeRunRequest`.
+ */
+function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
+  const body = rawBody === undefined ? {} : rawBody;
+  if (!isJsonRecord(body)) {
+    throw new InputValidationError(
+      'Invalid run request: expected a JSON object.',
+    );
+  }
+  const appName = assertPathSegmentParam(body['appName'], 'appName');
+  const userId = assertPathSegmentParam(body['userId'], 'userId');
+  const sessionId = assertPathSegmentParam(body['sessionId'], 'sessionId');
+
+  const rawStateDelta = body['stateDelta'];
+  let stateDelta: Record<string, unknown> | undefined;
+  if (rawStateDelta !== undefined && rawStateDelta !== null) {
+    if (!isJsonRecord(rawStateDelta)) {
+      throw new InputValidationError('stateDelta must be a plain object.');
+    }
+    stateDelta = rawStateDelta;
+  }
+
+  const camelInvocationId = parseOptionalInvocationId(
+    body['invocationId'],
+    'invocationId',
+  );
+  const snakeInvocationId = parseOptionalInvocationId(
+    body['invocation_id'],
+    'invocationId',
+  );
+  if (
+    camelInvocationId !== undefined &&
+    snakeInvocationId !== undefined &&
+    camelInvocationId !== snakeInvocationId
+  ) {
+    throw new InputValidationError(
+      'Run request cannot specify conflicting invocationId and invocation_id.',
+    );
+  }
+  const invocationId = camelInvocationId ?? snakeInvocationId;
+
+  const rawNewMessage = body['newMessage'];
+  let newMessage: Content | undefined;
+  if (rawNewMessage !== undefined && rawNewMessage !== null) {
+    if (!isJsonRecord(rawNewMessage)) {
+      throw new InputValidationError('newMessage must be an object.');
+    }
+    // Validated above as a plain JSON object at the HTTP wire boundary.
+    newMessage = rawNewMessage as Content;
+  }
+
+  if (newMessage === undefined && invocationId === undefined) {
+    throw new InputValidationError(
+      'Either newMessage or invocationId is required.',
+    );
+  }
+
+  const customMetadata = isJsonRecord(body['customMetadata'])
+    ? body['customMetadata']
+    : undefined;
+
+  return {
+    appName,
+    userId,
+    sessionId,
+    ...(newMessage !== undefined ? {newMessage} : {}),
+    streaming: Boolean(body['streaming']),
+    ...(stateDelta !== undefined ? {stateDelta} : {}),
+    ...(customMetadata !== undefined ? {customMetadata} : {}),
+    ...(invocationId !== undefined ? {invocationId} : {}),
+  };
 }
 
 /**
@@ -3845,12 +4421,13 @@ function getAppNameError(appName: unknown): string | undefined {
 function getCallerStateError(
   state: unknown,
   fieldName: string,
+  options?: CallerStateKeyOptions,
 ): string | undefined {
   if (state === undefined || state === null) {
     return undefined;
   }
   try {
-    assertCallerAllowedStateKeys(state, fieldName);
+    assertCallerAllowedStateKeys(state, fieldName, options);
     return undefined;
   } catch (e: unknown) {
     if (e instanceof InputValidationError) {
@@ -3861,14 +4438,19 @@ function getCallerStateError(
 }
 
 /**
- * Returns a plain-object copy of `state` containing only caller-allowed keys.
+ * Returns a plain-object copy of `state` containing only caller-allowed keys
+ * (`app:`, `user:`, and ordinary keys; omitting `temp:`, internal, and
+ * prototype keys).
  */
 function filterCallerAllowedState(
   state: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
   const filtered: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(publicState(state))) {
-    if (isCallerAllowedStateKey(key)) {
+    if (
+      !key.startsWith(State.TEMP_PREFIX) &&
+      isCallerAllowedStateKey(key, {allowAppState: true})
+    ) {
       Object.defineProperty(filtered, key, {
         value,
         writable: true,

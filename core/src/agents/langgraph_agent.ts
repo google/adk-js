@@ -5,6 +5,7 @@
  */
 
 import {createEvent, Event} from '../events/event.js';
+import {sha256Hex} from '../utils/hash_utils.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
 import {InvocationContext} from './invocation_context.js';
 
@@ -68,6 +69,7 @@ export interface LangGraphRunnableConfig {
   readonly configurable: {
     /**
      * Thread identifier expected in `snake_case` by LangGraph.js checkpointers.
+     * Derived from `(appName, userId, session.id)` via SHA-256.
      */
     readonly thread_id: string;
   };
@@ -195,8 +197,30 @@ export function isLangGraphAgent(obj: unknown): obj is LangGraphAgent {
   );
 }
 
+function getScopedThreadId({
+  appName,
+  userId,
+  sessionId,
+}: {
+  appName: string;
+  userId: string;
+  sessionId: string;
+}): string {
+  return sha256Hex(
+    [appName, userId, sessionId]
+      .map((component) => `${[...component].length}:${component}`)
+      .join('|'),
+  );
+}
+
 /**
  * An agent that wraps a compiled LangGraph graph for single-turn and multi-turn execution.
+ *
+ * The checkpointer `thread_id` is derived as a SHA-256 hex digest of
+ * `(appName, userId, session.id)` so colliding session IDs across apps or
+ * users remain isolated. Persistent checkpointer threads keyed by raw
+ * `session.id` from earlier releases are not reused and start from empty graph
+ * state on the next turn.
  */
 export class LangGraphAgent extends BaseAgent<LangGraphAgentConfig> {
   readonly [LANGGRAPH_AGENT_SIGNATURE_SYMBOL] = true;
@@ -222,7 +246,13 @@ export class LangGraphAgent extends BaseAgent<LangGraphAgentConfig> {
   ): AsyncGenerator<Event, void, void> {
     const config: LangGraphRunnableConfig = {
       // LangGraph.js checkpointers read `configurable.thread_id`.
-      configurable: {thread_id: ctx.session.id},
+      configurable: {
+        thread_id: getScopedThreadId({
+          appName: ctx.session.appName,
+          userId: ctx.session.userId,
+          sessionId: ctx.session.id,
+        }),
+      },
     };
 
     let currentGraphState: LangGraphStateSnapshot | undefined;

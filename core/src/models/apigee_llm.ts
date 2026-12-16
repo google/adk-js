@@ -6,7 +6,7 @@
 import {HttpOptions} from '@google/genai';
 
 import {InputValidationError} from '../errors/input_validation_error.js';
-import {isBrowser} from '../utils/env_aware_utils.js';
+import {getEnvVar, isBrowser} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   assertSafeUrlSegment,
@@ -36,9 +36,13 @@ export interface ApigeeLlmParams extends GeminiParams {
    * (e.g., Vertex AI, Gemini), API version, and the model ID. Supported format:
    *     `apigee/[<provider>/][<version>/]<model_id>`
    *     Components:
-   *       `provider` (optional): `vertex_ai` or `gemini`.
-   *       `version` (optional): The API version (e.g., `v1`, `v1beta`). If not
-   *         provided, a default version will selected based on the provider.
+   *       `provider` (optional): `vertex_ai` or `gemini`. If omitted, `vertexai`
+   *         or `GOOGLE_GENAI_USE_ENTERPRISE` (and the deprecated
+   *         `GOOGLE_GENAI_USE_VERTEXAI`) determines the backend, defaulting to
+   *         `gemini`. An explicit `provider` takes precedence over `vertexai`
+   *         and environment variables.
+   *       `version` (optional): The API version (e.g., `v1`, `v1beta`). If
+   *         omitted, the default version for the provider is used.
    *       `model_id` (required): The model identifier (e.g.,
    *         `gemini-2.5-flash`).
    *     Examples:
@@ -65,6 +69,7 @@ export interface ApigeeLlmParams extends GeminiParams {
 
 export class ApigeeLlm extends Gemini {
   private readonly proxyUrl: string;
+  private readonly apiVersion?: string;
 
   /**
    * A list of model name patterns that are supported by this LLM.
@@ -84,6 +89,7 @@ export class ApigeeLlm extends Gemini {
     project,
     headers,
     retryOptions,
+    speechConfig,
   }: ApigeeLlmParams) {
     if (!validateModel(model)) {
       throw new Error(
@@ -97,11 +103,13 @@ export class ApigeeLlm extends Gemini {
       ...apigeeToGeminiInitParams({model, vertexai, project, location, apiKey}),
       headers,
       retryOptions,
+      speechConfig,
     });
 
+    this.apiVersion = identifyApiVersion(model);
     this.proxyUrl = proxyUrl ?? '';
     if (!isBrowser() && !this.proxyUrl) {
-      this.proxyUrl = process.env[APIGEE_PROXY_URL_ENV_VARIABLE_NAME] ?? '';
+      this.proxyUrl = getEnvVar(APIGEE_PROXY_URL_ENV_VARIABLE_NAME) ?? '';
     }
     if (!this.proxyUrl) {
       throw new Error(
@@ -116,6 +124,9 @@ export class ApigeeLlm extends Gemini {
   protected override getHttpOptions(): HttpOptions {
     const opts = super.getHttpOptions();
     opts.baseUrl = this.proxyUrl;
+    if (this.apiVersion) {
+      opts.apiVersion = this.apiVersion;
+    }
     return opts;
   }
 
@@ -125,36 +136,8 @@ export class ApigeeLlm extends Gemini {
     return opts;
   }
 
-  private identifyApiVersion(): string {
-    const modelTrimmed = this.model.startsWith('apigee/')
-      ? this.model.substring('apigee/'.length)
-      : this.model;
-    const components = modelTrimmed.split('/');
-    if (components.length === 3) {
-      // Format: <provider>/<version>/<model_id>
-      return components[1];
-    }
-    if (components.length === 2) {
-      // Format: <version>/<model_id> but not <provider>/<model_id>
-      if (
-        components[0] != 'vertex_ai' &&
-        components[0] != 'gemini' &&
-        components[0].startsWith('v')
-      ) {
-        return components[0];
-      }
-    }
-    // Default to v1beta1 for vertex AI and v1alpha for Gemini.
-    return this.vertexai ? 'v1beta1' : 'v1alpha';
-  }
-
-  private _apigeeLiveApiVersion?: string;
-
   override get liveApiVersion(): string {
-    if (!this._apigeeLiveApiVersion) {
-      this._apigeeLiveApiVersion = this.identifyApiVersion();
-    }
-    return this._apigeeLiveApiVersion;
+    return this.apiVersion ?? (this.vertexai ? 'v1beta1' : 'v1alpha');
   }
 
   override async *generateContentAsync(
@@ -174,6 +157,26 @@ export class ApigeeLlm extends Gemini {
   }
 }
 
+function identifyApiVersion(model: string): string | undefined {
+  const modelTrimmed = model.startsWith('apigee/')
+    ? model.substring('apigee/'.length)
+    : model;
+  const components = modelTrimmed.split('/');
+  if (components.length === 3) {
+    // Format: <provider>/<version>/<model_id>
+    return components[1];
+  }
+  if (
+    components.length === 2 &&
+    !VALID_APIGEE_PROVIDERS.has(components[0]) &&
+    components[0].startsWith('v')
+  ) {
+    // Format: <version>/<model_id>, excluding <provider>/<model_id>
+    return components[0];
+  }
+  return undefined;
+}
+
 function apigeeToGeminiInitParams({
   model,
   vertexai,
@@ -181,9 +184,18 @@ function apigeeToGeminiInitParams({
   location,
   apiKey,
 }: GeminiParams) {
-  const params = geminiInitParams({model, vertexai, project, location, apiKey});
-  params.vertexai =
-    params.vertexai || params.model?.startsWith('apigee/vertex_ai/');
+  const resolvedVertexai = model?.startsWith('apigee/gemini/')
+    ? false
+    : model?.startsWith('apigee/vertex_ai/')
+      ? true
+      : vertexai;
+  const params = geminiInitParams({
+    model,
+    vertexai: resolvedVertexai,
+    project,
+    location,
+    apiKey,
+  });
   if (params.vertexai) {
     return params;
   }

@@ -129,4 +129,13 @@ describe('ReadonlyContext', () => {
     expect(state1).not.toBe(state2);
     expect(state1.get('x')).toBe(state2.get('x'));
   });
+
+  it('session delegates to the underlying InvocationContext session', () => {
+    const session = makeSession({id: 'sess-obj', appName: 'app-obj'});
+    const ic = makeInvocationContext({session});
+    const ctx = new ReadonlyContext(ic);
+    expect(ctx.session).toBe(session);
+    expect(ctx.session.id).toBe('sess-obj');
+    expect(ctx.session.appName).toBe('app-obj');
+  });
 });

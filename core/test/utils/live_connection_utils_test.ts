@@ -4,8 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GroundingMetadata, LiveServerGoAway} from '@google/genai';
+import {
+  GroundingMetadata,
+  LiveServerGoAway,
+  type LiveServerMessage,
+  MediaModality,
+  type Part,
+  TrafficType,
+  type UsageMetadata,
+} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import type {LlmResponse} from '../../src/models/llm_response.js';
 import {LiveResponseAggregator} from '../../src/utils/live_connection_utils.js';
 import {liveServerMessage} from './live_server_message_test_utils.js';
 
@@ -27,6 +36,99 @@ describe('LiveResponseAggregator', () => {
       {
         usageMetadata,
         modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+  });
+
+  it('remaps all live usage metadata fields including zero values without mutating input', () => {
+    const aggregator = new LiveResponseAggregator('gemini-flash-latest');
+    const rawUsage: UsageMetadata = {
+      promptTokenCount: 0,
+      cachedContentTokenCount: 0,
+      responseTokenCount: 0,
+      totalTokenCount: 0,
+      thoughtsTokenCount: 3,
+      toolUsePromptTokenCount: 4,
+      promptTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 0}],
+      cacheTokensDetails: [{modality: MediaModality.AUDIO, tokenCount: 0}],
+      responseTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 0}],
+      toolUsePromptTokensDetails: [
+        {modality: MediaModality.TEXT, tokenCount: 4},
+      ],
+      trafficType: TrafficType.ON_DEMAND,
+    };
+
+    const results = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          usageMetadata: rawUsage,
+          serverContent: {
+            modelTurn: {role: 'model', parts: [{text: 'hello'}]},
+          },
+        }),
+      ),
+    );
+
+    expect(results).toEqual([
+      {
+        usageMetadata: {
+          promptTokenCount: 0,
+          cachedContentTokenCount: 0,
+          candidatesTokenCount: 0,
+          totalTokenCount: 0,
+          thoughtsTokenCount: 3,
+          toolUsePromptTokenCount: 4,
+          promptTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 0}],
+          cacheTokensDetails: [{modality: MediaModality.AUDIO, tokenCount: 0}],
+          candidatesTokensDetails: [
+            {modality: MediaModality.TEXT, tokenCount: 0},
+          ],
+          toolUsePromptTokensDetails: [
+            {modality: MediaModality.TEXT, tokenCount: 4},
+          ],
+          trafficType: TrafficType.ON_DEMAND,
+        },
+        modelVersion: 'gemini-flash-latest',
+      },
+      {
+        content: {role: 'model', parts: [{text: 'hello'}]},
+        partial: true,
+        modelVersion: 'gemini-flash-latest',
+      },
+    ]);
+    expect('responseTokenCount' in (results[0]?.usageMetadata ?? {})).toBe(
+      false,
+    );
+    expect('responseTokensDetails' in (results[0]?.usageMetadata ?? {})).toBe(
+      false,
+    );
+    expect(rawUsage.responseTokenCount).toBe(0);
+    expect('candidatesTokenCount' in rawUsage).toBe(false);
+  });
+
+  it('preserves pre-populated candidate token fields when response token fields are absent and prefers responseTokenCount when present', () => {
+    const aggregator = new LiveResponseAggregator('gemini-flash-latest');
+    const usageMetadata = {
+      promptTokenCount: 5,
+      responseTokenCount: 0,
+      candidatesTokenCount: 12,
+      candidatesTokensDetails: [{modality: MediaModality.TEXT, tokenCount: 12}],
+    };
+
+    const results = Array.from(
+      aggregator.processMessage(liveServerMessage({usageMetadata})),
+    );
+
+    expect(results).toEqual([
+      {
+        usageMetadata: {
+          promptTokenCount: 5,
+          candidatesTokenCount: 0,
+          candidatesTokensDetails: [
+            {modality: MediaModality.TEXT, tokenCount: 12},
+          ],
+        },
+        modelVersion: 'gemini-flash-latest',
       },
     ]);
   });
@@ -499,5 +601,90 @@ describe('LiveResponseAggregator', () => {
         modelVersion: 'gemini-2.5-flash',
       },
     ]);
+  });
+
+  const turn = (
+    agg: LiveResponseAggregator,
+    serverContent: NonNullable<LiveServerMessage['serverContent']>,
+  ) => Array.from(agg.processMessage(liveServerMessage({serverContent})));
+
+  const call = (id: string, args: Record<string, unknown> = {}): Part => ({
+    functionCall: {id, name: 'checkStatus', args},
+  });
+
+  const modelMsg = (parts: Part[], extra: Partial<LlmResponse> = {}) => ({
+    content: {role: 'model', parts},
+    ...extra,
+  });
+
+  it('splits mixed text and functionCall modelTurn into partial text, full text, and non-partial functionCall', () => {
+    const agg = new LiveResponseAggregator();
+    const fc = call('fc-1', {target: 'job-1'});
+    expect(
+      turn(agg, {modelTurn: {role: 'model', parts: [{text: 'Earlier '}]}}),
+    ).toHaveLength(1);
+    const res = turn(agg, {
+      modelTurn: {role: 'model', parts: [{text: 'checking'}, fc]},
+    });
+    expect(res).toEqual([
+      modelMsg([{text: 'checking'}], {partial: true}),
+      modelMsg([{text: 'Earlier checking'}], {partial: false}),
+      modelMsg([fc]),
+    ]);
+    expect('partial' in res[2]).toBe(false);
+  });
+
+  it('preserves groundingMetadata and flushes pendingGroundingMetadata once without leaking across mixed turnComplete turns', () => {
+    const agg = new LiveResponseAggregator();
+    const gm: GroundingMetadata = {
+      groundingChunks: [{web: {uri: 'https://x.test'}}],
+    };
+    const fc = call('fc-2');
+
+    expect(
+      turn(agg, {
+        modelTurn: {role: 'model', parts: [{text: 'Checking'}, fc]},
+        turnComplete: true,
+        interrupted: false,
+        groundingMetadata: gm,
+      }),
+    ).toEqual([
+      modelMsg([{text: 'Checking'}], {partial: true, interrupted: false}),
+      modelMsg([{text: 'Checking'}], {partial: false, groundingMetadata: gm}),
+      modelMsg([fc], {interrupted: false}),
+      {turnComplete: true, interrupted: false, groundingMetadata: gm},
+    ]);
+
+    turn(agg, {
+      modelTurn: {role: 'model', parts: [{text: 'First '}]},
+      groundingMetadata: gm,
+    });
+    expect(
+      turn(agg, {
+        modelTurn: {role: 'model', parts: [{text: 'second'}, fc]},
+        turnComplete: true,
+      }),
+    ).toEqual([
+      modelMsg([{text: 'second'}], {partial: true}),
+      modelMsg([{text: 'First second'}], {
+        partial: false,
+        groundingMetadata: gm,
+      }),
+      modelMsg([fc]),
+      {turnComplete: true},
+    ]);
+
+    expect(turn(agg, {groundingMetadata: gm, turnComplete: true})).toEqual([
+      {turnComplete: true, groundingMetadata: gm},
+    ]);
+    expect(turn(agg, {turnComplete: true})).toEqual([{turnComplete: true}]);
+  });
+
+  it('keeps functionCall non-partial when paired with empty text', () => {
+    const agg = new LiveResponseAggregator();
+    const fc = call('fc-3');
+    const res = turn(agg, {modelTurn: {parts: [{text: ''}, fc]}});
+    expect(res).toEqual([{content: {parts: [{text: ''}, fc]}}]);
+    expect('partial' in res[0]).toBe(false);
   });
 });

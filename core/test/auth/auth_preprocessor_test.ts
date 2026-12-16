@@ -2187,4 +2187,578 @@ describe('AuthPreprocessor', () => {
       },
     );
   });
+
+  describe('concurrent replay protection', () => {
+    beforeEach(() => {
+      storeCredential.mockClear();
+      vi.mocked(handleFunctionCallsAsync).mockClear();
+    });
+
+    async function collectEvents(
+      gen: AsyncGenerator<Event, void, void>,
+    ): Promise<Event[]> {
+      const collected: Event[] = [];
+      for await (const event of gen) {
+        collected.push(event);
+      }
+      return collected;
+    }
+
+    function createSingleAuthEvents(): Event[] {
+      return [
+        createEvent({
+          id: 'orig-tool-event',
+          author: 'agent',
+          content: {
+            parts: [
+              {functionCall: {id: 'tool-fc-1', name: 'securedTool', args: {}}},
+            ],
+          },
+        }),
+        createEvent({
+          id: 'auth-req-event',
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'auth-fc-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  args: {
+                    authConfig: {
+                      credentialKey: 'testKey',
+                      authScheme: API_KEY_SCHEME,
+                    },
+                    functionCallId: 'tool-fc-1',
+                  },
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          id: 'user-auth-resp-event',
+          author: 'user',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'auth-fc-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: CREDENTIAL_RESPONSE,
+                },
+              },
+            ],
+          },
+        }),
+      ];
+    }
+
+    it('prevents concurrent duplicate exchange and tool execution on a shared session reference', async () => {
+      let releaseExchange: () => void = () => {};
+      const exchangeGate = new Promise<void>((resolve) => {
+        releaseExchange = resolve;
+      });
+      storeCredential.mockImplementationOnce(() => exchangeGate);
+
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const sharedSession = {
+          state: {},
+          events: createSingleAuthEvents(),
+        };
+        const makeContext = () =>
+          ({
+            agent: {
+              [LLM_AGENT_SYMBOL]: true,
+              name: 'agent',
+              canonicalTools: vi
+                .fn()
+                .mockResolvedValue([{name: 'securedTool'}]),
+              canonicalBeforeToolCallbacks: [],
+              canonicalAfterToolCallbacks: [],
+            },
+            session: sharedSession,
+          }) as unknown as InvocationContext;
+
+        const firstRun = collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext()),
+        );
+        const secondRun = collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext()),
+        );
+
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+
+        releaseExchange();
+        const [firstEvents, secondEvents] = await Promise.all([
+          firstRun,
+          secondRun,
+        ]);
+
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+        expect(firstEvents).toHaveLength(1);
+        expect(secondEvents).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('concurrent credential response'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('prevents concurrent duplicate exchange across cloned session instances with the same id', async () => {
+      let releaseExchange: () => void = () => {};
+      const exchangeGate = new Promise<void>((resolve) => {
+        releaseExchange = resolve;
+      });
+      storeCredential.mockImplementationOnce(() => exchangeGate);
+
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const agent = new LlmAgent({
+          name: 'agent',
+          model: 'gemini-flash-latest',
+          tools: [
+            new FunctionTool({
+              name: 'securedTool',
+              description: 'Secured tool.',
+              execute: () => ({ok: true}),
+            }),
+          ],
+        });
+        const makeContext = (invocationId: string) =>
+          new InvocationContext({
+            invocationId,
+            agent,
+            session: createSession({
+              id: 'sess-concurrent-cloned',
+              appName: 'test-app',
+              userId: 'user-1',
+              events: createSingleAuthEvents(),
+            }),
+            pluginManager: new PluginManager([]),
+          });
+
+        const firstRun = collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext('inv-1')),
+        );
+        const secondRun = collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext('inv-2')),
+        );
+
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+
+        releaseExchange();
+        const [firstEvents, secondEvents] = await Promise.all([
+          firstRun,
+          secondRun,
+        ]);
+
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+        expect(firstEvents).toHaveLength(1);
+        expect(secondEvents).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('auth-fc-1'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('releases the in-flight claim after a failed exchange so a subsequent retry succeeds', async () => {
+      storeCredential
+        .mockRejectedValueOnce(new Error('transient token endpoint error'))
+        .mockResolvedValueOnce(undefined);
+
+      const agent = new LlmAgent({
+        name: 'agent',
+        model: 'gemini-flash-latest',
+        tools: [
+          new FunctionTool({
+            name: 'securedTool',
+            description: 'Secured tool.',
+            execute: () => ({ok: true}),
+          }),
+        ],
+      });
+      const session = createSession({
+        id: 'sess-retry-after-failure',
+        appName: 'test-app',
+        userId: 'user-1',
+        events: createSingleAuthEvents(),
+      });
+      const makeContext = (invocationId: string) =>
+        new InvocationContext({
+          invocationId,
+          agent,
+          session,
+          pluginManager: new PluginManager([]),
+        });
+
+      await expect(
+        collectEvents(AUTH_PREPROCESSOR.runAsync(makeContext('inv-fail'))),
+      ).rejects.toThrow('transient token endpoint error');
+
+      const retryEvents = await collectEvents(
+        AUTH_PREPROCESSOR.runAsync(makeContext('inv-retry')),
+      );
+
+      expect(storeCredential).toHaveBeenCalledTimes(2);
+      expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+      expect(retryEvents).toHaveLength(1);
+    });
+
+    it('releases earlier in-flight claims if binding a subsequent response throws', async () => {
+      const agent = new LlmAgent({
+        name: 'agent',
+        model: 'gemini-flash-latest',
+        tools: [
+          new FunctionTool({
+            name: 'securedTool',
+            description: 'Secured tool.',
+            execute: () => ({ok: true}),
+          }),
+        ],
+      });
+
+      const throwingResponse: Record<string, unknown> = {};
+      Object.defineProperty(throwingResponse, 'exchangedAuthCredential', {
+        enumerable: true,
+        get() {
+          throw new Error('malformed response getter');
+        },
+      });
+
+      const toolCallEvent = createEvent({
+        id: 'tool-call-event',
+        author: 'agent',
+        content: {
+          parts: [
+            {functionCall: {id: 'tool-fc-1', name: 'securedTool', args: {}}},
+            {functionCall: {id: 'tool-fc-2', name: 'securedTool', args: {}}},
+          ],
+        },
+      });
+      const authReqEvent = createEvent({
+        id: 'auth-req-event',
+        author: 'agent',
+        content: {
+          parts: [
+            {
+              functionCall: {
+                id: 'auth-fc-1',
+                name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                args: {
+                  authConfig: {
+                    credentialKey: 'testKey1',
+                    authScheme: API_KEY_SCHEME,
+                  },
+                  functionCallId: 'tool-fc-1',
+                },
+              },
+            },
+            {
+              functionCall: {
+                id: 'auth-fc-2',
+                name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                args: {
+                  authConfig: {
+                    credentialKey: 'testKey2',
+                    authScheme: API_KEY_SCHEME,
+                  },
+                  functionCallId: 'tool-fc-2',
+                },
+              },
+            },
+          ],
+        },
+      });
+
+      const throwingContext = new InvocationContext({
+        invocationId: 'inv-bind-throw',
+        agent,
+        session: createSession({
+          id: 'sess-bind-throw',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [
+            toolCallEvent,
+            authReqEvent,
+            createEvent({
+              id: 'user-auth-resp-throw',
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: 'auth-fc-1',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: CREDENTIAL_RESPONSE,
+                    },
+                  },
+                  {
+                    functionResponse: {
+                      id: 'auth-fc-2',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: throwingResponse,
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager([]),
+      });
+
+      await expect(
+        collectEvents(AUTH_PREPROCESSOR.runAsync(throwingContext)),
+      ).rejects.toThrow('malformed response getter');
+
+      const retryContext = new InvocationContext({
+        invocationId: 'inv-bind-retry',
+        agent,
+        session: createSession({
+          id: 'sess-bind-throw',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [
+            toolCallEvent,
+            authReqEvent,
+            createEvent({
+              id: 'user-auth-resp-retry',
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: 'auth-fc-1',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: CREDENTIAL_RESPONSE,
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager([]),
+      });
+
+      const retryEvents = await collectEvents(
+        AUTH_PREPROCESSOR.runAsync(retryContext),
+      );
+
+      expect(storeCredential).toHaveBeenCalledTimes(1);
+      expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+      expect(retryEvents).toHaveLength(1);
+    });
+
+    it('expires stale in-flight claims after TTL when an async generator is abandoned before return', async () => {
+      vi.useFakeTimers();
+      try {
+        const session = createSession({
+          id: 'sess-abandoned-generator-ttl',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: createSingleAuthEvents(),
+        });
+        const agent = new LlmAgent({
+          name: 'agent',
+          model: 'gemini-flash-latest',
+          tools: [
+            new FunctionTool({
+              name: 'securedTool',
+              description: 'Secured tool.',
+              execute: () => ({ok: true}),
+            }),
+          ],
+        });
+        const makeContext = (invocationId: string) =>
+          new InvocationContext({
+            invocationId,
+            agent,
+            session: createSession({
+              id: session.id,
+              appName: session.appName,
+              userId: session.userId,
+              events: createSingleAuthEvents(),
+            }),
+            pluginManager: new PluginManager([]),
+          });
+
+        // Pull only the yielded event and abandon without calling `.return()`.
+        const abandoned = AUTH_PREPROCESSOR.runAsync(
+          makeContext('inv-abandoned'),
+        );
+        const first = await abandoned.next();
+        expect(first.done).toBe(false);
+
+        const blockedDuringTtl = await collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext('inv-during-ttl')),
+        );
+        expect(blockedDuringTtl).toEqual([]);
+
+        vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+
+        const afterTtl = await collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext('inv-after-ttl')),
+        );
+        expect(afterTtl).toHaveLength(1);
+        expect(storeCredential).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not let a stale release evict a newer live WeakMap entry on sessions without an id', async () => {
+      vi.useFakeTimers();
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const makeAuthEvents = (toolId: string, authId: string): Event[] => [
+          createEvent({
+            id: `tool-event-${authId}`,
+            author: 'agent',
+            content: {
+              parts: [
+                {functionCall: {id: toolId, name: 'securedTool', args: {}}},
+              ],
+            },
+          }),
+          createEvent({
+            id: `auth-req-${authId}`,
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: authId,
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    args: {
+                      authConfig: {
+                        credentialKey: `key-${authId}`,
+                        authScheme: API_KEY_SCHEME,
+                      },
+                      functionCallId: toolId,
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            id: `user-resp-${authId}`,
+            author: 'user',
+            content: {
+              parts: [
+                {
+                  functionResponse: {
+                    id: authId,
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    response: CREDENTIAL_RESPONSE,
+                  },
+                },
+              ],
+            },
+          }),
+        ];
+
+        const agent = new LlmAgent({
+          name: 'agent',
+          model: 'gemini-flash-latest',
+          tools: [
+            new FunctionTool({
+              name: 'securedTool',
+              description: 'Secured tool.',
+              execute: () => ({ok: true}),
+            }),
+          ],
+        });
+        // Use a real Session with an empty `id` to exercise the WeakMap path.
+        const session = createSession({
+          id: '',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [],
+        });
+        const makeContext = (invocationId: string, events: Event[]) => {
+          session.events = events;
+          return new InvocationContext({
+            invocationId,
+            agent,
+            session,
+            pluginManager: new PluginManager([]),
+          });
+        };
+
+        let releaseA: () => void = () => {};
+        const gateA = new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+        let releaseC: () => void = () => {};
+        const gateC = new Promise<void>((resolve) => {
+          releaseC = resolve;
+        });
+
+        storeCredential
+          .mockImplementationOnce(() => gateA)
+          .mockResolvedValueOnce(undefined)
+          .mockImplementationOnce(() => gateC);
+
+        // 1. Request A claims (agent, auth-fc-1) in map1 and stalls.
+        const runA = collectEvents(
+          AUTH_PREPROCESSOR.runAsync(
+            makeContext('inv-a', makeAuthEvents('tool-fc-1', 'auth-fc-1')),
+          ),
+        );
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+
+        // 2. Request A stalls past IN_FLIGHT_CLAIM_TTL_MS.
+        vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+
+        // 3. Request B sweeps expired auth-fc-1, finishes auth-fc-2, and deletes map1.
+        const eventsB = await collectEvents(
+          AUTH_PREPROCESSOR.runAsync(
+            makeContext('inv-b', makeAuthEvents('tool-fc-2', 'auth-fc-2')),
+          ),
+        );
+        expect(eventsB).toHaveLength(1);
+        expect(storeCredential).toHaveBeenCalledTimes(2);
+
+        // 4. Request C creates map2 with active claim auth-fc-3.
+        const eventsForThree = makeAuthEvents('tool-fc-3', 'auth-fc-3');
+        const runC = collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext('inv-c', eventsForThree)),
+        );
+        expect(storeCredential).toHaveBeenCalledTimes(3);
+
+        // 5. Request A completes and runs its stale release() while C is in flight.
+        releaseA();
+        const eventsA = await runA;
+        expect(eventsA).toHaveLength(1);
+
+        // A concurrent duplicate Request D for auth-fc-3 must still be blocked by map2.
+        const eventsD = await collectEvents(
+          AUTH_PREPROCESSOR.runAsync(makeContext('inv-d', eventsForThree)),
+        );
+        expect(eventsD).toEqual([]);
+        expect(storeCredential).toHaveBeenCalledTimes(3);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('concurrent credential response'),
+        );
+
+        releaseC();
+        const eventsC = await runC;
+        expect(eventsC).toHaveLength(1);
+        expect(storeCredential).toHaveBeenCalledTimes(3);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(3);
+      } finally {
+        warnSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+  });
 });

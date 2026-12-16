@@ -8,6 +8,8 @@ import {
   BaseAgent,
   BaseTool,
   Context,
+  type ConversationScenario,
+  type ConversationScenarios,
   convertEvalSetToSchema,
   type CreateEvalSetRequest,
   createEvent,
@@ -41,8 +43,10 @@ import {
   type MetricInterval,
   type MetricValueInfo,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
+  normalizeEvalCase,
   NotFoundError,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
   RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
   type RunEvalRequest,
@@ -52,6 +56,10 @@ import {
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
+import {
+  parseConversationScenariosJson,
+  parseSessionInputJson,
+} from '@google/adk/internal';
 import {MikroORM} from '@mikro-orm/core';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -692,6 +700,44 @@ describe('cli/cli_eval', () => {
         runAsyncSpy.mockRestore();
       }
     });
+
+    it('rejects scenario-only EvalCase objects lacking a static conversation', async () => {
+      const gen = runEvals({
+        evalCasesByEvalSetId: {
+          scenarioSet: [
+            {
+              evalId: 'scenarioCase',
+              conversationScenario: {
+                startingPrompt: 'hello',
+                conversationPlan: 'ask about the weather',
+              },
+            },
+          ],
+        },
+        rootAgent: new DeterministicEvalAgent(),
+      });
+
+      await expect(gen.next()).rejects.toThrow(
+        new InputValidationError(
+          "EvalCase 'scenarioCase' uses conversationScenario without a static conversation, which is not yet supported by runEvals.",
+        ),
+      );
+    });
+
+    it('rejects EvalCase objects lacking both conversation and conversationScenario', async () => {
+      const gen = runEvals({
+        evalCasesByEvalSetId: {
+          emptySet: [{evalId: 'emptyCase'}],
+        },
+        rootAgent: new DeterministicEvalAgent(),
+      });
+
+      await expect(gen.next()).rejects.toThrow(
+        new InputValidationError(
+          "EvalCase 'emptyCase' must provide a conversation to run with runEvals.",
+        ),
+      );
+    });
   });
 
   describe('LocalEvalSetResultsManager', () => {
@@ -972,10 +1018,10 @@ describe('cli/cli_eval', () => {
       expect(evalSet.evalCases[0].conversation).toHaveLength(2);
       expect(evalSet.evalCases[0].sessionInput?.appName).toBe('hello_world');
       expect(
-        evalSet.evalCases[0].conversation[1].intermediateData?.toolUses,
+        evalSet.evalCases[0].conversation?.[1]?.intermediateData?.toolUses,
       ).toHaveLength(2);
       expect(
-        evalSet.evalCases[0].conversation[1].intermediateData
+        evalSet.evalCases[0].conversation?.[1]?.intermediateData
           ?.intermediateResponses,
       ).toEqual([['agent1', [{text: 'thought1'}]]]);
     });
@@ -993,10 +1039,10 @@ describe('cli/cli_eval', () => {
       expect(evalSet.evalCases[0].evalId).toBe('minimal_case');
       expect(evalSet.evalCases[0].conversation).toHaveLength(1);
       expect(
-        evalSet.evalCases[0].conversation[0].userContent.parts?.[0]?.text,
+        evalSet.evalCases[0].conversation?.[0]?.userContent.parts?.[0]?.text,
       ).toBe('Hello');
       expect(
-        evalSet.evalCases[0].conversation[0].finalResponse?.parts?.[0]?.text,
+        evalSet.evalCases[0].conversation?.[0]?.finalResponse?.parts?.[0]?.text,
       ).toBe('World');
     });
 
@@ -1018,10 +1064,10 @@ describe('cli/cli_eval', () => {
       expect(evalSet.evalSetId).toBe('test_eval_set');
       expect(evalSet.evalCases).toHaveLength(1);
       expect(
-        evalSet.evalCases[0].conversation[0].intermediateData?.toolUses,
+        evalSet.evalCases[0].conversation?.[0]?.intermediateData?.toolUses,
       ).toEqual([]);
       expect(
-        evalSet.evalCases[0].conversation[0].intermediateData
+        evalSet.evalCases[0].conversation?.[0]?.intermediateData
           ?.intermediateResponses,
       ).toEqual([]);
     });
@@ -1061,7 +1107,7 @@ describe('cli/cli_eval', () => {
       ]);
 
       const intermediateData =
-        evalSet.evalCases[0].conversation[0].intermediateData;
+        evalSet.evalCases[0].conversation?.[0]?.intermediateData;
       const [mockedToolUse, plainToolUse] = intermediateData?.toolUses ?? [];
       expect(mockedToolUse.id).toEqual(expect.any(String));
       expect(plainToolUse.id).toBeUndefined();
@@ -1146,10 +1192,11 @@ describe('cli/cli_eval', () => {
       const loaded = loadEvalSetFromFile(filePath, 'sparse_set');
       expect(loaded).not.toHaveProperty('creationTimestamp');
       expect(loaded.evalCases[0]).not.toHaveProperty('creationTimestamp');
-      expect(loaded.evalCases[0].conversation[0]).not.toHaveProperty(
+      expect(loaded.evalCases[0].conversation).toHaveLength(1);
+      expect(loaded.evalCases[0].conversation?.[0]).not.toHaveProperty(
         'invocationId',
       );
-      expect(loaded.evalCases[0].conversation[0]).not.toHaveProperty(
+      expect(loaded.evalCases[0].conversation?.[0]).not.toHaveProperty(
         'creationTimestamp',
       );
     });
@@ -1172,10 +1219,10 @@ describe('cli/cli_eval', () => {
       expect(loaded.evalCases).toHaveLength(1);
       expect(loaded.evalCases[0].evalId).toBe('old_format_case');
       expect(
-        loaded.evalCases[0].conversation[0].userContent.parts?.[0]?.text,
+        loaded.evalCases[0].conversation?.[0]?.userContent.parts?.[0]?.text,
       ).toBe('Old Format Query');
       expect(
-        loaded.evalCases[0].conversation[0].finalResponse?.parts?.[0]?.text,
+        loaded.evalCases[0].conversation?.[0]?.finalResponse?.parts?.[0]?.text,
       ).toBe('Old Format Reference');
     });
 
@@ -1276,7 +1323,7 @@ describe('cli/cli_eval', () => {
         'legacy_set',
         'legacy_case',
       );
-      const intermediateData = legacyCase?.conversation[0].intermediateData;
+      const intermediateData = legacyCase?.conversation?.[0]?.intermediateData;
       expect(intermediateData?.toolResponses).toEqual([
         {
           id: intermediateData?.toolUses[0].id,
@@ -1451,6 +1498,170 @@ describe('cli/cli_eval', () => {
     });
   });
 
+  describe('normalizeEvalCase, parseConversationScenariosJson, and parseSessionInputJson', () => {
+    it('normalizes camelCase and snake_case conversationScenario eval cases without setting conversation', () => {
+      const camelCase = normalizeEvalCase({
+        evalId: 'scenarioCamel',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Ask for help',
+        },
+      });
+      expect(camelCase).toEqual({
+        evalId: 'scenarioCamel',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Ask for help',
+        },
+      });
+      expect('conversation' in camelCase).toBe(false);
+
+      const snakeCase = normalizeEvalCase({
+        eval_id: 'scenarioSnake',
+        conversation_scenario: {
+          starting_prompt: 'Hello',
+          conversation_plan: 'Book a trip',
+        },
+      });
+      expect(snakeCase).toEqual({
+        evalId: 'scenarioSnake',
+        conversationScenario: {
+          startingPrompt: 'Hello',
+          conversationPlan: 'Book a trip',
+        },
+      });
+      expect('conversation' in snakeCase).toBe(false);
+    });
+
+    it('enforces the XOR constraint and prefers camelCase keys via nullish coalescing', () => {
+      expect(() => normalizeEvalCase({evalId: 'missingBoth'})).toThrow(
+        new InputValidationError(
+          'Exactly one of conversation and conversationScenario must be provided in an EvalCase.',
+        ),
+      );
+
+      expect(() =>
+        normalizeEvalCase({
+          evalId: 'bothProvided',
+          conversation: [],
+          conversationScenario: {
+            startingPrompt: 'Hi',
+            conversationPlan: 'Plan',
+          },
+        }),
+      ).toThrow(
+        new InputValidationError(
+          'Exactly one of conversation and conversationScenario must be provided in an EvalCase.',
+        ),
+      );
+
+      expect(
+        normalizeEvalCase({
+          evalId: 'camelWins',
+          conversationScenario: {
+            startingPrompt: 'Hi',
+            conversationPlan: 'Plan A',
+          },
+          conversation_scenario: {
+            starting_prompt: 'Hey',
+            conversation_plan: 'Plan B',
+          },
+        }),
+      ).toEqual({
+        evalId: 'camelWins',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Plan A',
+        },
+      });
+
+      expect(() =>
+        normalizeEvalCase({
+          evalId: 'invalidField',
+          conversationScenario: {
+            startingPrompt: 123,
+            conversationPlan: 'Plan',
+          },
+        }),
+      ).toThrow(InputValidationError);
+    });
+
+    it('parses ConversationScenarios JSON in camelCase and snake_case and rejects invalid payloads', () => {
+      const scenario: ConversationScenario = {
+        startingPrompt: 'hello',
+        conversationPlan: 'world',
+      };
+      const expected: ConversationScenarios = {scenarios: [scenario]};
+
+      expect(parseConversationScenariosJson(JSON.stringify(expected))).toEqual(
+        expected,
+      );
+      expect(
+        parseConversationScenariosJson(
+          JSON.stringify({
+            scenarios: [{starting_prompt: 'hello', conversation_plan: 'world'}],
+          }),
+        ),
+      ).toEqual(expected);
+      expect(parseConversationScenariosJson('{}')).toEqual({scenarios: []});
+
+      expect(() => parseConversationScenariosJson('not json')).toThrow(
+        InputValidationError,
+      );
+      expect(() => parseConversationScenariosJson('[]')).toThrow(
+        InputValidationError,
+      );
+      expect(() =>
+        parseConversationScenariosJson('{"scenarios": "nope"}'),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        parseConversationScenariosJson(
+          '{"scenarios": [{"startingPrompt": "a"}]}',
+        ),
+      ).toThrow(InputValidationError);
+    });
+
+    it('parses EvalSessionInput JSON and validates required fields and state', () => {
+      expect(
+        parseSessionInputJson(
+          JSON.stringify({
+            appName: 'myApp',
+            userId: 'user-1',
+            state: {locale: 'en-US'},
+          }),
+        ),
+      ).toEqual({
+        appName: 'myApp',
+        userId: 'user-1',
+        state: {locale: 'en-US'},
+      });
+
+      expect(
+        parseSessionInputJson(
+          JSON.stringify({app_name: 'myApp', user_id: 'user-1'}),
+        ),
+      ).toEqual({
+        appName: 'myApp',
+        userId: 'user-1',
+        state: {},
+      });
+
+      expect(() => parseSessionInputJson('{bad')).toThrow(InputValidationError);
+      expect(() => parseSessionInputJson('[]')).toThrow(InputValidationError);
+      expect(() =>
+        parseSessionInputJson(JSON.stringify({userId: 'user-1'})),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        parseSessionInputJson(JSON.stringify({appName: 'myApp'})),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        parseSessionInputJson(
+          JSON.stringify({appName: 'myApp', userId: 'user-1', state: []}),
+        ),
+      ).toThrow(InputValidationError);
+    });
+  });
+
   describe('evaluation API request and response types', () => {
     it('verifies CreateEvalSetRequest, RunEvalRequest, and response type alignment with local eval managers', () => {
       const setsManager = new LocalEvalSetsManager(tempDir);
@@ -1513,6 +1724,414 @@ describe('cli/cli_eval', () => {
       expect(listResultsResponse.evalResultIds).toEqual([
         savedResult.evalSetResultId,
       ]);
+    });
+  });
+
+  describe('prettyPrintEvalResult', () => {
+    it('prints overall status, metric lines, formatted tool calls, and aligned invocation details', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-1',
+          eval_id: 'case-1',
+          final_eval_status: EvalStatus.PASSED,
+          overall_eval_metric_results: [
+            {
+              metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+              threshold: 1,
+              score: 1,
+              eval_status: EvalStatus.PASSED,
+            },
+            {
+              metric_name: RESPONSE_MATCH_SCORE_KEY,
+              threshold: 0.8,
+              score: undefined,
+              eval_status: EvalStatus.NOT_EVALUATED,
+            },
+          ],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: 'Turn off device-2.',
+                expected_tool_use: [
+                  {
+                    tool_name: 'setDeviceInfo',
+                    tool_input: {deviceId: 'device-2', status: 'OFF'},
+                  },
+                ],
+                expected_intermediate_agent_responses: [],
+                reference: '',
+              },
+              expected_invocation: {
+                query: 'Turn off device-2.',
+                expected_tool_use: [
+                  {
+                    tool_name: 'listDevices',
+                    tool_input: {},
+                  },
+                ],
+                expected_intermediate_agent_responses: [],
+                reference: 'Done.',
+              },
+              eval_metric_results: [
+                {
+                  metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+                  threshold: 1,
+                  score: 1,
+                  eval_status: EvalStatus.PASSED,
+                },
+                {
+                  metric_name: RESPONSE_MATCH_SCORE_KEY,
+                  threshold: 0.8,
+                  score: undefined,
+                  eval_status: EvalStatus.NOT_EVALUATED,
+                },
+              ],
+            },
+          ],
+          session_id: 'sess-1',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain('Eval Set Id: eval-set-1\n');
+        expect(out).toContain('Eval Id: case-1\n');
+        expect(out).toContain('Overall Eval Status: PASSED\n');
+        expect(out).toContain(
+          'Metric: tool_trajectory_avg_score, Status: PASSED, Score: 1, Threshold: 1\n',
+        );
+        expect(out).toContain(
+          'Metric: response_match_score, Status: NOT_EVALUATED, Score: N/A, Threshold: 0.8\n',
+        );
+        const details = out.split('Invocation Details:\n')[1];
+        expect(details).toBeDefined();
+        expect(details).toContain(
+          [
+            '',
+            'Invocation 1 of 1',
+            '  prompt:                     Turn off device-2.',
+            '  expected_response:          Done.',
+            '  actual_response:            (none)',
+            '  expected_tool_calls:        listDevices()',
+            '  actual_tool_calls:          setDeviceInfo(',
+            '                                deviceId="device-2",',
+            '                                status="OFF")',
+            '  tool_trajectory_avg_score:  PASSED (1)',
+            '  response_match_score:       NOT_EVALUATED (N/A)',
+          ].join('\n'),
+        );
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('wraps long values under the value column at 80 characters', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-wrap',
+          eval_id: 'wrap-case',
+          final_eval_status: EvalStatus.PASSED,
+          overall_eval_metric_results: [],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: 'word '.repeat(30).trim(),
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'reply',
+              },
+              expected_invocation: {
+                query: 'word '.repeat(30).trim(),
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'reply',
+              },
+              eval_metric_results: [],
+            },
+          ],
+          session_id: 'sess-wrap',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const lines = stdoutChunks.join('').split('\n');
+        const promptIndex = lines.findIndex((line) =>
+          line.startsWith('  prompt:'),
+        );
+        expect(promptIndex).toBeGreaterThan(-1);
+        expect(lines[promptIndex]?.length).toBeLessThanOrEqual(30 + 80);
+        expect(
+          lines[promptIndex + 1]?.startsWith(`${' '.repeat(30)}word`),
+        ).toBe(true);
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('omits Invocation Details when per-invocation results are empty', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const emptyResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-empty',
+          eval_id: 'empty-case',
+          final_eval_status: EvalStatus.FAILED,
+          overall_eval_metric_results: [
+            {
+              metric_name: RESPONSE_MATCH_SCORE_KEY,
+              threshold: 0.8,
+              score: 0.2,
+              eval_status: EvalStatus.FAILED,
+            },
+          ],
+          eval_metric_result_per_invocation: [],
+          session_id: 'sess-empty',
+        };
+
+        prettyPrintEvalResult(emptyResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain('Overall Eval Status: FAILED\n');
+        expect(out).toContain(
+          'Metric: response_match_score, Status: FAILED, Score: 0.2, Threshold: 0.8\n',
+        );
+        expect(out).not.toContain('Invocation Details:');
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('preserves tool-call argument indentation and internal whitespace when wrapping long lines', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const longQuery = 'x'.repeat(100);
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-tool-wrap',
+          eval_id: 'tool-wrap-case',
+          final_eval_status: EvalStatus.PASSED,
+          overall_eval_metric_results: [],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: `alpha   beta   ${'gamma '.repeat(15).trim()}`,
+                expected_tool_use: [
+                  {
+                    tool_name: 'searchDocs',
+                    tool_input: {q: longQuery, limit: 5},
+                  },
+                ],
+                expected_intermediate_agent_responses: [],
+                reference: 'ok',
+              },
+              expected_invocation: {
+                query: 'q',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'ok',
+              },
+              eval_metric_results: [],
+            },
+          ],
+          session_id: 'sess-tool-wrap',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const out = stdoutChunks.join('');
+        const lines = out.split('\n');
+        const promptLine = lines.find((line) => line.startsWith('  prompt:'));
+        expect(promptLine).toContain('alpha   beta   gamma');
+
+        const toolIndex = lines.findIndex((line) =>
+          line.startsWith('  actual_tool_calls:'),
+        );
+        expect(toolIndex).toBeGreaterThan(-1);
+        const valueIndent = ' '.repeat(30);
+        const argIndent = `${valueIndent}  `;
+        expect(lines[toolIndex + 1]).toBe(`${argIndent}q="${'x'.repeat(75)}`);
+        expect(lines[toolIndex + 2]).toBe(`${argIndent}${'x'.repeat(25)}",`);
+        expect(lines[toolIndex + 3]).toBe(`${argIndent}limit=5)`);
+        expect(lines[toolIndex + 1]?.length).toBeLessThanOrEqual(30 + 80);
+        expect(out).toContain(`  expected_tool_calls:        (none)\n`);
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('omits expected fields when deserialized expected_invocation is null', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const deserializedResult: EvalCaseResult = JSON.parse(
+          JSON.stringify({
+            eval_set_id: 'eval-set-null-expected',
+            eval_id: 'null-expected-case',
+            final_eval_status: EvalStatus.PASSED,
+            overall_eval_metric_results: [],
+            eval_metric_result_per_invocation: [
+              {
+                actual_invocation: {
+                  query: 'hello',
+                  expected_tool_use: [],
+                  expected_intermediate_agent_responses: [],
+                  reference: 'world',
+                },
+                expected_invocation: null,
+                eval_metric_results: [],
+              },
+            ],
+            session_id: 'sess-null-expected',
+          }),
+        );
+
+        prettyPrintEvalResult(deserializedResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain('  prompt:                     hello\n');
+        expect(out).toContain('  actual_response:            world\n');
+        expect(out).toContain('  actual_tool_calls:          (none)\n');
+        expect(out).not.toContain('expected_response:');
+        expect(out).not.toContain('expected_tool_calls:');
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('formats numeric score 0 as 0 instead of N/A and numbers multiple invocations', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-zero',
+          eval_id: 'zero-score-case',
+          final_eval_status: EvalStatus.FAILED,
+          overall_eval_metric_results: [
+            {
+              metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+              threshold: 1,
+              score: 0,
+              eval_status: EvalStatus.FAILED,
+            },
+          ],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: 'first prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'first reply',
+              },
+              expected_invocation: {
+                query: 'first prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'first reply',
+              },
+              eval_metric_results: [
+                {
+                  metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+                  threshold: 1,
+                  score: 0,
+                  eval_status: EvalStatus.FAILED,
+                },
+              ],
+            },
+            {
+              actual_invocation: {
+                query: 'second prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'second reply',
+              },
+              expected_invocation: {
+                query: 'second prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'second reply',
+              },
+              eval_metric_results: [],
+            },
+          ],
+          session_id: 'sess-zero',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain(
+          'Metric: tool_trajectory_avg_score, Status: FAILED, Score: 0, Threshold: 1\n',
+        );
+        expect(out).toContain('  tool_trajectory_avg_score:  FAILED (0)\n');
+        expect(out).toContain('\nInvocation 1 of 2\n');
+        expect(out).toContain('\nInvocation 2 of 2\n');
+      } finally {
+        stdoutSpy.mockRestore();
+      }
     });
   });
 });

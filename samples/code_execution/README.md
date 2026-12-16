@@ -15,14 +15,12 @@ This sample demonstrates how the `codeExecutor` option on `LlmAgent` lets an age
 | `container`          | `ContainerCodeExecutor`   | A Docker container with the network off.             |
 | `gke`                | `GkeCodeExecutor`         | An ephemeral gVisor-sandboxed Kubernetes Job on GKE. |
 
-With `built_in`, the executor adds the `codeExecution` tool to each request, and the model writes the code, runs it, and reads the output in one response. With a client-side executor, ADK finds the first ` ```tool_code ` or ` ```python ` block in the model response, runs it, and sends the output back to the model in a ` ```tool_output ` block. The model then writes the next step or the answer. The instruction asks for Python only, so the sample sets `codeBlockDelimiters` to those two fences, and a JavaScript or shell block in a reply stays text. Any other value of `ADK_SAMPLE_CODE_EXECUTOR` stops the sample with an error.
+With `built_in`, the executor adds the `codeExecution` tool to each request, and the model writes the code, runs it, and reads the output in one response, while any generated images are saved as session artifacts. With a client-side executor, ADK finds the first ` ```tool_code ` or ` ```python ` block in the model response, runs it, and sends the output back to the model in a ` ```tool_output ` block. The model then writes the next step or the answer. The instruction asks for Python only, so the sample sets `codeBlockDelimiters` to those two fences, and a JavaScript or shell block in a reply stays text. Any other value of `ADK_SAMPLE_CODE_EXECUTOR` stops the sample with an error.
 
 With `built_in`, the ` ```tool_code ` fences in the instruction are only examples of format. Nothing runs a ` ```tool_code ` block that the model writes as text. If the model prints code instead of running it, ask it to run the code.
 
 > [!WARNING]
 > `unsafe_local` runs the code that the model writes on your machine, as your user, with your files, your environment variables and your network. There is no sandbox. Use it only on a machine where you would run that code yourself. The sample and the executor both print a warning when it runs.
-
-The sample pins `gemini-2.5-flash` rather than the `gemini-flash-latest` alias the other samples use. `BuiltInCodeExecutor` reads the Gemini version from the model name and throws for any name it cannot parse as version 2 or later, and that includes the alias.
 
 To have the model write JavaScript and run it with Node.js instead, see the [JavaScript code execution sample](./javascript/README.md).
 
@@ -72,7 +70,7 @@ npm install @kubernetes/client-node
 ADK_SAMPLE_CODE_EXECUTOR=gke npm run sample -- samples/code_execution/agent.ts
 ```
 
-To try another model, change `model` in `agent.ts`. `built_in` needs a versioned Gemini 2 or later model name, such as `gemini-2.5-pro`.
+To try another model, change `model` in `agent.ts`. `built_in` accepts any `gemini-*` model name (including aliases such as `gemini-flash-latest`), or any model name when `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled.
 
 `samples/` is not an npm workspace, so it is type-checked separately:
 

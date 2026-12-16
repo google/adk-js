@@ -182,6 +182,10 @@ describe('AgentEngineClient', () => {
       'localhost',
       'LOCALHOST',
       'sub.localhost',
+      'service.local',
+      'sub.service.local',
+      'intranet.internal',
+      'INSTANCE.INTERNAL',
       '169.254.169.254',
       '127.0.0.1',
       '10.0.0.1',
@@ -189,6 +193,11 @@ describe('AgentEngineClient', () => {
       '172.16.0.1',
       '0.0.0.0',
       '0177.0.0.1',
+      '0127.0.0.1',
+      '010.0.0.1',
+      '0x08.0x08.0x08.0x08',
+      '134744072',
+      '8.8.8',
       '127.1',
       '2130706433',
     ])(
@@ -203,6 +212,19 @@ describe('AgentEngineClient', () => {
         ).toThrow(InputValidationError);
       },
     );
+
+    it('accepts a canonical global IPv4 apiEndpoint', async () => {
+      mockGrpcClient.queryReasoningEngine.mockResolvedValue([{}]);
+      const ipClient = new AgentEngineClient({
+        ...mockConfig,
+        apiEndpoint: '8.8.8.8',
+      });
+      await ipClient.query({message: 'hello'});
+
+      expect(v1.ReasoningEngineExecutionServiceClient).toHaveBeenCalledWith({
+        apiEndpoint: '8.8.8.8',
+      });
+    });
   });
 
   describe('optional peer loading', () => {

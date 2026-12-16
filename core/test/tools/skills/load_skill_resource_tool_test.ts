@@ -590,4 +590,75 @@ describe('LoadSkillResourceTool', () => {
     expect(getOrFetchSpy).not.toHaveBeenCalled();
     expect(mockRegistry.getSkill).not.toHaveBeenCalled();
   });
+
+  it('resolves a skill and resources literally named constructor', async () => {
+    const constructorSkill: Skill = {
+      frontmatter: {name: 'constructor', description: 'desc'},
+      instructions: 'inst',
+      resources: {
+        references: {constructor: 'Ref content'},
+        assets: {constructor: Buffer.from('asset data')},
+        scripts: {constructor: {src: 'echo constructor'}},
+      },
+    };
+    const tool = new LoadSkillResourceTool(
+      new SkillToolset([constructorSkill]),
+    );
+
+    for (const [path, content] of [
+      ['references/constructor', 'Ref content'],
+      ['scripts/constructor', 'echo constructor'],
+    ]) {
+      expect(
+        await tool.runAsync({
+          args: {skill_name: 'constructor', path},
+          toolContext: createMockContext(),
+        }),
+      ).toEqual({skill_name: 'constructor', path, content});
+    }
+
+    const llmRequest: LlmRequest = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'load_skill_resource',
+                response: (await tool.runAsync({
+                  args: {skill_name: 'constructor', path: 'assets/constructor'},
+                  toolContext: createMockContext(),
+                })) as Record<string, unknown>,
+              },
+            },
+          ],
+        },
+      ],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    await tool.processLlmRequest({
+      toolContext: createMockContext(),
+      llmRequest,
+    });
+    expect(llmRequest.contents[1]?.parts?.[1]?.inlineData?.data).toBe(
+      Buffer.from('asset data').toString('base64'),
+    );
+  });
+
+  it('returns RESOURCE_NOT_FOUND for a script own key with an undefined value', async () => {
+    const skill = {
+      ...mockSkill,
+      resources: {scripts: {'missing.sh': undefined}},
+    } as unknown as Skill;
+    const tool = new LoadSkillResourceTool(new SkillToolset([skill]));
+    const result = await tool.runAsync({
+      args: {skill_name: 'test-skill', path: 'scripts/missing.sh'},
+      toolContext: createMockContext(),
+    });
+    expect(result).toEqual({
+      error: "Resource 'scripts/missing.sh' not found in skill 'test-skill'.",
+      error_code: 'RESOURCE_NOT_FOUND',
+    });
+  });
 });

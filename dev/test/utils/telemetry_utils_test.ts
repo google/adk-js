@@ -279,3 +279,88 @@ describe('setupTelemetry request hooks', () => {
     await expect(setupTelemetry(false)).resolves.toBeUndefined();
   });
 });
+
+describe('setupTelemetry with OTLP environment variables', () => {
+  const otlpEnvVars = [
+    'OTEL_EXPORTER_OTLP_ENDPOINT',
+    'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+    'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
+    'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT',
+  ] as const;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  function clearOtlpEnvVars(): void {
+    for (const envVar of otlpEnvVars) {
+      vi.stubEnv(envVar, undefined);
+    }
+  }
+
+  it.each(otlpEnvVars)(
+    'registers internal exporters when %s is set without calling getGcpExporters',
+    async (envVar) => {
+      clearOtlpEnvVars();
+      vi.stubEnv(envVar, 'http://localhost:4318');
+      const getGcpExportersSpy = vi.spyOn(adk, 'getGcpExporters');
+      const maybeSetOtelProvidersSpy = vi
+        .spyOn(adk, 'maybeSetOtelProviders')
+        .mockReturnValue(undefined);
+      const internalProcessor = {} as SpanProcessor;
+
+      await setupTelemetry(false, [internalProcessor]);
+
+      expect(getGcpExportersSpy).not.toHaveBeenCalled();
+      expect(maybeSetOtelProvidersSpy).toHaveBeenCalledWith([
+        {spanProcessors: [internalProcessor]},
+      ]);
+    },
+  );
+
+  it.each(otlpEnvVars)(
+    'passes empty hooks when %s is set and internal exporters are empty',
+    async (envVar) => {
+      clearOtlpEnvVars();
+      vi.stubEnv(envVar, 'http://localhost:4318');
+      const getGcpExportersSpy = vi.spyOn(adk, 'getGcpExporters');
+      const maybeSetOtelProvidersSpy = vi
+        .spyOn(adk, 'maybeSetOtelProviders')
+        .mockReturnValue(undefined);
+
+      await setupTelemetry(false, []);
+
+      expect(getGcpExportersSpy).not.toHaveBeenCalled();
+      expect(maybeSetOtelProvidersSpy).toHaveBeenCalledWith([]);
+    },
+  );
+
+  it.each([
+    {name: 'unset', value: undefined},
+    {name: 'empty string', value: ''},
+  ])(
+    'falls back to default OTel hook setup when all OTLP env vars are $name',
+    async ({value}) => {
+      for (const envVar of otlpEnvVars) {
+        vi.stubEnv(envVar, value);
+      }
+      const getGcpExportersSpy = vi.spyOn(adk, 'getGcpExporters');
+      const maybeSetOtelProvidersSpy = vi
+        .spyOn(adk, 'maybeSetOtelProviders')
+        .mockReturnValue(undefined);
+      const internalProcessor = {} as SpanProcessor;
+
+      await setupTelemetry(false, [internalProcessor]);
+      await setupTelemetry(false, []);
+
+      expect(getGcpExportersSpy).not.toHaveBeenCalled();
+      expect(maybeSetOtelProvidersSpy).toHaveBeenNthCalledWith(1, [
+        {spanProcessors: [internalProcessor]},
+      ]);
+      expect(maybeSetOtelProvidersSpy).toHaveBeenNthCalledWith(2, [
+        {spanProcessors: []},
+      ]);
+    },
+  );
+});

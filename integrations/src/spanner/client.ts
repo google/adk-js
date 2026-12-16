@@ -7,14 +7,20 @@
 import {
   type GoogleAuthClient,
   type GoogleCredentials,
+  InputValidationError,
   isGoogleAuthClient,
   logger,
 } from '@google/adk';
+import {
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '@google/adk/internal';
 
 import {version} from '../version.js';
 import {
   createSpannerAbortError,
   isSpannerInvocationCancellation,
+  raceWithSpannerAbort,
   throwIfSpannerAborted,
 } from './tool_error.js';
 
@@ -32,6 +38,17 @@ export type SpannerDatabaseDialect =
   'DATABASE_DIALECT_UNSPECIFIED' | 'GOOGLE_STANDARD_SQL' | 'POSTGRESQL';
 
 /**
+ * Parameter type descriptor accepted by `@google-cloud/spanner` SQL requests
+ * (for example `'string'` or `{type: 'array', child: {type: 'float64'}}`).
+ */
+export type SpannerQueryParameterType =
+  | string
+  | {
+      type: string;
+      child?: SpannerQueryParameterType;
+    };
+
+/**
  * Options for running a read-only SQL query on a Spanner database or snapshot.
  */
 export interface SpannerQueryOptions {
@@ -46,9 +63,10 @@ export interface SpannerQueryOptions {
   params?: Record<string, unknown>;
 
   /**
-   * Explicit parameter type names (such as `'string'`).
+   * Explicit parameter type definitions (such as `'string'` or
+   * `{type: 'array', child: {type: 'float64'}}`).
    */
-  types?: Record<string, string>;
+  types?: Record<string, SpannerQueryParameterType>;
 
   /**
    * Explicit protobuf parameter type definitions.
@@ -167,7 +185,7 @@ export interface InternalGetSpannerClientOptions extends GetSpannerClientOptions
 interface SpannerExecuteSqlRequest {
   sql: string;
   params?: Record<string, unknown>;
-  types?: Record<string, string>;
+  types?: Record<string, SpannerQueryParameterType>;
   paramTypes?: Record<string, unknown>;
 }
 
@@ -207,8 +225,17 @@ interface SpannerSdkClient {
   close?: () => void | Promise<void>;
 }
 
+interface SpannerSdkFloatWrappers {
+  float?: (value: number) => unknown;
+  float32?: (value: number) => unknown;
+}
+
+interface SpannerSdkConstructor extends SpannerSdkFloatWrappers {
+  new (options: Record<string, unknown>): SpannerSdkClient;
+}
+
 interface SpannerSdkModule {
-  Spanner: new (options: Record<string, unknown>) => SpannerSdkClient;
+  Spanner: SpannerSdkConstructor;
 }
 
 function nonEmptyString(value?: string): string | undefined {
@@ -429,7 +456,7 @@ async function fetchDialectFromMetadata(
     return undefined;
   }
   throwIfSpannerAborted(abortSignal);
-  const [metadata] = await raceWithAbort(
+  const [metadata] = await raceWithSpannerAbort(
     getMetadata.call(sdkDatabase),
     abortSignal,
   );
@@ -449,7 +476,10 @@ async function resolveDatabaseDialect(
   if (typeof sdkDatabase.getDatabaseDialect === 'function') {
     try {
       const resolved = normalizeDialect(
-        await raceWithAbort(sdkDatabase.getDatabaseDialect(), abortSignal),
+        await raceWithSpannerAbort(
+          sdkDatabase.getDatabaseDialect(),
+          abortSignal,
+        ),
       );
       throwIfSpannerAborted(abortSignal);
       if (resolved !== undefined) {
@@ -766,45 +796,103 @@ function readStreamRows(
   });
 }
 
-async function raceWithAbort<T>(
-  promise: Promise<T>,
-  abortSignal?: AbortSignal,
-): Promise<T> {
-  if (!abortSignal) {
-    return promise;
+function wrapFloatParamValue(
+  value: unknown,
+  paramType: SpannerQueryParameterType | undefined,
+  floatWrappers?: SpannerSdkFloatWrappers,
+): unknown {
+  if (paramType === undefined || floatWrappers === undefined) {
+    return value;
   }
-  // Prevent unhandled rejections if abort settles the race before `promise` rejects.
-  void Promise.resolve(promise).catch(keepErrorHandled);
-  let onAbort: (() => void) | undefined;
-  try {
-    const abortPromise = new Promise<never>((_, reject) => {
-      if (abortSignal.aborted) {
-        reject(createSpannerAbortError(abortSignal));
-        return;
+  const typeName = typeof paramType === 'string' ? paramType : paramType.type;
+  if (typeName === 'float64') {
+    if (
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      typeof floatWrappers.float === 'function'
+    ) {
+      return floatWrappers.float(value);
+    }
+    return value;
+  }
+  if (typeName === 'float32') {
+    if (
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      typeof floatWrappers.float32 === 'function'
+    ) {
+      return floatWrappers.float32(value);
+    }
+    return value;
+  }
+  if (
+    typeName === 'array' &&
+    typeof paramType !== 'string' &&
+    paramType.child !== undefined &&
+    Array.isArray(value)
+  ) {
+    const childType = paramType.child;
+    let changed = false;
+    const mapped = value.map((item) => {
+      const wrapped = wrapFloatParamValue(item, childType, floatWrappers);
+      if (wrapped !== item) {
+        changed = true;
       }
-      onAbort = () => reject(createSpannerAbortError(abortSignal));
-      abortSignal.addEventListener('abort', onAbort, {once: true});
+      return wrapped;
     });
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) {
-      abortSignal.removeEventListener('abort', onAbort);
+    return changed ? mapped : value;
+  }
+  return value;
+}
+
+function normalizeQueryParamsForTypes(
+  params: Record<string, unknown> | undefined,
+  types: Record<string, SpannerQueryParameterType> | undefined,
+  floatWrappers?: SpannerSdkFloatWrappers,
+): Record<string, unknown> | undefined {
+  if (
+    params === undefined ||
+    types === undefined ||
+    floatWrappers === undefined ||
+    (Object.hasOwn(params, 'fields') && isPlainObject(params['fields']))
+  ) {
+    return params;
+  }
+  let cloned: Record<string, unknown> | undefined;
+  for (const key of Object.keys(params)) {
+    if (!Object.hasOwn(types, key)) {
+      continue;
+    }
+    const original = params[key];
+    const wrapped = wrapFloatParamValue(original, types[key], floatWrappers);
+    if (wrapped !== original) {
+      if (cloned === undefined) {
+        cloned = {...params};
+      }
+      cloned[key] = wrapped;
     }
   }
+  return cloned ?? params;
 }
 
 async function executeQueryOnTarget(
   target: SpannerQueryTarget,
   options: SpannerQueryOptions,
+  floatWrappers?: SpannerSdkFloatWrappers,
 ): Promise<unknown[][]> {
   throwIfSpannerAborted(options.abortSignal);
   if (options.maxRows !== undefined && options.maxRows <= 0) {
     return [];
   }
 
+  const normalizedParams = normalizeQueryParamsForTypes(
+    options.params,
+    options.types,
+    floatWrappers,
+  );
   const request: SpannerExecuteSqlRequest = {
     sql: options.sql,
-    ...(options.params !== undefined ? {params: options.params} : {}),
+    ...(normalizedParams !== undefined ? {params: normalizedParams} : {}),
     ...(options.types !== undefined ? {types: options.types} : {}),
     ...(options.paramTypes !== undefined
       ? {paramTypes: options.paramTypes}
@@ -817,7 +905,7 @@ async function executeQueryOnTarget(
   }
 
   if (typeof target.run === 'function') {
-    const response = await raceWithAbort(
+    const response = await raceWithSpannerAbort(
       target.run(request),
       options.abortSignal,
     );
@@ -916,10 +1004,27 @@ export class SpannerClient {
 
   private readonly sdkLoader: () => Promise<unknown>;
 
+  /**
+   * Creates a {@link SpannerClient} configured with the given project,
+   * credentials, user agent, and metrics settings.
+   *
+   * @throws {InputValidationError} If a supplied `options.projectId` is not a
+   *     string or if the resolved project ID fails `assertSafeGcpProjectId`.
+   */
   constructor(options: GetSpannerClientOptions = {}) {
-    this.projectId =
+    if (
+      options.projectId !== undefined &&
+      typeof options.projectId !== 'string'
+    ) {
+      assertSafeGcpProjectId(options.projectId, 'projectId');
+    }
+    const resolvedProjectId =
       nonEmptyString(options.projectId) ??
       nonEmptyString(process.env['GOOGLE_CLOUD_PROJECT']);
+    this.projectId =
+      resolvedProjectId !== undefined
+        ? assertSafeGcpProjectId(resolvedProjectId, 'projectId')
+        : undefined;
     this.credentials = options.credentials;
     this.userAgent = buildUserAgent(options.userAgent);
     this.disableBuiltInMetrics = options.disableBuiltInMetrics ?? true;
@@ -931,18 +1036,32 @@ export class SpannerClient {
   /**
    * Opens a Spanner client and database handle, passes a
    * {@link SpannerDatabaseContext} to `fn`, and closes both handles in `finally`.
+   *
+   * @throws {InputValidationError} If `target` is not an object or if
+   *     `target.instanceId` or `target.databaseId` fails
+   *     `assertSafeGcpResourceId`.
    */
   async withDatabase<T>(
     target: SpannerDatabaseTarget,
     fn: (database: SpannerDatabaseContext) => Promise<T>,
   ): Promise<T> {
+    if (typeof target !== 'object' || target === null) {
+      throw new InputValidationError('target must be an object.');
+    }
+    const instanceId = assertSafeGcpResourceId(target.instanceId, 'instanceId');
+    const databaseId = assertSafeGcpResourceId(target.databaseId, 'databaseId');
+
     let sdkClient: SpannerSdkClient | undefined;
     let sdkDatabase: SpannerSdkDatabase | undefined;
     try {
-      sdkClient = await this.createSdkClient();
-      const sdkInstance = sdkClient.instance(target.instanceId);
-      sdkDatabase = sdkInstance.database(target.databaseId);
-      const dbContext = this.createDatabaseContext(sdkDatabase);
+      const created = await this.createSdkClient();
+      sdkClient = created.sdkClient;
+      const sdkInstance = sdkClient.instance(instanceId);
+      sdkDatabase = sdkInstance.database(databaseId);
+      const dbContext = this.createDatabaseContext(
+        sdkDatabase,
+        created.floatWrappers,
+      );
       return await fn(dbContext);
     } finally {
       await closeSpannerResources(sdkClient, sdkDatabase);
@@ -951,6 +1070,10 @@ export class SpannerClient {
 
   /**
    * Returns the SQL dialect of the target Spanner database.
+   *
+   * @throws {InputValidationError} If `target` is not an object or if
+   *     `target.instanceId` or `target.databaseId` fails
+   *     `assertSafeGcpResourceId`.
    */
   async getDatabaseDialect(
     target: SpannerDatabaseTarget,
@@ -963,6 +1086,9 @@ export class SpannerClient {
   /**
    * Executes a single-use read-only SQL query against the target Spanner
    * database and returns normalized positional rows.
+   *
+   * @throws {InputValidationError} If `options.instanceId` or
+   *     `options.databaseId` fails `assertSafeGcpResourceId`.
    */
   async runReadOnlyQuery(
     options: SpannerDatabaseQueryOptions,
@@ -976,6 +1102,7 @@ export class SpannerClient {
 
   private createDatabaseContext(
     sdkDatabase: SpannerSdkDatabase,
+    floatWrappers?: SpannerSdkFloatWrappers,
   ): SpannerDatabaseContext {
     const withSnapshot = async <T>(
       fn: (snapshot: SpannerSnapshotContext) => Promise<T>,
@@ -985,7 +1112,7 @@ export class SpannerClient {
       if (typeof sdkDatabase.getSnapshot !== 'function') {
         return fn({
           runQuery: (queryOptions: SpannerQueryOptions) =>
-            executeQueryOnTarget(sdkDatabase, queryOptions),
+            executeQueryOnTarget(sdkDatabase, queryOptions, floatWrappers),
         });
       }
 
@@ -1016,13 +1143,13 @@ export class SpannerClient {
           }
         },
         () => {
-          // Rejections are surfaced through raceWithAbort or ignored after abort.
+          // Rejections are surfaced through raceWithSpannerAbort or ignored after abort.
         },
       );
 
       let snapshot: SpannerSdkSnapshot;
       try {
-        const [acquired] = await raceWithAbort(
+        const [acquired] = await raceWithSpannerAbort(
           getSnapshotPromise,
           options?.abortSignal,
         );
@@ -1039,7 +1166,7 @@ export class SpannerClient {
         throwIfSpannerAborted(options?.abortSignal);
         return await fn({
           runQuery: (queryOptions: SpannerQueryOptions) =>
-            executeQueryOnTarget(snapshot, queryOptions),
+            executeQueryOnTarget(snapshot, queryOptions, floatWrappers),
         });
       } finally {
         await closeSnapshotQuietly(snapshot);
@@ -1057,7 +1184,10 @@ export class SpannerClient {
     };
   }
 
-  private async createSdkClient(): Promise<SpannerSdkClient> {
+  private async createSdkClient(): Promise<{
+    sdkClient: SpannerSdkClient;
+    floatWrappers?: SpannerSdkFloatWrappers;
+  }> {
     const mod = await this.sdkLoader();
     if (!isSpannerSdkModule(mod)) {
       throw new Error(
@@ -1093,13 +1223,36 @@ export class SpannerClient {
       }
     }
 
-    return new mod.Spanner(clientOptions);
+    const floatFn = mod.Spanner.float;
+    const float32Fn = mod.Spanner.float32;
+    const floatWrappers: SpannerSdkFloatWrappers | undefined =
+      typeof floatFn === 'function' || typeof float32Fn === 'function'
+        ? {
+            float:
+              typeof floatFn === 'function'
+                ? (value: number) => floatFn.call(mod.Spanner, value)
+                : undefined,
+            float32:
+              typeof float32Fn === 'function'
+                ? (value: number) => float32Fn.call(mod.Spanner, value)
+                : undefined,
+          }
+        : undefined;
+
+    return {
+      sdkClient: new mod.Spanner(clientOptions),
+      floatWrappers,
+    };
   }
 }
 
 /**
  * Creates a {@link SpannerClient} configured with the given project,
  * credentials, user agent, and metrics settings.
+ *
+ * @throws {InputValidationError} If a supplied `options.projectId` is not a
+ *     string or if the resolved project ID fails
+ *     `assertSafeGcpProjectId`.
  */
 export function getSpannerClient(
   options: GetSpannerClientOptions = {},

@@ -77,12 +77,14 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 
 | Field                 | Default                              | Description                                                                                   |
 | :-------------------- | :----------------------------------- | :-------------------------------------------------------------------------------------------- |
+| `enabled`             | `true`                               | Whether the plugin logs events. When `false`, setup is skipped and no rows are written.       |
 | `tableId`             | `'agent_events'`                     | Events table.                                                                                 |
 | `eventAllowlist`      | `null`                               | Event types to log. `null` logs all of them.                                                  |
-| `eventDenylist`       | `null`                               | Event types to skip.                                                                          |
+| `eventDenylist`       | `null`                               | Event types to skip. Takes precedence over `eventAllowlist`.                                  |
 | `batchSize`           | `1`                                  | Rows per append.                                                                              |
 | `batchFlushInterval`  | `1`                                  | Seconds before a partial batch is written.                                                    |
 | `queueMaxSize`        | `10000`                              | Rows held in memory. Rows past this are dropped and counted.                                  |
+| `contentFormatter`    | `null`                               | Redaction callback; writes `[FORMATTER_FAILED]` if it throws or returns an unsupported value. |
 | `shutdownTimeout`     | `10`                                 | Seconds `shutdown()` waits for queued rows.                                                   |
 | `flushOnRunEnd`       | `true`                               | Wait, up to `shutdownTimeout`, for a run's rows when the run ends.                            |
 | `maxContentLength`    | `512000`                             | Code points of text kept per field before it is truncated or offloaded. `-1` keeps all of it. |

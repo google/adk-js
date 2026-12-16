@@ -131,14 +131,14 @@ describe('AdkApiClient', () => {
       expect(result).toEqual(mockSession);
     });
 
-    it('should create session successfully with sessionId', async () => {
+    it('should create session successfully with sessionId in the POST body', async () => {
       const mockSession = createSession({
         id: 'session1',
         appName: 'app1',
         userId: 'user1',
         state: {},
       });
-      (global.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      fetchMock.mockResolvedValue({
         ok: true,
         json: async () => mockSession,
       });
@@ -149,12 +149,12 @@ describe('AdkApiClient', () => {
         sessionId: 'session1',
       });
 
-      expect(global.fetch).toHaveBeenCalledWith(
-        `${mockBackendUrl}/apps/app1/users/user1/sessions/session1`,
+      expect(fetchMock).toHaveBeenCalledWith(
+        `${mockBackendUrl}/apps/app1/users/user1/sessions`,
         {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({state: undefined}),
+          body: JSON.stringify({sessionId: 'session1', state: undefined}),
         },
       );
       expect(result).toEqual(mockSession);
@@ -191,6 +191,47 @@ describe('AdkApiClient', () => {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
+            state: {key: 'value'},
+            events: [initialEvent],
+          }),
+        },
+      );
+      expect(result).toEqual(mockSession);
+    });
+
+    it('should forward sessionId, state, and initial events in the request body when provided', async () => {
+      const initialEvent = createEvent({
+        author: 'user',
+        invocationId: 'inv-1',
+        content: {role: 'user', parts: [{text: 'hello'}]},
+      });
+      const mockSession = createSession({
+        id: 'session1',
+        appName: 'app1',
+        userId: 'user1',
+        state: {key: 'value'},
+        events: [initialEvent],
+      });
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => mockSession,
+      });
+
+      const result = await client.createSession({
+        appName: 'app1',
+        userId: 'user1',
+        sessionId: 'session1',
+        state: {key: 'value'},
+        events: [initialEvent],
+      });
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        `${mockBackendUrl}/apps/app1/users/user1/sessions`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            sessionId: 'session1',
             state: {key: 'value'},
             events: [initialEvent],
           }),
@@ -486,6 +527,56 @@ describe('AdkApiClient', () => {
           streaming: false,
           stateDelta: {},
           newMessage: {role: 'user', parts: [{text: 'hello'}]},
+        }),
+      });
+    });
+
+    it('should forward invocationId and omit newMessage when resuming without a message', async () => {
+      mockEmptyStream(fetchMock);
+
+      await client
+        .runAsync({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-1',
+        })
+        .next();
+
+      expect(global.fetch).toHaveBeenCalledWith(`${mockBackendUrl}/run_sse`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-1',
+        }),
+      });
+    });
+
+    it('should forward invocationId alongside converted string newMessage', async () => {
+      mockEmptyStream(fetchMock);
+
+      await client
+        .runAsync({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-2',
+          newMessage: 'resume prompt',
+        })
+        .next();
+
+      expect(global.fetch).toHaveBeenCalledWith(`${mockBackendUrl}/run_sse`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+          invocationId: 'inv-resume-2',
+          newMessage: {role: 'user', parts: [{text: 'resume prompt'}]},
         }),
       });
     });

@@ -292,7 +292,7 @@ Instruction body`;
         'skill?pageSize=1',
         'skill#frag',
         '',
-        'a'.repeat(129),
+        'a'.repeat(257),
       ])(
         'getSkill rejects invalid string name %j before touching apiClient',
         async (badName) => {
@@ -327,6 +327,29 @@ Instruction body`;
           expect(apiClientGetter).not.toHaveBeenCalled();
         },
       );
+
+      it('getSkill accepts a 256-character skill name', async () => {
+        const zipBuffer = createValidZipBuffer();
+        const requestMock = vi.fn().mockResolvedValue({
+          json: vi.fn().mockResolvedValue({
+            zippedFilesystem: zipBuffer.toString('base64'),
+          }),
+        });
+        const reg = new GCPSkillRegistry({
+          client: {apiClient: {request: requestMock}} as unknown as Client,
+        });
+        const maxLenName = 'a'.repeat(256);
+
+        const skill = await reg.getSkill(maxLenName);
+
+        expect(skill.frontmatter.name).toBe('test-remote-skill');
+        expect(requestMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            path: `skills/${maxLenName}`,
+            httpMethod: 'GET',
+          }),
+        );
+      });
 
       it('getSkill escapes control and bidi characters in error previews', async () => {
         const reg = new GCPSkillRegistry({
@@ -608,7 +631,7 @@ Instruction body`;
         vi.restoreAllMocks();
       });
 
-      it.each(['constructor', 'toString', '__proto__'])(
+      it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
         'does not filter registry result named %s as a local conflict',
         async (key) => {
           const mockRegistry = {
@@ -781,6 +804,20 @@ Instruction body`;
 
       await toolset.close();
     });
+
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+      'getOrFetchSkill asks the registry for %s',
+      async (name) => {
+        const mockRegistry = {
+          getSkill: vi.fn().mockResolvedValue(undefined),
+          searchSkills: vi.fn(),
+        };
+        const toolset = new SkillToolset([], {registry: mockRegistry});
+
+        expect(await toolset.getOrFetchSkill(name)).toBeUndefined();
+        expect(mockRegistry.getSkill).toHaveBeenCalledWith(name);
+      },
+    );
 
     it('getOrFetchSkill rethrows registry fetch errors', async () => {
       const mockRegistry = {

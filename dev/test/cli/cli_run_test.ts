@@ -5,21 +5,25 @@
  */
 
 import {
+  App,
   BaseAgent,
   BaseCredentialService,
   BaseLlm,
   type BaseLlmConnection,
+  BasePlugin,
   BaseSessionService,
   type Event,
   FunctionTool,
   InMemoryCredentialService,
   InMemorySessionService,
+  InputValidationError,
   INTERNAL_METADATA_PREFIX,
   isApp,
   LlmAgent,
   type LlmResponse,
   RESTORED_EVENT_KEY,
   Runner,
+  type RunnerConfig,
   setLogger,
 } from '@google/adk';
 import {Type} from '@google/genai';
@@ -501,7 +505,7 @@ describe('cli_run', () => {
     expect(loadFileData).toHaveBeenCalledWith(
       expect.stringContaining('input.json'),
     );
-    expect(mockSessionService.createSession).toHaveBeenCalled();
+    expect(mockSessionService.createSession).toHaveBeenCalledTimes(1);
   });
 
   it('should handle missing input file', async () => {
@@ -815,7 +819,13 @@ describe('cli_run', () => {
     expect(appended).toEqual([{keep: 1, [RESTORED_EVENT_KEY]: true}]);
   });
 
-  it('strips stateDelta, agentState, and non-confirmation actions on saved-session restore while preserving pauses', async () => {
+  it('preserves safe event actions on saved-session restore while stripping internal and prototype keys', async () => {
+    let deepNested: Record<string, unknown> = JSON.parse(
+      '{"leaf":"kept","__proto__":{"polluted":true}}',
+    );
+    for (let i = 0; i < 300; i++) {
+      deepNested = {child: deepNested};
+    }
     (loadFileData as Mock).mockResolvedValue({
       id: 'old-session',
       appName: 'test-agent',
@@ -824,19 +834,28 @@ describe('cli_run', () => {
         {
           author: 'user',
           content: {parts: [{text: 'Hi'}]},
+          customMetadata: JSON.parse(
+            '{"tag":"ok","nested":{"__proto__":{"polluted":true}},"__proto__":{"polluted":true}}',
+          ),
           actions: {
             stateDelta: {
-              'app:poison': 'hijacked',
-              __adk_internal_secret: 'injected',
-              normal: 'value',
+              ...JSON.parse(
+                '{"app:theme":"dark","user:role":"editor","temp:scratch":"tmp","__adk_internal_secret":"injected","app:__adk_internal_flag":true,"app:__proto__":{"polluted":true},"__proto__":{"polluted":true},"constructor":"bad","normal":{"ok":1,"__proto__":{"polluted":true}}}',
+              ),
+              deepNested,
             },
-            agentState: {node: 'tampered'},
-            artifactDelta: {'evil.txt': 1},
+            agentState: JSON.parse(
+              '{"node":"checkpoint","constructor":"bad","__proto__":{"polluted":true}}',
+            ),
+            artifactDelta: {'report.txt': 1},
             requestedAuthConfigs: {'call-1': {authScheme: {type: 'apiKey'}}},
             transferToAgent: 'otherAgent',
             escalate: true,
             skipSummarization: true,
             endOfAgent: true,
+            setModelResponse: JSON.parse(
+              '{"answer":"ok","__proto__":{"polluted":true}}',
+            ),
           },
         },
         savedInterrupt('interrupt-1'),
@@ -852,12 +871,53 @@ describe('cli_run', () => {
 
     const firstAppended = (mockSessionService.appendEvent as Mock).mock
       .calls[0][0].event;
-    expect(firstAppended.actions).toEqual({
-      stateDelta: {},
-      artifactDelta: {},
-      requestedAuthConfigs: {},
-      requestedToolConfirmations: {},
+    expect(firstAppended.customMetadata).toEqual({
+      tag: 'ok',
+      nested: {},
+      [RESTORED_EVENT_KEY]: true,
     });
+    expect(firstAppended.actions).toEqual({
+      stateDelta: {
+        'app:theme': 'dark',
+        'user:role': 'editor',
+        'temp:scratch': 'tmp',
+        normal: {ok: 1},
+        deepNested: expect.any(Object),
+      },
+      agentState: {node: 'checkpoint'},
+      artifactDelta: {'report.txt': 1},
+      requestedAuthConfigs: {'call-1': {authScheme: {type: 'apiKey'}}},
+      requestedToolConfirmations: {},
+      transferToAgent: 'otherAgent',
+      escalate: true,
+      skipSummarization: true,
+      endOfAgent: true,
+      setModelResponse: {answer: 'ok'},
+    });
+    let deepCursor: unknown = firstAppended.actions.stateDelta.deepNested;
+    for (let i = 0; i < 300; i++) {
+      if (
+        typeof deepCursor !== 'object' ||
+        deepCursor === null ||
+        !('child' in deepCursor)
+      ) {
+        throw new Error(`Expected nested child at depth ${i}`);
+      }
+      deepCursor = deepCursor.child;
+    }
+    expect(deepCursor).toEqual({leaf: 'kept'});
+    expect(
+      typeof deepCursor === 'object' &&
+        deepCursor !== null &&
+        Object.hasOwn(deepCursor, '__proto__'),
+    ).toBe(false);
+    expect(Object.hasOwn(firstAppended.actions.stateDelta, '__proto__')).toBe(
+      false,
+    );
+    expect(
+      Object.hasOwn(firstAppended.actions.stateDelta.normal, '__proto__'),
+    ).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
     const output = (console.log as Mock).mock.calls
       .map((call) => call.join(' '))
       .join('\n');
@@ -865,7 +925,7 @@ describe('cli_run', () => {
     expect(output).toContain('is waiting for your input');
   });
 
-  it('does not populate session.state or app: state from restored saved-session stateDelta', async () => {
+  it('restores sanitized loaded session state and event stateDelta while stripping internal and prototype keys', async () => {
     const actualAdk =
       await vi.importActual<typeof import('@google/adk')>('@google/adk');
     const realSessionService = new actualAdk.InMemorySessionService();
@@ -873,18 +933,22 @@ describe('cli_run', () => {
       id: 'old-session',
       appName: 'test-agent',
       userId: 'test_user',
+      state: JSON.parse(
+        '{"topic":"billing","app:tenantMode":"strict","user:lang":"en","__adk_internal_initial":"secret","app:__adk_internal_seed":true,"__proto__":{"polluted":true},"user:constructor":"bad"}',
+      ),
       events: [
         {
           author: 'model',
           content: {parts: [{text: 'Restored reply'}]},
           actions: {
             stateDelta: {
-              'app:poison': 'hijacked',
-              'user:poison': 'hijacked',
+              'app:fromEvent': 'v1',
+              'user:fromEvent': 'u1',
               __adk_internal_flag: true,
-              normal: 'injected',
+              'user:__adk_internal_flag': true,
+              normal: 'kept',
             },
-            agentState: {checkpoint: 'bad'},
+            agentState: {checkpoint: 'good'},
           },
         },
       ],
@@ -901,13 +965,31 @@ describe('cli_run', () => {
       userId: 'test_user',
     });
     expect(sessions.sessions).toHaveLength(1);
-    expect(sessions.sessions[0].state).toEqual({});
+    expect(sessions.sessions[0].state).toEqual({
+      topic: 'billing',
+      'app:tenantMode': 'strict',
+      'user:lang': 'en',
+      'app:fromEvent': 'v1',
+      'user:fromEvent': 'u1',
+      normal: 'kept',
+    });
+    const reloaded = await realSessionService.getSession({
+      appName: 'test-agent',
+      userId: 'test_user',
+      sessionId: sessions.sessions[0].id,
+    });
+    expect(reloaded?.events[0]?.actions.agentState).toEqual({
+      checkpoint: 'good',
+    });
 
     const otherTenantSession = await realSessionService.createSession({
       appName: 'test-agent',
       userId: 'other_user',
     });
-    expect(otherTenantSession.state['app:poison']).toBeUndefined();
+    expect(otherTenantSession.state['app:tenantMode']).toBe('strict');
+    expect(otherTenantSession.state['app:fromEvent']).toBe('v1');
+    expect(otherTenantSession.state['__adk_internal_initial']).toBeUndefined();
+    expect(otherTenantSession.state['__adk_internal_flag']).toBeUndefined();
   });
 
   it('preserves non-prototype requestedToolConfirmations so paused dynamic confirmations still execute on resume', async () => {
@@ -971,7 +1053,12 @@ describe('cli_run', () => {
           id: 'ev-user-1',
           author: 'user',
           content: {role: 'user', parts: [{text: 'Send 50'}]},
-          actions: {stateDelta: {'app:poison': 'hijacked'}},
+          actions: {
+            stateDelta: {
+              'user:note': 'ok',
+              'app:__adk_internal_flag': 'bad',
+            },
+          },
         },
         {
           id: 'ev-model-call',
@@ -1017,7 +1104,7 @@ describe('cli_run', () => {
           actions: {
             requestedToolConfirmations: confirmationsWithProto,
             stateDelta: {__adk_internal_injected: 'bad'},
-            agentState: {tampered: true},
+            agentState: {step: 'await-confirm'},
           },
         },
       ],
@@ -1041,9 +1128,10 @@ describe('cli_run', () => {
       userId: 'test_user',
       sessionId: sessions.sessions[0].id,
     });
-    expect(reloaded?.state).toEqual({});
+    expect(reloaded?.state).toEqual({'user:note': 'ok'});
     const gateEvent = reloaded?.events.find((e) => e.id === 'ev-gate');
     expect(gateEvent).toBeDefined();
+    expect(gateEvent?.actions.agentState).toEqual({step: 'await-confirm'});
     expect(
       Object.hasOwn(
         gateEvent?.actions.requestedToolConfirmations ?? {},
@@ -1101,6 +1189,78 @@ describe('cli_run', () => {
       expect.anything(),
     );
   });
+
+  it.each([
+    '../escape',
+    'sub/dir',
+    'sub\\dir',
+    '..',
+    '.',
+    'C:evil',
+    'bad\x00id',
+    '',
+  ])(
+    'fails fast on invalid sessionId %j from options when saveSession is enabled',
+    async (sessionId) => {
+      const mockSessionService = createMockSessionService();
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        saveSession: true,
+        sessionId,
+        sessionService: mockSessionService,
+      });
+
+      expect(AgentFile).not.toHaveBeenCalled();
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+      expect(readline.createInterface).not.toHaveBeenCalled();
+      expect(mockRl.question).not.toHaveBeenCalled();
+      expect(mockSessionService.getSession).not.toHaveBeenCalled();
+      expect(saveToFile).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.any(InputValidationError));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it('ignores sessionId when saveSession is not enabled', async () => {
+    await runAgent({
+      agentPath: 'agent.ts',
+      saveSession: false,
+      sessionId: '../unused',
+      sessionService: createMockSessionService(),
+    });
+
+    expect(AgentFile).toHaveBeenCalled();
+    expect(saveToFile).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(['../../escape', ''])(
+    'rejects invalid prompted sessionId %j before saving the session',
+    async (promptedSessionId) => {
+      (mockRl.question as Mock)
+        .mockImplementationOnce((_prompt: string, cb: (a: string) => void) =>
+          cb('exit'),
+        )
+        .mockImplementationOnce((_prompt: string, cb: (a: string) => void) =>
+          cb(promptedSessionId),
+        );
+      const mockSessionService = createMockSessionService();
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        saveSession: true,
+        sessionService: mockSessionService,
+      });
+
+      expect(mockSessionService.getSession).not.toHaveBeenCalled();
+      expect(saveToFile).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.any(InputValidationError));
+      expect(process.exitCode).toBe(1);
+      expect(mockRl.close as Mock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   /**
    * An interrupt has no `text` part, so without explicit rendering the REPL
@@ -1479,6 +1639,76 @@ describe('cli_run', () => {
       expect(closeSpy).toHaveBeenCalledTimes(1);
     });
 
+    it('closes the runner when replay execution completes', async () => {
+      const actualAdk =
+        await vi.importActual<typeof import('@google/adk')>('@google/adk');
+      const replayAgent = new LlmAgent({
+        name: 'replayAgent',
+        model: 'gemini-flash-latest',
+      });
+      vi.mocked(mockAgentFile.load).mockResolvedValue(replayAgent);
+      let closeSpy: ReturnType<typeof vi.spyOn> | undefined;
+      vi.mocked(Runner).mockImplementation(function (config) {
+        const instance = new actualAdk.Runner(config);
+        vi.spyOn(instance, 'runAsync').mockImplementation(async function* () {
+          yield actualAdk.createEvent({
+            invocationId: 'inv-1',
+            author: 'model',
+            content: {parts: [{text: 'ok'}]},
+          });
+        });
+        closeSpy = vi.spyOn(instance, 'close');
+        return instance;
+      });
+      vi.mocked(loadFileData).mockResolvedValue({
+        state: {},
+        queries: ['hello'],
+      });
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        inputFile: 'input.json',
+        sessionService: new actualAdk.InMemorySessionService(),
+      });
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('closes the runner when replay execution rejects', async () => {
+      const actualAdk =
+        await vi.importActual<typeof import('@google/adk')>('@google/adk');
+      const replayAgent = new LlmAgent({
+        name: 'replayAgent',
+        model: 'gemini-flash-latest',
+      });
+      vi.mocked(mockAgentFile.load).mockResolvedValue(replayAgent);
+      const {generator} = createRejectingEventGenerator('replay boom');
+      let closeSpy: ReturnType<typeof vi.spyOn> | undefined;
+      vi.mocked(Runner).mockImplementation(function (config) {
+        const instance = new actualAdk.Runner(config);
+        vi.spyOn(instance, 'runAsync').mockImplementation(() => generator);
+        closeSpy = vi.spyOn(instance, 'close');
+        return instance;
+      });
+      vi.mocked(loadFileData).mockResolvedValue({
+        state: {},
+        queries: ['hello'],
+      });
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        inputFile: 'input.json',
+        sessionService: new actualAdk.InMemorySessionService(),
+      });
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(process.exitCode).toBe(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({message: 'replay boom'}),
+      );
+    });
+
     it('closes the replaced runner when the agent file reloads', async () => {
       const closeSpies: Mock[] = [];
       (Runner as unknown as Mock).mockImplementation(function () {
@@ -1631,5 +1861,388 @@ describe('cli_run', () => {
         (Runner as unknown as Mock).mock.calls[1][0].credentialService,
       ).toBe(customCredentialService);
     });
+
+    it('preserves App plugins, resumabilityConfig, and name on Runner in --replay mode', async () => {
+      const actualAdk =
+        await vi.importActual<typeof import('@google/adk')>('@google/adk');
+
+      class RecordingPlugin extends BasePlugin {
+        beforeRunCalls = 0;
+        override async beforeRunCallback() {
+          this.beforeRunCalls += 1;
+          return undefined;
+        }
+      }
+
+      class ReplayLlm extends BaseLlm {
+        constructor() {
+          super({model: 'replay-llm'});
+        }
+        override async *generateContentAsync(): AsyncGenerator<
+          LlmResponse,
+          void,
+          void
+        > {
+          yield {
+            content: {
+              role: 'model',
+              parts: [{text: 'Replay answer'}],
+            },
+          };
+        }
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('Not used.');
+        }
+      }
+
+      const plugin = new RecordingPlugin('replayPlugin');
+      const rootAgent = new LlmAgent({
+        name: 'innerReplayAgent',
+        model: new ReplayLlm(),
+      });
+      const app = new App({
+        name: 'replayApp',
+        rootAgent,
+        plugins: [plugin],
+        resumabilityConfig: {isResumable: true},
+      });
+
+      const runnerConfigs: RunnerConfig[] = [];
+      const constructedRunners: Runner[] = [];
+      vi.mocked(isApp).mockImplementation(actualAdk.isApp);
+      vi.mocked(Runner).mockImplementation(function (config) {
+        runnerConfigs.push(config);
+        const runnerInstance = new actualAdk.Runner(config);
+        constructedRunners.push(runnerInstance);
+        return runnerInstance;
+      });
+      vi.mocked(mockAgentFile.load).mockResolvedValue(app);
+      vi.mocked(loadFileData).mockResolvedValue({
+        state: {},
+        queries: ['hello'],
+      });
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        inputFile: 'input.json',
+        sessionService: new actualAdk.InMemorySessionService(),
+      });
+
+      expect(runnerConfigs).toHaveLength(1);
+      expect(runnerConfigs[0]?.app).toBe(app);
+      expect(runnerConfigs[0]?.appName).toBe('replayApp');
+      expect(runnerConfigs[0]?.agent).toBe(rootAgent);
+      expect(constructedRunners[0]?.resumabilityConfig).toEqual({
+        isResumable: true,
+      });
+      expect(plugin.beforeRunCalls).toBe(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('preserves App plugins, resumabilityConfig, and name on Runner when reloading with --reload_agents', async () => {
+      const actualAdk =
+        await vi.importActual<typeof import('@google/adk')>('@google/adk');
+
+      class RecordingPlugin extends BasePlugin {
+        beforeRunCalls = 0;
+        override async beforeRunCallback() {
+          this.beforeRunCalls += 1;
+          return undefined;
+        }
+      }
+
+      class ReloadLlm extends BaseLlm {
+        constructor(private readonly replyText: string) {
+          super({model: 'reload-llm'});
+        }
+        override async *generateContentAsync(): AsyncGenerator<
+          LlmResponse,
+          void,
+          void
+        > {
+          yield {
+            content: {
+              role: 'model',
+              parts: [{text: this.replyText}],
+            },
+          };
+        }
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('Not used.');
+        }
+      }
+
+      const pluginV1 = new RecordingPlugin('pluginV1');
+      const agentV1 = new LlmAgent({
+        name: 'innerAgentV1',
+        model: new ReloadLlm('v1 response'),
+      });
+      const appV1 = new App({
+        name: 'reloadApp',
+        rootAgent: agentV1,
+        plugins: [pluginV1],
+        resumabilityConfig: {isResumable: false},
+      });
+
+      const pluginV2 = new RecordingPlugin('pluginV2');
+      const agentV2 = new LlmAgent({
+        name: 'innerAgentV2',
+        model: new ReloadLlm('v2 response'),
+      });
+      const appV2 = new App({
+        name: 'reloadApp',
+        rootAgent: agentV2,
+        plugins: [pluginV2],
+        resumabilityConfig: {isResumable: true},
+      });
+
+      const runnerConfigs: RunnerConfig[] = [];
+      const constructedRunners: Runner[] = [];
+      vi.mocked(isApp).mockImplementation(actualAdk.isApp);
+      vi.mocked(Runner).mockImplementation(function (config) {
+        runnerConfigs.push(config);
+        const runnerInstance = new actualAdk.Runner(config);
+        constructedRunners.push(runnerInstance);
+        return runnerInstance;
+      });
+      vi.mocked(mockAgentFile.load)
+        .mockResolvedValueOnce(appV1)
+        .mockResolvedValueOnce(appV2);
+
+      let reloadAgentFile: (() => Promise<void>) | undefined;
+      vi.mocked(fs.watch).mockImplementationOnce(((
+        _path: fs.PathLike,
+        listener: unknown,
+      ) => {
+        if (typeof listener === 'function') {
+          reloadAgentFile = listener as () => Promise<void>;
+        }
+        return {close: vi.fn()} as Partial<fs.FSWatcher> as fs.FSWatcher;
+      }) as typeof fs.watch);
+
+      vi.mocked<AskUser>(mockRl.question)
+        .mockImplementationOnce((_query, cb) => cb('first'))
+        .mockImplementationOnce((_query, cb) => {
+          void reloadAgentFile?.().then(() => cb('second'));
+        })
+        .mockImplementationOnce((_query, cb) => cb('exit'));
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        sessionService: new actualAdk.InMemorySessionService(),
+        reloadAgents: true,
+      });
+
+      expect(runnerConfigs).toHaveLength(2);
+      expect(runnerConfigs[0]?.app).toBe(appV1);
+      expect(runnerConfigs[1]?.app).toBe(appV2);
+      expect(runnerConfigs[1]?.appName).toBe('reloadApp');
+      expect(runnerConfigs[1]?.agent).toBe(agentV2);
+      expect(constructedRunners[1]?.resumabilityConfig).toEqual({
+        isResumable: true,
+      });
+      expect(pluginV1.beforeRunCalls).toBe(1);
+      expect(pluginV2.beforeRunCalls).toBe(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('keeps session appName when --reload_agents switches from an App to a bare agent with a different name', async () => {
+      const actualAdk =
+        await vi.importActual<typeof import('@google/adk')>('@google/adk');
+
+      class ReloadLlm extends BaseLlm {
+        constructor(private readonly replyText: string) {
+          super({model: 'reload-llm'});
+        }
+        override async *generateContentAsync(): AsyncGenerator<
+          LlmResponse,
+          void,
+          void
+        > {
+          yield {
+            content: {
+              role: 'model',
+              parts: [{text: this.replyText}],
+            },
+          };
+        }
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('Not used.');
+        }
+      }
+
+      const appV1 = new App({
+        name: 'reloadApp',
+        rootAgent: new LlmAgent({
+          name: 'innerAgentV1',
+          model: new ReloadLlm('v1 response'),
+        }),
+      });
+      const bareAgentV2 = new LlmAgent({
+        name: 'renamedBareAgent',
+        model: new ReloadLlm('v2 bare response'),
+      });
+
+      const runnerConfigs: RunnerConfig[] = [];
+      vi.mocked(isApp).mockImplementation(actualAdk.isApp);
+      vi.mocked(Runner).mockImplementation(function (config) {
+        runnerConfigs.push(config);
+        return new actualAdk.Runner(config);
+      });
+      vi.mocked(mockAgentFile.load)
+        .mockResolvedValueOnce(appV1)
+        .mockResolvedValueOnce(bareAgentV2);
+
+      let reloadAgentFile: (() => Promise<void>) | undefined;
+      vi.mocked(fs.watch).mockImplementationOnce(((
+        _path: fs.PathLike,
+        listener: unknown,
+      ) => {
+        if (typeof listener === 'function') {
+          reloadAgentFile = listener as () => Promise<void>;
+        }
+        return {close: vi.fn()} as Partial<fs.FSWatcher> as fs.FSWatcher;
+      }) as typeof fs.watch);
+
+      vi.mocked<AskUser>(mockRl.question)
+        .mockImplementationOnce((_query, cb) => cb('first'))
+        .mockImplementationOnce((_query, cb) => {
+          void reloadAgentFile?.().then(() => cb('second'));
+        })
+        .mockImplementationOnce((_query, cb) => cb('exit'));
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        sessionService: new actualAdk.InMemorySessionService(),
+        reloadAgents: true,
+      });
+
+      expect(runnerConfigs).toHaveLength(2);
+      expect(runnerConfigs[1]?.app).toBeUndefined();
+      expect(runnerConfigs[1]?.appName).toBe('reloadApp');
+      expect(runnerConfigs[1]?.agent).toBe(bareAgentV2);
+      expect(
+        (console.log as Mock).mock.calls.map((call) => call.join(' ')),
+      ).toContain('[renamedBareAgent]: v2 bare response');
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {scenario: 'from an App with another name', startAsApp: true},
+      {scenario: 'from a bare agent', startAsApp: false},
+    ])(
+      'keeps session appName when --reload_agents reloads $scenario into an App with a different name',
+      async ({startAsApp}) => {
+        const actualAdk =
+          await vi.importActual<typeof import('@google/adk')>('@google/adk');
+
+        class RecordingPlugin extends BasePlugin {
+          beforeRunCalls = 0;
+          override async beforeRunCallback() {
+            this.beforeRunCalls += 1;
+            return undefined;
+          }
+        }
+
+        class ReloadLlm extends BaseLlm {
+          constructor(private readonly replyText: string) {
+            super({model: 'reload-llm'});
+          }
+          override async *generateContentAsync(): AsyncGenerator<
+            LlmResponse,
+            void,
+            void
+          > {
+            yield {
+              content: {
+                role: 'model',
+                parts: [{text: this.replyText}],
+              },
+            };
+          }
+          override async connect(): Promise<BaseLlmConnection> {
+            throw new Error('Not used.');
+          }
+        }
+
+        const agentV1 = new LlmAgent({
+          name: 'innerAgentV1',
+          model: new ReloadLlm('v1 response'),
+        });
+        const initialLoaded = startAsApp
+          ? new App({
+              name: 'originalApp',
+              rootAgent: agentV1,
+            })
+          : agentV1;
+        const expectedSessionAppName = startAsApp
+          ? 'originalApp'
+          : 'innerAgentV1';
+
+        const pluginV2 = new RecordingPlugin('pluginV2');
+        const agentV2 = new LlmAgent({
+          name: 'innerAgentV2',
+          model: new ReloadLlm('v2 response'),
+        });
+        const appV2 = new App({
+          name: 'renamedApp',
+          rootAgent: agentV2,
+          plugins: [pluginV2],
+          resumabilityConfig: {isResumable: true},
+        });
+
+        const runnerConfigs: RunnerConfig[] = [];
+        const constructedRunners: Runner[] = [];
+        vi.mocked(isApp).mockImplementation(actualAdk.isApp);
+        vi.mocked(Runner).mockImplementation(function (config) {
+          runnerConfigs.push(config);
+          const runnerInstance = new actualAdk.Runner(config);
+          constructedRunners.push(runnerInstance);
+          return runnerInstance;
+        });
+        vi.mocked(mockAgentFile.load)
+          .mockResolvedValueOnce(initialLoaded)
+          .mockResolvedValueOnce(appV2);
+
+        let reloadAgentFile: (() => Promise<void>) | undefined;
+        vi.mocked(fs.watch).mockImplementationOnce(((
+          _path: fs.PathLike,
+          listener: unknown,
+        ) => {
+          if (typeof listener === 'function') {
+            reloadAgentFile = listener as () => Promise<void>;
+          }
+          return {close: vi.fn()} as Partial<fs.FSWatcher> as fs.FSWatcher;
+        }) as typeof fs.watch);
+
+        vi.mocked<AskUser>(mockRl.question)
+          .mockImplementationOnce((_query, cb) => cb('first'))
+          .mockImplementationOnce((_query, cb) => {
+            void reloadAgentFile?.().then(() => cb('second'));
+          })
+          .mockImplementationOnce((_query, cb) => cb('exit'));
+
+        await runAgent({
+          agentPath: 'agent.ts',
+          sessionService: new actualAdk.InMemorySessionService(),
+          reloadAgents: true,
+        });
+
+        expect(runnerConfigs).toHaveLength(2);
+        expect(runnerConfigs[0]?.appName).toBe(expectedSessionAppName);
+        expect(runnerConfigs[1]?.app).toBe(appV2);
+        expect(runnerConfigs[1]?.appName).toBe(expectedSessionAppName);
+        expect(runnerConfigs[1]?.agent).toBe(agentV2);
+        expect(constructedRunners[1]?.appName).toBe(expectedSessionAppName);
+        expect(constructedRunners[1]?.resumabilityConfig).toEqual({
+          isResumable: true,
+        });
+        expect(pluginV2.beforeRunCalls).toBe(1);
+        expect(
+          (console.log as Mock).mock.calls.map((call) => call.join(' ')),
+        ).toContain('[innerAgentV2]: v2 response');
+        expect(errorSpy).not.toHaveBeenCalled();
+      },
+    );
   });
 });

@@ -13,7 +13,6 @@ import {
   FunctionTool,
   Gemini,
   InvocationContext,
-  isAgentTransferLlmRequestProcessor,
   LiveRequestQueue,
   LlmAgent,
   LLMRegistry,
@@ -30,7 +29,10 @@ import {
   Type,
 } from '@google/genai';
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
-import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
+import {
+  AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+  isAgentTransferLlmRequestProcessor,
+} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
 import {BASIC_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/basic_llm_request_processor.js';
 
 const VERTEX_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';
@@ -364,6 +366,130 @@ describe('BasicLlmRequestProcessor', () => {
     expect(llmRequest.liveConnectConfig.sessionResumption).toBeUndefined();
   });
 
+  it('populates liveConnectConfig.contextWindowCompression from runConfig', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const contextWindowCompression = {
+      triggerTokens: '1000',
+      slidingWindow: {targetTokens: '500'},
+    };
+    const invocationContext = createMockInvocationContext(
+      agent,
+      createRunConfig({contextWindowCompression}),
+    );
+    const llmRequest = makeLlmRequest();
+
+    await runProcessor(invocationContext, llmRequest);
+
+    expect(llmRequest.liveConnectConfig.contextWindowCompression).toEqual(
+      contextWindowCompression,
+    );
+  });
+
+  it('clears prior liveConnectConfig.contextWindowCompression when runConfig omits it', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const invocationContext = createMockInvocationContext(
+      agent,
+      createRunConfig(),
+    );
+    const llmRequest = makeLlmRequest();
+    llmRequest.liveConnectConfig.contextWindowCompression = {
+      triggerTokens: '2000',
+      slidingWindow: {targetTokens: '1000'},
+    };
+
+    await runProcessor(invocationContext, llmRequest);
+
+    expect(
+      llmRequest.liveConnectConfig.contextWindowCompression,
+    ).toBeUndefined();
+  });
+
+  it('omits undefined and runtime null audio transcription configs from liveConnectConfig and clears prior values', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const jsonNullConfig: RunConfig = JSON.parse(
+      '{"outputAudioTranscription": null, "inputAudioTranscription": null}',
+    );
+    for (const runConfig of [
+      createRunConfig({
+        outputAudioTranscription: undefined,
+        inputAudioTranscription: undefined,
+      }),
+      jsonNullConfig,
+    ]) {
+      const invocationContext = createMockInvocationContext(agent, runConfig);
+      const llmRequest = makeLlmRequest();
+      llmRequest.liveConnectConfig.outputAudioTranscription = {};
+      llmRequest.liveConnectConfig.inputAudioTranscription = {};
+
+      await runProcessor(invocationContext, llmRequest);
+
+      expect(
+        llmRequest.liveConnectConfig.outputAudioTranscription,
+      ).toBeUndefined();
+      expect(
+        llmRequest.liveConnectConfig.inputAudioTranscription,
+      ).toBeUndefined();
+      expect('outputAudioTranscription' in llmRequest.liveConnectConfig).toBe(
+        false,
+      );
+      expect('inputAudioTranscription' in llmRequest.liveConnectConfig).toBe(
+        false,
+      );
+    }
+  });
+
+  it('omits defaulted outputAudioTranscription on TEXT-only or supportCfc runs while keeping explicit configs', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+
+    const defaultRunConfig = createRunConfig();
+    defaultRunConfig.responseModalities = [Modality.TEXT];
+    const textDefaultReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(agent, defaultRunConfig),
+      textDefaultReq,
+    );
+    expect(
+      textDefaultReq.liveConnectConfig.outputAudioTranscription,
+    ).toBeUndefined();
+    expect(textDefaultReq.liveConnectConfig.inputAudioTranscription).toEqual(
+      {},
+    );
+
+    const cfcReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(agent, createRunConfig({supportCfc: true})),
+      cfcReq,
+    );
+    expect(cfcReq.liveConnectConfig.outputAudioTranscription).toBeUndefined();
+
+    const explicitTextReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(
+        agent,
+        createRunConfig({
+          responseModalities: [Modality.TEXT],
+          outputAudioTranscription: {},
+        }),
+      ),
+      explicitTextReq,
+    );
+    expect(explicitTextReq.liveConnectConfig.outputAudioTranscription).toEqual(
+      {},
+    );
+  });
+
   it('should not populate liveConnectConfig when runConfig is not set', async () => {
     const agent = new LlmAgent({
       name: 'test_agent',
@@ -380,6 +506,9 @@ describe('BasicLlmRequestProcessor', () => {
     expect(llmRequest.liveConnectConfig.enableAffectiveDialog).toBeUndefined();
     expect(llmRequest.liveConnectConfig.proactivity).toBeUndefined();
     expect(llmRequest.liveConnectConfig.sessionResumption).toBeUndefined();
+    expect(
+      llmRequest.liveConnectConfig.contextWindowCompression,
+    ).toBeUndefined();
   });
 
   it('should yield no events', async () => {
@@ -557,5 +686,59 @@ describe('BasicLlmRequestProcessor', () => {
       expect(vertexRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
       expect(vertexRequest.config?.responseMimeType).toBe('application/json');
     });
+
+    it.each([
+      {
+        label:
+          'skips native responseSchema on non-Vertex child under LlmAgent parent with default transfer flags',
+        disallowTransferToParent: undefined,
+        disallowTransferToPeers: undefined,
+        expectNativeSchema: false,
+      },
+      {
+        label:
+          'keeps native responseSchema when parent and peer transfers are disallowed',
+        disallowTransferToParent: true,
+        disallowTransferToPeers: true,
+        expectNativeSchema: true,
+      },
+    ])(
+      '$label',
+      async ({
+        disallowTransferToParent,
+        disallowTransferToPeers,
+        expectNativeSchema,
+      }) => {
+        vi.stubEnv(VERTEX_ENV_VAR, undefined);
+        const model = new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        });
+        const child = new LlmAgent({
+          name: 'schemaChild',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          disallowTransferToParent,
+          disallowTransferToPeers,
+        });
+        new LlmAgent({
+          name: 'llmParent',
+          model,
+          subAgents: [child],
+        });
+
+        const llmRequest = makeLlmRequest();
+        await runProcessor(createMockInvocationContext(child), llmRequest);
+
+        if (expectNativeSchema) {
+          expect(llmRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+          expect(llmRequest.config?.responseMimeType).toBe('application/json');
+        } else {
+          expect(llmRequest.config?.responseSchema).toBeUndefined();
+          expect(llmRequest.config?.responseMimeType).toBeUndefined();
+        }
+      },
+    );
   });
 });

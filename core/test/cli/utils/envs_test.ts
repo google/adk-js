@@ -12,17 +12,20 @@ import {
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {ADK_DISABLE_LOAD_DOTENV_ENV_VAR} from '../../../src/cli/utils/envs.js';
 import {logger} from '../../../src/utils/logger.js';
 
 describe('cli/utils/envs', () => {
   let tempDir: string;
 
   beforeEach(() => {
+    vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, undefined);
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-envs-test-'));
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     fs.rmSync(tempDir, {recursive: true, force: true});
     delete process.env['ADK_TEST_ENV_KEY_1'];
     delete process.env['ADK_TEST_ENV_KEY_2'];
@@ -249,6 +252,52 @@ describe('cli/utils/envs', () => {
       loadDotenvForAgent('..hidden_agent', parentDir);
 
       expect(process.env['ADK_TEST_ENV_KEY_1']).toBe('hidden');
+    });
+  });
+
+  describe('ADK_DISABLE_LOAD_DOTENV', () => {
+    beforeEach(() => {
+      const agentDir = path.join(tempDir, 'testAgent');
+      fs.mkdirSync(agentDir, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, '.env'),
+        'ADK_TEST_ENV_KEY_1=loaded_value\n',
+      );
+    });
+
+    it('skips loading .env and logs a skip message when ADK_DISABLE_LOAD_DOTENV is enabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+      const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+
+      try {
+        loadDotenvForAgent('testAgent', tempDir);
+
+        expect(process.env['ADK_TEST_ENV_KEY_1']).toBeUndefined();
+        expect(infoSpy).toHaveBeenCalledWith(
+          `Skipping .env loading because ${ADK_DISABLE_LOAD_DOTENV_ENV_VAR} is enabled.`,
+        );
+      } finally {
+        infoSpy.mockRestore();
+      }
+    });
+
+    it('loads .env when ADK_DISABLE_LOAD_DOTENV is disabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '0');
+
+      loadDotenvForAgent('testAgent', tempDir);
+
+      expect(process.env['ADK_TEST_ENV_KEY_1']).toBe('loaded_value');
+    });
+
+    it('still validates agentName and filename when ADK_DISABLE_LOAD_DOTENV is enabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+
+      expect(() => loadDotenvForAgent('../outside', tempDir)).toThrow(
+        InputValidationError,
+      );
+      expect(() =>
+        loadDotenvForAgent('validAgent', tempDir, '../.env'),
+      ).toThrow(InputValidationError);
     });
   });
 });

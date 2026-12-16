@@ -15,6 +15,7 @@ import {
   IntentMismatchReason,
   InvocationContext,
   LlmAgent,
+  type OnToolErrorCallback,
   PluginManager,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   RunConfig,
@@ -22,10 +23,11 @@ import {
   createEvent,
   createEventActions,
   createSession,
+  getFunctionResponses,
   isIntentMismatchError,
 } from '@google/adk';
 import {FunctionCall} from '@google/genai';
-import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';
 import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_confirmation_llm_request_processor.js';
 
@@ -798,9 +800,14 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       plainText?: boolean;
       tools?: BaseTool[];
       runConfig?: RunConfig;
+      onToolErrorCallback?: OnToolErrorCallback;
     } = {},
   ): Promise<void> {
-    const agent = new LlmAgent({name: AGENT_NAME, model: 'gemini-2.5-flash'});
+    const agent = new LlmAgent({
+      name: AGENT_NAME,
+      model: 'gemini-2.5-flash',
+      onToolErrorCallback: options.onToolErrorCallback,
+    });
     vi.spyOn(agent, 'canonicalTools').mockResolvedValue(
       options.tools ?? [wireTransferTool],
     );
@@ -828,6 +835,20 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
     await run([...pausedCallEvents(), approvalEvent(['gate-1'])]);
 
     expect(resumedCalls).toEqual([wireTransferCall]);
+  });
+
+  it('forwards canonical onToolErrorCallbacks to handleFunctionCallList when resuming', async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const onToolError = vi.fn(() => ({recovered: true}));
+
+    await run([...pausedCallEvents(), approvalEvent(['gate-1'])], {
+      onToolErrorCallback: onToolError,
+    });
+
+    expect(vi.mocked(handleFunctionCallList)).toHaveBeenCalledWith(
+      expect.objectContaining({onToolErrorCallbacks: [onToolError]}),
+    );
   });
 
   it('resumes a confirmation the tool asked for at runtime', async () => {
@@ -883,6 +904,21 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
     );
 
     expect(resumedCalls).toEqual([call]);
+    expect(decisions['call-1']?.confirmed).toBe(true);
+  });
+
+  it('resumes the pinned call even when a contentless stateDelta user event trails a structured approval', async () => {
+    await run([
+      ...pausedCallEvents(),
+      approvalEvent(['gate-1']),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        actions: createEventActions({stateDelta: {approvedNote: 'ok'}}),
+      }),
+    ]);
+
+    expect(resumedCalls).toEqual([wireTransferCall]);
     expect(decisions['call-1']?.confirmed).toBe(true);
   });
 
@@ -1380,6 +1416,30 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       expect(resumedCalls).toEqual([]);
     });
 
+    it('skips trailing or intervening contentless stateDelta user events when resolving plain-text confirmation', async () => {
+      const stateDeltaUserEvent = createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        actions: createEventActions({stateDelta: {audit: 'checked'}}),
+      });
+
+      await run(
+        [...pausedCallEvents(), userTextEvent('yes'), stateDeltaUserEvent],
+        {plainText: true},
+      );
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(true);
+
+      resumedCalls = [];
+      decisions = {};
+      await run(
+        [...pausedCallEvents(), stateDeltaUserEvent, userTextEvent('yes')],
+        {plainText: true},
+      );
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(true);
+    });
+
     it('skips a gate an earlier turn already answered', async () => {
       const secondCall: FunctionCall = {
         id: 'call-2',
@@ -1740,5 +1800,251 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       ]);
       expect(resumedCalls).toEqual([noArgs]);
     });
+  });
+});
+
+describe('RequestConfirmationLlmRequestProcessor transfer_to_agent confirmation', () => {
+  beforeEach(async () => {
+    const actualFunctions = await vi.importActual<
+      typeof import('../../../src/agents/functions.js')
+    >('../../../src/agents/functions.js');
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const mocked = vi.mocked(handleFunctionCallList);
+    mocked.mockReset();
+    mocked.mockImplementation(actualFunctions.handleFunctionCallList);
+  });
+
+  afterEach(async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const mocked = vi.mocked(handleFunctionCallList);
+    mocked.mockReset();
+    mocked.mockResolvedValue(null);
+  });
+
+  function transferConfirmationEvents(options: {
+    confirmed: boolean;
+    agentName: string;
+    targetName: string;
+  }): Event[] {
+    const transferCall: FunctionCall = {
+      id: 'transfer-call-1',
+      name: 'transfer_to_agent',
+      args: {agent_name: options.targetName},
+    };
+    const confirmationRequest = new ToolConfirmation({
+      confirmed: false,
+      hint: 'Approve transfer?',
+    });
+    return [
+      createEvent({
+        invocationId: 'test-invocation',
+        author: options.agentName,
+        content: {role: 'model', parts: [{functionCall: transferCall}]},
+      }),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: options.agentName,
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: transferCall.id,
+                name: transferCall.name,
+                response: {error: 'This tool call requires confirmation.'},
+              },
+            },
+          ],
+        },
+        actions: createEventActions({
+          requestedToolConfirmations: {
+            'transfer-call-1': confirmationRequest,
+          },
+        }),
+      }),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: options.agentName,
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionCall: {
+                id: 'gate-transfer-1',
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                args: {
+                  originalFunctionCall: transferCall,
+                  toolConfirmation: confirmationRequest,
+                },
+              },
+            },
+          ],
+        },
+        longRunningToolIds: ['gate-transfer-1'],
+      }),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'gate-transfer-1',
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: {confirmed: options.confirmed},
+              },
+            },
+          ],
+        },
+      }),
+    ];
+  }
+
+  it('executes transfer_to_agent when confirmed on an agent with subAgents', async () => {
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: 'gemini-flash-latest',
+      description: 'Specialist sub-agent',
+    });
+    const orchestrator = new LlmAgent({
+      name: 'orchestratorAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [subAgent],
+    });
+    const invocationContext = createMockInvocationContext(
+      orchestrator,
+      transferConfirmationEvents({
+        confirmed: true,
+        agentName: orchestrator.name,
+        targetName: subAgent.name,
+      }),
+    );
+
+    const events = await collectEvents(invocationContext);
+
+    expect(events).toHaveLength(1);
+    expect(getFunctionResponses(events[0])).toEqual([
+      {
+        id: 'transfer-call-1',
+        name: 'transfer_to_agent',
+        response: {result: 'Transfer queued'},
+      },
+    ]);
+    expect(events[0].actions.transferToAgent).toBe(subAgent.name);
+  });
+
+  it('runs the rejection path for transfer_to_agent when denied without unregistered_tool error', async () => {
+    let seenToolName: string | undefined;
+    let seenConfirmed: boolean | undefined;
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: 'gemini-flash-latest',
+      description: 'Specialist sub-agent',
+    });
+    const orchestrator = new LlmAgent({
+      name: 'orchestratorAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [subAgent],
+      beforeToolCallback: ({tool, context}) => {
+        seenToolName = tool.name;
+        seenConfirmed = context.toolConfirmation?.confirmed;
+        if (context.toolConfirmation && !context.toolConfirmation.confirmed) {
+          return {error: 'This tool call is rejected.'};
+        }
+        return undefined;
+      },
+    });
+    const invocationContext = createMockInvocationContext(
+      orchestrator,
+      transferConfirmationEvents({
+        confirmed: false,
+        agentName: orchestrator.name,
+        targetName: subAgent.name,
+      }),
+    );
+
+    const events = await collectEvents(invocationContext);
+
+    expect(seenToolName).toBe('transfer_to_agent');
+    expect(seenConfirmed).toBe(false);
+    expect(events).toHaveLength(1);
+    expect(getFunctionResponses(events[0])).toEqual([
+      {
+        id: 'transfer-call-1',
+        name: 'transfer_to_agent',
+        response: {error: 'This tool call is rejected.'},
+      },
+    ]);
+    expect(events[0].actions.transferToAgent).toBeUndefined();
+  });
+
+  it('rejects transfer_to_agent confirmation with unregistered_tool on an agent without transfer targets', async () => {
+    const isolatedAgent = new LlmAgent({
+      name: 'isolatedAgent',
+      model: 'gemini-flash-latest',
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
+    });
+    const invocationContext = createMockInvocationContext(
+      isolatedAgent,
+      transferConfirmationEvents({
+        confirmed: true,
+        agentName: isolatedAgent.name,
+        targetName: 'subAgent',
+      }),
+    );
+
+    const error = await collectEvents(invocationContext).catch(
+      (e: unknown) => e,
+    );
+
+    expect(isIntentMismatchError(error)).toBe(true);
+    if (isIntentMismatchError(error)) {
+      expect(error.reason).toBe('unregistered_tool');
+    }
+  });
+
+  it('lets a user-defined transfer_to_agent tool shadow the built-in transfer tool on resume', async () => {
+    const customTransferTool = new FunctionTool({
+      name: 'transfer_to_agent',
+      description: 'Custom transfer tool.',
+      parameters: z.object({agent_name: z.string()}),
+      requireConfirmation: true,
+      execute: ({agent_name}) => ({customTarget: agent_name}),
+    });
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: 'gemini-flash-latest',
+      description: 'Specialist sub-agent',
+    });
+    const orchestrator = new LlmAgent({
+      name: 'orchestratorAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [subAgent],
+      tools: [customTransferTool],
+    });
+    const invocationContext = createMockInvocationContext(
+      orchestrator,
+      transferConfirmationEvents({
+        confirmed: true,
+        agentName: orchestrator.name,
+        targetName: subAgent.name,
+      }),
+    );
+
+    const events = await collectEvents(invocationContext);
+
+    expect(events).toHaveLength(1);
+    expect(getFunctionResponses(events[0])).toEqual([
+      {
+        id: 'transfer-call-1',
+        name: 'transfer_to_agent',
+        response: {customTarget: subAgent.name},
+      },
+    ]);
+    expect(events[0].actions.transferToAgent).toBeUndefined();
   });
 });

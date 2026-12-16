@@ -4,14 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type GoogleAuthClient, isGoogleAuthClient, logger} from '@google/adk';
 import {
-  type GetSpannerClientOptions,
-  SPANNER_USER_AGENT,
-  SpannerClient,
-  getSpannerClient,
-  isSpannerClient,
-} from '@google/adk-integrations';
+  type GoogleAuthClient,
+  InputValidationError,
+  isGoogleAuthClient,
+  logger,
+} from '@google/adk';
+import {type SpannerQueryParameterType} from '@google/adk-integrations';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
@@ -19,7 +18,15 @@ import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import type {InternalGetSpannerClientOptions} from '../../src/spanner/client.js';
+import {
+  type GetSpannerClientOptions,
+  type InternalGetSpannerClientOptions,
+  SPANNER_USER_AGENT,
+  SpannerClient,
+  type SpannerDatabaseTarget,
+  getSpannerClient,
+  isSpannerClient,
+} from '../../src/spanner/client.js';
 
 vi.mock('@google-cloud/spanner', () => {
   throw new Error("Cannot find package '@google-cloud/spanner'");
@@ -1615,5 +1622,340 @@ describe('getSpannerClient and SpannerClient', () => {
       ),
     ).rejects.toBe(preAbortReason);
     expect(preAbortSdkSpy).not.toHaveBeenCalled();
+  });
+
+  it('wraps finite float64 and float32 scalar and array params via Spanner.float/float32 without mutating caller inputs', async () => {
+    const actualSpanner = await vi.importActual<
+      typeof import('@google-cloud/spanner')
+    >('@google-cloud/spanner');
+    const capturedRequests: Array<{
+      sql: string;
+      params?: Record<string, unknown>;
+      types?: Record<string, SpannerQueryParameterType>;
+    }> = [];
+
+    const setup = createFakeSpannerModule({
+      runStream: (request: unknown) => {
+        if (
+          typeof request === 'object' &&
+          request !== null &&
+          'sql' in request &&
+          typeof request.sql === 'string'
+        ) {
+          capturedRequests.push(
+            request as {
+              sql: string;
+              params?: Record<string, unknown>;
+              types?: Record<string, SpannerQueryParameterType>;
+            },
+          );
+        }
+        const stream = new PassThrough({objectMode: true});
+        queueMicrotask(() => {
+          stream.end();
+        });
+        return stream;
+      },
+    });
+    const SpannerWithFloats = Object.assign(setup.fakeModule.Spanner, {
+      float: actualSpanner.Spanner.float,
+      float32: actualSpanner.Spanner.float32,
+    });
+    const client = createClientWithSdk({projectId: 'proj'}, async () => ({
+      Spanner: SpannerWithFloats,
+    }));
+
+    const originalVec64 = [0, 1, 0.5];
+    const originalVec32 = [0, 0.25, -1];
+    const originalParams = {
+      vec64: originalVec64,
+      vec32: originalVec32,
+      scalar64: 0,
+      scalar32: 1,
+      nanVal: Number.NaN,
+      label: 'keep',
+    };
+    await client.runReadOnlyQuery({
+      instanceId: 'inst',
+      databaseId: 'db',
+      sql: 'SELECT @vec64, @vec32, @scalar64, @scalar32, @nanVal, @label',
+      params: originalParams,
+      types: {
+        vec64: {type: 'array', child: {type: 'float64'}},
+        vec32: {type: 'array', child: {type: 'float32'}},
+        scalar64: 'float64',
+        scalar32: {type: 'float32'},
+        nanVal: 'float64',
+        label: 'string',
+      },
+    });
+
+    expect(originalParams.vec64).toBe(originalVec64);
+    expect(originalVec64).toEqual([0, 1, 0.5]);
+    expect(originalVec32).toEqual([0, 0.25, -1]);
+    expect(originalParams.scalar64).toBe(0);
+    expect(originalParams.scalar32).toBe(1);
+
+    expect(capturedRequests).toHaveLength(1);
+    const encoded = actualSpanner.Snapshot.encodeParams(capturedRequests[0]);
+    expect(encoded.params.fields?.['vec64']?.listValue?.values).toEqual([
+      {numberValue: 0},
+      {numberValue: 1},
+      {numberValue: 0.5},
+    ]);
+    expect(encoded.params.fields?.['vec32']?.listValue?.values).toEqual([
+      {numberValue: 0},
+      {numberValue: 0.25},
+      {numberValue: -1},
+    ]);
+    expect(encoded.params.fields?.['scalar64']).toEqual({numberValue: 0});
+    expect(encoded.params.fields?.['scalar32']).toEqual({numberValue: 1});
+    expect(encoded.params.fields?.['nanVal']).toEqual({stringValue: 'NaN'});
+    expect(encoded.params.fields?.['label']).toEqual({stringValue: 'keep'});
+    expect(encoded.paramTypes?.['vec64']).toEqual({
+      code: 'ARRAY',
+      arrayElementType: {code: 'FLOAT64'},
+    });
+    expect(encoded.paramTypes?.['vec32']).toEqual({
+      code: 'ARRAY',
+      arrayElementType: {code: 'FLOAT32'},
+    });
+    expect(encoded.paramTypes?.['scalar64']).toEqual({code: 'FLOAT64'});
+    expect(encoded.paramTypes?.['scalar32']).toEqual({code: 'FLOAT32'});
+
+    const preEncodedParams = {
+      fields: {
+        embedding: {
+          listValue: {
+            values: [{numberValue: 0}, {numberValue: 1}],
+          },
+        },
+      },
+    };
+    await client.runReadOnlyQuery({
+      instanceId: 'inst',
+      databaseId: 'db',
+      sql: 'SELECT @embedding',
+      params: preEncodedParams,
+    });
+    expect(capturedRequests).toHaveLength(2);
+    const encodedPre = actualSpanner.Snapshot.encodeParams(capturedRequests[1]);
+    expect(encodedPre.paramTypes).toEqual({});
+    expect(encodedPre.params.fields?.['embedding']?.listValue?.values).toEqual([
+      {numberValue: 0},
+      {numberValue: 1},
+    ]);
+  });
+
+  it.each([
+    '../proj',
+    'projects/p',
+    'proj/sub',
+    'proj..bad',
+    'proj?q=1',
+    '   ',
+    '-leading',
+    'a'.repeat(129),
+  ])(
+    'rejects invalid options.projectId %j in getSpannerClient and new SpannerClient',
+    (invalidProjectId) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'valid-env-project');
+
+      expect(() => getSpannerClient({projectId: invalidProjectId})).toThrow(
+        InputValidationError,
+      );
+      expect(() => new SpannerClient({projectId: invalidProjectId})).toThrow(
+        InputValidationError,
+      );
+    },
+  );
+
+  it.each([null, 123, false, {}])(
+    'rejects non-string options.projectId %j without falling back to GOOGLE_CLOUD_PROJECT',
+    (nonStringProjectId) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'valid-env-project');
+      const rawOptions: GetSpannerClientOptions = JSON.parse(
+        JSON.stringify({projectId: nonStringProjectId}),
+      );
+
+      expect(() => getSpannerClient(rawOptions)).toThrow(InputValidationError);
+      expect(() => new SpannerClient(rawOptions)).toThrow(InputValidationError);
+    },
+  );
+
+  it.each(['../proj', 'projects/p', 'env/bad', '   '])(
+    'rejects invalid GOOGLE_CLOUD_PROJECT %j when options.projectId is undefined or empty while allowing valid explicit projectId',
+    (invalidEnvProject) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', invalidEnvProject);
+
+      expect(() => getSpannerClient()).toThrow(InputValidationError);
+      expect(() => getSpannerClient({projectId: ''})).toThrow(
+        InputValidationError,
+      );
+      expect(
+        getSpannerClient({projectId: 'valid-explicit-project'}).projectId,
+      ).toBe('valid-explicit-project');
+    },
+  );
+
+  it('preserves undefined projectId for ADC fallback when options.projectId is empty and GOOGLE_CLOUD_PROJECT is unset or empty', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+    expect(getSpannerClient({projectId: ''}).projectId).toBeUndefined();
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    expect(getSpannerClient({projectId: ''}).projectId).toBeUndefined();
+  });
+
+  it.each([
+    '',
+    '   ',
+    'id.dot',
+    'id..escape',
+    'id/sub',
+    'id\\sub',
+    'id:action',
+    'id?q=1',
+    'id#frag',
+    '-bad',
+    '_bad',
+    'a'.repeat(129),
+  ])(
+    'rejects invalid instanceId and databaseId %j across withDatabase, getDatabaseDialect, and runReadOnlyQuery before loading SDK',
+    async (invalidId) => {
+      const sdkLoaderSpy = vi.fn(
+        async () => createFakeSpannerModule().fakeModule,
+      );
+      const client = createClientWithSdk(
+        {projectId: 'valid-proj'},
+        sdkLoaderSpy,
+      );
+
+      await expect(
+        client.withDatabase(
+          {instanceId: invalidId, databaseId: 'valid-db'},
+          async () => 'never',
+        ),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.withDatabase(
+          {instanceId: 'valid-inst', databaseId: invalidId},
+          async () => 'never',
+        ),
+      ).rejects.toThrow(InputValidationError);
+
+      await expect(
+        client.getDatabaseDialect({
+          instanceId: invalidId,
+          databaseId: 'valid-db',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.getDatabaseDialect({
+          instanceId: 'valid-inst',
+          databaseId: invalidId,
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      await expect(
+        client.runReadOnlyQuery({
+          instanceId: invalidId,
+          databaseId: 'valid-db',
+          sql: 'SELECT 1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.runReadOnlyQuery({
+          instanceId: 'valid-inst',
+          databaseId: invalidId,
+          sql: 'SELECT 1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects null or non-object targets and non-string instanceId or databaseId before loading SDK', async () => {
+    const sdkLoaderSpy = vi.fn(
+      async () => createFakeSpannerModule().fakeModule,
+    );
+    const client = createClientWithSdk({projectId: 'valid-proj'}, sdkLoaderSpy);
+    const nullTarget: SpannerDatabaseTarget = JSON.parse('null');
+    const stringTarget: SpannerDatabaseTarget = JSON.parse('"not-an-object"');
+    const nullInstanceTarget: SpannerDatabaseTarget = JSON.parse(
+      '{"instanceId": null, "databaseId": "valid-db"}',
+    );
+    const numericDatabaseTarget: SpannerDatabaseTarget = JSON.parse(
+      '{"instanceId": "valid-inst", "databaseId": 123}',
+    );
+
+    await expect(
+      client.withDatabase(nullTarget, async () => 'never'),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      client.withDatabase(stringTarget, async () => 'never'),
+    ).rejects.toThrow(InputValidationError);
+    await expect(client.getDatabaseDialect(nullTarget)).rejects.toThrow(
+      InputValidationError,
+    );
+
+    await expect(
+      client.withDatabase(nullInstanceTarget, async () => 'never'),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      client.withDatabase(numericDatabaseTarget, async () => 'never'),
+    ).rejects.toThrow(InputValidationError);
+    await expect(client.getDatabaseDialect(nullInstanceTarget)).rejects.toThrow(
+      InputValidationError,
+    );
+    await expect(
+      client.getDatabaseDialect(numericDatabaseTarget),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      client.runReadOnlyQuery({
+        instanceId: nullInstanceTarget.instanceId,
+        databaseId: 'valid-db',
+        sql: 'SELECT 1',
+      }),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      client.runReadOnlyQuery({
+        instanceId: 'valid-inst',
+        databaseId: numericDatabaseTarget.databaseId,
+        sql: 'SELECT 1',
+      }),
+    ).rejects.toThrow(InputValidationError);
+
+    expect(sdkLoaderSpy).not.toHaveBeenCalled();
+  });
+
+  it('throws pre-aborted AbortSignal reasons before target validation in getDatabaseDialect and runReadOnlyQuery', async () => {
+    const controller = new AbortController();
+    const abortReason = new DOMException(
+      'Cancelled before target validation',
+      'AbortError',
+    );
+    controller.abort(abortReason);
+    const sdkLoaderSpy = vi.fn(
+      async () => createFakeSpannerModule().fakeModule,
+    );
+    const client = createClientWithSdk({projectId: 'valid-proj'}, sdkLoaderSpy);
+
+    await expect(
+      client.getDatabaseDialect(
+        {instanceId: 'bad/inst', databaseId: 'bad.db'},
+        {abortSignal: controller.signal},
+      ),
+    ).rejects.toBe(abortReason);
+    await expect(
+      client.runReadOnlyQuery({
+        instanceId: 'bad/inst',
+        databaseId: 'bad.db',
+        sql: 'SELECT 1',
+        abortSignal: controller.signal,
+      }),
+    ).rejects.toBe(abortReason);
+
+    expect(sdkLoaderSpy).not.toHaveBeenCalled();
   });
 });

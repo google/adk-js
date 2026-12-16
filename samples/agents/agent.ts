@@ -10,9 +10,10 @@
  *
  * Demonstrates the `agents` subsystem in `@google/adk` without requiring an API
  * key:
- * 1. `LlmAgent` with a dynamic `InstructionProvider` (`ReadonlyContext`),
- *    `outputKey`, `beforeAgentCallback`, and `afterAgentCallback`
- *    (`CallbackContext`, including `saveArtifact` and `listArtifacts`).
+ * 1. `LlmAgent` with a dynamic `InstructionProvider` (`ReadonlyContext`,
+ *    including `ctx.session`), `outputKey`, `beforeAgentCallback`, and
+ *    `afterAgentCallback` (`CallbackContext`, including `saveArtifact` and
+ *    `listArtifacts`).
  * 2. `ParallelAgent`, `LoopAgent`, and `SequentialAgent` orchestrating a custom
  *    `BaseAgent` subclass (`QualityCheckAgent`) that saves a session artifact
  *    via `ctx.artifactService.saveArtifact` and escalates on completion.
@@ -22,8 +23,8 @@
  * 5. `Context.saveCredential` and `Context.loadCredential` inside agent
  *    callbacks using `Runner` configured with `InMemoryCredentialService`.
  * 6. `LlmAgent` combining `outputSchema` with a `BaseToolset` configured with
- *    `toolNamePrefix` (`SetModelResponseTool` / `SET_MODEL_RESPONSE_TOOL_NAME`)
- *    and closing the runner via `runner.close()`.
+ *    `toolNamePrefix` (`set_model_response`) and closing the runner via
+ *    `runner.close()`.
  *
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver in `main()` to inspect the agent
@@ -62,7 +63,6 @@ import {
   LoopAgent,
   ParallelAgent,
   Runner,
-  SET_MODEL_RESPONSE_TOOL_NAME,
   SequentialAgent,
   createEvent,
   getFunctionResponses,
@@ -212,7 +212,7 @@ function createShowcasePipeline(model: string | BaseLlm): SequentialAgent {
     description: 'Summarizes the user topic into session state.',
     model,
     instruction: (ctx) =>
-      `Summarize the user request as agent "${ctx.agentName}" in session "${ctx.sessionId}".`,
+      `Summarize the user request as agent "${ctx.agentName}" in session "${ctx.session.id}" (app "${ctx.session.appName}").`,
     outputKey: 'topic_summary',
     beforeAgentCallback: (ctx) => {
       ctx.state.set('summarizer_started', true);
@@ -466,7 +466,7 @@ async function main(): Promise<void> {
             {
               functionCall: {
                 id: 'fc-structured-1',
-                name: SET_MODEL_RESPONSE_TOOL_NAME,
+                name: 'set_model_response',
                 args: {
                   city,
                   highlight,

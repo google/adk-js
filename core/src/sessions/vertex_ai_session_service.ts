@@ -19,22 +19,35 @@ import {
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
 } from '@google/genai';
+import {isEventCompaction} from '../context/compaction_utils.js';
 import {isCompactedEvent} from '../events/compacted_event.js';
 import {experimental} from '../utils/experimental.js';
 
 import {AuthConfig} from '../auth/auth_tool.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {Event, NodeInfo, Route} from '../events/event.js';
-import {EventActions} from '../events/event_actions.js';
+import {EventActions, type EventCompaction} from '../events/event_actions.js';
+import {
+  createCacheMetadata,
+  type CacheMetadata,
+} from '../models/cache_metadata.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
-import {describeValueType, formatError} from '../utils/error_utils.js';
+import {
+  formatError,
+  formatOperationError,
+  formatUntrustedValueForError,
+} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import {toCamelCase} from '../utils/object_notation_utils.js';
 import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
+  matchesConfiguredProject,
   parseReasoningEngineResourceName,
   validateGcpResourcePath,
+  validateScopedOperationName,
+  VERTEX_SESSION_ID_RE,
   type ReasoningEngineResourceName,
 } from '../utils/resource_name_validation.js';
 import {
@@ -51,6 +64,7 @@ import {
   GetSessionRequest,
   ListSessionsRequest,
   ListSessionsResponse,
+  trimTempDeltaState,
   trimTempState,
 } from './base_session_service.js';
 import {withoutInternalState} from './internal_state.js';
@@ -58,107 +72,10 @@ import {createSession, Session} from './session.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
 const MAX_NUMERIC_REASONING_ENGINE_ID_LENGTH = 128;
-const MAX_APP_NAME_ERROR_PREVIEW_LENGTH = 64;
-const UNSAFE_ERROR_CHAR_PATTERN = /[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu;
 const NUMERIC_ID_RE = /^\d+$/;
 const GRPC_NOT_FOUND = 5;
 const HTTP_NOT_FOUND = 404;
 const HTTP_BAD_REQUEST = 400;
-
-function escapeCodePointForJson(ch: string): string {
-  let out = '';
-  for (let i = 0; i < ch.length; i++) {
-    out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
-  }
-  return out;
-}
-
-function safeDescribeValueType(value: unknown): string {
-  try {
-    return describeValueType(value);
-  } catch {
-    return 'object';
-  }
-}
-
-/**
- * Formats an untrusted `appName` into a truncated, control-character-escaped
- * preview safe for error messages without throwing on hostile objects.
- */
-function formatAppNameForError(value: unknown): string {
-  const raw =
-    typeof value === 'string' ? value : `<${safeDescribeValueType(value)}>`;
-  const truncated =
-    raw.length > MAX_APP_NAME_ERROR_PREVIEW_LENGTH
-      ? `${raw.slice(0, MAX_APP_NAME_ERROR_PREVIEW_LENGTH)}...`
-      : raw;
-  return JSON.stringify(truncated)
-    .slice(1, -1)
-    .replace(UNSAFE_ERROR_CHAR_PATTERN, escapeCodePointForJson);
-}
-
-function formatOperationError(error: Record<string, unknown>): string {
-  const formatted = formatError(error);
-  if (formatted !== '[object Object]' && formatted !== 'Unknown error') {
-    return formatted;
-  }
-  try {
-    return JSON.stringify(error);
-  } catch {
-    return formatted;
-  }
-}
-
-function matchesConfiguredProject(
-  candidateProjectId: string,
-  configuredProjectId: string,
-): boolean {
-  return (
-    candidateProjectId === configuredProjectId ||
-    (!NUMERIC_ID_RE.test(configuredProjectId) &&
-      NUMERIC_ID_RE.test(candidateProjectId))
-  );
-}
-
-function validateScopedOperationName(
-  rawName: unknown,
-  configuredProjectId?: string,
-  configuredLocation?: string,
-): string {
-  const operationName = validateGcpResourcePath(rawName);
-  if (operationName.startsWith('projects/')) {
-    const parts = operationName.split('/');
-    if (
-      parts.length < 6 ||
-      parts[0] !== 'projects' ||
-      parts[2] !== 'locations' ||
-      parts[parts.length - 2] !== 'operations'
-    ) {
-      throw new InputValidationError(
-        "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
-      );
-    }
-    const projectId = assertSafeGcpProjectId(parts[1], 'projectId');
-    const location = assertSafeGcpLocation(parts[3], 'location');
-    assertSafeGcpResourceId(parts[parts.length - 1], 'operationId', {
-      allowDot: true,
-    });
-    if (configuredLocation && location !== configuredLocation) {
-      throw new InputValidationError(
-        `Operation location '${location}' does not match configured location '${configuredLocation}'.`,
-      );
-    }
-    if (
-      configuredProjectId &&
-      !matchesConfiguredProject(projectId, configuredProjectId)
-    ) {
-      throw new InputValidationError(
-        `Operation project '${projectId}' does not match configured project '${configuredProjectId}'.`,
-      );
-    }
-  }
-  return operationName;
-}
 
 /**
  * `eventMetadata.customMetadata` key carrying the workflow fields of an
@@ -173,6 +90,15 @@ function validateScopedOperationName(
  * rebuilt without them makes a resumed run re-execute completed nodes.
  */
 const WORKFLOW_CUSTOM_METADATA_KEY = '_workflow';
+const CACHE_METADATA_CUSTOM_METADATA_KEY = '_cache_metadata';
+const CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY =
+  '_cache_creation_token_count';
+const MS_PER_SECOND = 1000;
+const MICROSECONDS_PER_SECOND = 1_000_000;
+const COMPACTED_CONTENT_SNAKE_PRESERVE_KEYS = [
+  'parts.function_call.args',
+  'parts.function_response.response',
+];
 
 /**
  * Checks if the given URI is a Vertex AI session service URI.
@@ -207,6 +133,83 @@ function toStateMap(
   return Object.assign(Object.create(null), state);
 }
 
+const SESSION_RESOURCE_NAME_RE =
+  /^(?:projects\/([^/]+)\/locations\/([^/]+)(?:\/reasoningEngines\/([^/]+))?|reasoningEngines\/([^/]+))\/sessions\/([^/]+)$/;
+
+function validateShortSessionId(sessionId: unknown): string {
+  if (typeof sessionId !== 'string' || !VERTEX_SESSION_ID_RE.test(sessionId)) {
+    throw new InputValidationError(
+      `Invalid sessionId: must match ${VERTEX_SESSION_ID_RE.source}.`,
+    );
+  }
+  return sessionId;
+}
+
+function validateServerSessionName(rawName: string): string {
+  const slashIdx = rawName.lastIndexOf('/');
+  if (slashIdx !== -1) {
+    validateGcpResourcePath(rawName.slice(0, slashIdx));
+    return validateShortSessionId(rawName.slice(slashIdx + 1));
+  }
+  return validateShortSessionId(rawName);
+}
+
+function extractAndValidateSessionId(
+  sessionId: unknown,
+  {
+    expectedEngineId,
+    configuredProjectId,
+    configuredLocation,
+  }: {
+    expectedEngineId?: string;
+    configuredProjectId?: string;
+    configuredLocation?: string;
+  },
+): string {
+  if (typeof sessionId !== 'string' || !sessionId.includes('/')) {
+    return validateShortSessionId(sessionId);
+  }
+
+  const match = SESSION_RESOURCE_NAME_RE.exec(sessionId);
+  if (!match) {
+    throw new InputValidationError(
+      "Invalid sessionId resource name: expected a short session ID or a resource name ending in 'sessions/{sessionId}'.",
+    );
+  }
+
+  const [, rawProject, rawLocation, projectEngineId, bareEngineId, shortId] =
+    match;
+  if (rawProject !== undefined && rawLocation !== undefined) {
+    const projectId = assertSafeGcpProjectId(rawProject, 'projectId');
+    const location = assertSafeGcpLocation(rawLocation, 'location');
+    if (
+      configuredProjectId &&
+      !matchesConfiguredProject(projectId, configuredProjectId)
+    ) {
+      throw new InputValidationError(
+        `Session project '${projectId}' does not match configured project '${configuredProjectId}'.`,
+      );
+    }
+    if (configuredLocation && location !== configuredLocation) {
+      throw new InputValidationError(
+        `Session location '${location}' does not match configured location '${configuredLocation}'.`,
+      );
+    }
+  }
+
+  const rawEngineId = projectEngineId ?? bareEngineId;
+  if (rawEngineId !== undefined) {
+    const engineId = assertSafeGcpResourceId(rawEngineId, 'reasoningEngineId');
+    if (expectedEngineId && engineId !== expectedEngineId) {
+      throw new InputValidationError(
+        `Session resource name mismatch: session belongs to reasoningEngine '${engineId}', but service is configured for '${expectedEngineId}'.`,
+      );
+    }
+  }
+
+  return validateShortSessionId(shortId);
+}
+
 export interface VertexAiSessionServiceOptions {
   /**
    * Google Cloud project ID. Defaults to `process.env.GOOGLE_CLOUD_PROJECT`
@@ -226,11 +229,15 @@ export interface VertexAiSessionServiceOptions {
 /**
  * The parameters for `VertexAiSessionService.createSession`.
  *
- * Extends the common {@link CreateSessionRequest} with the mutually exclusive
- * session-expiration options supported by Vertex AI Agent Engine Sessions. See
+ * Extends the common {@link CreateSessionRequest} with the session
+ * configuration options supported by Vertex AI Agent Engine Sessions. See
  * https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1beta1/projects.locations.reasoningEngines.sessions
  */
 export interface VertexAiCreateSessionRequest extends CreateSessionRequest {
+  /** Human-readable display name for the session. */
+  displayName?: string;
+  /** User-defined labels to organize the session. */
+  labels?: Record<string, string>;
   /** Lifetime relative to creation, in seconds, e.g. `'7200s'`. */
   ttl?: string;
   /** Absolute RFC 3339 UTC expiration, e.g. `'2025-10-01T00:00:00Z'`. */
@@ -245,20 +252,6 @@ type EventsPage = {
 const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.vertexAiSessionService',
 );
-
-/**
- * Type guard to check if an object is an instance of {@link VertexAiSessionService}.
- */
-export function isVertexAiSessionService(
-  obj: unknown,
-): obj is VertexAiSessionService {
-  return (
-    typeof obj === 'object' &&
-    obj !== null &&
-    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
-    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
-  );
-}
 
 /**
  * A session service implementation that integrates with Vertex AI Agent Engine Sessions.
@@ -353,7 +346,7 @@ export class VertexAiSessionService extends BaseSessionService {
       parsed = parseReasoningEngineResourceName(appName);
     } catch (err: unknown) {
       throw new InputValidationError(
-        `App name ${formatAppNameForError(appName)} is not valid. It should either be the full ReasoningEngine resource name, or the reasoning engine id.`,
+        `App name ${formatUntrustedValueForError(appName, {quoted: false})} is not valid. It should either be the full ReasoningEngine resource name, or the reasoning engine id.`,
         {cause: err},
       );
     }
@@ -383,6 +376,8 @@ export class VertexAiSessionService extends BaseSessionService {
     userId,
     state,
     sessionId,
+    displayName,
+    labels,
     ttl,
     expireTime,
   }: VertexAiCreateSessionRequest): Promise<Session> {
@@ -396,7 +391,11 @@ export class VertexAiSessionService extends BaseSessionService {
     const reasoningEngineId = this.getReasoningEngineId(appName);
     const safeSessionId =
       sessionId !== undefined
-        ? assertSafeGcpResourceId(sessionId, 'sessionId')
+        ? extractAndValidateSessionId(sessionId, {
+            expectedEngineId: reasoningEngineId,
+            configuredProjectId: this.projectId,
+            configuredLocation: this.location,
+          })
         : undefined;
     const cleanedState = withoutInternalState(state);
     const filteredState = cleanedState
@@ -406,19 +405,24 @@ export class VertexAiSessionService extends BaseSessionService {
       name: `reasoningEngines/${reasoningEngineId}`,
       userId: userId,
       config: {
-        ...(filteredState ? {sessionState: filteredState} : {}),
+        ...(filteredState && Object.keys(filteredState).length > 0
+          ? {sessionState: filteredState}
+          : {}),
         ...(safeSessionId ? {sessionId: safeSessionId} : {}),
+        ...(displayName != null ? {displayName} : {}),
+        ...(labels != null ? {labels} : {}),
         ...(ttl != null ? {ttl} : {}),
         ...(expireTime != null ? {expireTime} : {}),
       },
     });
 
     if (!apiResponse.done) {
-      const operationName = validateScopedOperationName(
-        apiResponse.name,
-        this.projectId,
-        this.location,
-      );
+      const operationName = validateScopedOperationName({
+        rawName: apiResponse.name,
+        configuredProjectId: this.projectId,
+        configuredLocation: this.location,
+        configuredReasoningEngineId: reasoningEngineId,
+      });
       let attempts = 0;
       while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
         const [nextResponse] = await Promise.all([
@@ -455,11 +459,7 @@ export class VertexAiSessionService extends BaseSessionService {
         'Session creation response is missing a valid resource name.',
       );
     }
-    const sessionName = validateGcpResourcePath(getSessionResponse.name);
-    const id = assertSafeGcpResourceId(
-      sessionName.split('/').pop(),
-      'sessionId',
-    );
+    const id = validateServerSessionName(getSessionResponse.name);
 
     return createSession({
       id,
@@ -480,7 +480,11 @@ export class VertexAiSessionService extends BaseSessionService {
     config,
   }: GetSessionRequest): Promise<Session | undefined> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId');
+    const safeSessionId = extractAndValidateSessionId(sessionId, {
+      expectedEngineId: reasoningEngineId,
+      configuredProjectId: this.projectId,
+      configuredLocation: this.location,
+    });
     const sessionResourceName = `reasoningEngines/${reasoningEngineId}/sessions/${safeSessionId}`;
 
     try {
@@ -494,7 +498,7 @@ export class VertexAiSessionService extends BaseSessionService {
           name: sessionResourceName,
         })) as VertexAiSession;
       } else {
-        if (config && config.afterTimestamp) {
+        if (config && config.afterTimestamp !== undefined) {
           listConfig.filter = `timestamp>="${new Date(
             config.afterTimestamp,
           ).toISOString()}"`;
@@ -517,7 +521,7 @@ export class VertexAiSessionService extends BaseSessionService {
 
       if (sessionObj.userId !== userId) {
         throw new Error(
-          `Session ${sessionId} does not belong to user ${userId}.`,
+          `Session ${safeSessionId} does not belong to user ${userId}.`,
         );
       }
 
@@ -537,7 +541,7 @@ export class VertexAiSessionService extends BaseSessionService {
       }
 
       const session = createSession({
-        id: sessionId,
+        id: safeSessionId,
         appName,
         userId,
         state: toStateMap(sessionObj.sessionState),
@@ -592,7 +596,9 @@ export class VertexAiSessionService extends BaseSessionService {
       const response = await this.sessions.listInternal({
         name: `reasoningEngines/${reasoningEngineId}`,
         config: {
-          ...(userId ? {filter: `user_id=${quoteFilterLiteral(userId)}`} : {}),
+          ...(userId !== undefined
+            ? {filter: `user_id=${quoteFilterLiteral(userId)}`}
+            : {}),
           ...(pageToken ? {pageToken} : {}),
         },
       });
@@ -669,7 +675,11 @@ export class VertexAiSessionService extends BaseSessionService {
     sessionId,
   }: DeleteSessionRequest): Promise<void> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId');
+    const safeSessionId = extractAndValidateSessionId(sessionId, {
+      expectedEngineId: reasoningEngineId,
+      configuredProjectId: this.projectId,
+      configuredLocation: this.location,
+    });
 
     // A session may only be deleted by the user it belongs to. getSession
     // already enforces this and throws when the stored session's userId does
@@ -702,14 +712,21 @@ export class VertexAiSessionService extends BaseSessionService {
     session,
     event,
   }: AppendEventRequest): Promise<Event> {
-    const reasoningEngineId = this.getReasoningEngineId(session.appName);
-    const safeSessionId = assertSafeGcpResourceId(session.id, 'sessionId');
+    if (event.partial) {
+      return event;
+    }
 
-    await super.appendEvent({session, event});
-    session.lastUpdateTime = event.timestamp;
+    const reasoningEngineId = this.getReasoningEngineId(session.appName);
+    const safeSessionId = validateShortSessionId(session.id);
+
+    this.applyTempState({session, event});
+    event = trimTempDeltaState(event);
 
     const customMetadata: Record<string, unknown> = {...event.customMetadata};
-    if (isCompactedEvent(event)) {
+    const wireCompaction = toVertexCompaction(event.actions?.compaction);
+    if (wireCompaction !== undefined) {
+      customMetadata._compaction = wireCompaction;
+    } else if (isCompactedEvent(event)) {
       customMetadata._compaction = {
         startTime: event.startTime,
         endTime: event.endTime,
@@ -718,6 +735,22 @@ export class VertexAiSessionService extends BaseSessionService {
     }
     if (event.usageMetadata) {
       customMetadata._usage_metadata = event.usageMetadata;
+    }
+    const normalizedCacheMetadata = normalizeCacheMetadata(event.cacheMetadata);
+    const snakeCaseCacheMetadata =
+      normalizedCacheMetadata !== undefined
+        ? toSnakeCaseCacheMetadata(normalizedCacheMetadata)
+        : undefined;
+    if (snakeCaseCacheMetadata !== undefined) {
+      customMetadata[CACHE_METADATA_CUSTOM_METADATA_KEY] =
+        snakeCaseCacheMetadata;
+    }
+    const cacheCreationTokenCount = normalizeCacheCreationTokenCount(
+      event.cacheCreationTokenCount,
+    );
+    if (cacheCreationTokenCount !== undefined) {
+      customMetadata[CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY] =
+        cacheCreationTokenCount;
     }
     const workflowMetadata = toWorkflowMetadata(event);
     if (workflowMetadata) {
@@ -752,7 +785,33 @@ export class VertexAiSessionService extends BaseSessionService {
         Object.keys(customMetadata).length > 0 ? customMetadata : undefined,
     };
 
-    config.rawEvent = JSON.parse(JSON.stringify({...event, content})) as Record<
+    const rawPayload: Record<string, unknown> = {
+      ...event,
+      content,
+    };
+    if (
+      event.actions !== undefined &&
+      Object.hasOwn(event.actions, 'compaction')
+    ) {
+      const rawActions = {...event.actions};
+      if (wireCompaction !== undefined) {
+        rawActions.compaction = wireCompaction;
+      } else {
+        delete rawActions.compaction;
+      }
+      rawPayload.actions = rawActions;
+    }
+    if (snakeCaseCacheMetadata !== undefined) {
+      rawPayload.cacheMetadata = snakeCaseCacheMetadata;
+    } else {
+      delete rawPayload.cacheMetadata;
+    }
+    if (cacheCreationTokenCount !== undefined) {
+      rawPayload.cacheCreationTokenCount = cacheCreationTokenCount;
+    } else {
+      delete rawPayload.cacheCreationTokenCount;
+    }
+    config.rawEvent = JSON.parse(JSON.stringify(rawPayload)) as Record<
       string,
       unknown
     >;
@@ -784,8 +843,113 @@ export class VertexAiSessionService extends BaseSessionService {
       await this.sessions.events.append(params);
     }
 
-    return event;
+    session.lastUpdateTime = event.timestamp;
+    return this.commitEventToSession({session, event});
   }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const CACHE_METADATA_KEY_PAIRS = [
+  ['cacheName', 'cache_name'],
+  ['expireTime', 'expire_time'],
+  ['fingerprint', 'fingerprint'],
+  ['invocationsUsed', 'invocations_used'],
+  ['contentsCount', 'contents_count'],
+  ['createdAt', 'created_at'],
+] as const satisfies ReadonlyArray<readonly [keyof CacheMetadata, string]>;
+
+/**
+ * Serializes {@link CacheMetadata} with `snake_case` field names for wire
+ * compatibility without mutating the caller's (possibly frozen) object.
+ */
+function toSnakeCaseCacheMetadata(
+  cacheMetadata: CacheMetadata,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [camelKey, snakeKey] of CACHE_METADATA_KEY_PAIRS) {
+    const value = cacheMetadata[camelKey];
+    if (value !== undefined) {
+      result[snakeKey] = value;
+    }
+  }
+  return result;
+}
+
+function readCacheMetadataValue(
+  raw: Record<string, unknown>,
+  camelKey: keyof CacheMetadata,
+  snakeKey: string,
+): unknown {
+  if (Object.hasOwn(raw, camelKey) && raw[camelKey] != null) {
+    return raw[camelKey];
+  }
+  if (Object.hasOwn(raw, snakeKey) && raw[snakeKey] != null) {
+    return raw[snakeKey];
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes stored `cacheMetadata` from either `snake_case` or `camelCase`
+ * into a validated `camelCase` {@link CacheMetadata}, omitting null/undefined
+ * optional fields and returning `undefined` if invariants fail.
+ */
+function normalizeCacheMetadata(raw: unknown): CacheMetadata | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const fingerprint = readCacheMetadataValue(raw, 'fingerprint', 'fingerprint');
+  const contentsCount = readCacheMetadataValue(
+    raw,
+    'contentsCount',
+    'contents_count',
+  );
+  if (typeof fingerprint !== 'string' || typeof contentsCount !== 'number') {
+    return undefined;
+  }
+  const cacheName = readCacheMetadataValue(raw, 'cacheName', 'cache_name');
+  const expireTime = readCacheMetadataValue(raw, 'expireTime', 'expire_time');
+  const invocationsUsed = readCacheMetadataValue(
+    raw,
+    'invocationsUsed',
+    'invocations_used',
+  );
+  const createdAt = readCacheMetadataValue(raw, 'createdAt', 'created_at');
+  if (
+    (cacheName !== undefined && typeof cacheName !== 'string') ||
+    (expireTime !== undefined && typeof expireTime !== 'number') ||
+    (invocationsUsed !== undefined && typeof invocationsUsed !== 'number') ||
+    (createdAt !== undefined && typeof createdAt !== 'number')
+  ) {
+    return undefined;
+  }
+  const normalized: CacheMetadata = {
+    fingerprint,
+    contentsCount,
+    ...(cacheName !== undefined ? {cacheName} : {}),
+    ...(expireTime !== undefined ? {expireTime} : {}),
+    ...(invocationsUsed !== undefined ? {invocationsUsed} : {}),
+    ...(createdAt !== undefined ? {createdAt} : {}),
+  };
+  try {
+    return createCacheMetadata(normalized);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeCacheCreationTokenCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
 }
 
 interface WorkflowEventMetadata {
@@ -856,10 +1020,22 @@ function toApiActions(
   if (!actions) {
     return undefined;
   }
-  const {transferToAgent, ...rest} = actions;
+  const {
+    transferToAgent,
+    requestedAuthConfigs,
+    compaction: _compaction,
+    ...rest
+  } = actions;
   return {
     ...rest,
     ...(transferToAgent !== undefined ? {transferAgent: transferToAgent} : {}),
+    ...(requestedAuthConfigs !== undefined
+      ? {
+          requestedAuthConfigs: JSON.parse(
+            JSON.stringify(requestedAuthConfigs),
+          ) as Record<string, unknown>,
+        }
+      : {}),
   } as ApiEventActions;
 }
 
@@ -899,16 +1075,128 @@ function isInvalidArgumentError(error: unknown): boolean {
   return (error as {status?: number} | null)?.status === HTTP_BAD_REQUEST;
 }
 
-interface ExtendedEventActions extends EventActions {
-  compaction?: {
-    startTime: number;
-    endTime: number;
-    compactedContent: string;
+/**
+ * Converts Unix epoch seconds from the Vertex wire format to integer
+ * milliseconds, truncating sub-millisecond microseconds identically to
+ * `new Date(rfc3339).getTime()`. Returns `undefined` for non-finite inputs.
+ */
+function vertexSecondsToMs(seconds: number): number | undefined {
+  const ms = Math.floor(
+    Math.round(seconds * MICROSECONDS_PER_SECOND) / MS_PER_SECOND,
+  );
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Converts an {@link EventCompaction} from milliseconds to the Vertex wire
+ * representation in Unix epoch seconds without mutating the input, or returns
+ * `undefined` when invalid or either bound is non-finite.
+ */
+function toVertexCompaction(raw: unknown): EventCompaction | undefined {
+  if (
+    !isEventCompaction(raw) ||
+    !Number.isFinite(raw.startTimestamp) ||
+    !Number.isFinite(raw.endTimestamp)
+  ) {
+    return undefined;
+  }
+  return {
+    startTimestamp: raw.startTimestamp / MS_PER_SECOND,
+    endTimestamp: raw.endTimestamp / MS_PER_SECOND,
+    compactedContent: raw.compactedContent,
+  };
+}
+
+/**
+ * Parses a Vertex wire compaction payload (camelCase or snake_case) whose
+ * bounds are in Unix epoch seconds and returns an {@link EventCompaction} in
+ * integer milliseconds, or `undefined` when invalid or non-finite.
+ */
+function fromVertexCompaction(raw: unknown): EventCompaction | undefined {
+  let candidate: EventCompaction;
+  if (isEventCompaction(raw)) {
+    candidate = raw;
+  } else if (
+    isPlainRecord(raw) &&
+    Object.hasOwn(raw, 'start_timestamp') &&
+    Object.hasOwn(raw, 'end_timestamp') &&
+    Object.hasOwn(raw, 'compacted_content')
+  ) {
+    const converted = {
+      startTimestamp: raw.start_timestamp,
+      endTimestamp: raw.end_timestamp,
+      compactedContent: toCamelCase(
+        raw.compacted_content,
+        COMPACTED_CONTENT_SNAKE_PRESERVE_KEYS,
+      ),
+    };
+    if (!isEventCompaction(converted)) {
+      return undefined;
+    }
+    candidate = converted;
+  } else {
+    return undefined;
+  }
+  const startTimestamp = vertexSecondsToMs(candidate.startTimestamp);
+  const endTimestamp = vertexSecondsToMs(candidate.endTimestamp);
+  if (startTimestamp === undefined || endTimestamp === undefined) {
+    return undefined;
+  }
+  return {
+    startTimestamp,
+    endTimestamp,
+    compactedContent: candidate.compactedContent,
+  };
+}
+
+interface LegacyStoredCompaction {
+  startTime: number;
+  endTime: number;
+  compactedContent: string;
+}
+
+function readLegacyStoredCompaction(
+  raw: unknown,
+): LegacyStoredCompaction | undefined {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.startTime !== 'number' ||
+    !Number.isFinite(raw.startTime) ||
+    typeof raw.endTime !== 'number' ||
+    !Number.isFinite(raw.endTime)
+  ) {
+    return undefined;
+  }
+  if (typeof raw.compactedContent === 'string') {
+    return {
+      startTime: raw.startTime,
+      endTime: raw.endTime,
+      compactedContent: raw.compactedContent,
+    };
+  }
+  const contentCandidate = {
+    startTimestamp: raw.startTime,
+    endTimestamp: raw.endTime,
+    compactedContent: raw.compactedContent,
+  };
+  if (
+    !isEventCompaction(contentCandidate) ||
+    !Array.isArray(contentCandidate.compactedContent.parts)
+  ) {
+    return undefined;
+  }
+  const compactedContent = contentCandidate.compactedContent.parts
+    .filter((part) => !part.thought && typeof part.text === 'string')
+    .map((part) => part.text ?? '')
+    .join('');
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    compactedContent,
   };
 }
 
 interface ExtendedEvent extends Event {
-  actions: ExtendedEventActions;
   isCompacted?: boolean;
   startTime?: number;
   endTime?: number;
@@ -917,13 +1205,48 @@ interface ExtendedEvent extends Event {
 
 function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
   const rawEvent = apiEventObj.rawEvent;
-  if (rawEvent) {
+  if (isPlainRecord(rawEvent) && Object.keys(rawEvent).length > 0) {
     const event = JSON.parse(JSON.stringify(rawEvent)) as Event;
-    event.id = apiEventObj.name?.split('/').pop() || '';
+    if (!event.id) {
+      event.id = apiEventObj.name?.split('/').pop() || '';
+    }
     event.invocationId = apiEventObj.invocationId || '';
     event.author = apiEventObj.author;
     if (apiEventObj.timestamp) {
       event.timestamp = new Date(apiEventObj.timestamp).getTime();
+    }
+    if (Object.hasOwn(event, 'cacheMetadata')) {
+      const normalizedCacheMetadata = normalizeCacheMetadata(
+        event.cacheMetadata,
+      );
+      if (normalizedCacheMetadata !== undefined) {
+        event.cacheMetadata = normalizedCacheMetadata;
+      } else {
+        delete event.cacheMetadata;
+      }
+    }
+    if (Object.hasOwn(event, 'cacheCreationTokenCount')) {
+      const normalizedTokenCount = normalizeCacheCreationTokenCount(
+        event.cacheCreationTokenCount,
+      );
+      if (normalizedTokenCount !== undefined) {
+        event.cacheCreationTokenCount = normalizedTokenCount;
+      } else {
+        delete event.cacheCreationTokenCount;
+      }
+    }
+    if (
+      isPlainRecord(event.actions) &&
+      Object.hasOwn(event.actions, 'compaction')
+    ) {
+      const normalizedCompaction = fromVertexCompaction(
+        event.actions.compaction,
+      );
+      if (normalizedCompaction !== undefined) {
+        event.actions.compaction = normalizedCompaction;
+      } else {
+        delete event.actions.compaction;
+      }
     }
     return event;
   }
@@ -933,27 +1256,43 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
 
   let customMetadata = eventMetadata.customMetadata as
     Record<string, unknown> | undefined;
-  let compactionData: {
-    startTime: number;
-    endTime: number;
-    compactedContent: string;
-  } | null = null;
+  let actionCompaction: EventCompaction | undefined;
+  let legacyCompaction: LegacyStoredCompaction | undefined;
   let usageMetadataData = null;
+  let cacheMetadataData: CacheMetadata | undefined;
+  let cacheCreationTokenCountData: number | undefined;
   let workflowData: WorkflowEventMetadata | undefined;
 
   if (customMetadata) {
     customMetadata = {...customMetadata};
-    if (customMetadata._compaction) {
-      compactionData = customMetadata._compaction as {
-        startTime: number;
-        endTime: number;
-        compactedContent: string;
-      };
+    if (Object.hasOwn(customMetadata, '_compaction')) {
+      const rawCompaction = customMetadata._compaction;
+      actionCompaction = fromVertexCompaction(rawCompaction);
+      if (actionCompaction === undefined) {
+        legacyCompaction = readLegacyStoredCompaction(rawCompaction);
+      }
       delete customMetadata._compaction;
     }
     if (customMetadata._usage_metadata) {
       usageMetadataData = customMetadata._usage_metadata;
       delete customMetadata._usage_metadata;
+    }
+    if (Object.hasOwn(customMetadata, CACHE_METADATA_CUSTOM_METADATA_KEY)) {
+      cacheMetadataData = normalizeCacheMetadata(
+        customMetadata[CACHE_METADATA_CUSTOM_METADATA_KEY],
+      );
+      delete customMetadata[CACHE_METADATA_CUSTOM_METADATA_KEY];
+    }
+    if (
+      Object.hasOwn(
+        customMetadata,
+        CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY,
+      )
+    ) {
+      cacheCreationTokenCountData = normalizeCacheCreationTokenCount(
+        customMetadata[CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY],
+      );
+      delete customMetadata[CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY];
     }
     if (customMetadata[WORKFLOW_CUSTOM_METADATA_KEY]) {
       workflowData = customMetadata[
@@ -966,7 +1305,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     }
   }
 
-  const eventActions: ExtendedEventActions = {
+  const eventActions: EventActions = {
     stateDelta: toStateMap(
       actions['stateDelta'] as Record<string, unknown> | undefined,
     ),
@@ -984,7 +1323,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
       (actions as Record<string, unknown>)['transferToAgent']) as
       string | undefined,
     escalate: actions['escalate'] as boolean | undefined,
-    compaction: compactionData || undefined,
+    compaction: actionCompaction,
   };
 
   const event: ExtendedEvent = {
@@ -992,7 +1331,11 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     invocationId: apiEventObj.invocationId || '',
     author: apiEventObj.author,
     actions: eventActions,
-    content: apiEventObj.content as unknown as Content,
+    // @google-cloud/vertexai uses an older @google/genai Content type; narrow
+    // out corrupted primitive values before bridging to the local SDK type.
+    content: isPlainRecord(apiEventObj.content)
+      ? (apiEventObj.content as Content)
+      : undefined,
     timestamp: apiEventObj.timestamp
       ? new Date(apiEventObj.timestamp).getTime()
       : Date.now(),
@@ -1005,17 +1348,25 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     customMetadata,
     longRunningToolIds: eventMetadata['longRunningToolIds'] as
       string[] | undefined,
-    groundingMetadata: eventMetadata['groundingMetadata'] as
-      GroundingMetadata | undefined,
+    groundingMetadata: isPlainRecord(eventMetadata['groundingMetadata'])
+      ? (eventMetadata['groundingMetadata'] as GroundingMetadata)
+      : undefined,
     usageMetadata:
       usageMetadataData as unknown as GenerateContentResponseUsageMetadata,
   };
 
-  if (compactionData) {
+  if (cacheMetadataData !== undefined) {
+    event.cacheMetadata = cacheMetadataData;
+  }
+  if (cacheCreationTokenCountData !== undefined) {
+    event.cacheCreationTokenCount = cacheCreationTokenCountData;
+  }
+
+  if (legacyCompaction) {
     event.isCompacted = true;
-    event.startTime = compactionData.startTime;
-    event.endTime = compactionData.endTime;
-    event.compactedContent = compactionData.compactedContent;
+    event.startTime = legacyCompaction.startTime;
+    event.endTime = legacyCompaction.endTime;
+    event.compactedContent = legacyCompaction.compactedContent;
   }
 
   if (workflowData) {

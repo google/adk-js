@@ -93,12 +93,15 @@ export class RunSkillInlineScriptTool extends BaseTool {
     args,
     toolContext,
   }: RunAsyncToolRequest): Promise<unknown> {
-    const inlineScriptContent = args['script_content'] as string;
+    const inlineScriptContent = args['script_content'];
     const rawLanguage = args['language'];
     const scriptArgs = args['args'] as
       string[] | Record<string, string | number | boolean> | undefined;
 
-    if (!inlineScriptContent) {
+    if (
+      typeof inlineScriptContent !== 'string' ||
+      inlineScriptContent.length === 0
+    ) {
       return {
         error: 'Script content is required.',
         errorCode: RunSkillInlineScriptErrorCode.MISSING_SCRIPT_CONTENT,

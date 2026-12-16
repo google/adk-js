@@ -9,10 +9,13 @@ import {Content} from '@google/genai';
 import {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {LlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
+import {type BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BaseTool} from '../tools/base_tool.js';
+import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import type {BaseNode} from '../workflow/base_node.js';
 import type {NodeContext} from '../workflow/node_context.js';
@@ -33,6 +36,8 @@ export type PluginCallbackName =
   | 'beforeToolCallback'
   | 'afterToolCallback'
   | 'beforeModelCallback'
+  | 'resolveModelOverride'
+  | 'beforeModelCall'
   | 'afterModelCallback'
   | 'onToolErrorCallback'
   | 'onModelErrorCallback'
@@ -450,6 +455,75 @@ export class PluginManager {
         plugin.onModelErrorCallback({callbackContext, llmRequest, error}),
       'onModelErrorCallback',
     )) as LlmResponse | undefined;
+  }
+
+  /**
+   * Runs `resolveModelOverride` across plugins in registration order and
+   * returns the first non-`undefined` replacement `BaseLlm`.
+   *
+   * @internal
+   */
+  async runResolveModelOverride({
+    invocationContext,
+    agent,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    for (const plugin of this.plugins) {
+      const hook = plugin.resolveModelOverride;
+      if (!hook) {
+        continue;
+      }
+      let result: BaseLlm | undefined;
+      try {
+        result = await hook.call(plugin, {invocationContext, agent});
+      } catch (e: unknown) {
+        const errorMessage = `Error in plugin '${plugin.name}' during 'resolveModelOverride' callback: ${formatError(e)}`;
+        logger.error(errorMessage);
+        throw new Error(errorMessage, {cause: e});
+      }
+      if (result !== undefined) {
+        if (!isBaseLlm(result)) {
+          throw new TypeError(
+            `Plugin '${plugin.name}' returned a non-BaseLlm value from 'resolveModelOverride'.`,
+          );
+        }
+        logger.debug(
+          `Plugin '${plugin.name}' returned a value for callback 'resolveModelOverride', exiting early.`,
+        );
+        return result;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Runs `beforeModelCall` across all registered plugins immediately before
+   * `BaseLlm.generateContentAsync`.
+   *
+   * @internal
+   */
+  async runBeforeModelCall({
+    invocationContext,
+    agent,
+    llmRequest,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    await this.runCallbacks(
+      this.plugins,
+      async (plugin: BasePlugin) => {
+        if (invocationContext.abortSignal?.aborted || !plugin.beforeModelCall) {
+          return undefined;
+        }
+        await plugin.beforeModelCall({invocationContext, agent, llmRequest});
+        return undefined;
+      },
+      'beforeModelCall',
+    );
   }
 
   /**

@@ -193,4 +193,73 @@ describe('isDnsRebindingRequest', () => {
       isDnsRebindingRequest('127.0.0.1:evil.com', LOOPBACK_BIND, new Set()),
     ).toBe(true);
   });
+
+  it('rejects duplicate Host headers in rawHeaders', () => {
+    expect(
+      isDnsRebindingRequest('localhost:8000', LOOPBACK_BIND, new Set(), [
+        'Host',
+        'localhost:8000',
+        'host',
+        'evil.attacker.example',
+      ]),
+    ).toBe(true);
+    expect(
+      isDnsRebindingRequest('localhost', LOOPBACK_BIND, new Set(), [
+        'Host',
+        'localhost',
+        'Host',
+        'localhost',
+      ]),
+    ).toBe(true);
+    expect(
+      isDnsRebindingRequest(undefined, LOOPBACK_BIND, new Set(), [
+        'Host',
+        'localhost',
+        'Host',
+        'localhost',
+      ]),
+    ).toBe(true);
+  });
+
+  it('accepts a single Host header in rawHeaders and ignores host values at odd indices', () => {
+    expect(
+      isDnsRebindingRequest('localhost', LOOPBACK_BIND, new Set(), [
+        'Host',
+        'localhost',
+      ]),
+    ).toBe(false);
+    expect(
+      isDnsRebindingRequest('localhost', LOOPBACK_BIND, new Set(), [
+        'X-Custom',
+        'host',
+        'Host',
+        'localhost',
+      ]),
+    ).toBe(false);
+  });
+
+  it('allows duplicate Host headers when the guard is disabled or bindHost is non-loopback', () => {
+    const duplicateRawHeaders = [
+      'Host',
+      'localhost',
+      'host',
+      'evil.attacker.example',
+    ];
+    expect(
+      isDnsRebindingRequest(
+        'localhost',
+        LOOPBACK_BIND,
+        null,
+        duplicateRawHeaders,
+      ),
+    ).toBe(false);
+    expect(
+      isDnsRebindingRequest(
+        'localhost',
+        NON_LOOPBACK_BIND,
+        new Set(),
+        duplicateRawHeaders,
+      ),
+    ).toBe(false);
+  });
 });

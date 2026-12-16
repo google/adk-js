@@ -9,12 +9,15 @@ import {logger} from '../../../../utils/logger.js';
 
 const CAPTURE_MESSAGE_CONTENT_ENV =
   'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT';
+const ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS =
+  'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS';
 const EXPERIMENTAL_TELEMETRY_ENV = 'ADK_EXPERIMENTAL_TELEMETRY';
 const EXPERIMENTAL_TELEMETRY_FEATURES_ENV =
   'ADK_EXPERIMENTAL_TELEMETRY_FEATURES';
 const IGNORE_RUN_CONFIG_ENV = 'ADK_TELEMETRY_IGNORE_RUN_CONFIG';
 
 const TRUTHY_ENV_VALUES: ReadonlySet<string> = new Set(['1', 'true']);
+const FALSY_ENV_VALUES: ReadonlySet<string> = new Set(['0', 'false']);
 
 /**
  * Where GenAI message content is recorded, as named by
@@ -56,12 +59,15 @@ const EXPERIMENTAL_FEATURES: ReadonlySet<string> = new Set<ExperimentalFeature>(
 /**
  * Per-run telemetry overrides, set through `RunConfig.telemetry`.
  *
- * A field left unset falls back to the environment variable it overrides.
+ * A field left unset falls back to the environment.
  * When `ADK_TELEMETRY_IGNORE_RUN_CONFIG` is `true` or `1`, every field is
  * ignored and the environment decides.
  */
 export interface TelemetryConfig {
-  /** Overrides `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`. */
+  /**
+   * Overrides `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` and, for
+   * `send_data` spans, `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS`.
+   */
   readonly captureMessageContent?: ContentCapturingMode;
   /**
    * Overrides `ADK_EXPERIMENTAL_TELEMETRY`. `true` enables every experimental
@@ -81,6 +87,8 @@ export interface TelemetryConfig {
 export interface ResolvedTelemetryConfig {
   /** Where message content is recorded. */
   readonly contentCapturingMode: ContentCapturingMode;
+  /** Whether message content is recorded on legacy ADK spans such as `send_data`. */
+  readonly addContentToLegacySpans: boolean;
   /** Whether every experimental feature is enabled. */
   readonly experimentalTelemetry: boolean;
   /** Features enabled one by one. */
@@ -97,6 +105,10 @@ function isContentCapturingMode(value: string): value is ContentCapturingMode {
   return CONTENT_CAPTURING_MODES.has(value);
 }
 
+function isSpanBearingMode(mode: ContentCapturingMode): boolean {
+  return mode === 'SPAN_ONLY' || mode === 'SPAN_AND_EVENT';
+}
+
 function readContentCapturingMode(): ContentCapturingMode {
   const value = (getEnvVar(CAPTURE_MESSAGE_CONTENT_ENV) ?? '').trim();
   // The variable used to be a boolean; a truthy value keeps meaning "content
@@ -106,6 +118,13 @@ function readContentCapturingMode(): ContentCapturingMode {
   }
   const mode = value.toUpperCase();
   return isContentCapturingMode(mode) ? mode : 'NO_CONTENT';
+}
+
+function readAddContentToLegacySpans(): boolean {
+  const value = (getEnvVar(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS) ?? 'true')
+    .trim()
+    .toLowerCase();
+  return !FALSY_ENV_VALUES.has(value);
 }
 
 /** Whether an environment variable is `true` or `1`, ignoring case and spaces. */
@@ -151,6 +170,7 @@ export function resolveTelemetryConfig(
 ): ResolvedTelemetryConfig {
   const env: ResolvedTelemetryConfig = {
     contentCapturingMode: readContentCapturingMode(),
+    addContentToLegacySpans: readAddContentToLegacySpans(),
     experimentalTelemetry: isTruthyEnv(EXPERIMENTAL_TELEMETRY_ENV),
     experimentalFeatures: normalizeExperimentalFeatures(
       (getEnvVar(EXPERIMENTAL_TELEMETRY_FEATURES_ENV) ?? '').split(','),
@@ -161,9 +181,14 @@ export function resolveTelemetryConfig(
   }
   const contentCapturingMode =
     overrides.captureMessageContent ?? env.contentCapturingMode;
+  const addContentToLegacySpans =
+    overrides.captureMessageContent !== undefined
+      ? isSpanBearingMode(overrides.captureMessageContent)
+      : env.addContentToLegacySpans;
   if (overrides.adkExperimentalTelemetryOptIn !== undefined) {
     return {
       contentCapturingMode,
+      addContentToLegacySpans,
       experimentalTelemetry: overrides.adkExperimentalTelemetryOptIn,
       experimentalFeatures: new Set(),
     };
@@ -174,11 +199,12 @@ export function resolveTelemetryConfig(
   if (features.size > 0) {
     return {
       contentCapturingMode,
+      addContentToLegacySpans,
       experimentalTelemetry: false,
       experimentalFeatures: features,
     };
   }
-  return {...env, contentCapturingMode};
+  return {...env, contentCapturingMode, addContentToLegacySpans};
 }
 
 /** Whether message content goes on log records (`EVENT_ONLY`, `SPAN_AND_EVENT`). */
@@ -195,10 +221,7 @@ export function shouldAddContentToLogs(
 export function shouldAddContentToSpans(
   config: ResolvedTelemetryConfig,
 ): boolean {
-  return (
-    config.contentCapturingMode === 'SPAN_ONLY' ||
-    config.contentCapturingMode === 'SPAN_AND_EVENT'
-  );
+  return isSpanBearingMode(config.contentCapturingMode);
 }
 
 /** Whether the named experimental feature is enabled. */

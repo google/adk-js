@@ -6,6 +6,8 @@
 
 import {inspect} from 'node:util';
 
+export {isInvocationCancellation as isSpannerInvocationCancellation} from '@google/adk/internal';
+
 /**
  * Error message returned when a Spanner tool that requires GoogleSQL is
  * invoked against a PostgreSQL-dialect database.
@@ -20,8 +22,6 @@ export interface SpannerToolErrorResult {
   status: 'ERROR';
   error_details: string;
 }
-
-const MAX_CAUSE_DEPTH = 32;
 
 /**
  * Creates an abort error matching `signal.reason` when defined, or a standard
@@ -43,43 +43,37 @@ export function throwIfSpannerAborted(signal?: AbortSignal): void {
   }
 }
 
+function keepErrorHandled(): void {}
+
 /**
- * Recognizes an invocation cancellation within 32 cause levels when `signal` is
- * aborted, guarding against throwing property getters and cyclic chains.
+ * Races `promise` against `signal` abort, ignoring late rejections on the
+ * losing branch and detaching the abort listener in `finally`.
  */
-export function isSpannerInvocationCancellation(
-  error: unknown,
-  signal?: AbortSignal,
-): boolean {
-  if (!signal?.aborted) {
-    return false;
+export async function raceWithSpannerAbort<T>(
+  promise: Promise<T>,
+  abortSignal?: AbortSignal,
+): Promise<T> {
+  if (!abortSignal) {
+    return promise;
   }
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < MAX_CAUSE_DEPTH && !seen.has(current); depth++) {
-    if (Object.is(current, signal.reason)) {
-      return true;
-    }
-    seen.add(current);
-    if (typeof current !== 'object' || current === null) {
-      return false;
-    }
-    try {
-      if ('name' in current) {
-        const name = current.name;
-        if (name === 'AbortError' || name === 'InvocationAbortedError') {
-          return true;
-        }
+  // Prevent unhandled rejections if abort settles the race before `promise` rejects.
+  void Promise.resolve(promise).catch(keepErrorHandled);
+  let onAbort: (() => void) | undefined;
+  try {
+    const abortPromise = new Promise<never>((_, reject) => {
+      if (abortSignal.aborted) {
+        reject(createSpannerAbortError(abortSignal));
+        return;
       }
-      if (!('cause' in current)) {
-        return false;
-      }
-      current = current.cause;
-    } catch {
-      return false;
+      onAbort = () => reject(createSpannerAbortError(abortSignal));
+      abortSignal.addEventListener('abort', onAbort, {once: true});
+    });
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      abortSignal.removeEventListener('abort', onAbort);
     }
   }
-  return false;
 }
 
 function getErrorMessage(error: unknown): string {

@@ -16,6 +16,7 @@ import {
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {isLevelEnabled} from '../../src/utils/logger.js';
 
 /** Reads a module under `core/src/utils` as text. */
 function readCoreSource(name: string): Promise<string> {
@@ -111,6 +112,15 @@ describe('setLogger', () => {
         logger.error('error');
         logger.log(LogLevel.INFO, 'log');
       }).not.toThrow();
+    });
+
+    it('reports isLevelEnabled as false for all levels when disabled', () => {
+      setLogger(null);
+
+      expect(getLogger().isLevelEnabled?.(LogLevel.DEBUG)).toBe(false);
+      expect(getLogger().isLevelEnabled?.(LogLevel.INFO)).toBe(false);
+      expect(getLogger().isLevelEnabled?.(LogLevel.WARN)).toBe(false);
+      expect(getLogger().isLevelEnabled?.(LogLevel.ERROR)).toBe(false);
     });
   });
 
@@ -318,6 +328,23 @@ describe('SimpleLogger', () => {
       ),
     );
   });
+
+  it('reports isLevelEnabled across all configured thresholds', () => {
+    const levels = [
+      LogLevel.DEBUG,
+      LogLevel.INFO,
+      LogLevel.WARN,
+      LogLevel.ERROR,
+    ];
+    for (const configured of levels) {
+      setLogLevel(configured);
+      for (const candidate of levels) {
+        expect(getLogger().isLevelEnabled?.(candidate)).toBe(
+          candidate >= configured,
+        );
+      }
+    }
+  });
 });
 
 describe('browser safety', () => {
@@ -426,5 +453,48 @@ describe('logger (public export)', () => {
 
     expect(warnSpy).toHaveBeenCalledWith('spied');
     warnSpy.mockRestore();
+  });
+
+  it('exposes isLevelEnabled on the logger facade and internal helper', () => {
+    setLogLevel(LogLevel.WARN);
+
+    expect(typeof logger.isLevelEnabled).toBe('function');
+    expect(logger.isLevelEnabled?.(LogLevel.DEBUG)).toBe(false);
+    expect(logger.isLevelEnabled?.(LogLevel.INFO)).toBe(false);
+    expect(logger.isLevelEnabled?.(LogLevel.WARN)).toBe(true);
+    expect(logger.isLevelEnabled?.(LogLevel.ERROR)).toBe(true);
+
+    expect(isLevelEnabled(LogLevel.DEBUG)).toBe(false);
+    expect(isLevelEnabled(LogLevel.INFO)).toBe(false);
+    expect(isLevelEnabled(LogLevel.WARN)).toBe(true);
+    expect(isLevelEnabled(LogLevel.ERROR)).toBe(true);
+  });
+
+  it('defaults isLevelEnabled to true when a custom logger omits it and delegates when implemented', () => {
+    const sink: string[] = [];
+    setLogger(recordingLogger(sink));
+
+    expect(logger.isLevelEnabled?.(LogLevel.DEBUG)).toBe(true);
+    expect(isLevelEnabled(LogLevel.DEBUG)).toBe(true);
+    expect(isLevelEnabled(LogLevel.ERROR)).toBe(true);
+
+    const customWithLevelCheck: Logger = {
+      ...recordingLogger(sink),
+      isLevelEnabled: (level) => level >= LogLevel.WARN,
+    };
+    setLogger(customWithLevelCheck);
+
+    expect(logger.isLevelEnabled?.(LogLevel.DEBUG)).toBe(false);
+    expect(logger.isLevelEnabled?.(LogLevel.INFO)).toBe(false);
+    expect(logger.isLevelEnabled?.(LogLevel.WARN)).toBe(true);
+    expect(logger.isLevelEnabled?.(LogLevel.ERROR)).toBe(true);
+    expect(isLevelEnabled(LogLevel.DEBUG)).toBe(false);
+    expect(isLevelEnabled(LogLevel.WARN)).toBe(true);
+
+    setLogger(null);
+    expect(logger.isLevelEnabled?.(LogLevel.DEBUG)).toBe(false);
+    expect(logger.isLevelEnabled?.(LogLevel.ERROR)).toBe(false);
+    expect(isLevelEnabled(LogLevel.DEBUG)).toBe(false);
+    expect(isLevelEnabled(LogLevel.ERROR)).toBe(false);
   });
 });

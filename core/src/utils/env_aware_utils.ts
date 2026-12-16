@@ -220,6 +220,41 @@ export function isBase64Encoded(data: string): boolean {
   }
 }
 
+function isWhitespaceCodeUnit(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/**
+ * Returns the number of decoded bytes represented by a base64-encoded string
+ * in O(1) auxiliary space, ignoring `=` padding and whitespace.
+ *
+ * @param data The base64-encoded string.
+ * @return The decoded byte count.
+ */
+export function base64ByteLength(data: string): number {
+  let digits = 0;
+  for (let i = 0; i < data.length; i++) {
+    const code = data.charCodeAt(i);
+    if (code === 0x3d || isWhitespaceCodeUnit(code)) {
+      continue;
+    }
+    digits += 1;
+  }
+  return Math.floor((digits * 3) / 4);
+}
+
 /**
  * Gets the value of the given environment variable.
  *

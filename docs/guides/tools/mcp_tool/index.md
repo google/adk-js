@@ -98,16 +98,21 @@ sessions managed by `MCPSessionManager`.
 
 **1. Discovery opens a session and lists the server's tools.** When the runner
 or caller invokes `mcpToolset.getTools(context)`, `MCPSessionManager` lazily
-imports `@modelcontextprotocol/sdk`, opens a client connection using the
-configured transport, calls `listTools()`, and closes the discovery session in a
-`finally` block.
+imports `@modelcontextprotocol/sdk`, awaits `headerProvider(context)` when both
+`headerProvider` and `context` are provided, opens a client connection using the
+configured transport with those headers, calls `listTools()`, and closes the
+discovery session in a `finally` block.
 
 **2. Each remote definition becomes an `McpTool`.** `McpToolset` wraps each
-entry from `listTools()` in an `McpTool`. If the toolset was constructed with a
-`prefix`, the wrapper's exposed name becomes `${prefix}_${tool.name}` so two
-MCP servers on the same agent do not collide, while `McpTool` retains the
-unprefixed `originalName` for the wire call. `McpToolset` then applies
-`toolFilter` to the wrapped list before returning it.
+entry from `listTools()` in an `McpTool` and exposes the wrapped `Tool`
+definition on `tool.rawMcpTool`. If the toolset was constructed with
+`toolNamePrefix`, `getTools()` and `toolFilter` keep the unprefixed names and
+`rawMcpTool` keeps the uncloned server `Tool` reference, while
+`BaseToolset.getToolsWithPrefix()` (which `LlmAgent` calls) returns non-mutating
+proxies named `${toolNamePrefix}_${tool.name}`. If the toolset was instead
+constructed with the older `prefix` option, `getTools()` passes a shallow clone
+renamed to `${prefix}_${tool.name}` before applying `toolFilter`. In both cases,
+`McpTool` retains the unprefixed `originalName` for the wire call.
 
 **3. Declarations are translated to Gemini schemas.** When the agent builds its
 `LlmRequest`, each `McpTool` converts `inputSchema` and `outputSchema` into
@@ -119,13 +124,15 @@ strings become Gemini `Type` enum values, nullable unions such as
 while unsupported formats are dropped.
 
 **4. Each tool call runs in its own session.** `McpTool` extends
-`BaseAuthenticatedTool`. When the model invokes it, `runAsync` first resolves a
-credential if the tool has an `authConfig` (see
-[Authenticating tool calls](#authenticating-tool-calls)); without one it goes
-straight to the call. The call opens a session through
-`MCPSessionManager.createSession(headers)`, with the authentication headers if
-there are any, calls `session.callTool` with the unprefixed `originalName`, the
-model's arguments, and
+`BaseAuthenticatedTool`. When the model invokes it, `runAsync` first checks
+`requireConfirmation` (pausing with `skipSummarization = true` and requesting
+approval before resolving credentials if needed). It then resolves a credential
+when the tool has an `authConfig` (see
+[Authenticating tool calls](#authenticating-tool-calls)), awaits `headerProvider`
+with a `ReadonlyContext`, merges dynamic headers below explicit auth headers
+(matched case-insensitively), opens a session through
+`MCPSessionManager.createSession(headers)`, calls `session.callTool` with the
+unprefixed `originalName`, the model's arguments, and
 `this.mcpSessionManager.getRequestOptions(toolContext.abortSignal)`, returns the
 `CallToolResult`, and closes the session in `finally`. Calling
 `mcpToolset.close()` closes any sessions that are still active on the session
@@ -136,31 +143,39 @@ manager.
 ### McpToolset
 
 `McpToolset` takes an `McpToolsetOptions` object,
-`new McpToolset({connectionParams, toolFilter, prefix, authConfig})`, or the
-positional arguments `new McpToolset(connectionParams, toolFilter, prefix)`.
-Only the options object accepts the authentication options. The legacy names
-`MCPToolset`, `MCPToolsetOptions`, `MCPTool`, and `MCPToolOptions` remain
-exported as `@deprecated` aliases to the same symbols.
+`new McpToolset({connectionParams, toolFilter, toolNamePrefix, prefix, authConfig, headerProvider, requireConfirmation})`,
+or the positional arguments `new McpToolset(connectionParams, toolFilter, prefix)`.
+Only the options object accepts `toolNamePrefix`, `headerProvider`, `requireConfirmation`, and the authentication options.
+The legacy names `MCPToolset`, `MCPToolsetOptions`, `MCPTool`, and
+`MCPToolOptions` remain exported as `@deprecated` aliases to the same symbols.
 
-| Option             | Type                        | Default     | Description                                                                                                    |
-| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------- |
-| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.  |
-| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                           |
-| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` to the tool name exposed to the model.                                                   |
-| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.    |
-| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                     |
-| `authCredential`   | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                    |
-| `credentialKey`    | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`. |
+| Option             | Type                        | Default     | Description                                                                                                         |
+| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------ |
+| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.       |
+| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                                |
+| `toolNamePrefix`   | `string`                    | `undefined` | Prepends `${toolNamePrefix}_` via `BaseToolset.getToolsWithPrefix()` without changing `getTools()` or `toolFilter`. |
+| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` inside `getTools()` before `toolFilter` runs.                                                 |
+| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.         |
+| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                          |
+| `authCredential`      | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                         |
+| `credentialKey`       | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`.      |
+| `headerProvider`      | `McpHeaderProvider`         | `undefined` | Sync or async callback receiving `ReadonlyContext` to supply dynamic per-request HTTP headers.                      |
+| `requireConfirmation` | `McpRequireConfirmation`    | `false`     | Boolean or sync/async `(args, toolContext?) => boolean` gate requiring human approval before running each tool.     |
 
 `toolFilter` accepts either a list of tool names or a `(tool, readonlyContext?) => boolean`
-predicate. A `string[]` filter matches against the tool's exposed name, which
-includes `${prefix}_` when `prefix` is set, and runs whether or not `getTools()`
-receives a `ReadonlyContext`. A `ToolPredicate` receives an optional `ReadonlyContext`. An
-empty array disables filtering and returns every tool.
+predicate. An empty array disables filtering and returns every tool.
 
-`prefix` namespaces the tool names the model sees without changing the name sent
-to the MCP server. Because a string-array `toolFilter` runs after prefixing, list
-the prefixed names in `toolFilter` when you combine both options.
+Prefer `toolNamePrefix` over `prefix`: `toolNamePrefix` keeps `getTools()` and
+`toolFilter` matching on the server's unprefixed tool names, preserves exact
+object identity on `tool.rawMcpTool`, and applies `${toolNamePrefix}_` when
+`LlmAgent` (or your code) calls `getToolsWithPrefix()`. Avoid setting both
+`prefix` and `toolNamePrefix` together, because `getToolsWithPrefix()` applies
+`toolNamePrefix` on top of names already prefixed by `prefix`. When using the
+older `prefix` option with a string-array `toolFilter`, list the prefixed names
+in `toolFilter` because `prefix` runs before filtering. Each `McpTool` exposes
+the `@modelcontextprotocol/sdk` `Tool` definition it was constructed with via
+the read-only `rawMcpTool` getter (including on proxies returned by
+`getToolsWithPrefix()`).
 
 ### StdioConnectionParams
 
@@ -367,9 +382,53 @@ header is never sent twice in different casings, and the authentication header
 wins. The ADK tracking headers are still merged in.
 
 `McpTool` also takes an `McpToolOptions` object,
-`new McpTool({mcpTool, mcpSessionManager, originalName, authConfig})`, when you
-build tools yourself. It accepts the same `authScheme`, `authCredential` and
-`credentialKey` options as `McpToolset`.
+`new McpTool({mcpTool, mcpSessionManager, originalName, authConfig, headerProvider, requireConfirmation})`, when you
+build tools yourself. It accepts the same `authScheme`, `authCredential`,
+`credentialKey`, `headerProvider`, and `requireConfirmation` options as `McpToolset`, and exposes `tool.rawMcpTool` to read
+back the MCP `Tool` definition it was constructed with.
+
+### Providing dynamic per-request headers
+
+Pass `headerProvider` (`McpHeaderProvider`) to `McpToolset` or `McpTool` when HTTP headers depend on the current `ReadonlyContext` (for example, a session identifier or tenant header from session state):
+
+```ts
+import {McpToolset, type McpHeaderProvider} from '@google/adk';
+
+const headerProvider: McpHeaderProvider = (readonlyContext) => ({
+  'X-Session-Id': readonlyContext.sessionId,
+});
+
+const tenantToolset = new McpToolset({
+  connectionParams: {
+    type: 'StreamableHTTPConnectionParams',
+    url: 'http://localhost:8788/mcp',
+  },
+  headerProvider,
+});
+```
+
+The callback may return headers synchronously or as a `Promise`. Returned header names and values are validated, throwing `InputValidationError` on invalid header names, control characters, or non-string values. When combined with `authConfig` or `authScheme`, explicit authentication headers take case-insensitive precedence over conflicting headers returned by `headerProvider`. `McpToolset.getTools(context)` invokes `headerProvider(context)` only when `context` is provided.
+
+### Requiring user confirmation before tool calls
+
+Pass `requireConfirmation` (`McpRequireConfirmation`) to pause execution and request human approval before invoking the MCP server. It accepts either a boolean or a sync/async predicate `(args, toolContext?) => boolean`:
+
+```ts
+import {McpToolset, type McpRequireConfirmation} from '@google/adk';
+
+const requireConfirmation: McpRequireConfirmation = (args) =>
+  args['action'] === 'delete';
+
+const gatedToolset = new McpToolset({
+  connectionParams: {
+    type: 'StreamableHTTPConnectionParams',
+    url: 'http://localhost:8788/mcp',
+  },
+  requireConfirmation,
+});
+```
+
+When confirmation is required and `toolContext.toolConfirmation` is absent, `McpTool.runAsync` calls `toolContext.requestConfirmation`, sets `toolContext.actions.skipSummarization = true` so the turn pauses cleanly, and returns `{error: 'This tool call requires confirmation, please approve or reject.'}`. On resume, the runner's confirmation request processor calls `McpTool.checkRequireConfirmation` to validate the approval before re-running the tool (or returning `{error: 'This tool call is rejected.'}` if denied).
 
 ### Exposing an ADK tool schema from an MCP server
 
@@ -446,9 +505,11 @@ hosted externally over Streamable HTTP or SSE.
 
 **Authentication is experimental and covers tool calls only.**
 `McpToolset.getTools()`, `listResources()`, `getResourceInfo()`, and
-`readResource()` send no authentication headers, so configure discovery
-credentials on the connection parameters. Stdio connections ignore the
-authentication headers. API keys are supported only in a header.
+`readResource()` send no `authConfig` headers, so configure discovery
+credentials on the connection parameters. `headerProvider` applies to
+`getTools(context)` (when `context` is supplied) and to `McpTool` calls, not
+to `listResources()`, `getResourceInfo()`, or `readResource()`. Stdio connections
+ignore HTTP headers. API keys are supported only in a header.
 
 **Predicate filter evaluates with optional context.** Passing a `ToolPredicate` function as
 `toolFilter` evaluates the predicate for every discovered tool. When `getTools()` is called without
