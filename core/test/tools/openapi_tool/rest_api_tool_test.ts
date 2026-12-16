@@ -1996,6 +1996,42 @@ describe('RestApiTool Utilities', () => {
         typeof value === 'string' ? value : JSON.stringify(value),
       );
     });
+
+    it.each<[string, unknown]>([
+      ['a string request body', 'raw'],
+      ['null content', {content: null}],
+      ['a string media type', {content: {'application/json': 'raw'}}],
+      ['a string schema', {content: {'application/json': {schema: 'raw'}}}],
+      [
+        'a reference request body',
+        {
+          $ref: '#/components/requestBodies/Issue',
+          content: {
+            'application/json': {
+              schema: {type: 'object', properties: {body: {type: 'string'}}},
+            },
+          },
+        },
+      ],
+    ])('should send the body whole for %s', (_, requestBody) => {
+      const prepared = prepareRequestParams(
+        endpoint,
+        [
+          {
+            originalName: '',
+            paramLocation: 'body',
+            paramSchema: {type: 'string'},
+            name: 'body',
+            required: true,
+          },
+        ],
+        {body: 'Steps'},
+        undefined,
+        requestBody as OpenAPIV3.RequestBodyObject,
+      );
+
+      expect(prepared.body).toBe('Steps');
+    });
   });
 });
 

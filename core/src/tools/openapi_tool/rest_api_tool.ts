@@ -439,20 +439,28 @@ function appendParamValue(
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 // Mirrors the split condition in OperationParser.processRequestBody.
-function hasBodyProperties(
-  requestBody:
-    OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject | undefined,
-): boolean {
-  if (!requestBody || '$ref' in requestBody) {
+function hasBodyProperties(requestBody: unknown): boolean {
+  if (
+    !isRecord(requestBody) ||
+    Object.hasOwn(requestBody, '$ref') ||
+    !isRecord(requestBody.content)
+  ) {
     return false;
   }
-  const schema = Object.values(requestBody.content ?? {})[0]?.schema;
+
+  const mediaType = Object.values(requestBody.content)[0];
+  const schema = isRecord(mediaType) ? mediaType.schema : undefined;
   return (
-    schema !== undefined &&
-    !('$ref' in schema) &&
+    isRecord(schema) &&
+    !Object.hasOwn(schema, '$ref') &&
     schema.type === 'object' &&
-    Object.keys(schema.properties ?? {}).length > 0
+    isRecord(schema.properties) &&
+    Object.keys(schema.properties).length > 0
   );
 }
 
