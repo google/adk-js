@@ -4609,4 +4609,31 @@ describe('Runner supportCfc codeExecutor isolation', () => {
     expect(rootAgent.codeExecutor).toBeUndefined();
     expect(subAgent.codeExecutor).toBeUndefined();
   });
+
+  it('accepts unnumbered current Gemini models and rejects legacy ones for supportCfc', async () => {
+    class NamedCfcLlm extends RecordingCfcLlm {
+      override readonly model: string;
+      constructor(model: string) {
+        super();
+        this.model = model;
+      }
+    }
+    const currentLlm = new NamedCfcLlm('gemini-flash-latest');
+    const currentRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({name: 'currentCfcAgent', model: currentLlm}),
+      sessionService,
+    });
+    await runTurn(currentRunner, true);
+    expect(currentLlm.calls).toHaveLength(1);
+
+    const legacyRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({name: 'legacyCfcAgent', model: 'gemini-pro'}),
+      sessionService,
+    });
+    await expect(runTurn(legacyRunner, true)).rejects.toThrow(
+      'CFC is not supported for model: gemini-pro',
+    );
+  });
 });

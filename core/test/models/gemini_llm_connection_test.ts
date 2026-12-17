@@ -337,6 +337,8 @@ describe('GeminiLlmConnection', () => {
         'gemini-3.8-live-extended-thinking',
         'gemini-3.5-transcribe-live',
         'gemini-3.5-live-translate-preview',
+        'gemini-4-live',
+        'gemini-flash-live-preview',
       ]) {
         mockSession.sendRealtimeInput.mockClear();
         const connection = new GeminiLlmConnection(mockSession, model);

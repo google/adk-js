@@ -13,6 +13,11 @@ const MODELS_PREFIX = 'models/';
 
 const GEMINI_1_NAME_PATTERN = /^gemini-1\.\d/;
 
+const UNNUMBERED_GEMINI_NAME_PATTERN = /^gemini-[a-z]/;
+
+const PRE_GEMINI_3_UNNUMBERED_NAME_PATTERN =
+  /^gemini-(?:(?:pro|ultra)(?:-vision)?|exp-\d+|live-2\.5-.+|robotics-er-1\.5-.+)$/;
+
 /**
  * Extract the actual model name from either simple or path-based format.
  *
@@ -70,6 +75,15 @@ function parseVersion(versionString: string): ParsedVersion {
   };
 }
 
+function parseGeminiMajorVersion(modelName: string): number | undefined {
+  if (!modelName.startsWith('gemini-')) {
+    return undefined;
+  }
+  const versionString = modelName.slice('gemini-'.length).split('-', 1)[0];
+  const parsedVersion = parseVersion(versionString);
+  return parsedVersion.valid ? parsedVersion.major : undefined;
+}
+
 /**
  * Returns the major version of a `gemini-*` model.
  *
@@ -83,13 +97,27 @@ export function getGeminiMajorVersion(
   if (!modelString) {
     return undefined;
   }
-  const modelName = extractModelName(modelString);
-  if (!modelName.startsWith('gemini-')) {
-    return undefined;
+  return parseGeminiMajorVersion(extractModelName(modelString));
+}
+
+/**
+ * Returns whether an extracted model name is Gemini version `major` or later.
+ *
+ * An unnumbered lowercase `gemini-*` name (such as `gemini-flash-latest`)
+ * refers to a current model and counts as newer than every numbered version,
+ * except legacy `gemini-pro`, `gemini-ultra`, `gemini-exp-*`,
+ * `gemini-live-2.5-*`, and `gemini-robotics-er-1.5-*` names that predate
+ * Gemini 3.
+ */
+function isGeminiMajorOrNewer(modelName: string, major: number): boolean {
+  const parsedMajor = parseGeminiMajorVersion(modelName);
+  if (parsedMajor !== undefined) {
+    return parsedMajor >= major;
   }
-  const versionString = modelName.slice('gemini-'.length).split('-', 1)[0];
-  const parsedVersion = parseVersion(versionString);
-  return parsedVersion.valid ? parsedVersion.major : undefined;
+  return (
+    UNNUMBERED_GEMINI_NAME_PATTERN.test(modelName) &&
+    !PRE_GEMINI_3_UNNUMBERED_NAME_PATTERN.test(modelName)
+  );
 }
 
 /**
@@ -110,29 +138,35 @@ export function isGemini1Model(modelString: string | undefined): boolean {
 }
 
 /**
- * Check if the model is a Gemini 2.0 or newer model using semantic versions.
+ * Checks whether the model is Gemini 2.0 or newer.
+ *
+ * Unnumbered `gemini-*` names (such as `gemini-flash-latest`) return `true`,
+ * except legacy `gemini-pro`, `gemini-ultra`, `gemini-exp-*`,
+ * `gemini-live-2.5-*`, and `gemini-robotics-er-1.5-*` names that predate
+ * Gemini 3.
  *
  * @param modelString Either a simple model name or path-based model name.
- * @return true if it's a Gemini 2.0+ model, false otherwise.
+ * @return `true` if the model is Gemini 2.0 or newer, `false` otherwise.
  */
 export function isGemini2OrAbove(modelString: string | undefined): boolean {
-  const major = getGeminiMajorVersion(modelString);
-  return major !== undefined && major >= 2;
+  if (!modelString) {
+    return false;
+  }
+  return isGeminiMajorOrNewer(extractModelName(modelString), 2);
 }
 
 /**
- * Check if the model is a Gemini 3.x Live model.
+ * Checks whether the model is a Gemini 3.0 or newer Live model.
  *
- * Matches the whole `gemini-3.N-*live*` family, not just the `-flash-live`
- * spelling: ids such as `gemini-3.8-live` and `gemini-3.5-transcribe-live` are
- * Live models too, and they need the same realtime handling. Non-live 3.x
- * models such as `gemini-3.0-flash` are still excluded. Gemini 3.5 Live
- * Translate ids are excluded as well, mirroring adk-python's
- * `_is_gemini_3_x_live`, which handles them through a dedicated translate
- * branch instead.
+ * Matches numbered Gemini 3+ and unnumbered current Live models (such as
+ * `gemini-3.8-live`, `gemini-3.5-transcribe-live`, `gemini-4-live`, and
+ * `gemini-flash-live-preview`), not only `-flash-live` spellings. Non-live
+ * models (such as `gemini-3.0-flash`), legacy `gemini-live-2.5-*` models, and
+ * Gemini 3.5 Live Translate models are excluded.
  *
- * @param modelString Either a simple model name or path-based model name
- * @return true if it's a Gemini 3.x Live model, false otherwise.
+ * @param modelString Either a simple model name or path-based model name.
+ * @return `true` if the model is a Gemini 3.0 or newer Live model, `false`
+ *     otherwise.
  */
 export function isGemini3xLive(modelString: string | undefined): boolean {
   if (!modelString) {
@@ -140,7 +174,7 @@ export function isGemini3xLive(modelString: string | undefined): boolean {
   }
   const modelName = extractModelName(modelString);
   return (
-    modelName.startsWith('gemini-3.') &&
+    isGeminiMajorOrNewer(modelName, 3) &&
     modelName.includes('-live') &&
     !isGemini35LiveTranslate(modelString)
   );
@@ -166,12 +200,13 @@ export function isGemini35LiveTranslate(
 }
 
 /**
- * Check if the model is a Gemini 3.x Live model.
+ * Checks whether the model is a Gemini 3.0 or newer Live model.
  *
- * @param modelString Either a simple model name or path-based model name
- * @return true if it's a Gemini 3.x Live model, false otherwise.
- * @deprecated Renamed to {@link isGemini3xLive}, which covers every Gemini 3.x
- *   Live id rather than only those spelled `-flash-live`.
+ * @param modelString Either a simple model name or path-based model name.
+ * @return `true` if the model is a Gemini 3.0 or newer Live model, `false`
+ *     otherwise.
+ * @deprecated Renamed to {@link isGemini3xLive}, which covers every Gemini 3.0
+ *   or newer Live id rather than only those spelled `-flash-live`.
  */
 export function isGemini3xFlashLive(modelString: string | undefined): boolean {
   return isGemini3xLive(modelString);

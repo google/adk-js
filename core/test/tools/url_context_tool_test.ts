@@ -80,6 +80,30 @@ describe('UrlContextTool', () => {
       expect(req.config!.tools).toEqual([existingTool, {urlContext: {}}]);
     });
 
+    it('adds urlContext for unnumbered current Gemini model', async () => {
+      const tool = new UrlContextTool();
+      const req = makeRequest('gemini-flash-latest');
+      await tool.processLlmRequest({
+        llmRequest: req,
+        toolContext: {} as never,
+      });
+
+      expect(req.config?.tools).toEqual([{urlContext: {}}]);
+    });
+
+    it('throws for legacy pre-Gemini-3 unnumbered model', async () => {
+      const tool = new UrlContextTool();
+      const req = makeRequest('gemini-pro');
+      await expect(
+        tool.processLlmRequest({
+          llmRequest: req,
+          toolContext: {} as never,
+        }),
+      ).rejects.toThrow(
+        'URL context tool requires Gemini 2 or above, but got gemini-pro',
+      );
+    });
+
     it('throws for Gemini 1.x model', async () => {
       const tool = new UrlContextTool();
       const req = makeRequest('gemini-1.5-pro');

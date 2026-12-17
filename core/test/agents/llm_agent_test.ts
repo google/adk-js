@@ -10833,7 +10833,7 @@ describe('LlmAgent model override hook', () => {
 
   it('preserves concrete Gemini useInteractionsApi and Vertex outputSchema-with-tools capabilities during override', async () => {
     stubOfflineApiKeyEnv();
-    // Pinned numeric model version because isGemini2OrAbove requires a versioned Gemini 2+ name.
+    // Pinned Gemini 2+ model to test Vertex outputSchema-with-tools capability preservation.
     const concreteGemini = new Gemini({
       model: 'gemini-2.5-flash',
       vertexai: true,
