@@ -4423,8 +4423,9 @@ describe('Runner supportCfc codeExecutor isolation', () => {
     constructor(
       private readonly liveResponses: LlmResponse[] = [],
       private readonly onConnect?: () => Promise<void>,
+      model = 'gemini-2.5-flash',
     ) {
-      super({model: 'gemini-2.5-flash'});
+      super({model});
     }
 
     override async *generateContentAsync(
@@ -4611,14 +4612,11 @@ describe('Runner supportCfc codeExecutor isolation', () => {
   });
 
   it('accepts unnumbered current Gemini models and rejects legacy ones for supportCfc', async () => {
-    class NamedCfcLlm extends RecordingCfcLlm {
-      override readonly model: string;
-      constructor(model: string) {
-        super();
-        this.model = model;
-      }
-    }
-    const currentLlm = new NamedCfcLlm('gemini-flash-latest');
+    const currentLlm = new RecordingCfcLlm(
+      [],
+      undefined,
+      'gemini-flash-latest',
+    );
     const currentRunner = new Runner({
       appName: TEST_APP_ID,
       agent: new LlmAgent({name: 'currentCfcAgent', model: currentLlm}),

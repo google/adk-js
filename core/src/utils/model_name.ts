@@ -105,9 +105,9 @@ export function getGeminiMajorVersion(
  *
  * An unnumbered lowercase `gemini-*` name (such as `gemini-flash-latest`)
  * refers to a current model and counts as newer than every numbered version,
- * except legacy `gemini-pro`, `gemini-ultra`, `gemini-exp-*`,
- * `gemini-live-2.5-*`, and `gemini-robotics-er-1.5-*` names that predate
- * Gemini 3.
+ * except legacy `gemini-pro`, `gemini-pro-vision`, `gemini-ultra`,
+ * `gemini-ultra-vision`, `gemini-exp-<digits>`, `gemini-live-2.5-*`, and
+ * `gemini-robotics-er-1.5-*` names that predate Gemini 3.
  */
 function isGeminiMajorOrNewer(modelName: string, major: number): boolean {
   const parsedMajor = parseGeminiMajorVersion(modelName);
@@ -141,9 +141,9 @@ export function isGemini1Model(modelString: string | undefined): boolean {
  * Checks whether the model is Gemini 2.0 or newer.
  *
  * Unnumbered `gemini-*` names (such as `gemini-flash-latest`) return `true`,
- * except legacy `gemini-pro`, `gemini-ultra`, `gemini-exp-*`,
- * `gemini-live-2.5-*`, and `gemini-robotics-er-1.5-*` names that predate
- * Gemini 3.
+ * except legacy `gemini-pro`, `gemini-pro-vision`, `gemini-ultra`,
+ * `gemini-ultra-vision`, `gemini-exp-<digits>`, `gemini-live-2.5-*`, and
+ * `gemini-robotics-er-1.5-*` names that predate Gemini 3.
  *
  * @param modelString Either a simple model name or path-based model name.
  * @return `true` if the model is Gemini 2.0 or newer, `false` otherwise.
@@ -162,7 +162,7 @@ export function isGemini2OrAbove(modelString: string | undefined): boolean {
  * `gemini-3.8-live`, `gemini-3.5-transcribe-live`, `gemini-4-live`, and
  * `gemini-flash-live-preview`), not only `-flash-live` spellings. Non-live
  * models (such as `gemini-3.0-flash`), legacy `gemini-live-2.5-*` models, and
- * Gemini 3.5 Live Translate models are excluded.
+ * Live Translate models (`*-live-translate*`) are excluded.
  *
  * @param modelString Either a simple model name or path-based model name.
  * @return `true` if the model is a Gemini 3.0 or newer Live model, `false`
@@ -176,7 +176,7 @@ export function isGemini3xLive(modelString: string | undefined): boolean {
   return (
     isGeminiMajorOrNewer(modelName, 3) &&
     modelName.includes('-live') &&
-    !isGemini35LiveTranslate(modelString)
+    !modelName.includes('-live-translate')
   );
 }
 

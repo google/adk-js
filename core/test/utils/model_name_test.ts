@@ -132,12 +132,15 @@ describe('isGemini3xLive', () => {
     expect(isGemini3xLive(model)).toBe(true);
   });
 
-  it('should return false for Gemini 3.5 Live Translate models', () => {
+  it('should return false for Live Translate models', () => {
     // adk-python pins the same exclusion: Live Translate is a translation
     // endpoint, not a conversational Live model (test_model_name_utils.py
-    // asserts `_is_gemini_3_x_live('gemini-3.5-live-translate') is False`).
+    // excludes any `-live-translate` id).
     expect(isGemini3xLive('gemini-3.5-live-translate')).toBe(false);
     expect(isGemini3xLive('gemini-3.5-live-translate-preview')).toBe(false);
+    expect(isGemini3xLive('gemini-4-live-translate')).toBe(false);
+    expect(isGemini3xLive('gemini-4-live-translate-preview')).toBe(false);
+    expect(isGemini3xLive('gemini-live-translate-preview')).toBe(false);
     expect(
       isGemini3xLive(
         'projects/my-project/locations/us-central1/publishers/google/models/gemini-3.5-live-translate-preview',
