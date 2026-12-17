@@ -9,19 +9,26 @@ import {isEnvEnabled} from './env_aware_utils.js';
 const MODEL_NAME_PATTERN =
   '^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$';
 
+const MODELS_PREFIX = 'models/';
+
 const GEMINI_1_NAME_PATTERN = /^gemini-1\.\d/;
 
 /**
  * Extract the actual model name from either simple or path-based format.
  *
- * @param modelString Either a simple model name like "gemini-2.5-pro" or
- *     a path-based model name like "projects/.../models/gemini-2.0-flash-001"
+ * @param modelString Either a simple model name like "gemini-2.5-pro", a
+ *     `models/`-prefixed name like "models/gemini-2.5-pro", or a path-based
+ *     model name like "projects/.../models/gemini-2.0-flash-001"
  * @return The extracted model name (e.g., "gemini-2.5-pro")
  */
 export function extractModelName(modelString: string): string {
   const match = modelString.match(MODEL_NAME_PATTERN);
   if (match) {
     return match[1];
+  }
+
+  if (modelString.startsWith(MODELS_PREFIX)) {
+    return modelString.slice(MODELS_PREFIX.length);
   }
 
   // If it's not a path-based model, return as-is (simple model name)

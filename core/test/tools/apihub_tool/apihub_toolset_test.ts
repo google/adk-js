@@ -17,7 +17,24 @@ import {
   tokenToSchemeCredential,
 } from '@google/adk';
 import {YAMLException} from 'js-yaml';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 const MOCK_SPEC = `
 openapi: 3.0.0
@@ -422,5 +439,46 @@ describe('APIHubToolset', () => {
     });
 
     await expect(toolset.close()).resolves.toBeUndefined();
+  });
+
+  it('defaults allowPrivateNetworkAccess to false and forwards true to OpenAPIToolset', async () => {
+    const localSpec = MOCK_SPEC.replace(
+      'https://api.example.com',
+      'http://127.0.0.1:8080',
+    );
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ok: true}), {status: 200}),
+      );
+
+    const [blockedTool] = await new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: mockClient(localSpec).client,
+    }).getTools();
+    const blocked = await blockedTool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(blocked).toEqual({
+      error:
+        'Tool test_get execution failed. Outbound URL failed safety ' +
+        'validation. Do not retry this request.',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const [allowedTool] = await new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: mockClient(localSpec).client,
+      allowPrivateNetworkAccess: true,
+    }).getTools();
+    const allowed = await allowedTool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(allowed).toEqual({ok: true});
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -3286,4 +3286,94 @@ describe('Runner invocation resumption', () => {
     expect(resumedEvents[1]?.author).toBe('subAgent');
     expect(resumedEvents[1]?.actions.endOfAgent).toBe(true);
   });
+
+  it('resumes an earlier paused invocation after later invocations complete or pause on the same long-running tool', async () => {
+    const longRunningStatusTask = new LongRunningFunctionTool({
+      name: 'longRunningStatusTask',
+      description:
+        'Starts a background operation and returns an initial status.',
+      execute: () => ({result: 'test tool result'}),
+    });
+    const model = new ScriptedLlm([
+      {functionCall: {name: 'longRunningStatusTask', args: {}}},
+      'llm response in invocation 2',
+      {functionCall: {name: 'longRunningStatusTask', args: {}}},
+      'llm response after resuming invocation 1',
+    ]);
+    const rootAgent = new LlmAgent({
+      name: 'rootAgent',
+      model,
+      tools: [longRunningStatusTask],
+    });
+    await using runner = new InMemoryRunner({
+      app: createResumableApp(rootAgent),
+    });
+    const session = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+    });
+
+    const invocation1Events = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'test user query'}]},
+    });
+    expect(invocation1Events).toHaveLength(2);
+    const inv1Call = getFunctionCalls(invocation1Events[0])[0];
+    const inv1Id = invocation1Events[0]?.invocationId;
+    expect(typeof inv1Id).toBe('string');
+    expect(inv1Call?.name).toBe('longRunningStatusTask');
+    expect(getFunctionResponses(invocation1Events[1])[0]?.response).toEqual({
+      result: 'test tool result',
+    });
+
+    const invocation2Events = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'test user query 2'}]},
+    });
+    expect(invocation2Events).toHaveLength(2);
+    expect(invocation2Events[0]?.content?.parts?.[0]?.text).toBe(
+      'llm response in invocation 2',
+    );
+    expect(invocation2Events[1]?.actions.endOfAgent).toBe(true);
+
+    const invocation3Events = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'test user query 3'}]},
+    });
+    expect(invocation3Events).toHaveLength(2);
+    expect(getFunctionCalls(invocation3Events[0])[0]?.name).toBe(
+      'longRunningStatusTask',
+    );
+    expect(getFunctionResponses(invocation3Events[1])[0]?.response).toEqual({
+      result: 'test tool result',
+    });
+
+    const resumedInvocation1Events = await collectEvents(runner, {
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      invocationId: inv1Id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: inv1Call?.id,
+              name: 'longRunningStatusTask',
+              response: {result: 'test tool update'},
+            },
+          },
+        ],
+      },
+    });
+    expect(resumedInvocation1Events).toHaveLength(2);
+    expect(resumedInvocation1Events[0]?.invocationId).toBe(inv1Id);
+    expect(resumedInvocation1Events[0]?.content?.parts?.[0]?.text).toBe(
+      'llm response after resuming invocation 1',
+    );
+    expect(resumedInvocation1Events[1]?.invocationId).toBe(inv1Id);
+    expect(resumedInvocation1Events[1]?.actions.endOfAgent).toBe(true);
+  });
 });

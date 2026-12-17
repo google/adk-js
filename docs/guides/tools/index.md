@@ -113,7 +113,7 @@ The `ToolOptions` interface configures `new FunctionTool(options)` and `new Long
 | `customMetadata`      | `Record<string, unknown>`          | `undefined`    | Optional JSON-serializable key-value metadata forwarded to `BaseTool.customMetadata`.                  |
 | `requireConfirmation` | `RequireConfirmation<TParameters>` | `false`        | Boolean or predicate gating execution on user approval via `toolContext.requestConfirmation`.          |
 
-When `parameters` is a Zod object, `FunctionTool` parses incoming `args` before calling `execute` and converts the schema to a `@google/genai` `Schema` for `FunctionDeclaration.parameters`. When `response` is supplied as a Zod schema or `@google/genai` `Schema`, `_getDeclaration()` populates `FunctionDeclaration.response` (mapping `z.void()` and `z.undefined()`, including `.optional()` and `.nullable()` wrappers, to `Type.NULL` while preserving `.describe()` metadata).
+When `parameters` is a Zod object, `FunctionTool` parses incoming `args` before calling `execute` and converts the schema to a `@google/genai` `Schema` for `FunctionDeclaration.parameters`. Zod enum parameters (including `.default(...)` values) preserve `enum` and `default` on `FunctionDeclaration.parameters` and validate arguments at runtime. When `response` is supplied as a Zod schema or `@google/genai` `Schema`, `_getDeclaration()` populates `FunctionDeclaration.response` (mapping `z.void()` and `z.undefined()`, including `.optional()` and `.nullable()` wrappers, to `Type.NULL` while preserving `.describe()` metadata).
 
 ### `BaseAuthenticatedToolParams` and `AuthenticatedFunctionToolOptions`
 

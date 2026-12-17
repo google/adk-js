@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {GoogleAuthClient, GoogleOAuthCredentials} from '@google/adk';
+import {
+  type GoogleAuthClient,
+  type GoogleOAuthCredentials,
+  InputValidationError,
+} from '@google/adk';
 import {version} from '@google/adk-integrations';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {EventEmitter} from 'node:events';
@@ -52,6 +56,12 @@ function createDataWithSdk(
     sdkLoader,
   };
   return getBigtableDataClient(internalOptions);
+}
+
+function createNoopSdkLoader() {
+  return vi.fn(async () => ({
+    Bigtable: class {},
+  }));
 }
 
 describe('BigtableAdminClient and BigtableDataClient', () => {
@@ -1162,5 +1172,167 @@ describe('BigtableAdminClient and BigtableDataClient', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('rejects invalid explicit or GOOGLE_CLOUD_PROJECT projectId and preserves empty or undefined fallback', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'valid-env-project');
+    for (const invalidProjectId of ['../proj', '   ']) {
+      expect(() =>
+        getBigtableAdminClient({projectId: invalidProjectId}),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        getBigtableDataClient({projectId: invalidProjectId}),
+      ).toThrow(InputValidationError);
+    }
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env/bad');
+    expect(() => getBigtableAdminClient()).toThrow(InputValidationError);
+    expect(() => getBigtableAdminClient({projectId: ''})).toThrow(
+      InputValidationError,
+    );
+    expect(() => getBigtableDataClient()).toThrow(InputValidationError);
+    expect(() => getBigtableDataClient({projectId: ''})).toThrow(
+      InputValidationError,
+    );
+    expect(
+      getBigtableAdminClient({projectId: 'example.com:my-proj'}).projectId,
+    ).toBe('example.com:my-proj');
+    expect(
+      getBigtableDataClient({projectId: 'example.com:my-proj'}).projectId,
+    ).toBe('example.com:my-proj');
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+    expect(getBigtableAdminClient({projectId: ''}).projectId).toBeUndefined();
+    expect(getBigtableDataClient({projectId: ''}).projectId).toBeUndefined();
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    expect(getBigtableAdminClient({projectId: ''}).projectId).toBeUndefined();
+    expect(getBigtableDataClient({projectId: ''}).projectId).toBeUndefined();
+  });
+
+  it.each(['', 'id/sub'])(
+    'rejects invalid instanceId %j across BigtableAdminClient and BigtableDataClient before loading SDK',
+    async (invalidInstanceId) => {
+      const sdkLoaderSpy = createNoopSdkLoader();
+      const adminClient = createAdminWithSdk(
+        {projectId: 'valid-proj'},
+        sdkLoaderSpy,
+      );
+      const dataClient = createDataWithSdk(
+        {projectId: 'valid-proj'},
+        sdkLoaderSpy,
+      );
+
+      await expect(
+        adminClient.getInstanceInfo(invalidInstanceId),
+      ).rejects.toThrow(InputValidationError);
+      await expect(adminClient.listTables(invalidInstanceId)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(
+        adminClient.getTableInfo(invalidInstanceId, 'valid-table'),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        dataClient.executeQuery({
+          instanceId: invalidInstanceId,
+          query: 'SELECT 1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['', 'a'.repeat(129), 'tbl..escape', '.', '-tbl', 'tbl/sub'])(
+    'rejects invalid tableId %j in getTableInfo before loading SDK',
+    async (invalidTableId) => {
+      const sdkLoaderSpy = createNoopSdkLoader();
+      const adminClient = createAdminWithSdk(
+        {projectId: 'valid-proj'},
+        sdkLoaderSpy,
+      );
+
+      await expect(
+        adminClient.getTableInfo('valid-inst', invalidTableId),
+      ).rejects.toThrow(InputValidationError);
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['_my_table.v1', 'my.table-1'])(
+    'accepts valid dotted and leading-underscore tableId %j in getTableInfo',
+    async (validTableId) => {
+      const capturedTableIds: string[] = [];
+      const adminClient = createAdminWithSdk(
+        {projectId: 'valid-proj'},
+        async () => ({
+          Bigtable: class {
+            instance(instanceId: string) {
+              return {
+                id: instanceId,
+                name: `projects/valid-proj/instances/${instanceId}`,
+                table(tableId: string) {
+                  capturedTableIds.push(tableId);
+                  return {
+                    id: tableId,
+                    name: `projects/valid-proj/instances/${instanceId}/tables/${tableId}`,
+                    getFamilies: async () => [[{id: 'cf1'}]],
+                  };
+                },
+              };
+            }
+            close = async () => {};
+          },
+        }),
+      );
+
+      const info = await adminClient.getTableInfo('valid-inst', validTableId);
+      expect(info).toEqual({
+        project_id: 'valid-proj',
+        instance_id: 'valid-inst',
+        table_id: validTableId,
+        column_families: ['cf1'],
+      });
+      expect(capturedTableIds).toEqual([validTableId]);
+      await adminClient.close();
+    },
+  );
+
+  it('throws pre-aborted AbortSignal reason before instanceId or tableId validation without loading SDK', async () => {
+    const controller = new AbortController();
+    const abortReason = new DOMException(
+      'Cancelled before validation',
+      'AbortError',
+    );
+    controller.abort(abortReason);
+    const sdkLoaderSpy = createNoopSdkLoader();
+    const adminClient = createAdminWithSdk(
+      {projectId: 'valid-proj'},
+      sdkLoaderSpy,
+    );
+    const dataClient = createDataWithSdk(
+      {projectId: 'valid-proj'},
+      sdkLoaderSpy,
+    );
+
+    await expect(
+      adminClient.getInstanceInfo('bad/inst', {abortSignal: controller.signal}),
+    ).rejects.toBe(abortReason);
+    await expect(
+      adminClient.listTables('bad/inst', {abortSignal: controller.signal}),
+    ).rejects.toBe(abortReason);
+    await expect(
+      adminClient.getTableInfo('bad/inst', '../bad', {
+        abortSignal: controller.signal,
+      }),
+    ).rejects.toBe(abortReason);
+    await expect(
+      dataClient.executeQuery({
+        instanceId: 'bad/inst',
+        query: 'SELECT 1',
+        abortSignal: controller.signal,
+      }),
+    ).rejects.toBe(abortReason);
+
+    expect(sdkLoaderSpy).not.toHaveBeenCalled();
   });
 });

@@ -630,6 +630,28 @@ describe('toA2a', () => {
       );
     });
 
+    it('forwards a custom runner to agentExecutorFactory when both are provided', async () => {
+      const {A2AAgentExecutor: RealA2AAgentExecutor} = await vi.importActual<
+        typeof import('../../src/a2a/agent_executor.js')
+      >('../../src/a2a/agent_executor.js');
+      const customRunner = new Runner({
+        agent,
+        appName: 'custom-app',
+        sessionService: new InMemorySessionService(),
+      });
+      const customExecutor = new RealA2AAgentExecutor({runner: customRunner});
+      const agentExecutorFactory = vi.fn(() => customExecutor);
+
+      await toA2a(agent, {
+        runner: customRunner,
+        agentExecutorFactory,
+        allowUnauthenticated: true,
+      });
+
+      expect(agentExecutorFactory).toHaveBeenCalledWith(customRunner);
+      expect(A2AAgentExecutor).not.toHaveBeenCalled();
+    });
+
     it('forwards securitySchemes and defaultSkillSecurity to getA2AAgentCard', async () => {
       const securitySchemes: Record<string, SecurityScheme> = {
         api: {type: 'apiKey', in: 'header', name: 'X-Api-Key'},

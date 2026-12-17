@@ -7,7 +7,6 @@
 import {cloneDeep, isEqual} from 'lodash-es';
 
 import {Context} from '../agents/context.js';
-import {isBrowser} from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 
@@ -41,6 +40,10 @@ const STANDARD_AUTH_SCHEME_TYPES: ReadonlySet<string> = new Set(
 const SERVICE_ACCOUNT_EXCHANGER_MODULE =
   '../tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
 
+const DEFAULT_SERVICE_ACCOUNT_EXCHANGER_FACTORY_SYMBOL = Symbol.for(
+  'google.adk.defaultServiceAccountExchangerFactory',
+);
+
 /**
  * Factory signature creating the Node-only default
  * `ServiceAccountCredentialExchanger` used by {@link CredentialManager}.
@@ -48,31 +51,61 @@ const SERVICE_ACCOUNT_EXCHANGER_MODULE =
 export type DefaultServiceAccountExchangerFactory =
   () => BaseCredentialExchanger;
 
-let defaultServiceAccountExchangerFactory:
-  DefaultServiceAccountExchangerFactory | undefined;
+function isDefaultServiceAccountExchangerFactory(
+  value: unknown,
+): value is DefaultServiceAccountExchangerFactory {
+  return typeof value === 'function';
+}
 
 /**
- * Registers the default `ServiceAccountCredentialExchanger` factory used by
- * {@link CredentialManager}. Passing `undefined` clears it.
+ * Registers the default `ServiceAccountCredentialExchanger` factory in a
+ * process-global slot so bundled runtimes and subpath entry points share it
+ * without a dynamic import. Passing `undefined` clears the slot.
  */
 export function registerDefaultServiceAccountExchanger(
   factory: DefaultServiceAccountExchangerFactory | undefined,
 ): void {
-  defaultServiceAccountExchangerFactory = factory;
+  if (factory === undefined) {
+    Reflect.deleteProperty(
+      globalThis,
+      DEFAULT_SERVICE_ACCOUNT_EXCHANGER_FACTORY_SYMBOL,
+    );
+    return;
+  }
+  Reflect.set(
+    globalThis,
+    DEFAULT_SERVICE_ACCOUNT_EXCHANGER_FACTORY_SYMBOL,
+    factory,
+  );
+}
+
+/**
+ * Returns the registered default `ServiceAccountCredentialExchanger` factory,
+ * if any.
+ */
+export function getRegisteredDefaultServiceAccountExchanger():
+  DefaultServiceAccountExchangerFactory | undefined {
+  const registered: unknown = Reflect.get(
+    globalThis,
+    DEFAULT_SERVICE_ACCOUNT_EXCHANGER_FACTORY_SYMBOL,
+  );
+  return isDefaultServiceAccountExchangerFactory(registered)
+    ? registered
+    : undefined;
 }
 
 async function loadDefaultServiceAccountExchanger(): Promise<BaseCredentialExchanger> {
+  const registered = getRegisteredDefaultServiceAccountExchanger();
+  if (registered) {
+    return registered();
+  }
   if (
-    isBrowser() &&
-    (typeof process === 'undefined' ||
-      typeof process?.versions?.node !== 'string')
+    typeof process === 'undefined' ||
+    typeof process?.versions?.node !== 'string'
   ) {
     throw new Error(
-      'Default service account credential exchange is unavailable in browser environments; register a SERVICE_ACCOUNT credential exchanger.',
+      'Default service account credential exchange requires Node.js; register a SERVICE_ACCOUNT credential exchanger.',
     );
-  }
-  if (defaultServiceAccountExchangerFactory) {
-    return defaultServiceAccountExchangerFactory();
   }
   try {
     const mod = (await import(SERVICE_ACCOUNT_EXCHANGER_MODULE)) as {

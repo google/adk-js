@@ -159,6 +159,7 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
       toolsDict,
       beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
       afterToolCallbacks: agent.canonicalAfterToolCallbacks,
+      onToolErrorCallbacks: agent.canonicalOnToolErrorCallbacks,
       filters: new Set(resumable.keys()),
       toolConfirmationDict,
     });

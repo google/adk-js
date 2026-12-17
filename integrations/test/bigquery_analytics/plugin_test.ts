@@ -872,6 +872,61 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
       ),
     ).toBe(true);
   });
+
+  it('gives eventDenylist precedence over eventAllowlist', async () => {
+    const {plugin} = makePlugin({
+      eventAllowlist: ['LLM_REQUEST', 'LLM_RESPONSE'],
+      eventDenylist: ['LLM_REQUEST'],
+    });
+    await run({plugin, responses: [textResponse('Hello.')]});
+    await plugin.shutdown();
+
+    expect(eventTypes()).toEqual(['LLM_RESPONSE']);
+  });
+
+  it('logs model config, system prompt, and tool declarations on LLM_REQUEST', async () => {
+    const {plugin, invocationContext} = await primedPlugin();
+    const llmRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [{role: 'user', parts: [{text: 'Prompt'}]}],
+      config: {
+        temperature: 0.5,
+        topP: 0.9,
+        topK: 40,
+        maxOutputTokens: 100,
+        systemInstruction: 'Be helpful',
+      },
+      toolsDict: {get_weather: getWeather},
+      liveConnectConfig: {},
+    };
+
+    await plugin.beforeModelCallback({
+      callbackContext: new Context({invocationContext}),
+      llmRequest,
+    });
+    await plugin.flush();
+    await plugin.shutdown();
+
+    const request = rowsOf('LLM_REQUEST')[0];
+    expect(json(request, 'content')).toMatchObject({
+      system_prompt: 'Be helpful',
+    });
+    expect(json(request, 'attributes')).toMatchObject({
+      model: 'gemini-flash-latest',
+      llm_config: {
+        temperature: 0.5,
+        top_p: 0.9,
+        top_k: 40,
+        max_output_tokens: 100,
+      },
+      tools: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'get_weather',
+          description: 'Returns the forecast for a city.',
+        }),
+      ]),
+    });
+  });
 });
 
 describe('workflow node observations', () => {

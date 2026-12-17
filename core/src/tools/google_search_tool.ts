@@ -118,7 +118,7 @@ export class GoogleSearchTool extends BuiltInTool {
     if (isGemini1Model(llmRequest.model)) {
       if (!this.bypassMultiToolsLimit && llmRequest.config.tools.length > 0) {
         throw new Error(
-          'Google search tool can not be used with other tools in Gemini 1.x.',
+          'Google search tool cannot be used with other tools in Gemini 1.x.',
         );
       }
 

@@ -7,6 +7,7 @@
 import {
   Content,
   createPartFromText,
+  createUserContent,
   type FunctionResponse,
   Modality,
   Part,
@@ -57,10 +58,13 @@ import {
 } from '../artifacts/session_artifact_service.js';
 
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
+import type {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
 import {
   BuiltInCodeExecutor,
   isBuiltInCodeExecutor,
 } from '../code_executors/built_in_code_executor.js';
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {InvocationNotFoundError} from '../errors/invocation_not_found_error.js';
 import {SessionNotFoundError} from '../errors/session_not_found_error.js';
 import {buildAbortEvents, isAbortEvent} from '../events/abort_events.js';
@@ -90,11 +94,13 @@ import {isStaleSessionError} from '../sessions/stale_session_error.js';
 import {recordInvocation} from '../telemetry/api/instrumentation.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
 import {Aclosing} from '../utils/context_utils.js';
+import {printEvent} from '../utils/debug_output.js';
 import {
   formatError,
   isInvocationCancellation,
   toError,
 } from '../utils/error_utils.js';
+import {assertAllowedInboundUserParts} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {isGemini2OrAbove} from '../utils/model_name.js';
 import {stringifyWithRedactedInlineData} from '../utils/redact_inline_data.js';
@@ -125,6 +131,9 @@ const TOOLSET_CLEANUP_TIMEOUT_MS = 10_000;
 const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
   'google.adk.runner.toolsetCleanupTimeout',
 );
+
+const DEFAULT_DEBUG_USER_ID = 'debug_user_id';
+const DEFAULT_DEBUG_SESSION_ID = 'debug_session_id';
 
 /**
  * The configuration parameters for the Runner.
@@ -216,6 +225,24 @@ export interface RewindAsyncParams {
   readonly sessionId: string;
   /** The invocation ID to rewind the session to before. */
   readonly rewindBeforeInvocationId: string;
+}
+
+/**
+ * Options for {@link Runner.runDebug}.
+ */
+export interface RunDebugOptions {
+  /** User identifier for the debug session. Defaults to `'debug_user_id'`. */
+  readonly userId?: string;
+  /** Session identifier for conversation persistence. Defaults to `'debug_session_id'`. */
+  readonly sessionId?: string;
+  /** Optional {@link RunConfig} forwarded to each {@link Runner.runAsync} call. */
+  readonly runConfig?: RunConfig;
+  /** When `true`, suppresses printed session status, prompt, and event output. Defaults to `false`. */
+  readonly quiet?: boolean;
+  /** When `true`, prints tool calls, tool responses, thoughts, and non-text parts. Defaults to `false`. */
+  readonly verbose?: boolean;
+  /** Optional signal to abort the debug run between messages and inside each turn. */
+  readonly abortSignal?: AbortSignal;
 }
 
 /**
@@ -495,6 +522,107 @@ export class Runner implements AsyncDisposable {
     await this.sessionService.appendEvent({session, event: rewindEvent});
   }
 
+  /**
+   * Debug helper for quick agent experimentation and multi-turn testing.
+   *
+   * Reuses or creates the target debug session, sends each user message in
+   * sequence through {@link Runner.runAsync}, optionally prints streamed
+   * {@link Event} output, and returns all collected events. Intended for local
+   * debugging and experimentation; use {@link Runner.runAsync} directly in
+   * production applications.
+   *
+   * @param userMessages A single prompt or an array of prompts to send in order.
+   * @param options Optional session identifiers, output flags, run config, and
+   *     abort signal.
+   * @returns All {@link Event} values emitted across the debug turns.
+   * @throws {Error} If `appName` is missing or session lookup/creation fails.
+   */
+  async runDebug(
+    userMessages: string | readonly string[],
+    options: RunDebugOptions = {},
+  ): Promise<Event[]> {
+    if (!this.appName) {
+      throw new Error(
+        'Session lookup failed: appName must be provided in runner constructor (or via app.name)',
+      );
+    }
+
+    const messages =
+      typeof userMessages === 'string' ? [userMessages] : [...userMessages];
+
+    const userId = options.userId ?? DEFAULT_DEBUG_USER_ID;
+    const sessionId = options.sessionId ?? DEFAULT_DEBUG_SESSION_ID;
+    const quiet = options.quiet ?? false;
+    const verbose = options.verbose ?? false;
+    const {runConfig, abortSignal} = options;
+    const collectedEvents: Event[] = [];
+
+    let session = await this.sessionService.getSession({
+      appName: this.appName,
+      userId,
+      sessionId,
+    });
+
+    let createdNewSession = false;
+    if (!session) {
+      try {
+        session = await this.sessionService.createSession({
+          appName: this.appName,
+          userId,
+          sessionId,
+        });
+        createdNewSession = true;
+      } catch (error: unknown) {
+        if (!(error instanceof AlreadyExistsError)) {
+          throw error;
+        }
+        session = await this.sessionService.getSession({
+          appName: this.appName,
+          userId,
+          sessionId,
+        });
+        if (!session) {
+          throw error;
+        }
+      }
+    }
+
+    if (!quiet) {
+      console.log(
+        createdNewSession
+          ? `Created new session: ${session.id}`
+          : `Continue session: ${session.id}`,
+      );
+    }
+
+    for (const message of messages) {
+      if (abortSignal?.aborted) {
+        break;
+      }
+
+      if (!quiet) {
+        console.log(`User > ${message}`);
+      }
+
+      for await (const event of new Aclosing(
+        this.runAsync({
+          userId,
+          sessionId: session.id,
+          newMessage: createUserContent(createPartFromText(message)),
+          ...(runConfig !== undefined ? {runConfig} : {}),
+          ...(abortSignal !== undefined ? {abortSignal} : {}),
+        }),
+      )) {
+        if (!quiet) {
+          printEvent(event, {verbose});
+        }
+        collectedEvents.push(event);
+      }
+    }
+
+    return collectedEvents;
+  }
+
   private async *runAsyncInternal(
     params: {
       userId: string;
@@ -510,11 +638,10 @@ export class Runner implements AsyncDisposable {
   ): AsyncGenerator<Event, void, undefined> {
     const {userId, sessionId, stateDelta} = params;
     const runConfig = createRunConfig(params.runConfig);
-    let newMessage = params.newMessage;
-    if (newMessage && newMessage.role !== 'user') {
-      newMessage = {...newMessage, role: 'user'};
-    }
-    rejectReservedFunctionCalls(newMessage);
+    const newMessage =
+      params.newMessage != null
+        ? normalizeInboundUserMessage(params.newMessage)
+        : undefined;
 
     // =========================================================================
     // Setup the session and invocation context
@@ -697,6 +824,7 @@ export class Runner implements AsyncDisposable {
   }): InvocationContext {
     const {session, userId, sessionId, runConfig, userContent, abortSignal} =
       params;
+    let codeExecutor: BaseCodeExecutor | undefined;
     if (runConfig.supportCfc && isLlmAgent(this.agent)) {
       const configured = this.agent.configuredModel;
       const modelName =
@@ -710,7 +838,7 @@ export class Runner implements AsyncDisposable {
       }
 
       if (!isBuiltInCodeExecutor(this.agent.codeExecutor)) {
-        this.agent.codeExecutor = new BuiltInCodeExecutor();
+        codeExecutor = new BuiltInCodeExecutor();
       }
     }
 
@@ -739,6 +867,7 @@ export class Runner implements AsyncDisposable {
       resumabilityConfig: this.resumabilityConfig,
       contextCacheConfig: this.contextCacheConfig,
       eventsCompactionConfig: this.eventsCompactionConfig,
+      ...(codeExecutor ? {codeExecutor} : {}),
     });
   }
 
@@ -755,7 +884,6 @@ export class Runner implements AsyncDisposable {
     if (!message.parts?.length) {
       throw new Error('No parts in the newMessage.');
     }
-    rejectReservedFunctionCalls(message);
 
     // Directly saves the artifacts (if applicable) in the user message and
     // replaces the artifact data with a file name placeholder.
@@ -867,8 +995,10 @@ export class Runner implements AsyncDisposable {
 
     let updatedContext = invocationContext;
     if (pluginUserMessage) {
-      message = pluginUserMessage;
+      message = normalizeInboundUserMessage(pluginUserMessage);
       updatedContext = invocationContext.clone({userContent: message});
+    } else {
+      validateInboundUserMessage(message);
     }
 
     await this.appendNewMessageToSession({
@@ -2395,15 +2525,64 @@ function restoreBranchFromHistory({
  * later checks to sort out.
  *
  * @param newMessage The message about to be appended to the session.
- * @throws {Error} If the message contains a reserved function call.
+ * @throws {InputValidationError} If the message contains a reserved function call.
  */
 function rejectReservedFunctionCalls(newMessage: Content | undefined): void {
   const reserved = reservedFunctionCallName(newMessage);
   if (reserved) {
-    throw new Error(
+    throw new InputValidationError(
       `A client message may not contain a '${reserved}' function call: it is ` +
         'raised by the framework, and can only be answered with a function ' +
         'response.',
     );
   }
+}
+
+function isPlainObjectLike(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+function validateInboundUserMessage(message: Content): void {
+  if (Array.isArray(message.parts)) {
+    for (let i = 0; i < message.parts.length; i++) {
+      if (!isPlainObjectLike(message.parts[i])) {
+        throw new InputValidationError(
+          'Each entry in content.parts must be a plain object.',
+        );
+      }
+    }
+    rejectReservedFunctionCalls(message);
+  }
+  assertAllowedInboundUserParts(message);
+}
+
+/**
+ * Shallow-copies an inbound user message and its parts into same-realm plain
+ * objects with `role: 'user'`, then validates reserved calls and allowed parts.
+ */
+function normalizeInboundUserMessage(newMessage: Content): Content {
+  if (!isPlainObjectLike(newMessage)) {
+    throw new InputValidationError('Content must be a plain object.');
+  }
+  const normalized: Content = {...newMessage, role: 'user'};
+  if (Array.isArray(normalized.parts)) {
+    const rawParts = normalized.parts;
+    const parts: Part[] = [];
+    for (let i = 0; i < rawParts.length; i++) {
+      const part: unknown = rawParts[i];
+      if (!isPlainObjectLike(part)) {
+        throw new InputValidationError(
+          'Each entry in content.parts must be a plain object.',
+        );
+      }
+      parts.push({...part});
+    }
+    normalized.parts = parts;
+  }
+  validateInboundUserMessage(normalized);
+  return normalized;
 }

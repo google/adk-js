@@ -467,6 +467,58 @@ describe('GeminiLlmConnection', () => {
       expect((await generator.next()).done).toBe(true);
     });
 
+    it('remaps usage metadata and yields server content from a single live message', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-flash-latest',
+        messageQueue,
+      );
+
+      messageQueue.push(
+        liveServerMessage({
+          usageMetadata: {
+            promptTokenCount: 10,
+            responseTokenCount: 20,
+            totalTokenCount: 30,
+          },
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [{text: 'response text'}],
+            },
+            turnComplete: false,
+            interrupted: false,
+          },
+        }),
+      );
+      messageQueue.close();
+
+      const responses = [];
+      for await (const resp of connection.receive()) {
+        responses.push(resp);
+      }
+
+      expect(responses).toEqual([
+        {
+          usageMetadata: {
+            promptTokenCount: 10,
+            candidatesTokenCount: 20,
+            totalTokenCount: 30,
+          },
+          modelVersion: 'gemini-flash-latest',
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'response text'}],
+          },
+          partial: true,
+          interrupted: false,
+          modelVersion: 'gemini-flash-latest',
+        },
+      ]);
+    });
+
     it('should stream text and yield full response on turnComplete', async () => {
       const connection = new GeminiLlmConnection(
         mockSession,

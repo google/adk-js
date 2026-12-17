@@ -8,9 +8,15 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import {InputValidationError} from '../../errors/input_validation_error.js';
+import {isEnvEnabled} from '../../utils/env_aware_utils.js';
 import {logger} from '../../utils/logger.js';
 
 import {isStrictlyInside, validatePathSegment} from './path_validation.js';
+
+/**
+ * Environment variable that disables automatic `.env` file loading when enabled.
+ */
+export const ADK_DISABLE_LOAD_DOTENV_ENV_VAR = 'ADK_DISABLE_LOAD_DOTENV';
 
 /**
  * Walks up the directory tree starting from `folder` until `filename` is found,
@@ -90,6 +96,9 @@ function parseAndLoadDotenv(content: string): void {
  * Walks up from the agent directory to the root directory and loads the first
  * `.env` file found into `process.env` with override semantics.
  *
+ * Setting `ADK_DISABLE_LOAD_DOTENV` to a truthy value (`1`, `true`, `yes`, or
+ * `on`, case-insensitive) skips `.env` loading after validating arguments.
+ *
  * When `agentParentFolder` is given, `agentName` must be a single path segment
  * that resolves inside it. When `agentParentFolder` is omitted, `agentName` may
  * be a path, but it must not be `.` or contain a `..` segment. These checks
@@ -143,6 +152,13 @@ export function loadDotenvForAgent(
       );
     }
     startingFolder = path.resolve('.', agentName);
+  }
+
+  if (isEnvEnabled(ADK_DISABLE_LOAD_DOTENV_ENV_VAR)) {
+    logger.info(
+      `Skipping ${filename} loading because ${ADK_DISABLE_LOAD_DOTENV_ENV_VAR} is enabled.`,
+    );
+    return;
   }
 
   if (fs.existsSync(startingFolder) && fs.statSync(startingFolder).isFile()) {
