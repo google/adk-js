@@ -729,6 +729,28 @@ describe('OperationParser', () => {
     });
   });
 
+  describe('getAuthSchemeName optional security', () => {
+    it('should return an empty auth scheme name when optional security is listed first', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'listItems',
+        security: [{}, {apiKey: []}],
+        responses: {},
+      };
+
+      expect(new OperationParser(op).getAuthSchemeName()).toBe('');
+    });
+
+    it('should return an empty auth scheme name when optional security is listed last', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'listItems',
+        security: [{apiKey: []}, {}],
+        responses: {},
+      };
+
+      expect(new OperationParser(op).getAuthSchemeName()).toBe('');
+    });
+  });
+
   describe('prototype-safe JSON schema generation', () => {
     it('should define a "__proto__" parameter as an own property without mutating the prototype', () => {
       const op: OpenAPIV3.OperationObject = {
