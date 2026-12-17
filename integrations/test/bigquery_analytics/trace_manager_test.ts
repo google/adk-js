@@ -121,9 +121,10 @@ describe('TraceManager', () => {
 
   it('drops invocations untouched for six hours', () => {
     const traces = new TraceManager();
-    const start = Date.now();
+    const start = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(start);
     traces.initTrace({scope: {invocationId: 'old'}, rootAgentName: 'root'});
-    vi.spyOn(Date, 'now').mockReturnValue(start + 6 * 60 * 60 * 1000 + 1);
+    nowSpy.mockReturnValue(start + 6 * 60 * 60 * 1000 + 1);
     traces.initTrace({scope: {invocationId: 'new'}, rootAgentName: 'root'});
 
     expect(traces.getRootAgentName('old')).toBeNull();
