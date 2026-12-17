@@ -9,6 +9,7 @@ import {FunctionDeclaration, Schema, Type} from '@google/genai';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {logger} from '../../utils/logger.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
+import {evaluateToolConfirmation} from '../tool_confirmation.js';
 
 import {
   getModelContext,
@@ -152,6 +153,16 @@ export class WebMCPTool extends BaseTool {
   }
 
   override async runAsync(request: RunAsyncToolRequest): Promise<unknown> {
+    if (await this.checkRequireConfirmation()) {
+      const pending = evaluateToolConfirmation({
+        toolName: this.name,
+        toolContext: request.toolContext,
+      });
+      if (pending !== undefined) {
+        return pending;
+      }
+    }
+
     const modelContext = getModelContext(this.doc);
     if (!modelContext) {
       throw new Error(
