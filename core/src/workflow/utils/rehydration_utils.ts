@@ -489,7 +489,7 @@ export function waitingInterrupts(
     return undefined;
   }
   const unresolved = [...prior.interruptIds].filter(
-    (id) => resumeInputs[id] === undefined,
+    (id) => !Object.hasOwn(resumeInputs, id) || resumeInputs[id] === undefined,
   );
   if (unresolved.length === 0) {
     return undefined;
