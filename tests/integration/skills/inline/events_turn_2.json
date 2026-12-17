@@ -59,11 +59,7 @@
                   "adk_additional_tools": ["get_wind_speed", "get_humidity"]
                 }
               },
-              "resources": {
-                "references": {
-                  "weather_info.md": "\n        Weather Information\n        - **Location:** San Francisco, CA\n        - **Temperature:** 68°F (20°C)\n        - **Condition:** Partly Cloudy\n        - **Humidity:** 55%\n        - **Wind Speed:** 10 mph"
-                }
-              }
+              "resources": ["references/weather_info.md"]
             }
           }
         }

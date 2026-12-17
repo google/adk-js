@@ -7,11 +7,21 @@
 import {FunctionDeclaration, Type} from '@google/genai';
 import {requireAgent} from '../../agents/invocation_context.js';
 import {internalStateKey} from '../../sessions/internal_state.js';
+import type {Skill} from '../../skills/skill.js';
 import {recordSkillActivity} from '../../telemetry/api/instrumentation.js';
 import {experimental} from '../../utils/experimental.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
 import {safeFormatError} from './log_utils.js';
 import type {SkillToolset} from './skill_toolset.js';
+
+function listSkillResources(skill: Skill): string[] {
+  const {references, assets, scripts} = skill.resources ?? {};
+  return [
+    ...Object.keys(references ?? {}).map((name) => `references/${name}`),
+    ...Object.keys(assets ?? {}).map((name) => `assets/${name}`),
+    ...Object.keys(scripts ?? {}).map((name) => `scripts/${name}`),
+  ];
+}
 
 @experimental
 export class LoadSkillTool extends BaseTool {
@@ -85,11 +95,12 @@ export class LoadSkillTool extends BaseTool {
       toolContext.state.set(stateKey, [...currentActivated, skillName]);
     }
 
+    const resources = listSkillResources(skill);
     return {
       skill_name: skillName,
       instructions: skill.instructions,
       frontmatter: skill.frontmatter,
-      resources: skill.resources,
+      ...(resources.length > 0 ? {resources} : {}),
     };
   }
 }
