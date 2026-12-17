@@ -714,6 +714,7 @@ export {ListSkillsTool} from './tools/skill/list_skills_tool.js';
 export {LoadSkillTool} from './tools/skill/load_skill_tool.js';
 export {SearchSkillsTool} from './tools/skill/search_skills_tool.js';
 
+export {experimental, stable} from './features/feature_decorator.js';
 export * from './features/feature_registry.js';
 export * from './memory/base_memory_service.js';
 export {
