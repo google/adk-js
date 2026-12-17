@@ -12,6 +12,7 @@ import {
   createSession,
   FunctionTool,
   Gemini,
+  InMemoryRunner,
   InvocationContext,
   LiveRequestQueue,
   LlmAgent,
@@ -24,6 +25,7 @@ import {
 import {
   Content,
   Blob as GenaiBlob,
+  GenerateContentConfig,
   Modality,
   Schema,
   Type,
@@ -166,6 +168,88 @@ describe('BasicLlmRequestProcessor', () => {
     await runProcessor(invocationContext, llmRequest);
 
     expect(llmRequest.config).toEqual({});
+  });
+
+  it('does not let edits to the request config reach the agent generateContentConfig', async () => {
+    const generateContentConfig: GenerateContentConfig = {
+      temperature: 0.5,
+      labels: {team: 'support'},
+      stopSequences: ['END'],
+      thinkingConfig: {thinkingBudget: 128},
+      httpOptions: {headers: {'x-custom': 'value'}},
+    };
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model: 'test-basic-processor-model',
+      generateContentConfig,
+    });
+    const configBefore = structuredClone(generateContentConfig);
+    const invocationContext = createMockInvocationContext(agent);
+    const llmRequest = makeLlmRequest();
+
+    await runProcessor(invocationContext, llmRequest);
+    const config = llmRequest.config!;
+    config.labels!['request'] = 'one';
+    config.stopSequences!.push('STOP');
+    config.thinkingConfig!.thinkingBudget = 0;
+    config.httpOptions!.headers!['x-request'] = 'one';
+
+    expect(config).toMatchObject({
+      temperature: 0.5,
+      labels: {team: 'support', request: 'one'},
+      stopSequences: ['END', 'STOP'],
+    });
+    expect(generateContentConfig).toEqual(configBefore);
+  });
+
+  it('labels each request with its own agent name when agents share a generateContentConfig', async () => {
+    class RecordingLlm extends BaseLlm {
+      readonly requests: LlmRequest[] = [];
+
+      async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        this.requests.push(llmRequest);
+        yield {content: {role: 'model', parts: [{text: 'done'}]}};
+      }
+
+      async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+        return new TestLlmConnection();
+      }
+    }
+    const sharedConfig: GenerateContentConfig = {labels: {team: 'support'}};
+    const labelsByAgent: Record<string, Record<string, string> | undefined> =
+      {};
+
+    for (const name of ['researcher', 'writer']) {
+      const llm = new RecordingLlm({model: 'recording-llm'});
+      const runner = new InMemoryRunner({
+        appName: 'test-app',
+        agent: new LlmAgent({
+          name,
+          model: llm,
+          generateContentConfig: sharedConfig,
+        }),
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'test-app',
+        userId: 'test-user',
+      });
+      for await (const _ of runner.runAsync({
+        userId: 'test-user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hello'}]},
+      })) {
+        // intentionally empty
+      }
+      labelsByAgent[name] = llm.requests[0].config?.labels;
+    }
+
+    expect(labelsByAgent).toEqual({
+      researcher: {team: 'support', adk_agent_name: 'researcher'},
+      writer: {team: 'support', adk_agent_name: 'writer'},
+    });
+    expect(sharedConfig).toEqual({labels: {team: 'support'}});
   });
 
   it('should set outputSchema in config when agent has outputSchema', async () => {
