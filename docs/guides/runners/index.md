@@ -491,10 +491,6 @@ If an undone event overwrote a session-scoped key originally passed to
 `createSession`, `rewindAsync` clears that key to `null` instead of restoring
 its initial value because `createSession` state is not recorded in an event.
 
-`FileArtifactService.loadArtifact` does not yet filter rewind tombstones, so
-loading a tombstoned artifact on `FileArtifactService` returns an empty
-`application/octet-stream` inline-data part instead of `undefined`.
-
 Memory services (`InMemoryMemoryService`, `VertexAiMemoryBankService`, and
 `VertexAiRagMemoryService`) currently read raw `session.events` without
 filtering rewound events, so calling `addSessionToMemory` on a rewound session
