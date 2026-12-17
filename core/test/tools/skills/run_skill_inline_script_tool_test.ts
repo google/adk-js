@@ -332,6 +332,52 @@ describe('RunSkillInlineScriptTool', () => {
     });
   });
 
+  // A code executor may reject with any value, not just an Error. Reading
+  // `.message` off those values either throws a TypeError out of the tool or
+  // reports `undefined`, so every rejection has to be formatted defensively.
+  const nonErrorRejections: Array<[string, unknown, string | undefined]> = [
+    ['null', null, 'Unknown error'],
+    ['undefined', undefined, 'Unknown error'],
+    ['a string', 'boom', 'boom'],
+    [
+      'an object with a message',
+      {message: 'sandbox down', code: 500},
+      'sandbox down (HTTP 500)',
+    ],
+    ['a plain object', {code: 500}, undefined],
+  ];
+
+  it.each(nonErrorRejections)(
+    'returns execution error when executor rejects with %s',
+    async (_label, rejection, expectedMessage) => {
+      const mockExecutor = new MockCodeExecutor();
+      mockExecutor.executeCode = () => Promise.reject(rejection);
+
+      const toolset = new SkillToolset([], {codeExecutor: mockExecutor});
+      const tool = new RunSkillInlineScriptTool(toolset);
+
+      const result = (await tool.runAsync({
+        args: {
+          script_content: 'console.log("error");',
+          language: CodeExecutionLanguage.PYTHON,
+        },
+        toolContext: createMockContext('test-agent', undefined, {
+          toolConfirmation: confirmed(),
+        }),
+      })) as ToolErrorResponse;
+
+      expect(result.errorCode).toBe(
+        RunSkillInlineScriptErrorCode.EXECUTION_ERROR,
+      );
+      expect(result.error).not.toContain('undefined');
+      if (expectedMessage !== undefined) {
+        expect(result.error).toBe(
+          `Failed to execute inline script: ${expectedMessage}`,
+        );
+      }
+    },
+  );
+
   it('successfully passes parameters to code executor', async () => {
     const mockExecutor = new MockCodeExecutor();
     mockExecutor.mockResult = {
