@@ -353,6 +353,28 @@ describe('GeminiLlmConnection', () => {
       }
     });
 
+    it.each([
+      'gemini-4-live',
+      'gemini-flash-live-preview',
+      'gemini-4-live-translate',
+      'gemini-live-translate-preview',
+    ])(
+      'should use sendRealtimeInput with audio for Gemini 4+, unnumbered, and Live Translate model %s',
+      async (model) => {
+        const connection = new GeminiLlmConnection(mockSession, model);
+        const blob: Blob = {
+          mimeType: 'audio/pcm;rate=16000',
+          data: 'base64data',
+        };
+
+        await connection.sendRealtime(blob);
+
+        expect(mockSession.sendRealtimeInput).toHaveBeenCalledWith({
+          audio: blob,
+        });
+      },
+    );
+
     it('should use sendRealtimeInput with video for Gemini 3.x image', async () => {
       const connection = new GeminiLlmConnection(
         mockSession,

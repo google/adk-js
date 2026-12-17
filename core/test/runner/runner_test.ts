@@ -4423,8 +4423,9 @@ describe('Runner supportCfc codeExecutor isolation', () => {
     constructor(
       private readonly liveResponses: LlmResponse[] = [],
       private readonly onConnect?: () => Promise<void>,
+      model = 'gemini-2.5-flash',
     ) {
-      super({model: 'gemini-2.5-flash'});
+      super({model});
     }
 
     override async *generateContentAsync(
@@ -4608,5 +4609,29 @@ describe('Runner supportCfc codeExecutor isolation', () => {
     ).toEqual([false, false]);
     expect(rootAgent.codeExecutor).toBeUndefined();
     expect(subAgent.codeExecutor).toBeUndefined();
+  });
+
+  it('accepts unnumbered current Gemini models and rejects legacy ones for supportCfc', async () => {
+    const currentLlm = new RecordingCfcLlm(
+      [],
+      undefined,
+      'gemini-flash-latest',
+    );
+    const currentRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({name: 'currentCfcAgent', model: currentLlm}),
+      sessionService,
+    });
+    await runTurn(currentRunner, true);
+    expect(currentLlm.calls).toHaveLength(1);
+
+    const legacyRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({name: 'legacyCfcAgent', model: 'gemini-pro'}),
+      sessionService,
+    });
+    await expect(runTurn(legacyRunner, true)).rejects.toThrow(
+      'CFC is not supported for model: gemini-pro',
+    );
   });
 });
