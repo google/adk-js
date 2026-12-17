@@ -168,11 +168,21 @@ jobs:
 
           jq -n --argjson pkgs "${pkg_entries}" '{
             publish_all: false,
-            publishing_groups: [
-              {
-                packages: $pkgs
-              }
-            ]
+            publishing_groups: (
+              $pkgs
+              | map(
+                  (if (.name | test("^@[^/]+/[^/]+$"))
+                    then (.name | split("/") | { namespace: .[0], name: .[1] })
+                    else { namespace: "", name: .name }
+                  end) + { version: .version }
+                )
+              | group_by(.namespace)
+              | map(
+                  (if .[0].namespace != "" then { namespace: .[0].namespace } else {} end) + {
+                    packages: map({ name, version })
+                  }
+                )
+            )
           }' > "${manifest_path}"
 
           gcloud storage cp --if-generation-match=0 \
