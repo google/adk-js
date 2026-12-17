@@ -6,10 +6,10 @@
 
 import {FunctionDeclaration, Schema, Type} from '@google/genai';
 
-import {Context} from '../../agents/context.js';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {logger} from '../../utils/logger.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
+import {evaluateToolConfirmation} from '../tool_confirmation.js';
 
 import {
   getModelContext,
@@ -153,11 +153,14 @@ export class WebMCPTool extends BaseTool {
   }
 
   override async runAsync(request: RunAsyncToolRequest): Promise<unknown> {
-    // The flow does not consult `checkRequireConfirmation` before running a
-    // tool, so a consequential tool has to hold itself back until approved.
-    const gated = await this.checkConfirmation(request.toolContext);
-    if (gated) {
-      return gated;
+    if (await this.checkRequireConfirmation()) {
+      const pending = evaluateToolConfirmation({
+        toolName: this.name,
+        toolContext: request.toolContext,
+      });
+      if (pending !== undefined) {
+        return pending;
+      }
     }
 
     const modelContext = getModelContext(this.doc);
@@ -208,34 +211,5 @@ export class WebMCPTool extends BaseTool {
       'This browser expects JSON-string WebMCP tool arguments; using that encoding.',
     );
     return retried;
-  }
-
-  /**
-   * Returns the response to answer with instead of running the tool, or
-   * `undefined` if it may run. Mirrors `FunctionTool`'s confirmation gate.
-   */
-  private async checkConfirmation(
-    toolContext: Context,
-  ): Promise<{error: string} | undefined> {
-    if (!(await this.checkRequireConfirmation())) {
-      return undefined;
-    }
-    if (!toolContext.toolConfirmation) {
-      toolContext.requestConfirmation({
-        hint:
-          `Please approve or reject the tool call ${this.name}() by ` +
-          'responding with a FunctionResponse with an expected ' +
-          'ToolConfirmation payload.',
-      });
-      toolContext.actions.skipSummarization = true;
-      return {
-        error:
-          'This tool call requires confirmation, please approve or reject.',
-      };
-    }
-    if (!toolContext.toolConfirmation.confirmed) {
-      return {error: 'This tool call is rejected.'};
-    }
-    return undefined;
   }
 }

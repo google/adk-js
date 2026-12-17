@@ -166,13 +166,18 @@ describe('WebMCPTool', () => {
         document: docWith(executeTool),
       });
 
+      const toolContext = gatedContext(
+        new ToolConfirmation({confirmed: false}),
+      );
+
       const result = await tool.runAsync({
         args: {flightId: 'SB-101'},
-        toolContext: gatedContext(new ToolConfirmation({confirmed: false})),
+        toolContext,
       });
 
       expect(executeTool).not.toHaveBeenCalled();
       expect(result).toEqual({error: 'This tool call is rejected.'});
+      expect(toolContext.actions.requestedToolConfirmations).toEqual({});
     });
 
     it('should execute once the user approved the call', async () => {
@@ -188,7 +193,11 @@ describe('WebMCPTool', () => {
       });
 
       expect(result).toEqual({ok: true});
-      expect(executeTool).toHaveBeenCalledTimes(1);
+      expect(executeTool).toHaveBeenCalledExactlyOnceWith(
+        CONSEQUENTIAL_TOOL,
+        {flightId: 'SB-101'},
+        undefined,
+      );
     });
   });
 
