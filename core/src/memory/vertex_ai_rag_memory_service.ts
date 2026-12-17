@@ -4,9 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {Session} from '../sessions/session.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '../utils/resource_name_validation.js';
 import {
   BaseMemoryService,
   SearchMemoryRequest,
@@ -22,6 +28,7 @@ import {
   TranscriptEvent,
 } from './rag_memory_transcript.js';
 import {
+  parseRagCorpusResourceName,
   RagApiClient,
   RagContext,
   VertexRagApiClient,
@@ -65,46 +72,75 @@ interface ResolvedRagCorpus {
 function resolveRagCorpus(
   options: VertexAiRagMemoryServiceOptions,
 ): ResolvedRagCorpus {
+  if (
+    options.ragCorpus !== undefined &&
+    typeof options.ragCorpus !== 'string'
+  ) {
+    throw new InputValidationError('ragCorpus must be a non-empty string.');
+  }
   const ragCorpus = options.ragCorpus?.trim();
   if (!ragCorpus) {
     throw new Error('ragCorpus is required for VertexAiRagMemoryService.');
   }
-  // A resource name must match the full shape, not merely start with
-  // `projects/`. A malformed value like `projects/my-proj` is treated as a bare
-  // id so the project and the location fall back to the environment, as
-  // adk-python does (`len(parts) >= 4 and parts[0] == 'projects' and
-  // parts[2] == 'locations'`).
-  const segments = ragCorpus.split('/');
-  const isResourceName =
-    segments.length >= 4 &&
-    segments[0] === 'projects' &&
-    segments[2] === 'locations';
-  const projectId =
-    options.projectId ??
-    (isResourceName ? segments[1] : process.env['GOOGLE_CLOUD_PROJECT']);
-  const location =
-    options.location ??
-    (isResourceName ? segments[3] : process.env['GOOGLE_CLOUD_LOCATION']);
 
-  if (!projectId) {
+  const explicitProjectId =
+    options.projectId !== undefined
+      ? assertSafeGcpProjectId(options.projectId, 'projectId')
+      : undefined;
+  const explicitLocation =
+    options.location !== undefined
+      ? assertSafeGcpLocation(options.location, 'location')
+      : undefined;
+
+  if (ragCorpus.includes('/')) {
+    const parsed = parseRagCorpusResourceName(ragCorpus);
+    if (
+      explicitProjectId !== undefined &&
+      explicitProjectId !== parsed.projectId
+    ) {
+      throw new InputValidationError(
+        `ragCorpus project '${parsed.projectId}' does not match configured projectId '${explicitProjectId}'.`,
+      );
+    }
+    if (
+      explicitLocation !== undefined &&
+      explicitLocation !== parsed.location
+    ) {
+      throw new InputValidationError(
+        `ragCorpus location '${parsed.location}' does not match configured location '${explicitLocation}'.`,
+      );
+    }
+    return {
+      projectId: parsed.projectId,
+      location: parsed.location,
+      ragCorpus: `projects/${parsed.projectId}/locations/${parsed.location}/ragCorpora/${parsed.ragCorpusId}`,
+    };
+  }
+
+  const ragCorpusId = assertSafeGcpResourceId(ragCorpus, 'ragCorpus');
+  const rawProjectId = explicitProjectId ?? process.env['GOOGLE_CLOUD_PROJECT'];
+  const rawLocation = explicitLocation ?? process.env['GOOGLE_CLOUD_LOCATION'];
+
+  if (!rawProjectId) {
     throw new Error(
       'projectId is required for VertexAiRagMemoryService: pass projectId, ' +
         'set GOOGLE_CLOUD_PROJECT, or give ragCorpus as a full resource name.',
     );
   }
-  if (!location) {
+  if (!rawLocation) {
     throw new Error(
       'location is required for VertexAiRagMemoryService: pass location, ' +
         'set GOOGLE_CLOUD_LOCATION, or give ragCorpus as a full resource name.',
     );
   }
 
+  const projectId = assertSafeGcpProjectId(rawProjectId, 'projectId');
+  const location = assertSafeGcpLocation(rawLocation, 'location');
+
   return {
     projectId,
     location,
-    ragCorpus: isResourceName
-      ? ragCorpus
-      : `projects/${projectId}/locations/${location}/ragCorpora/${ragCorpus}`,
+    ragCorpus: `projects/${projectId}/locations/${location}/ragCorpora/${ragCorpusId}`,
   };
 }
 

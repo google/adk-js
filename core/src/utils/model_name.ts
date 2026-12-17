@@ -4,22 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getBooleanEnvVar} from './env_aware_utils.js';
+import {isEnvEnabled} from './env_aware_utils.js';
 
 const MODEL_NAME_PATTERN =
   '^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$';
 
+const MODELS_PREFIX = 'models/';
+
+const GEMINI_1_NAME_PATTERN = /^gemini-1\.\d/;
+
 /**
  * Extract the actual model name from either simple or path-based format.
  *
- * @param modelString Either a simple model name like "gemini-2.5-pro" or
- *     a path-based model name like "projects/.../models/gemini-2.0-flash-001"
+ * @param modelString Either a simple model name like "gemini-2.5-pro", a
+ *     `models/`-prefixed name like "models/gemini-2.5-pro", or a path-based
+ *     model name like "projects/.../models/gemini-2.0-flash-001"
  * @return The extracted model name (e.g., "gemini-2.5-pro")
  */
 export function extractModelName(modelString: string): string {
   const match = modelString.match(MODEL_NAME_PATTERN);
   if (match) {
     return match[1];
+  }
+
+  if (modelString.startsWith(MODELS_PREFIX)) {
+    return modelString.slice(MODELS_PREFIX.length);
   }
 
   // If it's not a path-based model, return as-is (simple model name)
@@ -32,10 +41,12 @@ export function extractModelName(modelString: string): string {
  * @param modelString Either a simple model name or path - based model name
  * @return true if it's a Gemini model, false otherwise.
  */
-export function isGeminiModel(modelString: string): boolean {
-  const modelName = extractModelName(modelString);
+export function isGeminiModel(modelString: string | undefined): boolean {
+  if (!modelString) {
+    return false;
+  }
 
-  return modelName.startsWith('gemini-');
+  return extractModelName(modelString).startsWith('gemini-');
 }
 
 interface ParsedVersion {
@@ -60,38 +71,53 @@ function parseVersion(versionString: string): ParsedVersion {
 }
 
 /**
- * Check if the model is a Gemini 1.x model using regex patterns.
+ * Returns the major version of a `gemini-*` model.
+ *
+ * @param modelString Either a simple model name or path-based model name.
+ * @return The major version, or `undefined` when the model is not a Gemini
+ *     model or its version is not numeric (for example `gemini-flash-latest`).
+ */
+export function getGeminiMajorVersion(
+  modelString: string | undefined,
+): number | undefined {
+  if (!modelString) {
+    return undefined;
+  }
+  const modelName = extractModelName(modelString);
+  if (!modelName.startsWith('gemini-')) {
+    return undefined;
+  }
+  const versionString = modelName.slice('gemini-'.length).split('-', 1)[0];
+  const parsedVersion = parseVersion(versionString);
+  return parsedVersion.valid ? parsedVersion.major : undefined;
+}
+
+/**
+ * Check if the model is a Gemini 1.x model.
+ *
+ * Only a `gemini-1.<digit>` version matches, so `gemini-10.0-pro` and
+ * `gemini-1-pro` are not Gemini 1.x models.
  *
  * @param modelString Either a simple model name or path - based model name
  * @return true if it's a Gemini 1.x model, false otherwise.
  */
-export function isGemini1Model(modelString: string): boolean {
-  const modelName = extractModelName(modelString);
-
-  return modelName.startsWith('gemini-1');
-}
-
-/**
- * Check if the model is a Gemini 2.x model using regex patterns.
- *
- * @param modelString Either a simple model name or path - based model name
- * @return true if it's a Gemini 2.x model, false otherwise.
- */
-export function isGemini2OrAbove(modelString: string): boolean {
+export function isGemini1Model(modelString: string | undefined): boolean {
   if (!modelString) {
     return false;
   }
 
-  const modelName = extractModelName(modelString);
+  return GEMINI_1_NAME_PATTERN.test(extractModelName(modelString));
+}
 
-  if (!modelName.startsWith('gemini-')) {
-    return false;
-  }
-
-  const versionString = modelName.slice('gemini-'.length).split('-', 1)[0];
-
-  const parsedVersion = parseVersion(versionString);
-  return parsedVersion.valid && parsedVersion.major >= 2;
+/**
+ * Check if the model is a Gemini 2.0 or newer model using semantic versions.
+ *
+ * @param modelString Either a simple model name or path-based model name.
+ * @return true if it's a Gemini 2.0+ model, false otherwise.
+ */
+export function isGemini2OrAbove(modelString: string | undefined): boolean {
+  const major = getGeminiMajorVersion(modelString);
+  return major !== undefined && major >= 2;
 }
 
 /**
@@ -152,8 +178,11 @@ export function isGemini3xFlashLive(modelString: string | undefined): boolean {
 }
 
 /**
- * Returns True when Gemini model-id validation should be bypassed.
+ * Returns `true` when Gemini model-id validation should be bypassed.
+ *
+ * The check is bypassed when `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is `1`,
+ * `true`, `yes` or `on`, ignoring case and surrounding whitespace.
  */
 export function isGeminiModelIdCheckDisabled(): boolean {
-  return getBooleanEnvVar('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
+  return isEnvEnabled('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
 }

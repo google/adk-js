@@ -6,6 +6,7 @@
 import * as esbuild from 'esbuild';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import ts from 'typescript';
 import {describe, expect, it} from 'vitest';
 
 /**
@@ -33,6 +34,28 @@ async function collectJsFiles(dir: string): Promise<string[]> {
   };
   await walk(dir);
   return out;
+}
+
+async function collectRelativeWebBundleFiles(
+  entryFile: string,
+): Promise<string[]> {
+  const visited = new Set<string>();
+  const queue = [path.resolve(entryFile)];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || visited.has(current)) {
+      continue;
+    }
+    visited.add(current);
+    const source = await fs.readFile(current, 'utf8');
+    const {importedFiles} = ts.preProcessFile(source, true, true);
+    for (const {fileName} of importedFiles) {
+      if (fileName.startsWith('./') || fileName.startsWith('../')) {
+        queue.push(path.resolve(path.dirname(current), fileName));
+      }
+    }
+  }
+  return [...visited];
 }
 
 describe('web build output', () => {
@@ -73,5 +96,35 @@ describe('web build output', () => {
       }
     }
     expect(unparseable).toEqual([]);
+  });
+
+  it('exports StaleSessionError and isStaleSessionError without bundling @mikro-orm', async () => {
+    const pkg = JSON.parse(
+      await fs.readFile(
+        path.join(process.cwd(), 'core', 'package.json'),
+        'utf8',
+      ),
+    ) as {browser?: string};
+    expect(pkg.browser).toBeDefined();
+    if (!pkg.browser) {
+      throw new Error('core/package.json is missing browser field');
+    }
+    const target = path.join(process.cwd(), 'core', pkg.browser);
+    const bundleFiles = await collectRelativeWebBundleFiles(target);
+    expect(bundleFiles.length).toBeGreaterThan(1);
+
+    const fileSources = await Promise.all(
+      bundleFiles.map(async (file) => ({
+        file,
+        source: await fs.readFile(file, 'utf8'),
+      })),
+    );
+    const combinedSource = fileSources.map(({source}) => source).join('\n');
+
+    expect(combinedSource).toContain('StaleSessionError');
+    expect(combinedSource).toContain('isStaleSessionError');
+    for (const {file, source} of fileSources) {
+      expect(source, path.relative(WEB_DIST, file)).not.toContain('@mikro-orm');
+    }
   });
 });

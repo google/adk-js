@@ -14,9 +14,47 @@ import {
   LlmAgent,
   PluginManager,
   RestApiTool,
+  ServiceAccount,
 } from '@google/adk';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {OpenAPIV3} from 'openapi-types';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
+
+function createTestServiceAccount(): ServiceAccount {
+  return {
+    serviceAccountCredential: {
+      type: 'service_account',
+      projectId: 'project-id',
+      privateKeyId: 'private-key-id',
+      privateKey: 'private-key',
+      clientEmail: 'test@example.iam.gserviceaccount.com',
+      clientId: 'client-id',
+      authUri: 'https://accounts.google.com/o/oauth2/auth',
+      tokenUri: 'https://oauth2.googleapis.com/token',
+      authProviderX509CertUrl: 'https://www.googleapis.com/oauth2/v1/certs',
+      clientX509CertUrl:
+        'https://www.googleapis.com/robot/v1/metadata/x509/test',
+      universeDomain: 'googleapis.com',
+    },
+    scopes: ['scope1', 'scope2'],
+  };
+}
 
 function createTestRestApiTool(): RestApiTool {
   const endpoint = {
@@ -120,6 +158,63 @@ describe('GoogleApiTool', () => {
       },
     });
   });
+
+  it('configures service account credentials and OAuth2 clientCredentials scheme on the wrapped RestApiTool', () => {
+    const restApiTool = createTestRestApiTool();
+    const schemeSpy = vi.spyOn(restApiTool, 'configureAuthScheme');
+    const credentialSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
+    const googleApiTool = new GoogleApiTool(restApiTool);
+    const serviceAccount = createTestServiceAccount();
+
+    googleApiTool.configureSaAuth(serviceAccount);
+
+    expect(schemeSpy).toHaveBeenCalledTimes(1);
+    expect(schemeSpy).toHaveBeenCalledWith({
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
+    });
+    expect(credentialSpy).toHaveBeenCalledTimes(1);
+    expect(credentialSpy).toHaveBeenCalledWith({
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      serviceAccount,
+    });
+  });
+
+  it('restores the initial OpenID Connect auth scheme when configureAuth follows configureSaAuth', async () => {
+    const restApiTool = createTestRestApiTool();
+    const oidcScheme: OpenAPIV3.OpenIdSecurityScheme = {
+      type: 'openIdConnect',
+      openIdConnectUrl:
+        'https://accounts.google.com/.well-known/openid-configuration',
+    };
+    restApiTool.configureAuthScheme(oidcScheme);
+    const schemeSpy = vi.spyOn(restApiTool, 'configureAuthScheme');
+    const credentialSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
+    const googleApiTool = new GoogleApiTool(restApiTool, {
+      serviceAccount: createTestServiceAccount(),
+    });
+
+    schemeSpy.mockClear();
+    credentialSpy.mockClear();
+
+    googleApiTool.configureAuth('restored-client-id', 'restored-client-secret');
+
+    expect(schemeSpy).toHaveBeenCalledTimes(1);
+    expect(schemeSpy).toHaveBeenCalledWith(oidcScheme);
+    expect(credentialSpy).toHaveBeenCalledTimes(1);
+    expect(credentialSpy).toHaveBeenCalledWith({
+      authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+      oauth2: {
+        clientId: 'restored-client-id',
+        clientSecret: 'restored-client-secret',
+      },
+    });
+  });
 });
 
 describe('GoogleApiTool constructor options', () => {
@@ -146,6 +241,61 @@ describe('GoogleApiTool constructor options', () => {
     });
   });
 
+  it('configures service account credentials when serviceAccount is provided in constructor options', () => {
+    const restApiTool = createTestRestApiTool();
+    const schemeSpy = vi.spyOn(restApiTool, 'configureAuthScheme');
+    const credentialSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
+    const serviceAccount = createTestServiceAccount();
+
+    const googleApiTool = new GoogleApiTool(restApiTool, {serviceAccount});
+
+    expect(isGoogleApiTool(googleApiTool)).toBe(true);
+    expect(schemeSpy).toHaveBeenCalledTimes(1);
+    expect(schemeSpy).toHaveBeenCalledWith({
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
+    });
+    expect(credentialSpy).toHaveBeenCalledTimes(1);
+    expect(credentialSpy).toHaveBeenCalledWith({
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      serviceAccount,
+    });
+  });
+
+  it('prefers serviceAccount over clientId and clientSecret when both are provided in constructor options', () => {
+    const restApiTool = createTestRestApiTool();
+    const schemeSpy = vi.spyOn(restApiTool, 'configureAuthScheme');
+    const credentialSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
+    const serviceAccount = createTestServiceAccount();
+
+    new GoogleApiTool(restApiTool, {
+      clientId: 'ctor-client-id',
+      clientSecret: 'ctor-client-secret',
+      serviceAccount,
+    });
+
+    expect(schemeSpy).toHaveBeenCalledTimes(1);
+    expect(schemeSpy).toHaveBeenCalledWith({
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
+    });
+    expect(credentialSpy).toHaveBeenCalledTimes(1);
+    expect(credentialSpy).toHaveBeenCalledWith({
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      serviceAccount,
+    });
+  });
+
   it('does not overwrite credentials when constructor options are omitted or empty', () => {
     const restApiTool = createTestRestApiTool();
     const configureSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
@@ -154,5 +304,49 @@ describe('GoogleApiTool constructor options', () => {
     new GoogleApiTool(restApiTool, {});
 
     expect(configureSpy).not.toHaveBeenCalled();
+  });
+
+  it('calls setDefaultHeaders when additionalHeaders is provided and sends them on runAsync', async () => {
+    const restApiTool = createTestRestApiTool();
+    const setDefaultHeadersSpy = vi.spyOn(restApiTool, 'setDefaultHeaders');
+    const configureSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
+    const additionalHeaders = {'developer-token': 'test-token'};
+
+    const googleApiTool = new GoogleApiTool(restApiTool, {additionalHeaders});
+
+    expect(setDefaultHeadersSpy).toHaveBeenCalledTimes(1);
+    expect(setDefaultHeadersSpy).toHaveBeenCalledWith(additionalHeaders);
+    expect(configureSpy).not.toHaveBeenCalled();
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary', summary: 'Primary'})),
+      );
+
+    const result = await googleApiTool.runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({id: 'primary', summary: 'Primary'});
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://www.googleapis.com/calendar/v3/calendars/primary',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({'developer-token': 'test-token'}),
+      }),
+    );
+  });
+
+  it('does not call setDefaultHeaders when additionalHeaders is omitted or empty', () => {
+    const restApiTool = createTestRestApiTool();
+    const setDefaultHeadersSpy = vi.spyOn(restApiTool, 'setDefaultHeaders');
+
+    new GoogleApiTool(restApiTool);
+    new GoogleApiTool(restApiTool, {});
+    new GoogleApiTool(restApiTool, {additionalHeaders: {}});
+
+    expect(setDefaultHeadersSpy).not.toHaveBeenCalled();
   });
 });

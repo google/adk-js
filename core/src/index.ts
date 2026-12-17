@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {registerDefaultServiceAccountExchanger} from './auth/credential_manager.js';
+import {DiscoveryEngineSearchTool} from './tools/discovery_engine_search_tool.js';
+import {
+  createGoogleSearchAgent,
+  GoogleSearchAgentTool,
+} from './tools/google_search_agent_tool.js';
+import {registerGoogleSearchAgentToolFactory} from './tools/google_search_tool.js';
+import {ServiceAccountCredentialExchanger} from './tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
+import {registerDiscoveryEngineSearchTool} from './tools/vertex_ai_search_tool.js';
 import {installNodeLogger} from './utils/logger_node.js';
 
 // The Node entry point installs the winston-backed logger. `utils/logger.ts`
@@ -13,15 +22,53 @@ import {installNodeLogger} from './utils/logger_node.js';
 // must log through the `logger` facade instead of holding the result of
 // `getLogger()`.
 installNodeLogger();
+// Register Node-only and search wrapper factories so bundled runtimes
+// resolve them without dynamic imports (keeping `index_web.ts` free of
+// `node:crypto` and `google-auth-library` and avoiding a static
+// `LlmAgent` <-> `AgentTool` cycle).
+registerDefaultServiceAccountExchanger(
+  () => new ServiceAccountCredentialExchanger(),
+);
+registerDiscoveryEngineSearchTool(DiscoveryEngineSearchTool);
+registerGoogleSearchAgentToolFactory(
+  (model) =>
+    new GoogleSearchAgentTool({
+      agent: createGoogleSearchAgent(model),
+    }),
+);
 
 // Also available as `@google/adk/a2a`, which does not evaluate the rest of
 // this barrel.
 export * from './a2a/index.js';
 export {InvocationContext} from './agents/invocation_context.js';
 export type {WorkflowInstructionScope} from './agents/invocation_context.js';
+export {
+  isMcpInstructionProvider,
+  McpInstructionProvider,
+} from './agents/mcp_instruction_provider.js';
+export type {
+  McpInstructionProviderOptions,
+  McpPromptArgumentsProvider,
+} from './agents/mcp_instruction_provider.js';
 export {FileArtifactService} from './artifacts/file_artifact_service.js';
 export {GcsArtifactService} from './artifacts/gcs_artifact_service.js';
 export {getArtifactServiceFromUri} from './artifacts/registry.js';
+export {
+  bearerTokenAuthenticator,
+  extractBearerToken,
+  googleIapAuthenticator,
+  googleIdTokenAuthenticator,
+  isUserAuthorizedForTarget,
+  timingSafeEqualStrings,
+} from './auth/server_auth.js';
+export type {
+  AdkRequestAuthenticator,
+  AuthenticatedCaller,
+  AuthRequestLike,
+  BearerTokenAuthenticatorOptions,
+  GoogleIapAuthenticatorOptions,
+  GoogleIdTokenAuthenticatorOptions,
+} from './auth/server_auth.js';
 export {
   AgentEngineSandboxCodeExecutor,
   type AgentEngineSandboxCodeExecutorOptions,
@@ -31,6 +78,11 @@ export {
   ContainerCodeExecutor,
   type ContainerCodeExecutorOptions,
 } from './code_executors/container_code_executor.js';
+export {
+  GkeCodeExecutor,
+  isGkeCodeExecutor,
+  type GkeCodeExecutorOptions,
+} from './code_executors/gke_code_executor.js';
 export {
   UnsafeLocalCodeExecutor,
   type UnsafeLocalCodeExecutorOptions,
@@ -46,13 +98,13 @@ export {
   DebugLoggingPlugin,
   isDebugLoggingPlugin,
 } from './plugins/debug_logging_plugin.js';
-export {
-  DatabaseSessionService,
-  isStaleSessionError,
-  StaleSessionError,
-} from './sessions/database_session_service.js';
+export {DatabaseSessionService} from './sessions/database_session_service.js';
 export type {DatabaseSessionServiceOptions} from './sessions/database_session_service.js';
 export {getSessionServiceFromUri} from './sessions/registry.js';
+export {
+  isSqliteSessionService,
+  SqliteSessionService,
+} from './sessions/sqlite_session_service.js';
 export {VertexAiSessionService} from './sessions/vertex_ai_session_service.js';
 export type {
   VertexAiCreateSessionRequest,
@@ -120,15 +172,30 @@ export {
   IntegrationConnectorTool,
   type IntegrationConnectorToolOptions,
 } from './tools/application_integration_tool/integration_connector_tool.js';
+export {
+  DiscoveryEngineSearchTool,
+  isDiscoveryEngineSearchTool,
+} from './tools/discovery_engine_search_tool.js';
+export type {
+  DiscoveryEngineSearchChunkItem,
+  DiscoveryEngineSearchClient,
+  DiscoveryEngineSearchDocumentMetadata,
+  DiscoveryEngineSearchRequest,
+  DiscoveryEngineSearchResponse,
+  DiscoveryEngineSearchResultEntry,
+  DiscoveryEngineSearchResultItem,
+  DiscoveryEngineSearchToolOptions,
+  DiscoveryEngineToolResult,
+} from './tools/discovery_engine_search_tool.js';
 export {LOAD_WEB_PAGE, loadWebPage} from './tools/load_web_page.js';
 export type {LoadWebPageOptions} from './tools/load_web_page.js';
 export {
   credentialToParam,
-  dictToAuthScheme,
   INTERNAL_AUTH_PREFIX,
-  openidDictToSchemeCredential,
+  openidRecordToSchemeCredential,
   openidUrlToSchemeCredential,
-  serviceAccountDictToSchemeCredential,
+  recordToAuthScheme,
+  serviceAccountRecordToSchemeCredential,
   serviceAccountSchemeCredential,
   tokenToSchemeCredential,
 } from './tools/openapi_tool/auth/auth_helpers.js';
@@ -178,6 +245,7 @@ export {FilesRetrieval} from './tools/retrieval/files_retrieval.js';
 export type {
   FilesRetrievalConstructorParams,
   FilesRetrievalParams,
+  LlamaIndexEmbeddingModel,
 } from './tools/retrieval/files_retrieval.js';
 export {LoadSkillResourceTool} from './tools/skill/load_skill_resource_tool.js';
 export {
@@ -187,21 +255,34 @@ export {
 export {RunSkillScriptTool} from './tools/skill/run_skill_script_tool.js';
 export {SkillToolset} from './tools/skill/skill_toolset.js';
 export type {JsonObject} from './utils/json_utils.js';
+export {validatePathSegment} from './utils/resource_name_validation.js';
 
 export * from './integrations/agent_registry/agent_registry.js';
-export * from './telemetry/google_cloud.js';
-export * from './telemetry/setup.js';
+export {runWithAgentEngineContext} from './telemetry/export/agent_engine.js';
+export {
+  agentRuntimeRequestHooks,
+  type AgentRuntimeRequestHooks,
+} from './telemetry/export/agent_runtime.js';
+export * from './telemetry/export/google_cloud.js';
+export * from './telemetry/export/setup.js';
 export * from './tools/google_api_tool/index.js';
 // Also available as `@google/adk/tools/mcp`, which does not evaluate the rest
 // of this barrel.
 export {
+  convertEvalSetToSchema,
   DEFAULT_CRITERIA,
   EVAL_SESSION_ID_PREFIX,
   EvalStatus,
   getEvaluationCriteriaOrDefault,
+  getRegisteredEvalMetrics,
   getRootAgent,
+  loadEvalSetFromFile,
+  LocalEvalSetResultsManager,
+  LocalEvalSetsManager,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
+  normalizeEvalCase,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
   RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
   runEvals,
@@ -210,17 +291,38 @@ export {
 } from './cli/cli_eval.js';
 export type {
   AddSessionToEvalSetRequest,
+  CreateEvalSetRequest,
+  EvalCaseResult,
   EvalEntry,
   EvalInitialSession,
   EvalMetric,
   EvalMetricResult,
   EvalResult,
   EvalSetItem,
+  EvalSetResult,
+  EvalSetResultsManager,
+  EvalSetsManager,
   InvocationEvalMetricResult,
+  ListEvalResultsResponse,
+  ListEvalSetsResponse,
+  ListMetricsInfoResponse,
+  MetricInfo,
+  MetricInterval,
+  MetricValueInfo,
   RunEvalRequest,
+  RunEvalResponse,
   RunEvalResult,
   RunEvalsOptions,
+  SaveEvalSetResultParams,
 } from './cli/cli_eval.js';
+export {getEvalSetsManager} from './cli/eval_storage.js';
+export type {GetEvalSetsManagerOptions} from './cli/eval_storage.js';
+export {
+  createGcsEvalManagersFromUri,
+  GcsEvalSetResultsManager,
+  GcsEvalSetsManager,
+} from './cli/gcs_eval_managers.js';
+export type {GcsEvalManagers} from './cli/gcs_eval_managers.js';
 export {loadDotenvForAgent, walkToRootUntilFound} from './cli/utils/envs.js';
 export {
   LOGGING_FORMAT,

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Configuration, MikroORM} from '@mikro-orm/core';
+import {Configuration, MikroORM, Utils} from '@mikro-orm/core';
 import {SqliteDriver} from '@mikro-orm/sqlite';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
@@ -18,8 +18,11 @@ import {
   SCHEMA_VERSION_1_JSON,
   SCHEMA_VERSION_KEY,
   STORAGE_KEY_COLUMN_LENGTH,
+  StorageAppState,
   StorageEvent,
   StorageMetadata,
+  StorageSession,
+  StorageUserState,
 } from '../../../src/sessions/db/schema.js';
 import {logger} from '../../../src/utils/logger.js';
 
@@ -54,19 +57,32 @@ describe('operations', () => {
         entities: ENTITIES,
       });
 
-      const eventProperties = orm.getMetadata().get(StorageEvent)
-        .properties as Record<string, {length?: number}>;
-      const keyProperties = ['id', 'appName', 'userId', 'sessionId'];
+      const eventMeta = orm.getMetadata().get(StorageEvent);
+      expect(eventMeta.properties.session.joinColumns).toEqual([
+        'session_id',
+        'app_name',
+        'user_id',
+      ]);
 
-      for (const keyProperty of keyProperties) {
-        expect(eventProperties[keyProperty].length).toBe(
-          STORAGE_KEY_COLUMN_LENGTH,
-        );
+      const primaryKeyColumnLengths: number[] = [];
+      for (const prop of eventMeta.getPrimaryProps()) {
+        expect(prop.persist).not.toBe(false);
+        if (prop.targetMeta) {
+          for (const targetProp of prop.targetMeta.getPrimaryProps()) {
+            expect(targetProp.length).toBe(STORAGE_KEY_COLUMN_LENGTH);
+            primaryKeyColumnLengths.push(targetProp.length ?? 0);
+          }
+        } else {
+          expect(prop.length).toBe(STORAGE_KEY_COLUMN_LENGTH);
+          primaryKeyColumnLengths.push(prop.length ?? 0);
+        }
       }
 
-      const utf8mb4KeyBytes = keyProperties.reduce((total, keyProperty) => {
-        return total + eventProperties[keyProperty].length! * 4;
-      }, 0);
+      expect(primaryKeyColumnLengths).toHaveLength(4);
+      const utf8mb4KeyBytes = primaryKeyColumnLengths.reduce(
+        (total, length) => total + length * 4,
+        0,
+      );
       expect(utf8mb4KeyBytes).toBeLessThanOrEqual(3072);
     });
 
@@ -79,6 +95,18 @@ describe('operations', () => {
 
       expect(
         orm.getMetadata().get(StorageEvent).properties.timestamp.length,
+      ).toBe(EVENT_TIMESTAMP_PRECISION);
+      expect(
+        orm.getMetadata().get(StorageSession).properties.createTime.length,
+      ).toBe(EVENT_TIMESTAMP_PRECISION);
+      expect(
+        orm.getMetadata().get(StorageSession).properties.updateTime.length,
+      ).toBe(EVENT_TIMESTAMP_PRECISION);
+      expect(
+        orm.getMetadata().get(StorageAppState).properties.updateTime.length,
+      ).toBe(EVENT_TIMESTAMP_PRECISION);
+      expect(
+        orm.getMetadata().get(StorageUserState).properties.updateTime.length,
       ).toBe(EVENT_TIMESTAMP_PRECISION);
     });
   });
@@ -654,6 +682,157 @@ describe('operations', () => {
         getConnectionOptionsFromUri('invalid://user:pass@localhost/db'),
       ).rejects.toThrow('Unsupported database URI');
     });
+
+    it.each([
+      {
+        label: 'postgres via URL parser',
+        uri: 'postgresql://u:p@localhost:5432/db?host=/cloudsql/proj:region:inst&__proto__=polluted&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'postgres via parseSocketUri fallback',
+        uri: 'postgresql://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'mysql via URL parser',
+        uri: 'mysql://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mysql via parseSocketUri fallback',
+        uri: 'mysql://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mariadb via URL parser',
+        uri: 'mariadb://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mariadb via parseSocketUri fallback',
+        uri: 'mariadb://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+    ])(
+      'should filter __proto__ and return plain-object driverOptions when __proto__ query param is present ($label)',
+      async ({
+        uri,
+        expectedExtraKey,
+        expectedExtraValue,
+        expectedSocketPath,
+      }) => {
+        const options = await getConnectionOptionsFromUri(uri);
+        const driverOptions = options.driverOptions;
+
+        expect(driverOptions).toBeDefined();
+        if (!driverOptions) {
+          return;
+        }
+        expect(Object.getPrototypeOf(driverOptions)).toBe(Object.prototype);
+        expect(Reflect.get(driverOptions, 'hasOwnProperty')).toBe(
+          Object.prototype.hasOwnProperty,
+        );
+        expect(String(driverOptions)).toBe('[object Object]');
+        expect(Object.hasOwn(driverOptions, '__proto__')).toBe(false);
+        expect(driverOptions[expectedExtraKey]).toBe(expectedExtraValue);
+        if (expectedSocketPath) {
+          expect(driverOptions['socketPath']).toBe(expectedSocketPath);
+        }
+        expect('polluted' in driverOptions).toBe(false);
+        expect('polluted' in Object.prototype).toBe(false);
+      },
+    );
+
+    it.each([
+      {
+        label: 'postgres via URL parser',
+        uri: 'postgresql://u:p@localhost:5432/db?host=/cloudsql/proj:region:inst&constructor=x&prototype=y&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'postgres via parseSocketUri fallback',
+        uri: 'postgresql://u:p@%2Fcloudsql%2Fproj:region:inst/db?constructor=x&prototype=y&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'mysql via URL parser',
+        uri: 'mysql://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+      {
+        label: 'mysql via parseSocketUri fallback',
+        uri: 'mysql://u:p@%2Fcloudsql%2Fproj:region:inst/db?schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+      {
+        label: 'mariadb via URL parser',
+        uri: 'mariadb://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+      {
+        label: 'mariadb via parseSocketUri fallback',
+        uri: 'mariadb://u:p@%2Fcloudsql%2Fproj:region:inst/db?schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+    ])(
+      'should filter constructor and prototype query params so MikroORM Utils.mergeConfig preserves driverOptions ($label)',
+      async ({
+        uri,
+        expectedExtraKey,
+        expectedExtraValue,
+        expectedSocketPath,
+        expectedSchema,
+      }) => {
+        const options = await getConnectionOptionsFromUri(uri);
+        const driverOptions = options.driverOptions;
+
+        expect(driverOptions).toBeDefined();
+        if (!driverOptions) {
+          return;
+        }
+        expect(Object.getPrototypeOf(driverOptions)).toBe(Object.prototype);
+        expect(Object.hasOwn(driverOptions, 'constructor')).toBe(false);
+        expect(Object.hasOwn(driverOptions, 'prototype')).toBe(false);
+        expect(Utils.isPlainObject(driverOptions)).toBe(true);
+
+        const merged = Utils.mergeConfig<Record<string, unknown>>(
+          {},
+          driverOptions,
+        );
+        expect(merged[expectedExtraKey]).toBe(expectedExtraValue);
+        if (expectedSocketPath) {
+          expect(merged['socketPath']).toBe(expectedSocketPath);
+        }
+        if (expectedSchema) {
+          expect(merged['schema']).toBe(expectedSchema);
+        }
+      },
+    );
   });
 
   describe('ensureDatabaseCreated', () => {
@@ -675,6 +854,195 @@ describe('operations', () => {
 
       // Verify it runs without error
       await expect(ensureDatabaseCreated(orm)).resolves.not.toThrow();
+    });
+
+    it('creates all entity tables on a fresh database and is idempotent on repeat calls', async () => {
+      orm = await MikroORM.init({
+        dbName: ':memory:',
+        driver: SqliteDriver,
+        entities: ENTITIES,
+      });
+
+      await ensureDatabaseCreated(orm);
+
+      const connection = orm.em.getConnection();
+      const rows = (await connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )) as Array<{name: string}>;
+      expect(rows.map((row) => row.name)).toEqual([
+        'adk_internal_metadata',
+        'app_states',
+        'events',
+        'sessions',
+        'user_states',
+      ]);
+
+      const createSpy = vi.spyOn(orm.schema, 'create');
+      const updateSpy = vi.spyOn(orm.schema, 'update');
+
+      await expect(ensureDatabaseCreated(orm)).resolves.not.toThrow();
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      createSpy.mockRestore();
+      updateSpy.mockRestore();
+    });
+
+    it('creates only missing tables without altering existing table definitions', async () => {
+      orm = await MikroORM.init({
+        dbName: ':memory:',
+        driver: SqliteDriver,
+        entities: ENTITIES,
+      });
+
+      const connection = orm.em.getConnection();
+      const customSessionsSql =
+        'CREATE TABLE `sessions` (`id` varchar(128) NOT NULL, `app_name` varchar(128) NOT NULL, `user_id` varchar(128) NOT NULL, `state` text NOT NULL, `create_time` datetime NOT NULL, `update_time` datetime NOT NULL, `legacy_extra` text NULL, PRIMARY KEY (`id`, `app_name`, `user_id`))';
+      await connection.execute(customSessionsSql);
+
+      const previousSkipTables = orm.config.get('schemaGenerator').skipTables;
+      const updateSpy = vi.spyOn(orm.schema, 'update');
+
+      await ensureDatabaseCreated(orm);
+
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(orm.config.get('schemaGenerator').skipTables).toEqual(
+        previousSkipTables,
+      );
+
+      const tables = (await connection.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )) as Array<{name: string; sql: string}>;
+      expect(tables.map((row) => row.name)).toEqual([
+        'adk_internal_metadata',
+        'app_states',
+        'events',
+        'sessions',
+        'user_states',
+      ]);
+      const sessionsTable = tables.find((row) => row.name === 'sessions');
+      expect(sessionsTable?.sql).toBe(customSessionsSql);
+
+      updateSpy.mockRestore();
+    });
+
+    describe('with MsSqlDriver and a custom schema', () => {
+      async function initMsSqlOrm(
+        listedTables: Array<{table_name: string; schema_name: string}>,
+      ) {
+        const {MsSqlDriver} =
+          await vi.importActual<typeof import('@mikro-orm/mssql')>(
+            '@mikro-orm/mssql',
+          );
+        orm = await MikroORM.init({
+          driver: MsSqlDriver,
+          dbName: 'adk',
+          schema: 'adk',
+          entities: ENTITIES,
+        });
+        vi.spyOn(orm.schema, 'ensureDatabase').mockResolvedValue(true);
+        const executeSpy = vi
+          .spyOn(orm.driver.getConnection(), 'execute')
+          .mockResolvedValue(listedTables as never);
+        return executeSpy;
+      }
+
+      it('lists tables in one query and skips create when all tables exist', async () => {
+        const executeSpy = await initMsSqlOrm(
+          [
+            'adk_internal_metadata',
+            'app_states',
+            'events',
+            'sessions',
+            'user_states',
+          ].map((name) => ({table_name: name, schema_name: 'adk'})),
+        );
+        const createSpy = vi.spyOn(orm.schema, 'create').mockResolvedValue();
+
+        await ensureDatabaseCreated(orm);
+
+        expect(createSpy).not.toHaveBeenCalled();
+        expect(executeSpy).toHaveBeenCalledTimes(1);
+        const listSql = String(executeSpy.mock.calls[0][0]);
+        expect(listSql).toContain('sys.tables');
+        expect(listSql).not.toContain('information_schema');
+      });
+
+      it('creates missing tables in the custom schema and skips only schema-qualified existing tables', async () => {
+        const executeSpy = await initMsSqlOrm([
+          {table_name: 'sessions', schema_name: 'adk'},
+          // The same table name in another schema does not count as existing.
+          {table_name: 'events', schema_name: 'dbo'},
+        ]);
+        let skipTablesDuringCreate: unknown[] | undefined;
+        let createSql = '';
+        const createSpy = vi
+          .spyOn(orm.schema, 'create')
+          .mockImplementation(async () => {
+            skipTablesDuringCreate = [
+              ...(orm.config.get('schemaGenerator').skipTables ?? []),
+            ];
+            createSql = await orm.schema.getCreateSchemaSQL();
+          });
+        const previousSkipTables = orm.config.get('schemaGenerator').skipTables;
+
+        await ensureDatabaseCreated(orm);
+
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        expect(executeSpy).toHaveBeenCalledTimes(1);
+        expect(skipTablesDuringCreate).toEqual(['adk.sessions']);
+        expect(createSql).toContain('create table [adk].[events]');
+        expect(createSql).toContain('create table [adk].[app_states]');
+        expect(createSql).toContain('create table [adk].[user_states]');
+        expect(createSql).toContain(
+          'create table [adk].[adk_internal_metadata]',
+        );
+        expect(createSql).not.toContain('create table [adk].[sessions]');
+        expect(orm.config.get('schemaGenerator').skipTables).toEqual(
+          previousSkipTables,
+        );
+      });
+    });
+
+    it('checks tables in a MySQL schema outside the current database with tableExists', async () => {
+      const {MySqlDriver} =
+        await vi.importActual<typeof import('@mikro-orm/mysql')>(
+          '@mikro-orm/mysql',
+        );
+      orm = await MikroORM.init({
+        driver: MySqlDriver,
+        dbName: 'adk',
+        schema: 'other',
+        entities: ENTITIES,
+      });
+      vi.spyOn(orm.schema, 'ensureDatabase').mockResolvedValue(true);
+      const executeSpy = vi
+        .spyOn(orm.driver.getConnection(), 'execute')
+        .mockImplementation((async (sql: string) => {
+          // The table listing covers only the current database.
+          if (sql.includes('table_schema = schema()')) {
+            return [{table_name: 'sessions', schema_name: null}];
+          }
+          if (
+            sql.includes("table_schema = 'other'") &&
+            sql.includes("table_name = 'sessions'")
+          ) {
+            return [{1: 1}];
+          }
+          return [];
+        }) as never);
+      let skipTablesDuringCreate: unknown[] | undefined;
+      vi.spyOn(orm.schema, 'create').mockImplementation(async () => {
+        skipTablesDuringCreate = [
+          ...(orm.config.get('schemaGenerator').skipTables ?? []),
+        ];
+      });
+
+      await ensureDatabaseCreated(orm);
+
+      expect(skipTablesDuringCreate).toEqual(['other.sessions']);
+      // One listing query, then one `tableExists` query per entity table.
+      expect(executeSpy).toHaveBeenCalledTimes(1 + ENTITIES.length);
     });
   });
 

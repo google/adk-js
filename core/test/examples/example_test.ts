@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   BaseExampleProvider,
@@ -191,4 +192,25 @@ describe('vertex_ai_example_store (v0.1.0 parity)', () => {
     expect(si).toContain("get_weather(city='London', unit='celsius')");
     expect(si).toContain('It is 15C and cloudy in London.');
   });
+
+  it.each([
+    '',
+    'projects/my-project/locations/us-central1/otherCollection/my-store',
+    'projects/my-project/locations/us-central1/exampleStores/my-store/extra',
+    'projects/my-project/locations/us-central1/exampleStores',
+    'projects/../locations/us-central1/exampleStores/my-store',
+    'projects/my-project/locations/evil.example#/exampleStores/my-store',
+    'projects/my-project/locations/us-central1/exampleStores/my-store?x=1',
+    'projects/my-project/locations/us-central1/exampleStores/my-store#frag',
+    'projects/my-project/locations/us-central1/exampleStores/my-store:search',
+    'projects/my-project/locations/us-central1/exampleStores/..',
+    `projects/${'a'.repeat(230)}/locations/us-central1/exampleStores/my-store`,
+  ])(
+    'rejects malformed examplesStoreName %j in constructor with InputValidationError',
+    (badName) => {
+      expect(() => new VertexAiExampleStore(badName, apiClient)).toThrow(
+        InputValidationError,
+      );
+    },
+  );
 });

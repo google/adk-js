@@ -12,8 +12,14 @@ import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {Session} from '../sessions/session.js';
 import {camelCaseKeys} from '../utils/case_utils.js';
 import {logger} from '../utils/logger.js';
-import {AdkMetadataKeys} from './metadata_converter_utils.js';
-import {toA2AParts} from './part_converter_utils.js';
+import {
+  A2A_METADATA_KEY_PREFIX,
+  AdkMetadataKeys,
+} from './metadata_converter_utils.js';
+import {
+  type GenAIPartToA2APartConverter,
+  toA2AParts,
+} from './part_converter_utils.js';
 
 export interface UserFunctionCall {
   response: AdkEvent;
@@ -23,16 +29,18 @@ export interface UserFunctionCall {
 
 /**
  * Returns a UserFunctionCall when the event at `index` contains a
- * FunctionResponse that can be traced back to a preceding FunctionCall event.
+ * FunctionResponse that can be traced back to this agent's FunctionCall event.
  *
  * @param session - The session whose event history to inspect.
  * @param index - Index of the candidate event to examine.
+ * @param agentName - The remote agent whose pending task to resume.
  * @returns The matching `UserFunctionCall`, or `undefined` if the event at
  *   `index` is not a user function-response event or has no preceding call.
  */
 export function getUserFunctionCallAt(
   session: Session,
   index: number,
+  agentName: string,
 ): UserFunctionCall | undefined {
   const events = session.events;
   if (index < 0 || index >= events.length) {
@@ -44,20 +52,27 @@ export function getUserFunctionCallAt(
     return undefined;
   }
 
-  const fnCallId = getFunctionResponseCallId(candidate);
-  if (!fnCallId) {
+  const fnCallIds = candidate.content?.parts
+    ?.map((part) => part.functionResponse?.id)
+    .filter((id): id is string => !!id);
+  if (!fnCallIds?.length) {
     return undefined;
   }
 
   for (let i = index - 1; i >= 0; i--) {
     const request = events[i];
-    if (!isFunctionCallEvent(request, fnCallId)) {
+    if (
+      request.author !== agentName ||
+      !fnCallIds.some((callId) => isFunctionCallEvent(request, callId))
+    ) {
       continue;
     }
 
     const metadata = request.customMetadata || {};
-    const taskId = (metadata[AdkMetadataKeys.TASK_ID] as string) || '';
-    const contextId = (metadata[AdkMetadataKeys.CONTEXT_ID] as string) || '';
+    const rawTaskId = metadata[AdkMetadataKeys.TASK_ID];
+    const rawContextId = metadata[AdkMetadataKeys.CONTEXT_ID];
+    const taskId = typeof rawTaskId === 'string' ? rawTaskId : '';
+    const contextId = typeof rawContextId === 'string' ? rawContextId : '';
 
     return {
       response: candidate,
@@ -221,14 +236,17 @@ export function peerRequestedCallIds(
  * bearing part is a request this local agent raised for its own tools, or
  * an answer to one, and must never cross the trust boundary to the peer.
  *
- * The peer-requested exception only applies when the peer's own request
- * event was authored under a non-'user' role: `messageToAdkEvent` sets
- * `author: msg.role === 'user' ? 'user' : agentName`, so a peer that sends
- * its own `adk_request_credential` inside a `role: 'user'` message is
- * classified the same as a local request, and its answer is withheld --
- * the handshake stalls (logged via the drop warning below, not silent),
- * rather than leaking. Nothing in the A2A spec obliges a peer to use a
- * non-user role.
+ * `messageToAdkEvent` now attributes every peer message to the peer
+ * (`author: agentName`) regardless of the `role` the peer claims, so a
+ * peer's own `adk_request_credential` is always classified as peer-requested
+ * and its id lands in `peerRequestedIds`. The exception therefore forwards
+ * the exchanged credential back to the peer that asked for it, which is the
+ * point of the exception: a credential the peer itself requested is not a
+ * local secret crossing the boundary, and withholding it would strand the
+ * peer's handshake. This does widen credential egress compared with the old
+ * behaviour, where a peer that mislabelled its request as `role: 'user'` was
+ * classified as local and had its answer withheld; that path is gone because
+ * a peer can no longer author an event as the local user.
  *
  * An adk_request_credential call carries a serialized AuthConfig in its
  * arguments -- including rawAuthCredential, an OAuth2 client secret or a
@@ -283,14 +301,26 @@ function withoutCredentialParts(
  */
 export function toForwardableA2AParts(
   content: Content | undefined,
-  longRunningToolIds: string[] | undefined,
+  longRunningToolIds: readonly string[] | undefined,
   peerRequestedIds: ReadonlySet<string>,
+  partConverter?: GenAIPartToA2APartConverter,
 ): A2APart[] {
   const scrubbed = withoutCredentialParts(content, peerRequestedIds);
   if (!scrubbed?.parts) {
     return [];
   }
-  return toA2AParts(scrubbed.parts, longRunningToolIds);
+  return toA2AParts(scrubbed.parts, longRunningToolIds, partConverter);
+}
+
+/**
+ * Reports whether the remote agent wrapper raised this error event itself,
+ * so the peer never saw it: it has an error message and no relayed response.
+ */
+function isLocalErrorEvent(event: AdkEvent): boolean {
+  return (
+    !!event.errorMessage &&
+    event.customMetadata?.[`${A2A_METADATA_KEY_PREFIX}response`] === undefined
+  );
 }
 
 /**
@@ -300,11 +330,14 @@ export function toForwardableA2AParts(
  * @param ctx - The current invocation context, used to identify the remote
  *   agent's authored events.
  * @param session - The local session whose event history to diff.
+ * @param partConverter - Optional converter from a GenAI `Part` to one or more
+ *   A2A `Part` values.
  * @returns An object with the missing `parts` and an optional `contextId`.
  */
 export function toMissingRemoteSessionParts(
   ctx: InvocationContext,
   session: Session,
+  partConverter?: GenAIPartToA2APartConverter,
 ): {parts: A2APart[]; contextId?: string} {
   const events = session.events;
   const peerName = requireAgent(ctx).name;
@@ -313,10 +346,11 @@ export function toMissingRemoteSessionParts(
 
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.author === peerName) {
+    if (event.author === peerName && !isLocalErrorEvent(event)) {
       lastRemoteResponseIndex = i;
       const metadata = event.customMetadata || {};
-      contextId = metadata[AdkMetadataKeys.CONTEXT_ID] as string;
+      const rawContextId = metadata[AdkMetadataKeys.CONTEXT_ID];
+      contextId = typeof rawContextId === 'string' ? rawContextId : undefined;
       break;
     }
   }
@@ -350,7 +384,11 @@ export function toMissingRemoteSessionParts(
       continue;
     }
 
-    const parts = toA2AParts(event.content.parts, event.longRunningToolIds);
+    const parts = toA2AParts(
+      event.content.parts,
+      event.longRunningToolIds,
+      partConverter,
+    );
     missingParts.push(...parts);
   }
 

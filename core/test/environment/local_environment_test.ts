@@ -238,6 +238,211 @@ describe('LocalEnvironment', () => {
         /ENOENT/,
       );
     });
+
+    it('rejects reading and writing through an escaping file symlink', async () => {
+      const outsideFile = path.join(tmpRoot, 'outside-secret.txt');
+      await fs.writeFile(outsideFile, 'original-secret');
+      await fs.symlink(outsideFile, path.join(workingDir, 'escape-file.txt'));
+
+      await expect(env.readFile('escape-file.txt')).rejects.toThrow(
+        /escapes working directory/,
+      );
+      await expect(
+        env.writeFile('escape-file.txt', 'overwritten'),
+      ).rejects.toThrow(/escapes working directory/);
+      expect(await fs.readFile(outsideFile, 'utf-8')).toBe('original-secret');
+    });
+
+    it('rejects reading and writing through an escaping directory symlink', async () => {
+      const outsideDir = path.join(tmpRoot, 'outside-dir');
+      await fs.mkdir(outsideDir, {recursive: true});
+      const outsideFile = path.join(outsideDir, 'secret.txt');
+      await fs.writeFile(outsideFile, 'dir-secret');
+      const dirType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fs.symlink(
+        outsideDir,
+        path.join(workingDir, 'escape-dir'),
+        dirType,
+      );
+
+      await expect(
+        env.readFile(path.join('escape-dir', 'secret.txt')),
+      ).rejects.toThrow(/escapes working directory/);
+      await expect(
+        env.writeFile(path.join('escape-dir', 'new.txt'), 'nope'),
+      ).rejects.toThrow(/escapes working directory/);
+      await expect(
+        env.writeFile(
+          path.join('escape-dir', 'nested', 'deep', 'new.txt'),
+          'nope',
+        ),
+      ).rejects.toThrow(/escapes working directory/);
+
+      expect(await fs.readFile(outsideFile, 'utf-8')).toBe('dir-secret');
+      expect(await fs.readdir(outsideDir)).toEqual(['secret.txt']);
+    });
+
+    it('rejects reading and writing through a dangling leaf symlink pointing outside', async () => {
+      const relativeTargetFile = path.join(tmpRoot, 'dangling-rel.txt');
+      const absoluteTargetFile = path.join(tmpRoot, 'dangling-abs.txt');
+      await fs.symlink(
+        path.join('..', 'dangling-rel.txt'),
+        path.join(workingDir, 'dangle-rel-link'),
+      );
+      await fs.symlink(
+        absoluteTargetFile,
+        path.join(workingDir, 'dangle-abs-link'),
+      );
+
+      await expect(env.readFile('dangle-rel-link')).rejects.toThrow(
+        /escapes working directory/,
+      );
+      await expect(
+        env.writeFile('dangle-rel-link', 'escaped-rel'),
+      ).rejects.toThrow(/escapes working directory/);
+      await expect(env.readFile('dangle-abs-link')).rejects.toThrow(
+        /escapes working directory/,
+      );
+      await expect(
+        env.writeFile('dangle-abs-link', 'escaped-abs'),
+      ).rejects.toThrow(/escapes working directory/);
+
+      await expect(fs.access(relativeTargetFile)).rejects.toThrow(/ENOENT/);
+      await expect(fs.access(absoluteTargetFile)).rejects.toThrow(/ENOENT/);
+    });
+
+    it('rejects reading and writing through a dangling directory symlink pointing outside', async () => {
+      const missingOutsideDir = path.join(tmpRoot, 'missing-outside-dir');
+      await fs.symlink(
+        path.join('..', 'missing-outside-dir'),
+        path.join(workingDir, 'dangle-dir'),
+        'dir',
+      );
+
+      await expect(
+        env.readFile(path.join('dangle-dir', 'sub', 'file.txt')),
+      ).rejects.toThrow(/escapes working directory/);
+      await expect(
+        env.writeFile(path.join('dangle-dir', 'sub', 'file.txt'), 'nope'),
+      ).rejects.toThrow(/escapes working directory/);
+      await expect(fs.access(missingOutsideDir)).rejects.toThrow(/ENOENT/);
+    });
+
+    it('allows symlinks whose targets stay inside the working directory', async () => {
+      await env.writeFile('real-file.txt', 'inside-content');
+      await fs.symlink(
+        path.join(workingDir, 'real-file.txt'),
+        path.join(workingDir, 'link-inside.txt'),
+      );
+      const innerDir = path.join(workingDir, 'inner-dir');
+      await fs.mkdir(innerDir, {recursive: true});
+      const dirType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fs.symlink(innerDir, path.join(workingDir, 'inner-link'), dirType);
+
+      expect(decoder.decode(await env.readFile('link-inside.txt'))).toBe(
+        'inside-content',
+      );
+      await env.writeFile('link-inside.txt', 'updated-inside');
+      expect(decoder.decode(await env.readFile('real-file.txt'))).toBe(
+        'updated-inside',
+      );
+
+      await env.writeFile(
+        path.join('inner-link', 'nested', 'note.txt'),
+        'via-dir-link',
+      );
+      expect(
+        decoder.decode(
+          await env.readFile(path.join('inner-dir', 'nested', 'note.txt')),
+        ),
+      ).toBe('via-dir-link');
+    });
+
+    it('allows relative and absolute reads and writes inside a symlinked working directory', async () => {
+      const realWorkspace = path.join(tmpRoot, 'real-ws');
+      const symlinkWorkspace = path.join(tmpRoot, 'sym-ws');
+      await fs.mkdir(realWorkspace, {recursive: true});
+      const dirType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fs.symlink(realWorkspace, symlinkWorkspace, dirType);
+
+      const symlinkEnv = new LocalEnvironment({workingDir: symlinkWorkspace});
+      await symlinkEnv.initialize();
+      try {
+        await symlinkEnv.writeFile(path.join('rel', 'file.txt'), 'rel-data');
+        expect(
+          decoder.decode(
+            await symlinkEnv.readFile(path.join('rel', 'file.txt')),
+          ),
+        ).toBe('rel-data');
+
+        const absInside = path.join(symlinkWorkspace, 'abs', 'file.txt');
+        await symlinkEnv.writeFile(absInside, 'abs-data');
+        expect(decoder.decode(await symlinkEnv.readFile(absInside))).toBe(
+          'abs-data',
+        );
+      } finally {
+        await symlinkEnv.close();
+      }
+    });
+
+    it('rejects child paths under an escaping file symlink as escaping the working directory', async () => {
+      const outsideFile = path.join(tmpRoot, 'outside-regular.txt');
+      await fs.writeFile(outsideFile, 'regular-secret');
+      await fs.symlink(outsideFile, path.join(workingDir, 'escape-regular'));
+
+      await expect(
+        env.readFile(path.join('escape-regular', 'child')),
+      ).rejects.toThrow(/escapes working directory/);
+      await expect(
+        env.writeFile(path.join('escape-regular', 'child'), 'nope'),
+      ).rejects.toThrow(/escapes working directory/);
+      expect(await fs.readFile(outsideFile, 'utf-8')).toBe('regular-secret');
+    });
+
+    it('rejects child paths under an in-workspace regular file with a filesystem error', async () => {
+      await env.writeFile('regular.txt', 'data');
+
+      await expect(
+        env.readFile(path.join('regular.txt', 'child')),
+      ).rejects.toThrow(/ENOTDIR|ENOENT/);
+      await expect(
+        env.writeFile(path.join('regular.txt', 'child'), 'nope'),
+      ).rejects.toThrow(/EEXIST|ENOTDIR|ENOENT/);
+    });
+
+    it('rejects a dangling symlink loop without hanging', async () => {
+      await fs.symlink(
+        ['missing', '..', 'dangle-loop'].join(path.sep),
+        path.join(workingDir, 'dangle-loop'),
+      );
+
+      // POSIX `realpath` returns ENOENT on `missing/..`, so our loop hits
+      // `MAX_SYMLINK_DEPTH`; Windows collapses `missing\..` lexically and
+      // rejects directly in `realpath` with `ELOOP`.
+      const expectedError =
+        process.platform === 'win32'
+          ? /too many.*symbolic links|ELOOP/i
+          : 'Too many levels of symbolic links while resolving path: dangle-loop';
+
+      await expect(env.readFile('dangle-loop')).rejects.toThrow(expectedError);
+      await expect(env.writeFile('dangle-loop', 'data')).rejects.toThrow(
+        expectedError,
+      );
+    });
+
+    it('rejects a direct symlink loop without hanging', async () => {
+      const linkA = path.join(workingDir, 'loop-a');
+      const linkB = path.join(workingDir, 'loop-b');
+      await fs.symlink('loop-b', linkA);
+      await fs.symlink('loop-a', linkB);
+
+      await expect(env.readFile('loop-a')).rejects.toThrow(
+        /too many.*symbolic links|ELOOP/i,
+      );
+      await expect(env.writeFile('loop-a', 'data')).rejects.toThrow(
+        /too many.*symbolic links|ELOOP/i,
+      );
+    });
   });
 
   describe('execute', () => {

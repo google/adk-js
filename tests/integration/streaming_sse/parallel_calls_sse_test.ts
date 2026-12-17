@@ -184,9 +184,15 @@ describe('Parallel function calls under StreamingMode.SSE', () => {
     expect(callEvents(events).filter((e) => e.partial)).toEqual([]);
     expect(callEvents(events)).toHaveLength(1);
     expect(callEvents(storedEvents)).toHaveLength(1);
+    expect(
+      storedEvents.some((e) =>
+        e.content?.parts?.some(
+          (p) => p.thought && p.text === 'Looking up both cities.',
+        ),
+      ),
+    ).toBe(true);
 
     const replayedTurn = [
-      'model: thought Looking up both cities.',
       'model: call get_weather(Paris)+sig-1 | call get_time(Paris) | call get_weather(Lima)',
       'user: response get_weather | response get_time | response get_weather',
     ];

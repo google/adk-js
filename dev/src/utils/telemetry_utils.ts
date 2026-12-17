@@ -5,7 +5,10 @@
  */
 
 import {
+  agentRuntimeRequestHooks,
+  type AgentRuntimeRequestHooks,
   getGcpExporters,
+  getGcpProjectId,
   getGcpResource,
   maybeSetOtelProviders,
   OTelHooks,
@@ -33,6 +36,23 @@ export function hrTimeToNanoseconds(hrTime: HrTime): number {
   return seconds * 1e9 + nanoseconds;
 }
 
+/**
+ * Defines an own data property without invoking inherited setters such as
+ * `Object.prototype.__proto__` on caller-supplied plain objects.
+ */
+function setOwnProperty<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 export class ApiServerSpanExporter implements SpanExporter {
   private traceDict: Record<string, Record<string, unknown>>;
 
@@ -47,6 +67,7 @@ export class ApiServerSpanExporter implements SpanExporter {
     for (const span of spans) {
       if (
         span.name === 'call_llm' ||
+        span.name.startsWith('generate_content') ||
         span.name === 'send_data' ||
         span.name.startsWith('execute_tool')
       ) {
@@ -56,7 +77,7 @@ export class ApiServerSpanExporter implements SpanExporter {
 
         const eventId = attributes['gcp.vertex.agent.event_id'];
         if (eventId) {
-          this.traceDict[eventId as string] = attributes;
+          setOwnProperty(this.traceDict, String(eventId), attributes);
         }
       }
     }
@@ -90,10 +111,13 @@ export class InMemoryExporter implements SpanExporter {
       const sessionId = (attributes['gcp.vertex.agent.session_id'] ??
         attributes['gen_ai.conversation.id']) as string | undefined;
       if (sessionId) {
-        if (!this.traceDict[sessionId]) {
-          this.traceDict[sessionId] = [traceId];
+        const existing = Object.hasOwn(this.traceDict, sessionId)
+          ? this.traceDict[sessionId]
+          : undefined;
+        if (!existing) {
+          setOwnProperty(this.traceDict, sessionId, [traceId]);
         } else {
-          this.traceDict[sessionId].push(traceId);
+          existing.push(traceId);
         }
       }
     }
@@ -110,6 +134,9 @@ export class InMemoryExporter implements SpanExporter {
   }
 
   getFinishedSpans(sessionId: string): ReadableSpan[] {
+    if (!Object.hasOwn(this.traceDict, sessionId)) {
+      return [];
+    }
     const traceIds = this.traceDict[sessionId];
     if (!traceIds || traceIds.length === 0) {
       return [];
@@ -135,13 +162,21 @@ function otelEnvVarsEnabled(): boolean {
   return endpointVars.some((varName) => process.env[varName]);
 }
 
+/**
+ * Sets up the OTel providers for the API server.
+ *
+ * @returns The hooks the server must run around every request, when it
+ *     exports to Google Cloud on Agent Runtime (`GOOGLE_CLOUD_AGENT_ENGINE_ID`
+ *     set); otherwise `undefined`.
+ */
 export async function setupTelemetry(
   otelToCloud: boolean = false,
   internalExporters: SpanProcessor[] = [],
-): Promise<void> {
+): Promise<AgentRuntimeRequestHooks | undefined> {
   if (otelToCloud) {
-    await setupGcpTelemetryExperimental(internalExporters);
-  } else if (otelEnvVarsEnabled()) {
+    return setupGcpTelemetryExperimental(internalExporters);
+  }
+  if (otelEnvVarsEnabled()) {
     await setupTelemetryFromEnvExperimental(internalExporters);
   } else {
     const otelHooks: OTelHooks = {
@@ -149,11 +184,12 @@ export async function setupTelemetry(
     };
     maybeSetOtelProviders([otelHooks]);
   }
+  return undefined;
 }
 
 async function setupGcpTelemetryExperimental(
   internalExporters: SpanProcessor[] = [],
-): Promise<void> {
+): Promise<AgentRuntimeRequestHooks | undefined> {
   const otelHooksToAdd: OTelHooks[] = [];
 
   if (internalExporters.length > 0) {
@@ -162,16 +198,23 @@ async function setupGcpTelemetryExperimental(
     });
   }
 
+  const projectId = await getGcpProjectId();
+
   const gcpExporters = await getGcpExporters({
     enableTracing: true,
-    enableLogging: false,
+    enableLogging: true,
     enableMetrics: true,
+    projectId,
   });
   otelHooksToAdd.push(gcpExporters);
 
-  const otelResource = getGcpResource();
+  const otelResource = await getGcpResource(projectId);
 
   maybeSetOtelProviders(otelHooksToAdd, otelResource);
+
+  return process.env.GOOGLE_CLOUD_AGENT_ENGINE_ID
+    ? agentRuntimeRequestHooks(gcpExporters)
+    : undefined;
 }
 
 async function setupTelemetryFromEnvExperimental(

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {OperationParser, type ApiParameter} from '@google/adk';
+import {OperationParser, RestApiTool, type ApiParameter} from '@google/adk';
 import {OpenAPIV3} from 'openapi-types';
 import {describe, expect, it} from 'vitest';
 
@@ -695,5 +695,276 @@ describe('OperationParser', () => {
       expect(params[0].required).toBe(false);
       expect(parser.getJsonSchema().required).toEqual([]);
     });
+  });
+
+  describe('getDescription', () => {
+    it('should return description when both description and summary are present', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'getPet',
+        description: 'Detailed description of getPet',
+        summary: 'Short summary of getPet',
+        responses: {},
+      };
+      const parser = new OperationParser(op);
+      expect(parser.getDescription()).toBe('Detailed description of getPet');
+    });
+
+    it('should fall back to summary when description is absent', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'getPet',
+        summary: 'Short summary of getPet',
+        responses: {},
+      };
+      const parser = new OperationParser(op);
+      expect(parser.getDescription()).toBe('Short summary of getPet');
+    });
+
+    it('should return an empty string when neither description nor summary is defined', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'getPet',
+        responses: {},
+      };
+      const parser = new OperationParser(op);
+      expect(parser.getDescription()).toBe('');
+    });
+  });
+
+  describe('prototype-safe JSON schema generation', () => {
+    it('should define a "__proto__" parameter as an own property without mutating the prototype', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'protoParamOp',
+        parameters: [
+          {
+            name: '__proto__',
+            in: 'query',
+            required: true,
+            schema: {type: 'string'},
+          },
+        ],
+        responses: {},
+      };
+
+      const schema = new OperationParser(op, {
+        preservePropertyNames: true,
+      }).getJsonSchema();
+      const properties = schema.properties as Record<string, unknown>;
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(properties['__proto__']).toEqual({type: 'string'});
+      expect('type' in properties).toBe(false);
+      expect(schema.required).toEqual(['__proto__']);
+    });
+
+    it('should emit Any type hints for prototype-key parameter and return schema types', () => {
+      const op: OpenAPIV3.OperationObject = JSON.parse(
+        JSON.stringify({
+          operationId: 'protoTypeOp',
+          summary: 'Tests prototype-key schema types',
+          parameters: [
+            {
+              name: 'directParam',
+              in: 'query',
+              schema: {type: 'constructor'},
+            },
+            {
+              name: 'listParam',
+              in: 'query',
+              schema: {type: 'array', items: {type: 'toString'}},
+            },
+          ],
+          responses: {
+            '200': {
+              description: 'Prototype return type',
+              content: {
+                'application/json': {
+                  schema: {type: 'constructor'},
+                },
+              },
+            },
+          },
+        }),
+      );
+
+      const parser = new OperationParser(op);
+
+      expect(parser.getReturnTypeHint()).toBe('Any');
+      expect(parser.getPydocString()).toContain('direct_param (Any): ');
+      expect(parser.getPydocString()).toContain('list_param (List[Any]): ');
+      expect(parser.getPydocString()).toContain(
+        'Returns (Any): Prototype return type',
+      );
+    });
+
+    it('should ignore inherited name and $ref properties when parsing operation entries', () => {
+      const inheritedParam = Object.create({
+        name: 'inheritedParam',
+        in: 'query',
+      }) as OpenAPIV3.ReferenceObject;
+      inheritedParam.$ref = '#/components/parameters/Unresolved';
+
+      const bodySchema = Object.create({
+        $ref: '#/components/schemas/Inherited',
+      }) as OpenAPIV3.SchemaObject;
+      bodySchema.type = 'object';
+      bodySchema.properties = {
+        item: Object.assign(
+          Object.create({
+            $ref: '#/components/schemas/InheritedProp',
+          }) as OpenAPIV3.SchemaObject,
+          {type: 'string' as const},
+        ),
+      };
+
+      const requestBody = Object.create({
+        $ref: '#/components/requestBodies/Inherited',
+      }) as OpenAPIV3.RequestBodyObject;
+      requestBody.content = {'application/json': {schema: bodySchema}};
+
+      const responseSchema = Object.create({
+        $ref: '#/components/schemas/InheritedReturn',
+      }) as OpenAPIV3.SchemaObject;
+      responseSchema.type = 'integer';
+
+      const response = Object.create({
+        $ref: '#/components/responses/Inherited',
+      }) as OpenAPIV3.ResponseObject;
+      response.description = 'Ok';
+      response.content = {'application/json': {schema: responseSchema}};
+
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'ownPropsOp',
+        parameters: [inheritedParam],
+        requestBody,
+        responses: {'200': response},
+      };
+
+      const parser = new OperationParser(op);
+
+      expect(parser.getParameters().map((p) => p.name)).toEqual(['item']);
+      expect(parser.getReturnValue()?.paramSchema.type).toBe('integer');
+    });
+
+    it('should ignore inherited content properties on requestBody and response', () => {
+      const requestBody = Object.create({
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: {inheritedField: {type: 'string'}},
+            },
+          },
+        },
+      }) as OpenAPIV3.RequestBodyObject;
+      const response = Object.create({
+        content: {
+          'application/json': {
+            schema: {type: 'string'},
+          },
+        },
+      }) as OpenAPIV3.ResponseObject;
+      response.description = 'Inherited content only';
+
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'inheritedContentOp',
+        requestBody,
+        responses: {'200': response},
+      };
+
+      const parser = new OperationParser(op);
+
+      expect(parser.getParameters()).toEqual([]);
+      expect(parser.getReturnValue()?.paramSchema).toEqual({});
+    });
+
+    it('should skip non-object boolean property and response schemas', () => {
+      const op: OpenAPIV3.OperationObject = JSON.parse(`{
+        "operationId": "booleanSchemasOp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allowed": true,
+                  "disallowed": false,
+                  "title": {"type": "string"}
+                },
+                "required": ["allowed", "title"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Boolean response schema",
+            "content": {
+              "application/json": {
+                "schema": true
+              }
+            }
+          }
+        }
+      }`);
+
+      const parser = new OperationParser(op);
+      const jsonSchema = parser.getJsonSchema();
+
+      expect(parser.getParameters().map((p) => p.name)).toEqual(['title']);
+      expect(jsonSchema.properties).toEqual({title: {type: 'string'}});
+      expect(jsonSchema.required).toEqual(['title']);
+      expect(parser.getReturnValue()?.paramSchema).toEqual({});
+
+      const tool = new RestApiTool(
+        'booleanSchemasOp',
+        'Skips boolean property schemas',
+        {baseUrl: 'https://api.example.com', path: '/items', method: 'POST'},
+        op,
+      );
+      expect(tool._getDeclaration().parameters?.properties).toEqual({
+        title: {type: 'STRING'},
+      });
+    });
+  });
+
+  describe('empty return schema fallback', () => {
+    it.each<{label: string; responses: OpenAPIV3.ResponsesObject}>([
+      {
+        label: 'only non-2xx responses exist',
+        responses: {'400': {description: 'Client Error'}},
+      },
+      {
+        label: 'responses is empty',
+        responses: {},
+      },
+      {
+        label: 'a 2xx response has empty content',
+        responses: {'200': {description: 'Success', content: {}}},
+      },
+      {
+        label: 'the lowest 2xx response has empty content',
+        responses: {
+          '200': {description: 'Success', content: {}},
+          '201': {
+            description: 'Created',
+            content: {'application/json': {schema: {type: 'string'}}},
+          },
+        },
+      },
+    ])(
+      'should fall back to an empty return schema when $label',
+      ({responses}) => {
+        const parser = new OperationParser({
+          operationId: 'emptyReturnOp',
+          responses,
+        });
+
+        const returnValue = parser.getReturnValue();
+
+        expect(returnValue).toBeDefined();
+        expect(returnValue?.paramSchema).toEqual({});
+        expect(parser.getReturnTypeHint()).toBe('Any');
+      },
+    );
   });
 });

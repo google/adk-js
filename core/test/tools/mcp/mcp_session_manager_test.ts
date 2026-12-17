@@ -16,7 +16,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {SSEClientTransport} from '@modelcontextprotocol/sdk/client/sse.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the manager uses.
 import {logger} from '../../../src/utils/logger.js';
@@ -60,6 +60,15 @@ function trackingHeaders(): Record<string, string> {
 }
 
 describe('MCPSessionManager', () => {
+  beforeEach(() => {
+    vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', undefined);
+    vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY_FEATURES', undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('creates an stdio client', async () => {
     const manager = new MCPSessionManager({
       type: 'StdioConnectionParams',
@@ -79,7 +88,67 @@ describe('MCPSessionManager', () => {
       command: 'test-command',
       args: ['arg1', 'arg2'],
     });
-    expect(client.connect).toHaveBeenCalled();
+    // No timeout is set, so the MCP SDK applies its own default.
+    expect(client.connect).toHaveBeenCalledWith(expect.anything(), {});
+  });
+
+  it('passes a custom stdio timeout in milliseconds when connecting', async () => {
+    const manager = new MCPSessionManager({
+      type: 'StdioConnectionParams',
+      serverParams: {
+        command: 'test-command',
+      },
+      timeout: 12,
+    });
+
+    const client = await manager.createSession();
+
+    expect(client.connect).toHaveBeenCalledWith(expect.anything(), {
+      timeout: 12000,
+    });
+  });
+
+  it('builds request options with a timeout only for stdio with a configured timeout', () => {
+    const controller = new AbortController();
+    const stdioDefault = new MCPSessionManager({
+      type: 'StdioConnectionParams',
+      serverParams: {command: 'test-command'},
+    });
+    expect(stdioDefault.getRequestOptions()).toEqual({});
+    expect(stdioDefault.getRequestOptions()).not.toHaveProperty('timeout');
+    expect(stdioDefault.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
+
+    const stdioCustom = new MCPSessionManager({
+      type: 'StdioConnectionParams',
+      serverParams: {command: 'test-command'},
+      timeout: 15,
+    });
+    expect(stdioCustom.getRequestOptions()).toEqual({timeout: 15000});
+    expect(stdioCustom.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+      timeout: 15000,
+    });
+
+    const httpManager = new MCPSessionManager({
+      type: 'StreamableHTTPConnectionParams',
+      url: 'http://test-url',
+      timeout: 30,
+    });
+    expect(httpManager.getRequestOptions()).toEqual({});
+    expect(httpManager.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
+
+    const sseManager = new MCPSessionManager({
+      type: 'SseConnectionParams',
+      url: 'http://test-sse-url/sse',
+    });
+    expect(sseManager.getRequestOptions()).toEqual({});
+    expect(sseManager.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
   });
 
   it('creates an http client with transport options headers', async () => {
@@ -352,6 +421,150 @@ describe('MCPSessionManager', () => {
     });
   });
 
+  describe('extra session headers', () => {
+    it('adds extra headers to the streamable HTTP transportOptions headers, replacing a caller header in any casing', async () => {
+      const transportOptions = {
+        requestInit: {
+          headers: {'X-Test-Header': 'value', 'Authorization': 'Bearer old'},
+        },
+      };
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url',
+        transportOptions,
+      });
+
+      await manager.createSession({authorization: 'Bearer new'});
+
+      expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-url'),
+        {
+          requestInit: {
+            headers: {
+              'X-Test-Header': 'value',
+              'authorization': 'Bearer new',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+      expect(transportOptions.requestInit.headers).toEqual({
+        'X-Test-Header': 'value',
+        'Authorization': 'Bearer old',
+      });
+    });
+
+    it('adds extra headers to the deprecated streamable HTTP header field', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url',
+        header: {'x-test-header': 'value'},
+      });
+
+      await manager.createSession({'X-API-Key': 'key-1'});
+
+      expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-url'),
+        {
+          requestInit: {
+            headers: {
+              'x-test-header': 'value',
+              'X-API-Key': 'key-1',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('adds extra headers to the SSE headers, replacing a caller header in any casing', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {'x-sse-header': 'sse-value', 'AUTHORIZATION': 'Bearer old'},
+      });
+
+      await manager.createSession({Authorization: 'Bearer new'});
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'x-sse-header': 'sse-value',
+              'Authorization': 'Bearer new',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('adds extra headers to the SSE transportOptions headers', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        transportOptions: {
+          requestInit: {headers: {'x-priority': 'transport-options'}},
+        },
+      });
+
+      await manager.createSession({Authorization: 'Bearer token'});
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'x-priority': 'transport-options',
+              'Authorization': 'Bearer token',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('collapses extra headers that differ only in casing to the later one', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {'Authorization': 'Bearer old'},
+      });
+
+      await manager.createSession({
+        Authorization: 'Bearer first',
+        authorization: 'Bearer second',
+      });
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              authorization: 'Bearer second',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('ignores extra headers for stdio', async () => {
+      const serverParams = {command: 'test-command', args: ['arg1']};
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams,
+      });
+
+      await manager.createSession({Authorization: 'Bearer token'});
+
+      expect(vi.mocked(StdioClientTransport).mock.lastCall).toEqual([
+        {command: 'test-command', args: ['arg1']},
+      ]);
+    });
+  });
+
   it('tracks active sessions and cleans them up', async () => {
     const manager = new MCPSessionManager({
       type: 'StdioConnectionParams',
@@ -609,6 +822,91 @@ describe('MCPSessionManager', () => {
       );
       expect((error as Error).message).toContain('SSE endpoint unreachable');
       expect((error as Error).cause).toBe(cause);
+    });
+  });
+
+  describe('with MCP telemetry enabled', () => {
+    const URL_STRING = 'http://test-url/mcp';
+
+    beforeEach(() => {
+      vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', 'true');
+    });
+
+    function transportFetch(
+      transport:
+        typeof StreamableHTTPClientTransport | typeof SSEClientTransport,
+    ): (
+      url: string | URL,
+      init?: Parameters<typeof fetch>[1],
+    ) => Promise<Response> {
+      const options = vi.mocked(transport).mock.lastCall?.[1];
+      if (options?.fetch === undefined) {
+        return expect.fail('the transport received no fetch');
+      }
+      return options.fetch;
+    }
+
+    async function expectDelegatingFetch(
+      transport:
+        typeof StreamableHTTPClientTransport | typeof SSEClientTransport,
+      customFetch: ReturnType<typeof vi.fn>,
+      response: Response,
+    ): Promise<void> {
+      const fetch = transportFetch(transport);
+      const init: NonNullable<Parameters<typeof fetch>[1]> = {
+        method: 'POST',
+        body: '{}',
+      };
+      const received = await fetch(URL_STRING, init);
+
+      expect(fetch).not.toBe(customFetch);
+      expect(customFetch).toHaveBeenCalledWith(URL_STRING, init);
+      expect(received).toBe(response);
+    }
+
+    it('gives the streamable HTTP transport a fetch that delegates to the caller fetch', async () => {
+      const response = new Response('{}', {status: 200});
+      const customFetch = vi.fn().mockResolvedValue(response);
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: URL_STRING,
+        transportOptions: {fetch: customFetch},
+      });
+
+      await manager.createSession();
+
+      await expectDelegatingFetch(
+        StreamableHTTPClientTransport,
+        customFetch,
+        response,
+      );
+    });
+
+    it('gives the SSE transport a fetch that delegates to the caller fetch', async () => {
+      const response = new Response('{}', {status: 200});
+      const customFetch = vi.fn().mockResolvedValue(response);
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: URL_STRING,
+        transportOptions: {fetch: customFetch},
+      });
+
+      await manager.createSession();
+
+      await expectDelegatingFetch(SSEClientTransport, customFetch, response);
+    });
+
+    it('gives the transport a fetch when the caller gives none', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: URL_STRING,
+      });
+
+      await manager.createSession();
+
+      expect(transportFetch(StreamableHTTPClientTransport)).toBeTypeOf(
+        'function',
+      );
     });
   });
 });

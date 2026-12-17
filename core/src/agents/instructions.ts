@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {isInternalStateKey} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 import {asSafePartForLlm} from '../tools/load_artifacts_tool.js';
 import type {WorkflowInstructionScope} from './invocation_context.js';
@@ -30,8 +31,12 @@ function resolveSourceNode(
   nodeName: string,
   scope: WorkflowInstructionScope,
 ): string {
-  const out = scope.outputsByNode?.[nodeName];
-  if (out && typeof out === 'object' && field in (out as object)) {
+  const outputsByNode = scope.outputsByNode;
+  if (!outputsByNode || !Object.hasOwn(outputsByNode, nodeName)) {
+    return raw;
+  }
+  const out = outputsByNode[nodeName];
+  if (out && typeof out === 'object' && Object.hasOwn(out, field)) {
     return formatValue((out as Record<string, unknown>)[field], false);
   }
   return raw;
@@ -65,13 +70,20 @@ async function resolveKey(
     }
     // Same conversion as the load_artifacts tool, so text-like inline data is
     // injected as text instead of base64 JSON.
-    return formatValue(asSafePartForLlm(artifact, fileName), true);
+    return formatValue(
+      asSafePartForLlm(artifact, fileName, {inlineMediaAsPlaceholder: true}),
+      true,
+    );
   }
 
   // Step 3: Handle state variable injection.
   if (isValidStateName(key)) {
-    if (key in invocationContext.session.state) {
-      return formatValue(invocationContext.session.state[key], false);
+    if (Object.hasOwn(invocationContext.session.state, key)) {
+      const value = invocationContext.session.state[key];
+      if (value == null) {
+        return '';
+      }
+      return formatValue(value, false);
     }
     if (isOptional) {
       return '';
@@ -84,7 +96,7 @@ async function resolveKey(
   if (scope && WORKFLOW_FIELD_KEY.test(key)) {
     const field = key.slice(key.indexOf('.') + 1);
     const input = scope.input;
-    if (input && typeof input === 'object' && field in (input as object)) {
+    if (input && typeof input === 'object' && Object.hasOwn(input, field)) {
       return formatValue((input as Record<string, unknown>)[field], false);
     }
     if (isOptional) {
@@ -261,13 +273,9 @@ export async function injectSessionState(
 }
 
 /**
- * An IIFE that checks if the JavaScript runtime supports Unicode property
- * escapes (`\p{...}`) in regular expressions and returns a RegExp object that
- * is used for all subsequent calls to isIdentifier().
+ * Matches a valid ASCII identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
  */
-const isIdentifierPattern = (() => {
-  return /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-})();
+const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 /**
  * Checks if a string is a valid identifier.
@@ -277,7 +285,7 @@ function isIdentifier(s: string): boolean {
     return false;
   }
 
-  return isIdentifierPattern.test(s);
+  return IDENTIFIER_PATTERN.test(s);
 }
 
 const VALID_PREFIXES = [State.APP_PREFIX, State.USER_PREFIX, State.TEMP_PREFIX];
@@ -287,10 +295,15 @@ const VALID_PREFIXES = [State.APP_PREFIX, State.USER_PREFIX, State.TEMP_PREFIX];
  *   - <identifier>
  *   - <prefix>:<identifier>
  *
+ * ADK-internal state keys (`__adk_internal_*`, bare or scoped) are rejected.
+ *
  * @param variableName The variable name to check.
  * @returns True if the variable name is valid, false otherwise.
  */
 function isValidStateName(variableName: string): boolean {
+  if (isInternalStateKey(variableName)) {
+    return false;
+  }
   const parts = variableName.split(':');
   if (parts.length === 0 || parts.length > 2) {
     return false;

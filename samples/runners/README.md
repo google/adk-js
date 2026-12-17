@@ -9,7 +9,9 @@ because the call produces no output of its own and is invisible without a search
 after it.
 
 The archived conversation is a short travel-booking exchange loaded from
-`transcript.json`.
+`transcript.json`. After archiving the transcript, startup setup also appends a
+tentative state change and rolls it back caller-side with
+`archiveRunner.rewindAsync`.
 
 ## Running
 
@@ -75,10 +77,24 @@ const archiveRunner = new Runner({
 
 **Archiving is one call on a session the caller already holds.** The transcript
 is replayed through `appendEvent` here, where a real caller would have run the
-conversation with `runAsync` instead.
+conversation with `runAsync` instead, and `await archiveRunner.close()` closes
+any toolsets attached to the runner when done.
 
 ```ts
 await memoryService.addSessionToMemory(session);
+```
+
+**Rewinding is also a caller-side `Runner` call.** Before closing the runner,
+the setup appends a tentative state delta and rolls it back with
+`rewindAsync`, then calls `await archiveRunner.close()`.
+
+```ts
+await archiveRunner.rewindAsync({
+  userId: USER_ID,
+  sessionId: session.id,
+  rewindBeforeInvocationId: tentativeEvent.invocationId,
+});
+await archiveRunner.close();
 ```
 
 **The tool searches the archive rather than the current session.** A memory
@@ -106,5 +122,5 @@ const transcript = transcriptSchema.parse(
 ## Related Guides
 
 - [Runner](../../docs/guides/runners/index.md) - Running an agent for an
-  application, the entry points, and archiving a finished conversation into
-  memory.
+  application, the entry points, rewinding a session, and archiving a finished
+  conversation into memory.

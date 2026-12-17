@@ -15,10 +15,15 @@ import {
 } from 'vitest';
 import {randomUUID as shimRandomUUID} from '../../src/utils/crypto_shim.js';
 import {
+  base64ByteLength,
   base64Decode,
+  base64DecodeToBytes,
   base64Encode,
   getBooleanEnvVar,
+  getEnvVar,
   isBase64Encoded,
+  isEnvEnabled,
+  isExperimentalWarningSuppressed,
   randomUUID,
 } from '../../src/utils/env_aware_utils.js';
 import type {Logger} from '../../src/utils/logger.js';
@@ -38,6 +43,64 @@ describe('env_aware_utils', () => {
     vi.stubGlobal('window', {atob, btoa});
     return {atob, btoa};
   };
+
+  // Browsers have no `process` global at all, so even `process?.env` throws a
+  // ReferenceError there. Stubbing it to undefined would not reproduce that,
+  // so the global is deleted, and restored before the caller asserts because
+  // vitest itself needs it.
+  const withoutProcess = <T>(fn: () => T): T => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'process')!;
+    delete (globalThis as {process?: unknown}).process;
+    try {
+      return fn();
+    } finally {
+      Object.defineProperty(globalThis, 'process', descriptor);
+    }
+  };
+
+  // A web worker, an audio worklet and some edge runtimes have no `window`
+  // and no `Buffer`, only `atob` and `btoa` on the global scope. Vitest runs
+  // on Node, where `window` is already absent, so only `Buffer` is hidden.
+  // The spies prove that the global functions did the conversion.
+  const createBase64Spies = () => ({
+    atob: vi.fn(globalThis.atob.bind(globalThis)),
+    btoa: vi.fn(globalThis.btoa.bind(globalThis)),
+  });
+  const withoutWindowAndBuffer = <T>(
+    fn: (spies: ReturnType<typeof createBase64Spies>) => T,
+  ): T => {
+    const spies = createBase64Spies();
+    vi.stubGlobal('atob', spies.atob);
+    vi.stubGlobal('btoa', spies.btoa);
+    vi.stubGlobal('Buffer', undefined);
+    try {
+      return fn(spies);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  };
+
+  describe('getEnvVar', () => {
+    const originalEnv = process.env;
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it('returns the value of a set variable', () => {
+      process.env = {...originalEnv, 'TEST_VAR': 'value'};
+      expect(getEnvVar('TEST_VAR')).toBe('value');
+    });
+
+    it('returns undefined for a variable that is not set', () => {
+      expect(getEnvVar('NON_EXISTENT_VAR')).toBeUndefined();
+    });
+
+    it('returns undefined without a process global', () => {
+      process.env = {...originalEnv, 'TEST_VAR': 'value'};
+      expect(withoutProcess(() => getEnvVar('TEST_VAR'))).toBeUndefined();
+    });
+  });
 
   describe('getBooleanEnvVar', () => {
     const originalEnv = process.env;
@@ -79,6 +142,122 @@ describe('env_aware_utils', () => {
 
     it('should return false for undefined', () => {
       expect(getBooleanEnvVar('NON_EXISTENT_VAR')).toBe(false);
+    });
+
+    it('should return false without a process global', () => {
+      process.env = {...originalEnv, 'TEST_VAR': 'true'};
+      expect(withoutProcess(() => getBooleanEnvVar('TEST_VAR'))).toBe(false);
+    });
+  });
+
+  describe('isEnvEnabled', () => {
+    const originalEnv = process.env;
+
+    beforeEach(() => {
+      process.env = {...originalEnv};
+      delete process.env['ADK_TEST_FLAG'];
+    });
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it.each([
+      '1',
+      'true',
+      'TRUE',
+      'True',
+      'yes',
+      'YES',
+      'on',
+      'On',
+      ' true ',
+      '\tyes\n',
+      ' 1 ',
+    ])('returns true for %j', (value) => {
+      process.env['ADK_TEST_FLAG'] = value;
+
+      expect(isEnvEnabled('ADK_TEST_FLAG')).toBe(true);
+    });
+
+    it.each(['0', 'false', 'no', 'off', '', '   ', '2', 'enabled'])(
+      'returns false for %j',
+      (value) => {
+        process.env['ADK_TEST_FLAG'] = value;
+
+        expect(isEnvEnabled('ADK_TEST_FLAG')).toBe(false);
+      },
+    );
+
+    it('returns false for an unset variable when no default is given', () => {
+      expect(isEnvEnabled('ADK_TEST_FLAG')).toBe(false);
+    });
+
+    it('parses defaultValue when the variable is unset', () => {
+      expect(isEnvEnabled('ADK_TEST_FLAG', '1')).toBe(true);
+      expect(isEnvEnabled('ADK_TEST_FLAG', ' Yes ')).toBe(true);
+      expect(isEnvEnabled('ADK_TEST_FLAG', 'no')).toBe(false);
+    });
+
+    it.each(['', 'off'])(
+      'ignores defaultValue when the variable is set to %j',
+      (value) => {
+        process.env['ADK_TEST_FLAG'] = value;
+
+        expect(isEnvEnabled('ADK_TEST_FLAG', '1')).toBe(false);
+      },
+    );
+
+    it('falls back to defaultValue without a process global', () => {
+      process.env['ADK_TEST_FLAG'] = 'true';
+
+      expect(withoutProcess(() => isEnvEnabled('ADK_TEST_FLAG'))).toBe(false);
+      expect(withoutProcess(() => isEnvEnabled('ADK_TEST_FLAG', '1'))).toBe(
+        true,
+      );
+    });
+  });
+
+  describe('isExperimentalWarningSuppressed', () => {
+    const originalEnv = process.env;
+
+    beforeEach(() => {
+      process.env = {...originalEnv};
+      delete process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'];
+    });
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it('returns false when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is unset', () => {
+      expect(isExperimentalWarningSuppressed()).toBe(false);
+    });
+
+    it.each(['1', 'true', 'yes', ' ON '])(
+      'returns true when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is %j',
+      (value) => {
+        process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'] = value;
+
+        expect(isExperimentalWarningSuppressed()).toBe(true);
+      },
+    );
+
+    it.each(['0', 'false', '', 'off'])(
+      'returns false when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is %j',
+      (value) => {
+        process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'] = value;
+
+        expect(isExperimentalWarningSuppressed()).toBe(false);
+      },
+    );
+
+    it('returns false without a process global', () => {
+      process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'] = 'true';
+
+      expect(withoutProcess(() => isExperimentalWarningSuppressed())).toBe(
+        false,
+      );
     });
   });
 
@@ -249,6 +428,12 @@ describe('env_aware_utils', () => {
       expect(isEnterpriseModeEnabled()).toBe(true);
       expect(warnSpy).toHaveBeenCalledOnce();
     });
+
+    it('should return false and not warn without a process global', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = 'true';
+      expect(withoutProcess(() => isEnterpriseModeEnabled())).toBe(false);
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
   });
 
   describe('base64Encode', () => {
@@ -270,6 +455,130 @@ describe('env_aware_utils', () => {
 
     it('round-trips through base64Decode', () => {
       expect(base64Decode(base64Encode('hello world'))).toBe('hello world');
+    });
+  });
+
+  describe('base64DecodeToBytes', () => {
+    // 0xff and 0xfe are not valid UTF-8, so base64Decode turns them into
+    // U+FFFD. Audio needs the bytes as they are.
+    it('returns bytes that are not valid UTF-8 in both environments', () => {
+      const nodeResult = base64DecodeToBytes('AP/+gA==');
+      const {atob} = stubBrowser();
+      const browserResult = base64DecodeToBytes('AP/+gA==');
+
+      expect(atob).toHaveBeenCalledOnce();
+      expect(nodeResult).toBeInstanceOf(Uint8Array);
+      expect([...nodeResult]).toEqual([0x00, 0xff, 0xfe, 0x80]);
+      expect([...browserResult]).toEqual([0x00, 0xff, 0xfe, 0x80]);
+    });
+
+    // atob rejects `-` and `_`, so the URL-safe alphabet is mapped to the
+    // standard one before either environment decodes.
+    it('decodes the URL-safe alphabet in both environments', () => {
+      const nodeResult = base64DecodeToBytes('AP_-gA==');
+      const {atob} = stubBrowser();
+      const browserResult = base64DecodeToBytes('AP_-gA==');
+
+      expect(atob).toHaveBeenCalledExactlyOnceWith('AP/+gA');
+      expect([...nodeResult]).toEqual([0x00, 0xff, 0xfe, 0x80]);
+      expect([...browserResult]).toEqual([0x00, 0xff, 0xfe, 0x80]);
+    });
+
+    it('round-trips with base64Encode in both environments', () => {
+      const bytes = Uint8Array.from({length: 256}, (_, index) => index);
+
+      expect(base64DecodeToBytes(base64Encode(bytes))).toEqual(bytes);
+
+      stubBrowser();
+
+      expect(base64DecodeToBytes(base64Encode(bytes))).toEqual(bytes);
+    });
+
+    it('decodes the empty string to no bytes in both environments', () => {
+      expect(base64DecodeToBytes('')).toHaveLength(0);
+
+      stubBrowser();
+
+      expect(base64DecodeToBytes('')).toHaveLength(0);
+    });
+
+    it.each([
+      {name: 'data without padding', data: 'AP/+gA'},
+      {name: 'data with line breaks and spaces', data: 'AP/+\r\n gA==\t'},
+    ])('decodes $name in both environments', ({data}) => {
+      const nodeResult = base64DecodeToBytes(data);
+      stubBrowser();
+      const browserResult = base64DecodeToBytes(data);
+
+      expect([...nodeResult]).toEqual([0x00, 0xff, 0xfe, 0x80]);
+      expect([...browserResult]).toEqual([0x00, 0xff, 0xfe, 0x80]);
+    });
+
+    // Buffer skips what it cannot decode and returns truncated bytes, and
+    // atob throws. Both environments must reject the same data.
+    it.each([
+      {name: 'characters outside the alphabet', data: '!!!'},
+      {name: 'one character outside the alphabet', data: 'AP/+gA=*'},
+      {name: 'a length that no bytes encode to', data: 'A'},
+      {name: 'padding only', data: '===='},
+      {name: 'padding that does not complete a group', data: 'QQ='},
+      {name: 'three padding characters', data: 'Q==='},
+      {name: 'padding before the end', data: 'QQ==QQ=='},
+    ])('throws a SyntaxError for $name in both environments', ({data}) => {
+      expect(() => base64DecodeToBytes(data)).toThrow(SyntaxError);
+
+      const {atob} = stubBrowser();
+
+      expect(() => base64DecodeToBytes(data)).toThrow(SyntaxError);
+      expect(atob).not.toHaveBeenCalled();
+    });
+
+    it('does not put the malformed data in the error message', () => {
+      expect(() => base64DecodeToBytes('secret-token!')).toThrow(
+        'The base64 data is malformed: 13 characters do not decode to bytes.',
+      );
+    });
+  });
+
+  describe('without a window and without Buffer', () => {
+    it('encodes with the global btoa', () => {
+      const {encoded, btoaCalls} = withoutWindowAndBuffer(({btoa}) => ({
+        encoded: [
+          base64Encode('café ✓'),
+          base64Encode(new Uint8Array([0x00, 0xff, 0xfe, 0x80])),
+        ],
+        btoaCalls: btoa.mock.calls.length,
+      }));
+
+      expect(encoded).toEqual(['Y2Fmw6kg4pyT', 'AP/+gA==']);
+      expect(btoaCalls).toBe(2);
+    });
+
+    it('decodes text with the global atob', () => {
+      const {decoded, atobCalls} = withoutWindowAndBuffer(({atob}) => ({
+        decoded: base64Decode('Y2Fmw6kg4pyT'),
+        atobCalls: atob.mock.calls.length,
+      }));
+
+      expect(decoded).toBe('café ✓');
+      expect(atobCalls).toBe(1);
+    });
+
+    it('decodes bytes with the global atob', () => {
+      const {bytes, atobCalls} = withoutWindowAndBuffer(({atob}) => ({
+        bytes: [...base64DecodeToBytes('AP_-gA==')],
+        atobCalls: atob.mock.calls.length,
+      }));
+
+      expect(bytes).toEqual([0x00, 0xff, 0xfe, 0x80]);
+      expect(atobCalls).toBe(1);
+    });
+
+    it('throws a SyntaxError for malformed base64 before it calls atob', () => {
+      withoutWindowAndBuffer(({atob}) => {
+        expect(() => base64DecodeToBytes('!!!')).toThrow(SyntaxError);
+        expect(atob).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -380,6 +689,19 @@ describe('env_aware_utils', () => {
       stubBrowser();
 
       expect(isBase64Encoded('Y2Fmw6kg4pyT')).toBe(true);
+    });
+  });
+
+  describe('base64ByteLength', () => {
+    it('computes decoded byte length across empty, padded, and whitespace-containing inputs', () => {
+      expect(base64ByteLength('')).toBe(0);
+      expect(base64ByteLength('====')).toBe(0);
+      expect(base64ByteLength('   \t\r\n\f\v  ')).toBe(0);
+      expect(base64ByteLength('YQ==')).toBe(1);
+      expect(base64ByteLength('YWI=')).toBe(2);
+      expect(base64ByteLength('YWJj')).toBe(3);
+      expect(base64ByteLength('YWJj\nYWJj\r\n\t ')).toBe(6);
+      expect(base64ByteLength('YWJj\u00a0\u3000\u2028\ufeff')).toBe(3);
     });
   });
 });

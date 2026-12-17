@@ -11,6 +11,7 @@ import {
   AuthCredentialTypes,
 } from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
+import {toSnakeCaseName} from '../../utils/case_utils.js';
 import {experimental} from '../../utils/experimental.js';
 import {
   isJsonObject,
@@ -20,7 +21,7 @@ import {
 import {logger} from '../../utils/logger.js';
 import {BaseTool} from '../base_tool.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
-import {serviceAccountDictToSchemeCredential} from '../openapi_tool/auth/auth_helpers.js';
+import {serviceAccountRecordToSchemeCredential} from '../openapi_tool/auth/auth_helpers.js';
 import {OpenApiSpecParser} from '../openapi_tool/openapi_spec_parser/openapi_spec_parser.js';
 import {OpenAPIToolset} from '../openapi_tool/openapi_toolset.js';
 import {createRestApiTool} from '../openapi_tool/rest_api_tool.js';
@@ -94,6 +95,13 @@ export interface ApplicationIntegrationToolsetOptions {
    * Filter used to select which generated tools are exposed by `getTools`.
    */
   toolFilter?: ToolPredicate | string[];
+  /**
+   * Whether to allow requests to loopback, private, link-local (including
+   * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+   * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+   * local APIs. HTTP redirects are not followed regardless of this setting.
+   */
+  allowPrivateNetworkAccess?: boolean;
 }
 
 /**
@@ -188,6 +196,7 @@ export class ApplicationIntegrationToolset extends BaseToolset {
       serviceAccountJson,
       authScheme,
       authCredential: dynamicAuthCredential,
+      allowPrivateNetworkAccess = false,
     } = this.options;
     const resolvedToolName = toolNamePrefix ?? '';
     this.openApiToolsets = [];
@@ -207,13 +216,14 @@ export class ApplicationIntegrationToolset extends BaseToolset {
     const toolsByName = new Map<string, BaseTool>();
 
     if (integration) {
-      const specDict = await integrationClient.getOpenApiSpecForIntegration();
-      const spec = toOpenApiDocument(specDict);
+      const specRecord = await integrationClient.getOpenApiSpecForIntegration();
+      const spec = toOpenApiDocument(specRecord);
       for (const [path, pathItem] of Object.entries(spec.paths ?? {})) {
         const openApiToolset = new OpenAPIToolset({
           specDict: {...spec, paths: {[removeFragment(path)]: pathItem}},
           authCredential,
           authScheme: AUTH_SCHEME,
+          allowPrivateNetworkAccess,
         });
         this.openApiToolsets.push(openApiToolset);
         const tools = await openApiToolset.getTools();
@@ -240,13 +250,14 @@ export class ApplicationIntegrationToolset extends BaseToolset {
         'Authentication schema and credentials are not used because authOverrideEnabled is not enabled in the connection.',
       );
     }
-    const specDict = await integrationClient.getOpenApiSpecForConnection(
+    const specRecord = await integrationClient.getOpenApiSpecForConnection(
       resolvedToolName,
       toolInstructions,
     );
-    const spec = toOpenApiDocument(specDict);
-    addDynamicAuthConfigToConnectionSchemas(spec);
-    const operations = new OpenApiSpecParser().parse(spec);
+    const spec = toOpenApiDocument(specRecord);
+    const operations = new OpenApiSpecParser({
+      preservePropertyNames: true,
+    }).parse(spec);
     // A connection spec tells its operations apart by a URL fragment, such as
     // `…?triggerId=api_trigger/ExecuteConnection#list_Issues`. A fragment is
     // never sent, and a tool would carry it into the query string, so each
@@ -256,13 +267,17 @@ export class ApplicationIntegrationToolset extends BaseToolset {
       const operation = toStringValue(operationObject['x-operation']);
       const entity = toStringValue(operationObject['x-entity']);
       const action = toStringValue(operationObject['x-action']);
-      const restApiTool = createRestApiTool({
-        ...openApiOperation,
-        endpoint: {
-          ...openApiOperation.endpoint,
-          path: removeFragment(openApiOperation.endpoint.path),
+      const restApiTool = createRestApiTool(
+        {
+          ...openApiOperation,
+          name: toSnakeCaseName(openApiOperation.name),
+          endpoint: {
+            ...openApiOperation.endpoint,
+            path: removeFragment(openApiOperation.endpoint.path),
+          },
         },
-      });
+        {preservePropertyNames: true, allowPrivateNetworkAccess},
+      );
       restApiTool.configureAuthScheme(AUTH_SCHEME);
       restApiTool.configureAuthCredential(authCredential);
       const tool = new IntegrationConnectorTool({
@@ -288,35 +303,10 @@ export class ApplicationIntegrationToolset extends BaseToolset {
   }
 }
 
-function addDynamicAuthConfigToConnectionSchemas(
-  spec: OpenAPIV3.Document,
-): void {
-  const schemas = spec.components?.schemas;
-  if (!schemas) {
-    return;
-  }
-  for (const [schemaName, schema] of Object.entries(schemas)) {
-    if (
-      schemaName.endsWith('_Request') &&
-      isJsonObject(schema) &&
-      isJsonObject(schema.properties) &&
-      !('query' in schema.properties) &&
-      !('dynamicAuthConfig' in schema.properties)
-    ) {
-      schema.properties = {
-        ...schema.properties,
-        dynamicAuthConfig: {
-          $ref: '#/components/schemas/dynamicAuthConfig',
-        },
-      };
-    }
-  }
-}
-
 function toOpenApiDocument(
-  specDict: JsonObject | ConnectorSpec,
+  specRecord: JsonObject | ConnectorSpec,
 ): OpenAPIV3.Document {
-  return specDict as OpenAPIV3.Document;
+  return specRecord as OpenAPIV3.Document;
 }
 
 function toStringValue(value: unknown): string {
@@ -341,7 +331,7 @@ function buildAuthCredential(serviceAccountJson?: string): AuthCredential {
   if (!isJsonObject(key)) {
     throw new Error('serviceAccountJson must hold a JSON object.');
   }
-  const [, authCredential] = serviceAccountDictToSchemeCredential(key, [
+  const [, authCredential] = serviceAccountRecordToSchemeCredential(key, [
     CLOUD_PLATFORM_SCOPE,
   ]);
   return authCredential;

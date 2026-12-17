@@ -48,9 +48,17 @@ const TYPE_HINTS: Readonly<Record<string, string>> = {
   object: 'Dict[str, Any]',
 };
 
+function lookupTypeHint(schemaType: string): string {
+  return Object.hasOwn(TYPE_HINTS, schemaType)
+    ? TYPE_HINTS[schemaType]
+    : ANY_TYPE_HINT;
+}
+
 /**
  * Returns the Python type hint for an OpenAPI schema.
  *
+ * @deprecated Returns Python docstring type hints that are not sent to the
+ *     model in `@google/adk` and will be removed in a future major release.
  * @param schema The schema to describe, if any.
  * @returns A Python type name such as `str`, `List[int]` or `Dict[str, Any]`.
  *     A missing or unrecognised type gives `Any`.
@@ -64,7 +72,7 @@ export function getTypeHint(
   if (schema.type === 'array') {
     return `List[${getArrayItemTypeHint(schema.items)}]`;
   }
-  return TYPE_HINTS[schema.type] ?? ANY_TYPE_HINT;
+  return lookupTypeHint(schema.type);
 }
 
 function getArrayItemTypeHint(
@@ -75,12 +83,14 @@ function getArrayItemTypeHint(
   if (!itemType || itemType === 'array') {
     return ANY_TYPE_HINT;
   }
-  return TYPE_HINTS[itemType] ?? ANY_TYPE_HINT;
+  return lookupTypeHint(itemType);
 }
 
 /**
  * Generates the docstring line documenting one parameter.
  *
+ * @deprecated Returns Python docstring type hints that are not sent to the
+ *     model in `@google/adk` and will be removed in a future major release.
  * @param param The parameter to document.
  * @returns A line of the form `name (type): description`, followed by an
  *     indented property list when the schema is an object with properties.
@@ -99,6 +109,8 @@ export function generateParamDoc(param: ApiParameter): string {
  *
  * Uses the 2xx response with the smallest status code that has content.
  *
+ * @deprecated Returns Python docstring type hints that are not sent to the
+ *     model in `@google/adk` and will be removed in a future major release.
  * @param responses The responses of an OpenAPI operation.
  * @returns A line of the form `Returns (type): description`, or `''` when no
  *     2xx response has content.
@@ -138,14 +150,24 @@ type ResponseWithContent = OpenAPIV3.ResponseObject & {
   content: NonNullable<OpenAPIV3.ResponseObject['content']>;
 };
 
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isReferenceObject(value: object): value is OpenAPIV3.ReferenceObject {
+  return Object.hasOwn(value, '$ref');
+}
+
 function hasContent(
   response: OpenAPIV3.ReferenceObject | OpenAPIV3.ResponseObject,
 ): response is ResponseWithContent {
   // An empty `content` map has no media type and therefore no schema, so it
   // is not a usable response.
   return (
-    !('$ref' in response) &&
-    response.content !== undefined &&
+    isObject(response) &&
+    !isReferenceObject(response) &&
+    Object.hasOwn(response, 'content') &&
+    isObject(response.content) &&
     Object.keys(response.content).length > 0
   );
 }
@@ -153,7 +175,7 @@ function hasContent(
 function resolveSchema(
   schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject | undefined,
 ): OpenAPIV3.SchemaObject | undefined {
-  return schema && !('$ref' in schema) ? schema : undefined;
+  return isObject(schema) && !isReferenceObject(schema) ? schema : undefined;
 }
 
 function describeProperties(
@@ -181,8 +203,7 @@ function describeProperties(
 }
 
 /**
- * Builds an {@link ApiParameter}, deriving the fields adk-python derives in
- * `ApiParameter.model_post_init`.
+ * Builds an {@link ApiParameter} with derived default fields.
  *
  * `name` falls back to the reserved-word-safe snake_case form of
  * `originalName`, and `description` falls back to the schema description.

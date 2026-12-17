@@ -8,7 +8,6 @@ import {
   buildFunctionDeclarationForParamsForCrewai,
   Context,
   FunctionTool,
-  GoogleLLMVariant,
   isZodObject,
   isZodSchema,
   type SchemaLike,
@@ -17,11 +16,14 @@ import {
 } from '@google/adk';
 import type {FunctionDeclaration} from '@google/genai';
 
+import {cloneSchemaRecord} from '../utils/schema_clone.js';
+
 /**
  * Schema formats accepted on a wrapped CrewAI tool.
  */
 export type CrewaiSchemaLike =
   | SchemaLike
+  | {toJsonSchema: () => Record<string, unknown>}
   | {jsonSchema: () => Record<string, unknown>}
   | {modelJsonSchema: () => Record<string, unknown>}
   | Record<string, unknown>;
@@ -48,10 +50,8 @@ export interface CrewaiToolLike {
   /**
    * Executes the CrewAI tool with the given arguments.
    */
-  run(
-    args: Record<string, unknown>,
-    toolContext?: Context,
-  ): unknown | Promise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Accepts any typed tool input; unknown breaks untyped destructuring callbacks.
+  run(args: any, toolContext?: Context): unknown | Promise<unknown>;
 }
 
 /**
@@ -78,6 +78,8 @@ export interface CrewaiToolConfig {
 
 const CREWAI_TOOL_SIGNATURE_SYMBOL = Symbol.for('google.adk.crewaiTool');
 
+const GENERIC_RUNNER_NAMES = new Set(['run', 'anonymous']);
+
 /**
  * Type guard to check if an object is an instance of {@link CrewaiTool}.
  */
@@ -99,8 +101,66 @@ function isCrewaiToolConfig(
     'tool' in value &&
     typeof (value as CrewaiToolConfig).tool === 'object' &&
     (value as CrewaiToolConfig).tool !== null &&
-    typeof (value as CrewaiToolConfig).tool.run === 'function'
+    typeof (value as {run?: unknown}).run !== 'function'
   );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Converts a schema source to a JSON Schema object that the caller owns.
+ */
+function readRawSchema(argsSchema: CrewaiSchemaLike): Record<string, unknown> {
+  if (
+    typeof (argsSchema as {toJsonSchema?: unknown}).toJsonSchema === 'function'
+  ) {
+    return cloneSchemaRecord(
+      (
+        argsSchema as {toJsonSchema: () => Record<string, unknown>}
+      ).toJsonSchema(),
+    );
+  }
+  if (typeof (argsSchema as {jsonSchema?: unknown}).jsonSchema === 'function') {
+    return cloneSchemaRecord(
+      (argsSchema as {jsonSchema: () => Record<string, unknown>}).jsonSchema(),
+    );
+  }
+  if (
+    typeof (argsSchema as {modelJsonSchema?: unknown}).modelJsonSchema ===
+    'function'
+  ) {
+    return cloneSchemaRecord(
+      (
+        argsSchema as {modelJsonSchema: () => Record<string, unknown>}
+      ).modelJsonSchema(),
+    );
+  }
+  if (isZodSchema(argsSchema)) {
+    return cloneSchemaRecord(toJsonSchema(argsSchema));
+  }
+  return cloneSchemaRecord(argsSchema as Record<string, unknown>);
+}
+
+/**
+ * Adds a `null` branch to a property schema so that the declaration builder
+ * does not mark the property as required.
+ */
+function markOptional(prop: Record<string, unknown>): void {
+  if (!('anyOf' in prop) && typeof prop['type'] === 'string') {
+    const propType = prop['type'];
+    delete prop['type'];
+    prop['anyOf'] = [{type: propType}, {type: 'null'}];
+    return;
+  }
+  const anyOf = prop['anyOf'];
+  if (
+    Array.isArray(anyOf) &&
+    !anyOf.some((branch) => isPlainRecord(branch) && branch['type'] === 'null')
+  ) {
+    anyOf.push({type: 'null'});
+  }
 }
 
 function normalizeCrewaiSchemaJson(
@@ -109,52 +169,47 @@ function normalizeCrewaiSchemaJson(
   if (!argsSchema) {
     return {};
   }
-  if (
-    typeof (argsSchema as {modelJsonSchema?: unknown}).modelJsonSchema ===
-    'function'
-  ) {
-    return (
-      argsSchema as {modelJsonSchema: () => Record<string, unknown>}
-    ).modelJsonSchema();
+  const rawSchema = readRawSchema(argsSchema);
+  const properties = rawSchema['properties'];
+
+  // A JSON Schema with a string `type` or a `$schema` key but no `properties`
+  // (for example `{type: 'object'}`) has no parameters.
+  if (!isPlainRecord(properties)) {
+    return typeof rawSchema['type'] === 'string' ||
+      typeof rawSchema['$schema'] === 'string'
+      ? {}
+      : rawSchema;
   }
-  if (typeof (argsSchema as {jsonSchema?: unknown}).jsonSchema === 'function') {
-    return (
-      argsSchema as {jsonSchema: () => Record<string, unknown>}
-    ).jsonSchema();
-  }
-  if (isZodSchema(argsSchema)) {
-    const raw = structuredClone(toJsonSchema(argsSchema));
-    const requiredSet = new Set<string>(
-      Array.isArray(raw['required']) ? (raw['required'] as string[]) : [],
-    );
-    const properties = raw['properties'] as
-      Record<string, Record<string, unknown>> | undefined;
-    if (properties && typeof properties === 'object') {
-      for (const entry of Object.entries(properties)) {
-        const key = entry[0];
-        const prop = entry[1];
-        if (!prop || typeof prop !== 'object') {
-          continue;
-        }
-        if (Array.isArray(prop['type'])) {
-          const types = prop['type'] as string[];
-          delete prop['type'];
-          prop['anyOf'] = types.map((t) => ({type: t}));
-        } else if (
-          !requiredSet.has(key) &&
-          !('default' in prop) &&
-          !('anyOf' in prop) &&
-          typeof prop['type'] === 'string'
-        ) {
-          const propType = prop['type'];
-          delete prop['type'];
-          prop['anyOf'] = [{type: propType}, {type: 'null'}];
-        }
-      }
+
+  // In JSON Schema, an object schema without `required` requires no
+  // properties. A bare `{properties}` fragment has no such list, so its fields
+  // stay required unless they allow null or carry a default.
+  const isJsonObjectSchema =
+    rawSchema['type'] === 'object' || typeof rawSchema['$schema'] === 'string';
+  const requiredSet = Array.isArray(rawSchema['required'])
+    ? new Set<string>(rawSchema['required'] as string[])
+    : isJsonObjectSchema
+      ? new Set<string>()
+      : undefined;
+
+  for (const [key, prop] of Object.entries(properties)) {
+    if (!isPlainRecord(prop)) {
+      continue;
     }
-    return raw;
+    if (Array.isArray(prop['type'])) {
+      const types = prop['type'] as string[];
+      delete prop['type'];
+      prop['anyOf'] = types.map((t) => ({type: t}));
+    }
+    if (
+      requiredSet !== undefined &&
+      !requiredSet.has(key) &&
+      !('default' in prop)
+    ) {
+      markOptional(prop);
+    }
   }
-  return structuredClone(argsSchema as Record<string, unknown>);
+  return rawSchema;
 }
 
 /**
@@ -184,11 +239,28 @@ export class CrewaiTool extends FunctionTool<ToolInputParameters> {
           description: options?.description,
         };
 
+    if (
+      typeof config.tool !== 'object' ||
+      config.tool === null ||
+      typeof config.tool.run !== 'function'
+    ) {
+      throw new TypeError(
+        'CrewaiTool requires a tool object with a run method.',
+      );
+    }
+
+    const strippedRunName = config.tool.run.name
+      ? config.tool.run.name.replace(/^(?:bound\s+)+/, '')
+      : '';
+    const runFnName =
+      strippedRunName && !GENERIC_RUNNER_NAMES.has(strippedRunName)
+        ? strippedRunName
+        : undefined;
     const resolvedName =
       config.name ||
       (config.tool.name
         ? config.tool.name.replace(/ /g, '_').toLowerCase()
-        : config.tool.run.name || 'crewai_tool');
+        : runFnName || 'crewai_tool');
     const resolvedDescription =
       config.description || config.tool.description || '';
 
@@ -214,8 +286,11 @@ export class CrewaiTool extends FunctionTool<ToolInputParameters> {
    */
   override _getDeclaration(): FunctionDeclaration {
     const schemaJson = normalizeCrewaiSchemaJson(this.tool.argsSchema);
+    // Third-party schemas are always normalized to the non-Vertex form, which
+    // removes single-branch `anyOf`, `nullable`, `default` and `title` from
+    // each property.
     return buildFunctionDeclarationForParamsForCrewai(
-      this.apiVariant === GoogleLLMVariant.VERTEX_AI,
+      false,
       this.name,
       this.description,
       this.tool.run,

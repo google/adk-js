@@ -5,7 +5,14 @@
  */
 
 import {describe, expect, it} from 'vitest';
-import {formatError, getErrorMessage} from '../../src/utils/error_utils.js';
+import {
+  formatError,
+  formatOperationError,
+  formatUntrustedValueForError,
+  getErrorMessage,
+  isInvocationCancellation,
+  toError,
+} from '../../src/utils/error_utils.js';
 
 const TRUNCATION_MARKER = '... [truncated]';
 const MAX_RESPONSE_BODY_LENGTH = 1000;
@@ -226,5 +233,260 @@ describe('formatError', () => {
       response: {status: 502, text: 'text body'},
     });
     expect(formatError(err)).toContain('text body');
+  });
+});
+
+describe('toError', () => {
+  it('preserves an existing Error object', () => {
+    const failure = new Error('original');
+    expect(toError(failure)).toBe(failure);
+  });
+  it.each([undefined, null, 0, false, '', 'failure', {failed: true}])(
+    'keeps %s as the cause without a shared cache',
+    (value) => {
+      const wrapped = toError(value);
+      expect(wrapped).toBeInstanceOf(Error);
+      expect(wrapped.cause).toBe(value);
+      expect(toError(value)).not.toBe(wrapped);
+    },
+  );
+});
+
+describe('isInvocationCancellation', () => {
+  it('requires an aborted invocation signal', () => {
+    const error = new DOMException('cancelled', 'AbortError');
+    expect(isInvocationCancellation(error)).toBe(false);
+    expect(isInvocationCancellation(error, new AbortController().signal)).toBe(
+      false,
+    );
+  });
+  it.each([undefined, null, 0, false, '', NaN, 'cancelled', {cancelled: true}])(
+    'recognizes the exact signal reason %s, including through wrappers',
+    (reason) => {
+      const controller = new AbortController();
+      controller.abort(reason);
+      expect(
+        isInvocationCancellation(controller.signal.reason, controller.signal),
+      ).toBe(true);
+      const wrapped = new Error('plugin wrapper', {
+        cause: new Error('inner', {cause: controller.signal.reason}),
+      });
+      expect(isInvocationCancellation(wrapped, controller.signal)).toBe(true);
+    },
+  );
+  it.each(['AbortError', 'InvocationAbortedError'])(
+    'recognizes %s after abort',
+    (name) => {
+      const controller = new AbortController();
+      controller.abort();
+      expect(
+        isInvocationCancellation(
+          Object.assign(new Error('cancelled'), {name}),
+          controller.signal,
+        ),
+      ).toBe(true);
+    },
+  );
+  it.each([
+    new Error('unrelated'),
+    undefined,
+    null,
+    0,
+    false,
+    '',
+    {},
+    {cause: undefined},
+  ])('does not classify unrelated %s as cancellation', (error) => {
+    const controller = new AbortController();
+    controller.abort();
+    expect(isInvocationCancellation(error, controller.signal)).toBe(false);
+  });
+  it('does not equate different reason objects', () => {
+    const controller = new AbortController();
+    controller.abort({cancelled: true});
+    expect(isInvocationCancellation({cancelled: true}, controller.signal)).toBe(
+      false,
+    );
+  });
+  it('terminates when a cause chain contains a cycle', () => {
+    const controller = new AbortController();
+    controller.abort();
+    const first = new Error('first');
+    const second = new Error('second', {cause: first});
+    first.cause = second;
+    expect(isInvocationCancellation(first, controller.signal)).toBe(false);
+  });
+  it('bounds a cause getter that keeps returning fresh objects', () => {
+    const controller = new AbortController();
+    controller.abort();
+    let reads = 0;
+    const freshCause = (): object => ({
+      get cause() {
+        // Fail safely if the classifier ever loses its bound.
+        if (++reads > 32) {
+          throw new Error('Cause walk exceeded its limit.');
+        }
+        return freshCause();
+      },
+    });
+    expect(isInvocationCancellation(freshCause(), controller.signal)).toBe(
+      false,
+    );
+    expect(reads).toBe(32);
+  });
+  it.each([
+    [31, true],
+    [32, false],
+  ] as const)('checks the reason under %s wrappers: %s', (depth, expected) => {
+    const controller = new AbortController();
+    controller.abort();
+    let error: unknown = controller.signal.reason;
+    for (let index = 0; index < depth; index++) {
+      error = new Error('wrapper', {cause: error});
+    }
+    expect(isInvocationCancellation(error, controller.signal)).toBe(expected);
+  });
+  it('accepts AbortError from a different controller once the invocation aborts', () => {
+    const invocation = new AbortController();
+    const nested = new AbortController();
+    invocation.abort(new Error('invocation cancelled'));
+    nested.abort();
+    expect(nested.signal.reason).not.toBe(invocation.signal.reason);
+    expect(
+      isInvocationCancellation(nested.signal.reason, invocation.signal),
+    ).toBe(true);
+  });
+  it.each(['name', 'cause'])(
+    'does not let a throwing %s getter replace the original failure',
+    (property) => {
+      const controller = new AbortController();
+      controller.abort();
+      const error = Object.defineProperty({}, property, {
+        get() {
+          throw new Error('getter');
+        },
+      });
+      expect(isInvocationCancellation(error, controller.signal)).toBe(false);
+    },
+  );
+});
+
+describe('formatUntrustedValueForError', () => {
+  it('formats quoted and unquoted string previews with truncation and control escaping', () => {
+    expect(formatUntrustedValueForError('bad-value')).toBe('"bad-value"');
+    expect(formatUntrustedValueForError('bad-value', {quoted: false})).toBe(
+      'bad-value',
+    );
+    expect(
+      formatUntrustedValueForError(
+        'bad\r\n\u001b\u007f\u0085\u2028\u2029\u202e\u2066\u200bname',
+      ),
+    ).toBe(
+      '"bad\\r\\n\\u001b\\u007f\\u0085\\u2028\\u2029\\u202e\\u2066\\u200bname"',
+    );
+    expect(formatUntrustedValueForError('bad\r\nname', {quoted: false})).toBe(
+      'bad\\r\\nname',
+    );
+
+    const longValue = 'a'.repeat(80);
+    expect(formatUntrustedValueForError(longValue)).toBe(
+      `"${'a'.repeat(64)}..."`,
+    );
+    expect(
+      formatUntrustedValueForError(longValue, {maxLength: 8, quoted: false}),
+    ).toBe('aaaaaaaa...');
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'throws RangeError for invalid maxLength %j',
+    (maxLength) => {
+      expect(() => formatUntrustedValueForError('value', {maxLength})).toThrow(
+        RangeError,
+      );
+    },
+  );
+
+  it('safely formats non-string, circular, null-prototype, and hostile-getter values', () => {
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    const nullProto = Object.create(null);
+    const throwingGetter = Object.defineProperty({}, 'constructor', {
+      get() {
+        throw new Error('boom');
+      },
+    });
+    const nonStringCtorName = {constructor: {name: 123}};
+
+    expect(formatUntrustedValueForError(null)).toBe('"<null>"');
+    expect(formatUntrustedValueForError(undefined, {quoted: false})).toBe(
+      '<undefined>',
+    );
+    expect(formatUntrustedValueForError(Symbol('x'))).toBe('"<symbol>"');
+    expect(formatUntrustedValueForError(BigInt(42))).toBe('"<bigint>"');
+    expect(formatUntrustedValueForError(circular)).toBe('"<Object>"');
+    expect(formatUntrustedValueForError(nullProto)).toBe('"<object>"');
+    expect(formatUntrustedValueForError(throwingGetter)).toBe('"<object>"');
+    expect(formatUntrustedValueForError(nonStringCtorName)).toBe('"<object>"');
+  });
+});
+
+describe('formatOperationError', () => {
+  it('returns formatError output for errors, messages, custom toString, and nullish values', () => {
+    expect(formatOperationError({code: 7, message: 'quota exceeded'})).toBe(
+      'quota exceeded',
+    );
+    expect(formatOperationError(new Error('boom'))).toBe('boom');
+    expect(
+      formatOperationError({code: 7, toString: () => 'custom summary'}),
+    ).toBe('custom summary');
+    expect(formatOperationError(null)).toBe('Unknown error');
+    expect(formatOperationError(undefined)).toBe('Unknown error');
+    expect(formatOperationError('')).toBe('Unknown error');
+  });
+
+  it('preserves formatError HTTP body truncation for message-less HTTP-shaped objects', () => {
+    for (const payload of [
+      {status: 500, response: {body: 'x'.repeat(5000)}},
+      {code: 400, message: '', response: {body: 'x'.repeat(5000)}},
+    ]) {
+      const formatted = formatOperationError(payload);
+      expect(formatted).toContain(TRUNCATION_MARKER);
+      expect(formatted).toContain('x'.repeat(MAX_RESPONSE_BODY_LENGTH));
+      expect(formatted).not.toContain('x'.repeat(MAX_RESPONSE_BODY_LENGTH + 1));
+    }
+  });
+
+  it('falls back to bounded JSON for message-less objects and preserves fallback on unserializable inputs', () => {
+    expect(formatOperationError({code: 7, detail: 'missing'})).toBe(
+      '{"code":7,"detail":"missing"}',
+    );
+
+    const longPayload = formatOperationError({
+      code: 7,
+      detail: 'x'.repeat(5000),
+    });
+    expect(longPayload.endsWith(TRUNCATION_MARKER)).toBe(true);
+    expect(longPayload).toHaveLength(
+      MAX_RESPONSE_BODY_LENGTH + TRUNCATION_MARKER.length,
+    );
+
+    expect(formatOperationError({})).toBe('[object Object]');
+    expect(formatOperationError([])).toBe('Unknown error');
+    expect(formatOperationError(new Error(''))).toBe('Unknown error');
+
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    expect(formatOperationError(circular)).toBe('[object Object]');
+
+    const nullProto = Object.assign(Object.create(null), {code: 7});
+    expect(formatOperationError(nullProto)).toBe('{"code":7}');
+
+    const throwingGetter = Object.defineProperty({}, 'message', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    expect(formatOperationError(throwingGetter)).toBe('Unknown error');
   });
 });

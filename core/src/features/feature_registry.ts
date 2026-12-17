@@ -4,13 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getBooleanEnvVar} from '../utils/env_aware_utils.js';
+import {
+  isEnvEnabled,
+  isExperimentalWarningSuppressed,
+} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 
 /**
  * Feature names.
  */
 export enum FeatureName {
+  CLASSIFIER = 'CLASSIFIER',
+  COMPUTER_USE = 'COMPUTER_USE',
   PROGRESSIVE_SSE_STREAMING = 'PROGRESSIVE_SSE_STREAMING',
 }
 
@@ -31,16 +36,31 @@ export interface FeatureConfig {
   defaultOn: boolean;
 }
 
-// Central registry: FeatureName -> FeatureConfig
-const FEATURE_REGISTRY: Record<FeatureName, FeatureConfig> = {
+const DEFAULT_FEATURES: Record<FeatureName, FeatureConfig> = {
+  [FeatureName.CLASSIFIER]: {
+    stage: FeatureStage.EXPERIMENTAL,
+    defaultOn: true,
+  },
+  [FeatureName.COMPUTER_USE]: {
+    stage: FeatureStage.EXPERIMENTAL,
+    defaultOn: true,
+  },
   [FeatureName.PROGRESSIVE_SSE_STREAMING]: {
     stage: FeatureStage.EXPERIMENTAL,
     defaultOn: false,
   },
 };
 
+// Central registry: FeatureName -> FeatureConfig
+const FEATURE_REGISTRY = new Map<FeatureName, FeatureConfig>(
+  Object.values(FeatureName).map((name): [FeatureName, FeatureConfig] => [
+    name,
+    DEFAULT_FEATURES[name],
+  ]),
+);
+
 const WARNED_FEATURES = new Set<FeatureName>();
-const FEATURE_OVERRIDES: Partial<Record<FeatureName, boolean>> = {};
+const FEATURE_OVERRIDES = new Map<FeatureName, boolean>();
 
 /**
  * Get the configuration of a feature from the registry.
@@ -51,7 +71,7 @@ const FEATURE_OVERRIDES: Partial<Record<FeatureName, boolean>> = {};
 export function getFeatureConfig(
   featureName: FeatureName,
 ): FeatureConfig | undefined {
-  return FEATURE_REGISTRY[featureName];
+  return FEATURE_REGISTRY.get(featureName);
 }
 
 /**
@@ -64,7 +84,7 @@ export function registerFeature(
   featureName: FeatureName,
   config: FeatureConfig,
 ): void {
-  FEATURE_REGISTRY[featureName] = config;
+  FEATURE_REGISTRY.set(featureName, config);
 }
 
 /**
@@ -85,9 +105,9 @@ export function overrideFeatureEnabled(
     throw new Error(`Feature ${featureName} is not registered.`);
   }
   if (enabled === undefined) {
-    delete FEATURE_OVERRIDES[featureName];
+    FEATURE_OVERRIDES.delete(featureName);
   } else {
-    FEATURE_OVERRIDES[featureName] = enabled;
+    FEATURE_OVERRIDES.set(featureName, enabled);
   }
 }
 
@@ -99,6 +119,13 @@ export function overrideFeatureEnabled(
  * 2. Environment variables (ADK_ENABLE_* / ADK_DISABLE_*)
  * 3. Registry defaults
  *
+ * An `ADK_ENABLE_*` or `ADK_DISABLE_*` variable applies when its value is `1`,
+ * `true`, `yes` or `on`, ignoring case and surrounding whitespace.
+ *
+ * An enabled non-stable feature logs a one-time warning. The
+ * `ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS` environment variable silences
+ * that warning for experimental features only.
+ *
  * @param featureName The feature name.
  * @returns True if the feature is enabled, false otherwise.
  */
@@ -109,26 +136,26 @@ export function isFeatureEnabled(featureName: FeatureName): boolean {
   }
 
   // Check programmatic overrides first
-  if (featureName in FEATURE_OVERRIDES) {
-    const enabled = FEATURE_OVERRIDES[featureName]!;
-    if (enabled && config.stage !== FeatureStage.STABLE) {
+  const override = FEATURE_OVERRIDES.get(featureName);
+  if (override !== undefined) {
+    if (override && config.stage !== FeatureStage.STABLE) {
       emitNonStableWarningOnce(featureName, config.stage);
     }
-    return enabled;
+    return override;
   }
 
   // Check environment variables
   const enableVar = `ADK_ENABLE_${featureName}`;
   const disableVar = `ADK_DISABLE_${featureName}`;
 
-  if (getBooleanEnvVar(enableVar)) {
+  if (isEnvEnabled(enableVar)) {
     if (config.stage !== FeatureStage.STABLE) {
       emitNonStableWarningOnce(featureName, config.stage);
     }
     return true;
   }
 
-  if (getBooleanEnvVar(disableVar)) {
+  if (isEnvEnabled(disableVar)) {
     return false;
   }
 
@@ -143,12 +170,21 @@ function emitNonStableWarningOnce(
   featureName: FeatureName,
   featureStage: FeatureStage,
 ): void {
-  if (!WARNED_FEATURES.has(featureName)) {
-    WARNED_FEATURES.add(featureName);
-    logger.warn(
-      `[${featureStage.toUpperCase()}] feature ${featureName} is enabled.`,
-    );
+  if (WARNED_FEATURES.has(featureName)) {
+    return;
   }
+  // Returns before the feature is marked as warned, so the warning still
+  // appears once after the variable is cleared.
+  if (
+    featureStage === FeatureStage.EXPERIMENTAL &&
+    isExperimentalWarningSuppressed()
+  ) {
+    return;
+  }
+  WARNED_FEATURES.add(featureName);
+  logger.warn(
+    `[${featureStage.toUpperCase()}] feature ${featureName} is enabled.`,
+  );
 }
 
 /**
@@ -164,18 +200,17 @@ export async function withTemporaryFeatureOverride<T>(
     throw new Error(`Feature ${featureName} is not registered.`);
   }
 
-  const hadOverride = featureName in FEATURE_OVERRIDES;
-  const originalValue = FEATURE_OVERRIDES[featureName];
+  const originalValue = FEATURE_OVERRIDES.get(featureName);
 
-  FEATURE_OVERRIDES[featureName] = enabled;
+  FEATURE_OVERRIDES.set(featureName, enabled);
 
   try {
     return await callback();
   } finally {
-    if (hadOverride) {
-      FEATURE_OVERRIDES[featureName] = originalValue;
+    if (originalValue !== undefined) {
+      FEATURE_OVERRIDES.set(featureName, originalValue);
     } else {
-      delete FEATURE_OVERRIDES[featureName];
+      FEATURE_OVERRIDES.delete(featureName);
     }
   }
 }

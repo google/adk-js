@@ -6,8 +6,10 @@
 
 import {OpenAPIV3} from 'openapi-types';
 import {ReadonlyContext} from '../../agents/readonly_context.js';
+import {ServiceAccount} from '../../auth/auth_credential.js';
 import {OpenIdConnectWithConfig} from '../../auth/auth_schemes.js';
 import {experimental} from '../../utils/experimental.js';
+import {mergeHeadersCaseInsensitive} from '../../utils/http_header_utils.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 import {OpenAPIToolset} from '../openapi_tool/openapi_toolset.js';
 import {RestApiTool} from '../openapi_tool/rest_api_tool.js';
@@ -34,6 +36,25 @@ export interface GoogleApiToolsetOptions {
   clientId?: string;
   clientSecret?: string;
   toolFilter?: ToolPredicate | string[];
+  /**
+   * Prefix that {@link BaseToolset.getToolsWithPrefix} prepends to each tool
+   * name as `${toolNamePrefix}_`.
+   */
+  toolNamePrefix?: string;
+  scopes?: string[];
+  serviceAccount?: ServiceAccount;
+  /**
+   * Default HTTP headers injected into every request executed by tools in this
+   * toolset without overwriting headers already set on the request.
+   */
+  additionalHeaders?: Record<string, string>;
+  /**
+   * Whether to allow requests to loopback, private, link-local (including
+   * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+   * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+   * local APIs. HTTP redirects are not followed regardless of this setting.
+   */
+  allowPrivateNetworkAccess?: boolean;
 }
 
 /**
@@ -51,7 +72,8 @@ export function isGoogleApiToolset(obj: unknown): obj is GoogleApiToolset {
 
 /**
  * Toolset that wraps Google Discovery API operations as {@link GoogleApiTool}
- * instances configured for Google OpenID Connect authentication.
+ * instances configured for Google OpenID Connect or service account
+ * authentication.
  */
 @experimental
 export class GoogleApiToolset extends BaseToolset {
@@ -59,20 +81,34 @@ export class GoogleApiToolset extends BaseToolset {
   override toolFilter: ToolPredicate | string[];
   readonly apiName?: string;
   readonly apiVersion?: string;
+  readonly scopes?: string[];
   private clientId?: string;
   private clientSecret?: string;
+  private serviceAccount?: ServiceAccount;
+  private readonly additionalHeaders?: Record<string, string>;
+  private readonly allowPrivateNetworkAccess: boolean;
   private openapiToolset?: OpenAPIToolset;
   private loadingPromise?: Promise<void>;
   private tools: GoogleApiTool[] = [];
 
   constructor(options: GoogleApiToolsetOptions = {}) {
     const toolFilter = options.toolFilter ?? [];
-    super(toolFilter);
+    super({toolFilter, toolNamePrefix: options.toolNamePrefix});
     this.toolFilter = toolFilter;
     this.apiName = options.apiName;
     this.apiVersion = options.apiVersion;
-    this.clientId = options.clientId;
-    this.clientSecret = options.clientSecret;
+    this.scopes = options.scopes ? [...options.scopes] : undefined;
+    this.additionalHeaders =
+      options.additionalHeaders !== undefined
+        ? mergeHeadersCaseInsensitive(options.additionalHeaders)
+        : undefined;
+    this.allowPrivateNetworkAccess = options.allowPrivateNetworkAccess ?? false;
+    if (options.serviceAccount !== undefined) {
+      this.serviceAccount = options.serviceAccount;
+    } else {
+      this.clientId = options.clientId;
+      this.clientSecret = options.clientSecret;
+    }
   }
 
   private async loadToolsetWithOidcAuth(): Promise<OpenAPIToolset> {
@@ -81,15 +117,20 @@ export class GoogleApiToolset extends BaseToolset {
         'Both apiName and apiVersion are required to load a GoogleApiToolset.',
       );
     }
-    const specDict = await new GoogleApiToOpenApiConverter(
+    const openApiSpec = await new GoogleApiToOpenApiConverter(
       this.apiName,
       this.apiVersion,
     ).convert();
-    const oauth2Scheme = specDict.components?.securitySchemes?.['oauth2'] as
+    const oauth2Scheme = openApiSpec.components?.securitySchemes?.['oauth2'] as
       OpenAPIV3.OAuth2SecurityScheme | undefined;
     const scopesMap = oauth2Scheme?.flows?.authorizationCode?.scopes ?? {};
     const firstScope = Object.keys(scopesMap)[0];
-    const scopes = firstScope ? [firstScope] : undefined;
+    const scopes =
+      this.scopes !== undefined
+        ? [...this.scopes]
+        : firstScope
+          ? [firstScope]
+          : undefined;
 
     const authScheme: OpenIdConnectWithConfig = {
       type: 'openIdConnect',
@@ -107,14 +148,15 @@ export class GoogleApiToolset extends BaseToolset {
     };
 
     return new OpenAPIToolset({
-      specDict,
+      specDict: openApiSpec,
       specType: 'yaml',
       authScheme,
+      allowPrivateNetworkAccess: this.allowPrivateNetworkAccess,
     });
   }
 
   private async ensureToolsLoaded(): Promise<void> {
-    if (this.openapiToolset || !this.apiName || !this.apiVersion) {
+    if (this.openapiToolset) {
       return;
     }
     this.loadingPromise ??= (async () => {
@@ -126,6 +168,8 @@ export class GoogleApiToolset extends BaseToolset {
             new GoogleApiTool(tool, {
               clientId: this.clientId,
               clientSecret: this.clientSecret,
+              serviceAccount: this.serviceAccount,
+              additionalHeaders: this.additionalHeaders,
             }),
         );
         this.openapiToolset = openapiToolset;
@@ -155,14 +199,31 @@ export class GoogleApiToolset extends BaseToolset {
   }
 
   /**
-   * Configures OAuth2 client ID and secret across all tools in the toolset.
+   * Configures OAuth2 client ID and secret across all tools in the toolset,
+   * clearing any previously configured service account credentials and restoring
+   * the OpenID Connect auth scheme on loaded tools.
    */
   @experimental
   configureAuth(clientId?: string, clientSecret?: string): void {
     this.clientId = clientId;
     this.clientSecret = clientSecret;
+    this.serviceAccount = undefined;
     for (const tool of this.tools) {
       tool.configureAuth(clientId, clientSecret);
+    }
+  }
+
+  /**
+   * Configures Google service account credentials across all tools in the
+   * toolset and clears any previously configured OAuth2 client credentials.
+   */
+  @experimental
+  configureSaAuth(serviceAccount: ServiceAccount): void {
+    this.serviceAccount = serviceAccount;
+    this.clientId = undefined;
+    this.clientSecret = undefined;
+    for (const tool of this.tools) {
+      tool.configureSaAuth(serviceAccount);
     }
   }
 

@@ -5,15 +5,25 @@
  */
 
 /**
- * Tools (`FunctionTool`, `LongRunningFunctionTool`, `AgentTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
+ * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `LongRunningFunctionTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
  * ../../docs/guides/tools/index.md
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
  * - `FunctionTool` with a `response` schema and bidirectional live streaming via
- *   `_callLive` with an `AsyncQueue` registered on `ctx.activeStreamingTools`
+ *   `_callLive` with a `LiveRequestQueue` registered on `ctx.activeStreamingTools`
+ * - `AuthenticatedFunctionTool` and `BaseAuthenticatedTool` resolving
+ *   `AuthCredential` values through `CredentialManager`
+ * - `GoogleTool` with `BaseGoogleCredentialsConfig`, injected `credentials` /
+ *   `settings`, and internal parameter stripping
+ * - `BaseToolset` with `toolNamePrefix`, `getToolsWithPrefix()`, and default `close()`
  * - `LongRunningFunctionTool` with `isLongRunning: true`
  * - `AgentTool` wrapping a child `LlmAgent` configured with `inputSchema` and
  *   `outputSchema` (removing nullish fields on both input and output)
+ * - `createGoogleSearchAgent` and `GoogleSearchAgentTool` wrapping a search
+ *   sub-agent and forwarding `GroundingMetadata` to temporary session state
+ * - `DiscoveryEngineSearchTool` using an injectable offline `searchClient`
+ * - `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`) attaching the
+ *   `{googleMaps: {}}` grounding config to a Gemini `LlmRequest`
  * - `ExitLoopTool` (`EXIT_LOOP`) setting `escalate` and `skipSummarization`
  * - `CrewaiTool`, `LangchainTool`, and `ToolboxToolset` ecosystem adapters
  * - `ToolContext` state updates and session-bound `ctx.artifactService`
@@ -33,17 +43,29 @@
 import {
   ActiveStreamingTool,
   AgentTool,
+  AuthCredentialTypes,
+  AuthenticatedFunctionTool,
+  AuthSchemeType,
   BaseAgent,
+  BaseAuthenticatedTool,
+  BaseGoogleCredentialsConfig,
   BaseLlm,
   BaseLlmConnection,
+  BaseTool,
+  BaseToolset,
   Context,
   createEvent,
   createEventActions,
+  createGoogleSearchAgent,
+  DiscoveryEngineSearchTool,
   Event,
   EXIT_LOOP,
   FunctionTool,
   getFunctionCalls,
   getFunctionResponses,
+  GOOGLE_MAPS_GROUNDING,
+  GoogleSearchAgentTool,
+  GoogleTool,
   InMemoryRunner,
   InvocationContext,
   isFinalResponse,
@@ -52,12 +74,13 @@ import {
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
+  RunAsyncAuthenticatedToolRequest,
   stringifyContent,
   ToolboxToolset,
   ToolContext,
 } from '@google/adk';
 import {CrewaiTool, LangchainTool} from '@google/adk-integrations';
-import {Type} from '@google/genai';
+import {FunctionDeclaration, Type} from '@google/genai';
 import {fileURLToPath} from 'node:url';
 import {z} from 'zod';
 
@@ -102,6 +125,35 @@ class OfflineQuoteLlm extends BaseLlm {
   }
 }
 
+class OfflineSearchLlm extends BaseLlm {
+  constructor() {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void> {
+    const queryText =
+      llmRequest.contents
+        .flatMap((content) => content.parts ?? [])
+        .map((part) => part.text ?? '')
+        .join(' ') || 'ADK tools';
+    yield {
+      content: {
+        role: 'model',
+        parts: [{text: `Grounded summary for ${queryText}`}],
+      },
+      groundingMetadata: {
+        webSearchQueries: [queryText],
+      },
+    };
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connection is not used in OfflineSearchLlm.');
+  }
+}
+
 const convertCurrencyTool = new FunctionTool({
   name: 'convert_currency',
   description: 'Converts USD to EUR with an explicit response schema.',
@@ -115,6 +167,10 @@ const convertCurrencyTool = new FunctionTool({
       currency: {type: Type.STRING},
     },
     required: ['amountEur', 'currency'],
+  },
+  customMetadata: {
+    domain: 'billing',
+    version: '1.0',
   },
   execute: async ({amountUsd}, toolContext?: ToolContext) => {
     const amountEur = Number((amountUsd * 0.92).toFixed(2));
@@ -159,6 +215,81 @@ const approvalTicketTool = new LongRunningFunctionTool({
   }),
 });
 
+const authenticatedDiscountTool = new AuthenticatedFunctionTool({
+  name: 'lookup_partner_discount',
+  description:
+    'Looks up a partner discount tier using an authenticated API key.',
+  parameters: z.object({
+    sku: z.string(),
+  }),
+  authConfig: {
+    authScheme: {
+      type: AuthSchemeType.API_KEY,
+      in: 'header',
+      name: 'X-Partner-Key',
+    },
+    rawAuthCredential: {
+      authType: AuthCredentialTypes.API_KEY,
+      apiKey: 'sample-partner-key',
+    },
+    credentialKey: 'partner_discount_key',
+  },
+  execute: async ({sku}, _toolContext, credential) => ({
+    sku,
+    authenticatedWith: credential?.authType ?? 'none',
+    discountPercent: credential?.apiKey ? 10 : 0,
+  }),
+});
+
+/**
+ * A `BaseAuthenticatedTool` subclass: the base class resolves the HTTP bearer
+ * credential before `runAsyncImpl` runs.
+ */
+class LoyaltyBalanceTool extends BaseAuthenticatedTool {
+  constructor() {
+    super({
+      name: 'lookup_loyalty_balance',
+      description: 'Looks up a loyalty point balance using a bearer token.',
+      authConfig: {
+        authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {
+            scheme: 'bearer',
+            credentials: {token: 'sample-loyalty-token'},
+          },
+        },
+        credentialKey: 'loyalty_balance_token',
+      },
+    });
+  }
+
+  override _getDeclaration(): FunctionDeclaration {
+    return {
+      name: this.name,
+      description: this.description,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {customerId: {type: Type.STRING}},
+        required: ['customerId'],
+      },
+    };
+  }
+
+  protected override async runAsyncImpl({
+    args,
+    credential,
+  }: RunAsyncAuthenticatedToolRequest): Promise<unknown> {
+    return {
+      customerId: args['customerId'],
+      authenticatedWith: credential?.authType ?? 'none',
+      points: credential?.http?.credentials.token ? 1200 : 0,
+    };
+  }
+}
+
+const loyaltyBalanceTool = new LoyaltyBalanceTool();
+
 const quoteSpecialistAgent = new LlmAgent({
   name: 'quote_specialist',
   description: 'Computes a validated price quote for a SKU and quantity.',
@@ -177,6 +308,36 @@ const quoteSpecialistAgent = new LlmAgent({
 
 const quoteAgentTool = new AgentTool({
   agent: quoteSpecialistAgent,
+});
+
+const googleSearchSubAgent = createGoogleSearchAgent(new OfflineSearchLlm());
+const googleSearchAgentTool = new GoogleSearchAgentTool({
+  agent: googleSearchSubAgent,
+});
+
+const discoveryEngineSearchTool = new DiscoveryEngineSearchTool({
+  dataStoreId:
+    'projects/adk-sample-project/locations/global/collections/default_collection/dataStores/docs-store',
+  filter: 'category: "tools"',
+  maxResults: 3,
+  searchClient: {
+    search: async ({query, endpoint, servingConfig}) => ({
+      results: [
+        {
+          chunk: {
+            documentMetadata: {
+              title: 'ADK Tools Overview',
+              uri: 'https://google.github.io/adk-docs/tools/',
+              structData: {
+                uri: 'https://google.github.io/adk-docs/tools/#discovery',
+              },
+            },
+            content: `Matched chunk for "${query}" at ${endpoint} (${servingConfig}).`,
+          },
+        },
+      ],
+    }),
+  },
 });
 
 const crewInventoryTool = new CrewaiTool(
@@ -252,7 +413,7 @@ const asyncToolboxCustomsToolset = new ToolboxToolset({
   client: {
     loadTool: async (name: string) => ({
       name,
-      description: 'Computes customs duty status for a destination region.',
+      description: `Computes customs duty status for a destination region.`,
       execute: async (input: unknown) => {
         const args = input as {region?: string};
         return {
@@ -264,12 +425,57 @@ const asyncToolboxCustomsToolset = new ToolboxToolset({
   },
 });
 
+interface SampleGoogleToolSettings {
+  projectId: string;
+}
+
+const googleQuotaTool = new GoogleTool<
+  z.ZodObject<{service: z.ZodString}>,
+  SampleGoogleToolSettings
+>({
+  name: 'fetchWorkspaceQuota',
+  description: 'Reads quota using credentials injected by GoogleTool.',
+  parameters: z.object({
+    service: z.string(),
+  }),
+  credentialsConfig: new BaseGoogleCredentialsConfig({
+    externalAccessTokenKey: 'temp:googleAccessToken',
+  }),
+  toolSettings: {projectId: 'adk-sample-project'},
+  execute: async ({service, credentials, settings}) => ({
+    service,
+    projectId: settings?.projectId,
+    hasToken: Boolean(
+      credentials && 'token' in credentials ? credentials.token : undefined,
+    ),
+  }),
+});
+
+class SampleBillingToolset extends BaseToolset {
+  constructor() {
+    super({toolNamePrefix: 'billing'});
+  }
+
+  override async getTools(): Promise<BaseTool[]> {
+    return [
+      new FunctionTool({
+        name: 'estimateCost',
+        description: 'Estimates monthly cost for a SKU.',
+        parameters: z.object({units: z.number()}),
+        execute: async ({units}) => ({estimatedUsd: units * 5}),
+      }),
+    ];
+  }
+}
+
+const billingToolset = new SampleBillingToolset();
+
 class ToolsShowcaseAgent extends BaseAgent {
   constructor() {
     super({
       name: 'tools_showcase_agent',
       description:
-        'Demonstrates FunctionTool, LongRunningFunctionTool, AgentTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
+        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, LongRunningFunctionTool, AgentTool, GoogleSearchAgentTool, createGoogleSearchAgent, DiscoveryEngineSearchTool, GoogleMapsGroundingTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
     });
   }
 
@@ -307,6 +513,19 @@ class ToolsShowcaseAgent extends BaseAgent {
       toolContext,
     })) as {sku: string; totalUsd: number; appliedCoupon?: string};
 
+    const searchAgentResult = await googleSearchAgentTool.runAsync({
+      args: {request: 'ADK TypeScript tools'},
+      toolContext,
+    });
+    const propagatedGroundingMetadata = toolContext.state.get(
+      'temp:_adk_grounding_metadata',
+    );
+
+    const discoverySearchResult = await discoveryEngineSearchTool.runAsync({
+      args: {query: 'discovery engine search'},
+      toolContext,
+    });
+
     const conversionResult = (await convertCurrencyTool.runAsync({
       args: {amountUsd: quoteResult.totalUsd},
       toolContext,
@@ -336,6 +555,16 @@ class ToolsShowcaseAgent extends BaseAgent {
       toolContext,
     });
 
+    const discountResult = await authenticatedDiscountTool.runAsync({
+      args: {sku},
+      toolContext,
+    });
+
+    const loyaltyResult = await loyaltyBalanceTool.runAsync({
+      args: {customerId: 'CUST-42'},
+      toolContext,
+    });
+
     const stockResult = await crewInventoryTool.runAsync({
       args: {sku, warehouse: 'eu-west'},
       toolContext,
@@ -360,6 +589,32 @@ class ToolsShowcaseAgent extends BaseAgent {
     });
     await asyncToolboxCustomsToolset.close();
 
+    toolContext.state.set('temp:googleAccessToken', 'sample-oauth-token');
+    const googleQuotaResult = await googleQuotaTool.runAsync({
+      args: {service: 'aiplatform.googleapis.com'},
+      toolContext,
+    });
+
+    const [prefixedBillingTool] =
+      await billingToolset.getToolsWithPrefix(toolContext);
+    const billingResult = await prefixedBillingTool.runAsync({
+      args: {units: 3},
+      toolContext,
+    });
+    await billingToolset.close();
+
+    const mapsRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [],
+      config: {tools: []},
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    await GOOGLE_MAPS_GROUNDING.processLlmRequest({
+      toolContext,
+      llmRequest: mapsRequest,
+    });
+
     const exitLoopContext = new Context({
       invocationContext: ctx,
       functionCallId: 'call-exit-loop',
@@ -371,15 +626,25 @@ class ToolsShowcaseAgent extends BaseAgent {
       hasResponseSchema: Boolean(
         convertCurrencyTool._getDeclaration().response,
       ),
+      toolCustomMetadata: convertCurrencyTool.customMetadata,
       isLongRunningTicket: approvalTicketTool.isLongRunning,
       quoteResult,
+      searchAgentResult,
+      propagatedGroundingMetadata,
+      discoverySearchResult,
       conversionResult,
       streamedSnapshots,
       approvalResult,
+      discountResult,
+      loyaltyResult,
       stockResult,
       taxResult,
       shippingResult,
       customsResult,
+      googleQuotaResult,
+      prefixedBillingToolName: prefixedBillingTool.name,
+      billingResult,
+      googleMapsGroundingTools: mapsRequest.config?.tools ?? [],
       exitLoopActions: {
         escalate: exitLoopContext.actions.escalate,
         skipSummarization: exitLoopContext.actions.skipSummarization,

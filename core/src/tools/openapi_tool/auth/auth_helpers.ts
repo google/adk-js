@@ -17,6 +17,12 @@ import {
   OpenIdConnectWithConfig,
 } from '../../../auth/auth_schemes.js';
 import {camelCaseKeys} from '../../../utils/case_utils.js';
+import {formatError} from '../../../utils/error_utils.js';
+import {
+  assertSafeHeaderName,
+  setHeaderCaseInsensitive,
+} from '../../../utils/http_header_utils.js';
+import {assertSafeOutboundUrl} from '../../../utils/resource_name_validation.js';
 import {ApiParameter} from '../openapi_spec_parser/operation_parser.js';
 
 /**
@@ -28,6 +34,8 @@ export const INTERNAL_AUTH_PREFIX = '_auth_prefix_vaf_';
 /**
  * The client settings an application registers with an OpenID Connect
  * provider.
+ *
+ * @deprecated Unused interface; will be removed in a future major release.
  */
 export interface OpenIdConfig {
   /** The client ID the provider issued to the application. */
@@ -51,7 +59,7 @@ const API_KEY_LOCATIONS = ['header', 'query', 'cookie'] as const;
 /** Deadline for the OpenID Connect discovery request, in milliseconds. */
 const OPENID_FETCH_TIMEOUT_MS = 10_000;
 
-/** Credential fields `openidDictToSchemeCredential` cannot work without. */
+/** Credential fields `openidRecordToSchemeCredential` cannot work without. */
 const REQUIRED_CREDENTIAL_FIELDS = ['client_id', 'client_secret'];
 
 const scopesSchema = z.record(z.string(), z.string()).default({});
@@ -137,14 +145,18 @@ const JsonObjectSchema = z.record(z.string(), z.unknown());
 /**
  * Applies the given credential to the request headers and URL.
  *
- * An HTTP credential that carries no usable token throws, so the caller never
- * sends an unauthenticated request in place of an authenticated one.
+ * Header names are matched case-insensitively so credential headers replace
+ * any differently cased header already present. An HTTP credential that carries
+ * no usable token throws, so the caller never sends an unauthenticated request
+ * in place of an authenticated one.
  *
  * @param url The target URL.
  * @param headers The request headers.
  * @param credential The auth credential.
  * @param authScheme The auth scheme from OpenAPI spec.
  * @returns The updated URL (if modified by query params).
+ * @throws {InputValidationError} If a header name or value is invalid or uses
+ *   a prototype key.
  * @throws {Error} If an HTTP credential holds basic credentials, or holds no
  *   credentials at all.
  */
@@ -167,13 +179,14 @@ export function applyCredential(
     }
 
     if (inLocation === 'header') {
-      headers[name] = credential.apiKey;
+      assertSafeHeaderName(name);
+      setHeaderCaseInsensitive(headers, name, credential.apiKey);
     } else if (inLocation === 'query') {
       const separator = url.includes('?') ? '&' : '?';
-      url += `${separator}${name}=${encodeURIComponent(credential.apiKey)}`;
+      url += `${separator}${encodeURIComponent(name)}=${encodeURIComponent(credential.apiKey)}`;
     } else {
       // Default to header Authorization if not specified or unknown location
-      headers['Authorization'] = credential.apiKey;
+      setHeaderCaseInsensitive(headers, 'Authorization', credential.apiKey);
     }
   } else if (
     credential.authType === AuthCredentialTypes.HTTP ||
@@ -185,7 +198,11 @@ export function applyCredential(
       // adk-python's credential_to_param. Every exchanger in this repo mints
       // scheme 'bearer', and any other scheme arrives without a token and
       // throws below, so no mislabelled header reaches the wire.
-      headers['Authorization'] = `Bearer ${httpCredentials.token}`;
+      setHeaderCaseInsensitive(
+        headers,
+        'Authorization',
+        `Bearer ${httpCredentials.token}`,
+      );
     } else if (httpCredentials?.username || httpCredentials?.password) {
       throw new Error('Basic Authentication is not supported.');
     } else {
@@ -233,6 +250,23 @@ function isApiKeyLocation(
  */
 function bearerJwtScheme(): OpenAPIV3.HttpSecurityScheme {
   return {type: 'http', scheme: 'bearer', bearerFormat: 'JWT'};
+}
+
+/**
+ * Builds the OAuth2 client-credentials scheme for Google service-account
+ * credentials so `CredentialManager` treats them as a client-credentials flow
+ * and exchanges them via `ServiceAccountCredentialExchanger`.
+ */
+function serviceAccountAuthScheme(): OpenAPIV3.OAuth2SecurityScheme {
+  return {
+    type: 'oauth2',
+    flows: {
+      clientCredentials: {
+        tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+        scopes: {},
+      },
+    },
+  };
 }
 
 /** Builds the synthesized `Authorization: Bearer …` parameter and its value. */
@@ -312,14 +346,14 @@ export function tokenToSchemeCredential(
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from a raw Google
- * service-account JSON object.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from a raw Google service-account JSON object.
  *
  * @param config The parsed service-account key file.
  * @param scopes The scopes to request.
  * @returns A `[scheme, credential]` pair.
  */
-export function serviceAccountDictToSchemeCredential(
+export function serviceAccountRecordToSchemeCredential(
   config: Record<string, unknown>,
   scopes: string[],
 ): [AuthScheme, AuthCredential] {
@@ -334,12 +368,12 @@ export function serviceAccountDictToSchemeCredential(
       scopes,
     },
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from an already
- * built `ServiceAccount`.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from an already built `ServiceAccount`.
  *
  * @param config The service-account configuration.
  * @returns A `[scheme, credential]` pair.
@@ -351,29 +385,29 @@ export function serviceAccountSchemeCredential(
     authType: AuthCredentialTypes.SERVICE_ACCOUNT,
     serviceAccount: config,
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
  * Builds an OpenID Connect scheme and credential from a configuration object
  * and a client-secret object.
  *
- * @param configDict An OpenID Connect configuration. Snake_case keys, as a
+ * @param configRecord An OpenID Connect configuration. Snake_case keys, as a
  *   discovery document delivers them, are accepted and normalized.
  * @param scopes The scopes to request.
- * @param credentialDict The Google OAuth client secret. Its keys stay
+ * @param credentialRecord The Google OAuth client secret. Its keys stay
  *   snake_case, because it is an on-disk wire format. A `{web: {…}}` or
  *   `{installed: {…}}` wrapper is unwrapped.
  * @returns A `[scheme, credential]` pair.
  * @throws Error When the configuration or the client secret is incomplete.
  */
-export function openidDictToSchemeCredential(
-  configDict: Record<string, unknown>,
+export function openidRecordToSchemeCredential(
+  configRecord: Record<string, unknown>,
   scopes: string[],
-  credentialDict: Record<string, unknown>,
+  credentialRecord: Record<string, unknown>,
 ): [OpenIdConnectWithConfig, AuthCredential] {
   const parsedConfig = OpenIdConnectConfigSchema.safeParse(
-    camelCaseKeys(configDict),
+    camelCaseKeys(configRecord),
   );
   if (!parsedConfig.success) {
     throw new Error(
@@ -382,7 +416,7 @@ export function openidDictToSchemeCredential(
   }
   const openidScheme: OpenIdConnectWithConfig = {...parsedConfig.data, scopes};
 
-  const values = Object.values(credentialDict);
+  const values = Object.values(credentialRecord);
   if (values.length === 1) {
     const wrapped = JsonObjectSchema.safeParse(values[0]);
     if (
@@ -390,27 +424,27 @@ export function openidDictToSchemeCredential(
       'client_id' in wrapped.data &&
       'client_secret' in wrapped.data
     ) {
-      credentialDict = wrapped.data;
+      credentialRecord = wrapped.data;
     }
   }
 
   const missingFields = REQUIRED_CREDENTIAL_FIELDS.filter(
-    (field) => !(field in credentialDict),
+    (field) => !(field in credentialRecord),
   );
   if (missingFields.length > 0) {
     throw new Error(
-      `Missing required fields in credential_dict: ${missingFields.join(', ')}`,
+      `Missing required fields in credentialRecord: ${missingFields.join(', ')}`,
     );
   }
 
   const authCredential: AuthCredential = {
     authType: AuthCredentialTypes.OPEN_ID_CONNECT,
     oauth2: {
-      clientId: String(credentialDict['client_id']),
-      clientSecret: String(credentialDict['client_secret']),
+      clientId: String(credentialRecord['client_id']),
+      clientSecret: String(credentialRecord['client_secret']),
       redirectUri:
-        'redirect_uri' in credentialDict
-          ? String(credentialDict['redirect_uri'])
+        'redirect_uri' in credentialRecord
+          ? String(credentialRecord['redirect_uri'])
           : undefined,
     },
   };
@@ -422,24 +456,32 @@ export function openidDictToSchemeCredential(
  * Fetches an OpenID Connect discovery document and pairs it with a client
  * secret.
  *
- * The URL is used as given. A caller that accepts it from an untrusted source
- * has to validate it first, because this function performs the request.
+ * Validates `openidUrl` with `assertSafeOutboundUrl` (requiring HTTPS
+ * and opting in to unresolved non-IP hostnames in non-Node browsers) and
+ * blocks HTTP redirects before issuing the request.
  *
  * @param openidUrl The OpenID Connect discovery URL.
  * @param scopes The scopes to request.
- * @param credentialDict The Google OAuth client secret, keyed snake_case.
+ * @param credentialRecord The Google OAuth client secret, keyed snake_case.
  * @returns A `[scheme, credential]` pair.
+ * @throws {InputValidationError} When `openidUrl` fails outbound URL validation.
  * @throws Error When the request fails, the body is not a JSON object, or the
  *   configuration is incomplete.
  */
 export async function openidUrlToSchemeCredential(
   openidUrl: string,
   scopes: string[],
-  credentialDict: Record<string, unknown>,
+  credentialRecord: Record<string, unknown>,
 ): Promise<[OpenIdConnectWithConfig, AuthCredential]> {
+  const validatedUrl = await assertSafeOutboundUrl(openidUrl, {
+    requireHttps: true,
+    allowUnresolvedInBrowser: true,
+  });
+
   let response: Response;
   try {
-    response = await fetch(openidUrl, {
+    response = await fetch(validatedUrl.href, {
+      redirect: 'error',
       signal: AbortSignal.timeout(OPENID_FETCH_TIMEOUT_MS),
     });
     if (!response.ok) {
@@ -447,23 +489,23 @@ export async function openidUrlToSchemeCredential(
     }
   } catch (e: unknown) {
     throw new Error(
-      `Failed to fetch OpenID configuration from ${openidUrl}: ${String(e)}`,
+      `Failed to fetch OpenID configuration from ${validatedUrl.href}: ${formatError(e)}`,
     );
   }
 
-  let configDict: Record<string, unknown>;
+  let configRecord: Record<string, unknown>;
   try {
-    configDict = JsonObjectSchema.parse(await response.json());
+    configRecord = JsonObjectSchema.parse(await response.json());
   } catch (e: unknown) {
     throw new Error(
-      `Invalid JSON response from OpenID configuration endpoint ${openidUrl}: ${String(e)}`,
+      `Invalid JSON response from OpenID configuration endpoint ${validatedUrl.href}: ${formatError(e)}`,
     );
   }
 
-  return openidDictToSchemeCredential(
-    {...configDict, openIdConnectUrl: openidUrl},
+  return openidRecordToSchemeCredential(
+    {...configRecord, openIdConnectUrl: openidUrl},
     scopes,
-    credentialDict,
+    credentialRecord,
   );
 }
 
@@ -543,7 +585,7 @@ function parseSecurityScheme<S extends z.ZodType>(
  * `AuthScheme`.
  *
  * @example
- * const scheme = dictToAuthScheme({
+ * const scheme = recordToAuthScheme({
  *   type: 'apiKey',
  *   in: 'header',
  *   name: 'X-API-Key',
@@ -554,9 +596,9 @@ function parseSecurityScheme<S extends z.ZodType>(
  * @throws Error When `type` is missing or unrecognised, or the rest of the
  *   object does not match the shape that type requires.
  */
-export function dictToAuthScheme(data: Record<string, unknown>): AuthScheme {
+export function recordToAuthScheme(data: Record<string, unknown>): AuthScheme {
   if (!('type' in data)) {
-    throw new Error("Missing 'type' field in security scheme dictionary.");
+    throw new Error("Missing 'type' field in security scheme object.");
   }
 
   const securityType = data['type'];

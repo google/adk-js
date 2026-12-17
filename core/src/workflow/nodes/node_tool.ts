@@ -15,11 +15,10 @@ import {
 import {BaseNode} from '../base_node.js';
 import {NodeContext} from '../node_context.js';
 import {executeChildNode} from '../node_runner.js';
-
-/**
- * A unique symbol branding {@link NodeTool} instances (see `isNodeTool`).
- */
-const NODE_TOOL_SIGNATURE_SYMBOL = Symbol.for('google.adk.workflow.nodeTool');
+import {
+  hasNodeToolBrand,
+  NODE_TOOL_SIGNATURE_SYMBOL,
+} from './node_tool_symbol.js';
 
 /**
  * Maximum nesting depth for node-as-tool executions, guarding against
@@ -179,10 +178,5 @@ export class NodeTool extends BaseTool {
  * so it stays correct across package copies (mirrors `isBaseTool`).
  */
 export function isNodeTool(value: unknown): value is NodeTool {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    NODE_TOOL_SIGNATURE_SYMBOL in value &&
-    value[NODE_TOOL_SIGNATURE_SYMBOL] === true
-  );
+  return hasNodeToolBrand(value);
 }

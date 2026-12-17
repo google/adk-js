@@ -10,7 +10,13 @@
  * Mirrors adk-python's `google.adk.events._internal_metadata`.
  */
 
+import {
+  isInternalStateKey,
+  publicState,
+  withoutInternalState,
+} from '../sessions/internal_state.js';
 import type {Session} from '../sessions/session.js';
+import {carryDeltaStamps} from '../sessions/state_write_order.js';
 import {logger} from '../utils/logger.js';
 import type {Event} from './event.js';
 
@@ -50,6 +56,10 @@ function hasInternalKeys(metadata: unknown): boolean {
   return (
     isMetadataObject(metadata) && Object.keys(metadata).some(isInternalKey)
   );
+}
+
+function hasInternalStateKeys(state: unknown): state is Metadata {
+  return isMetadataObject(state) && Object.keys(state).some(isInternalStateKey);
 }
 
 /**
@@ -107,8 +117,8 @@ export function internalMetadata(metadata: unknown): Metadata {
 /**
  * Marks an event restored from outside the session, in place.
  *
- * Internal metadata carried by the event is removed first, so a caller cannot
- * supply its own.
+ * Internal `customMetadata` and internal `actions.stateDelta` keys carried by
+ * the event are removed first, so a caller cannot supply its own.
  *
  * @param event The event about to be appended to a new session.
  * @returns The same event.
@@ -118,35 +128,67 @@ export function markRestored<T extends Event>(event: T): T {
     ...(withoutInternalMetadata(event.customMetadata) ?? {}),
     [RESTORED_EVENT_KEY]: true,
   };
+  const stateDelta = event.actions?.stateDelta;
+  if (hasInternalStateKeys(stateDelta) && event.actions) {
+    const cleaned = withoutInternalState(stateDelta) ?? Object.create(null);
+    carryDeltaStamps(stateDelta, cleaned);
+    event.actions.stateDelta = cleaned;
+  }
   return event;
 }
 
 /**
- * Returns the event as callers see it, without internal metadata.
+ * Returns the event as callers see it, without internal metadata or internal
+ * state delta keys.
  *
  * @param event A stored event. It is not modified.
- * @returns The same event if it has no internal keys. Otherwise a copy whose
- *     `customMetadata` drops them, or is `undefined` if nothing else is left.
+ * @returns The same event if it has no internal metadata or internal
+ *     `actions.stateDelta` keys. Otherwise a shallow copy whose
+ *     `customMetadata` and/or `actions.stateDelta` drop them.
  */
 export function publicEvent<T extends Event>(event: T): T {
-  if (!hasInternalKeys(event.customMetadata)) {
+  const stripMetadata = hasInternalKeys(event.customMetadata);
+  const stateDelta = event.actions?.stateDelta;
+  const stripStateDelta = hasInternalStateKeys(stateDelta);
+  if (!stripMetadata && !stripStateDelta) {
     return event;
   }
-  return {...event, customMetadata: publicMetadata(event.customMetadata)};
+  return {
+    ...event,
+    ...(stripMetadata
+      ? {customMetadata: publicMetadata(event.customMetadata)}
+      : {}),
+    ...(stripStateDelta && event.actions
+      ? {
+          actions: {
+            ...event.actions,
+            stateDelta: publicState(stateDelta),
+          },
+        }
+      : {}),
+  };
 }
 
 /**
- * Returns the session as callers see it, without internal metadata.
+ * Returns the session as callers see it, without internal metadata or internal
+ * state keys.
  *
  * @param session A stored session. It is not modified.
- * @returns The same session if no event changes. Otherwise a copy whose events
- *     are passed through {@link publicEvent}.
+ * @returns The same session if neither `session.state` nor any event changes.
+ *     Otherwise a shallow copy whose `state` drops internal keys and whose
+ *     events are passed through {@link publicEvent}.
  */
 export function publicSession<T extends Session>(session: T): T {
+  const stripState = hasInternalStateKeys(session.state);
   const events = session.events ?? [];
   const publicEvents = events.map((event) => publicEvent(event));
-  if (publicEvents.every((event, i) => event === events[i])) {
+  const eventsChanged = publicEvents.some((event, i) => event !== events[i]);
+  if (!stripState && !eventsChanged) {
     return session;
   }
-  return {...session, events: publicEvents};
+  return {
+    ...session,
+    ...(stripState ? {state: publicState(session.state)} : {}),
+    ...(eventsChanged ? {events: publicEvents} : {}),
+  };
 }
