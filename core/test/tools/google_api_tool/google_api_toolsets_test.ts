@@ -13,6 +13,7 @@ import {
   GoogleApiToolset,
   GoogleApiToolsetOptions,
   isGoogleApiToolset,
+  RestApiTool,
   ServiceAccount,
   SheetsToolset,
   SlidesToolset,
@@ -123,6 +124,37 @@ describe('GoogleApiToolset prebuilt service classes', () => {
     }
   });
 
+  it('forwards toolNamePrefix from each prebuilt toolset and prefixes getToolsWithPrefix', async () => {
+    for (const {ToolsetClass, apiName, apiVersion} of PREBUILT_TOOLSETS) {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => createDiscoverySpecFor(apiName, apiVersion),
+      } as Response);
+
+      const toolset = new ToolsetClass({toolNamePrefix: 'work'});
+
+      expect(toolset.toolNamePrefix).toBe('work');
+
+      const coldPrefixedTools = await toolset.getToolsWithPrefix();
+      const repeatedPrefixedTools = await toolset.getToolsWithPrefix();
+      const tools = await toolset.getTools();
+
+      for (const prefixedTools of [coldPrefixedTools, repeatedPrefixedTools]) {
+        expect(prefixedTools.map((t) => t.name)).toEqual([
+          `work_${apiName}_items_list`,
+        ]);
+        expect(prefixedTools.map((t) => t._getDeclaration()?.name)).toEqual([
+          `work_${apiName}_items_list`,
+        ]);
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(tools.map((t) => t.name)).toEqual([`${apiName}_items_list`]);
+
+      fetchSpy.mockRestore();
+    }
+  });
+
   it('forwards serviceAccount constructor option from each prebuilt toolset', async () => {
     const serviceAccount: ServiceAccount = {
       useDefaultCredential: true,
@@ -149,6 +181,33 @@ describe('GoogleApiToolset prebuilt service classes', () => {
 
       fetchSpy.mockRestore();
       configureSaAuthSpy.mockRestore();
+    }
+  });
+
+  it('forwards additionalHeaders constructor option from each prebuilt toolset', async () => {
+    for (const {ToolsetClass, apiName, apiVersion} of PREBUILT_TOOLSETS) {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify(createDiscoverySpecFor(apiName, apiVersion)),
+          ),
+        );
+      const setDefaultHeadersSpy = vi.spyOn(
+        RestApiTool.prototype,
+        'setDefaultHeaders',
+      );
+
+      const additionalHeaders = {'developer-token': `${apiName}-token`};
+      const toolset = new ToolsetClass({additionalHeaders});
+      const tools = await toolset.getTools();
+
+      expect(tools.map((t) => t.name)).toEqual([`${apiName}_items_list`]);
+      expect(setDefaultHeadersSpy).toHaveBeenCalledTimes(1);
+      expect(setDefaultHeadersSpy).toHaveBeenCalledWith(additionalHeaders);
+
+      fetchSpy.mockRestore();
+      setDefaultHeadersSpy.mockRestore();
     }
   });
 });

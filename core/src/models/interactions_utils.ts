@@ -16,6 +16,7 @@ import {
   SafetyPolicy,
   Tool,
 } from '@google/genai';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {logger} from '../utils/logger.js';
 import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
@@ -736,8 +737,12 @@ export function convertInteractionEventToLlmResponse(
           !!(p.functionCall && p.partMetadata && !p.partMetadata.isComplete),
       );
       if (activePart && activePart.partMetadata && delta.arguments) {
+        const chunk =
+          typeof delta.arguments === 'string'
+            ? delta.arguments
+            : JSON.stringify(delta.arguments);
         activePart.partMetadata.accumulatedArgs =
-          (activePart.partMetadata.accumulatedArgs as string) + delta.arguments;
+          (activePart.partMetadata.accumulatedArgs as string) + chunk;
       }
       return null;
     } else if (delta.type === 'thought_signature') {
@@ -988,7 +993,7 @@ export async function* generateContentViaInteractions(
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
     const aggregatedParts: Part[] = [];
-    for await (const event of responses) {
+    for await (const event of toClosableAsyncIterable(responses)) {
       const interactionId = extractStreamInteractionId(event);
       if (interactionId) {
         currentInteractionId = interactionId;

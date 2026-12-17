@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import esbuild from 'esbuild';
-import {writeFile} from 'node:fs/promises';
+import {rm, writeFile} from 'node:fs/promises';
 
 const platformBuildTargets = {
   'node': ['node10.4'],
@@ -34,8 +34,10 @@ const licenseHeaderText = `/**
  *   platform: string,
  *   format: string,
  *   bundle: boolean,
- *   watch: boolean,
- *   entry: string
+ *   watch?: boolean,
+ *   entry?: string,
+ *   entries?: string[],
+ *   splitting?: boolean
  * }} options - The build options.
  * @return {!Promise} A promise that resolves when the build is complete.
  */
@@ -46,6 +48,8 @@ function build({
   bundle,
   watch,
   entry = 'index.ts',
+  entries,
+  splitting = false,
 }) {
   const buildOptions = {
     target: platformBuildTargets[platform],
@@ -80,10 +84,17 @@ function build({
   }
 
   if (bundle) {
-    buildOptions.entryPoints = [`./src/${entry}`];
-    // Keep the emitted filename aligned with the entry so package.json's
-    // "browser" field keeps resolving to dist/web/index_web.js.
-    buildOptions.outfile = `./dist/${targetDir}/${entry.replace(/\.ts$/, '.js')}`;
+    if (entries) {
+      buildOptions.entryPoints = entries.map((e) => `./src/${e}`);
+      buildOptions.outdir = `./dist/${targetDir}`;
+      buildOptions.outbase = './src';
+      buildOptions.splitting = splitting;
+    } else {
+      buildOptions.entryPoints = [`./src/${entry}`];
+      // Keep the emitted filename aligned with the entry so package.json's
+      // "browser" field keeps resolving to dist/web/index_web.js.
+      buildOptions.outfile = `./dist/${targetDir}/${entry.replace(/\.ts$/, '.js')}`;
+    }
   } else {
     buildOptions.entryPoints = ['./src/**/*.ts'];
     buildOptions.outdir = `./dist/${targetDir}`;
@@ -124,17 +135,21 @@ async function main() {
       watch: true,
     });
   } else {
+    await rm('./dist/web', {recursive: true, force: true});
     await Promise.all([
       build({targetDir: 'esm', platform: 'node', format: 'esm', bundle}),
       build({targetDir: 'cjs', platform: 'node', format: 'cjs', bundle}),
       // The web target is always bundled. Node built-ins can only be swapped
       // for browser shims through esbuild's `alias`, which requires bundling.
+      // Code-splitting across both browser entry points shares singletons
+      // (`LLMRegistry`, feature overrides, logger, and base/error classes).
       build({
         targetDir: 'web',
         platform: 'browser',
         format: 'esm',
-        entry: 'index_web.ts',
+        entries: ['index_web.ts', 'classifiers/index.ts'],
         bundle: true,
+        splitting: true,
       }),
     ]);
 

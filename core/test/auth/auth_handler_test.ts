@@ -11,10 +11,10 @@ import {
   AuthHandler,
   OAuth2Auth,
   State,
-  tempInternalStateKey,
 } from '@google/adk';
 import {createHash} from 'node:crypto';
 import {describe, expect, it, vi} from 'vitest';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 
 vi.mock('../../src/auth/oauth2/oauth2_credential_exchanger.js', () => ({
   OAuth2CredentialExchanger: class {
@@ -670,6 +670,32 @@ describe('AuthHandler', () => {
       expect(
         authUriParams(handler.generateAuthUri()).get('audience'),
       ).toBeNull();
+    });
+
+    it('defaults prompt to consent when omitted or empty', () => {
+      const omittedParams = authUriParams(
+        new AuthHandler(authConfigWithOAuth2({})).generateAuthUri(),
+      );
+      const emptyParams = authUriParams(
+        new AuthHandler(authConfigWithOAuth2({prompt: ''})).generateAuthUri(),
+      );
+
+      expect(omittedParams.get('prompt')).toBe('consent');
+      expect(emptyParams.get('prompt')).toBe('consent');
+    });
+
+    it('forwards custom prompt alongside audience when set', () => {
+      const handler = new AuthHandler(
+        authConfigWithOAuth2({
+          audience: 'https://api.example.com',
+          prompt: 'none',
+        }),
+      );
+
+      const params = authUriParams(handler.generateAuthUri());
+
+      expect(params.get('audience')).toBe('https://api.example.com');
+      expect(params.get('prompt')).toBe('none');
     });
 
     it('forwards the nonce when the credential sets one', () => {

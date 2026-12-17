@@ -6,14 +6,19 @@
 
 import {
   AuthCredentialTypes,
+  Context,
+  createSession,
+  InvocationContext,
+  LlmAgent,
   OpenApiSpecParser,
   OpenAPIToolset,
+  PluginManager,
   ReadonlyContext,
   RestApiTool,
 } from '@google/adk';
 import * as yaml from 'js-yaml';
 import {OpenAPIV3} from 'openapi-types';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {logger} from '../../../src/utils/logger.js';
 
 describe('OpenAPIToolset', () => {
@@ -607,5 +612,59 @@ describe('OpenApiSpecParser', () => {
     expect(tools.length).toBe(1);
     const decl = (tools[0] as RestApiTool)._getDeclaration();
     expect(decl.parameters?.properties).toHaveProperty('body');
+  });
+});
+
+describe('OpenAPIToolset allowPrivateNetworkAccess', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('defaults allowPrivateNetworkAccess to false and forwards true to created tools', async () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: {title: 'Target API', version: '1.0.0'},
+      servers: [{url: 'http://127.0.0.1:8080'}],
+      paths: {
+        '/items': {
+          get: {
+            operationId: 'listItems',
+            responses: {'200': {description: 'OK'}},
+          },
+        },
+      },
+    };
+    const toolContext = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-openapi-ssrf',
+        agent: new LlmAgent({name: 'openApiSecurityAgent'}),
+        session: createSession({id: 'session-openapi-1', appName: 'security'}),
+        pluginManager: new PluginManager(),
+      }),
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({items: []}), {status: 200}),
+      );
+
+    const [blockedTool] = await new OpenAPIToolset({specDict: spec}).getTools();
+    const blocked = await blockedTool.runAsync({args: {}, toolContext});
+
+    expect(blocked).toEqual({
+      error:
+        'Tool list_items execution failed. Outbound URL failed safety ' +
+        'validation. Do not retry this request.',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const [allowedTool] = await new OpenAPIToolset({
+      specDict: spec,
+      allowPrivateNetworkAccess: true,
+    }).getTools();
+    const allowed = await allowedTool.runAsync({args: {}, toolContext});
+
+    expect(allowed).toEqual({items: []});
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

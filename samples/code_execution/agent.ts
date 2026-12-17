@@ -12,8 +12,8 @@
  *
  * By default the agent uses `BuiltInCodeExecutor`, so the model runs the code
  * server-side with Gemini's code execution tool. Nothing runs on your
- * machine, and the code and its output come back as parts of the model
- * response.
+ * machine, the code and its output come back as parts of the model
+ * response, and any generated images are saved as session artifacts.
  *
  * Set ADK_SAMPLE_CODE_EXECUTOR to run the code client-side instead. ADK then
  * finds the first ```tool_code or ```python block in the model response, runs
@@ -28,13 +28,12 @@
  *     container with the network off. It needs a Docker daemon and the
  *     optional `dockerode` package. ADK_SAMPLE_CONTAINER_IMAGE sets the image,
  *     `python:3.12-slim` by default.
+ *   - `gke` uses `GkeCodeExecutor`. It runs the code in an ephemeral
+ *     gVisor-sandboxed Kubernetes Job on GKE. It needs a GKE cluster with
+ *     gVisor nodes and the optional `@kubernetes/client-node` package.
+ *     Optional env vars: ADK_SAMPLE_GKE_NAMESPACE, ADK_SAMPLE_GKE_IMAGE,
+ *     ADK_SAMPLE_KUBECONFIG_PATH, and ADK_SAMPLE_KUBECONFIG_CONTEXT.
  * Any other value of ADK_SAMPLE_CODE_EXECUTOR is an error.
- *
- * The model is pinned to `gemini-2.5-flash` rather than the floating
- * `gemini-flash-latest` alias the other samples use. `BuiltInCodeExecutor`
- * accepts only a model name with a Gemini version of 2 or higher in it, and
- * it throws `Gemini code execution tool is not supported for model
- * gemini-flash-latest` for the alias.
  *
  * The instruction is ported verbatim from the main branch of adk-python's
  * `contributing/samples/code_execution/code_execution` sample. That text tells
@@ -53,6 +52,7 @@
  *   npm run sample -- samples/code_execution/agent.ts
  *   ADK_SAMPLE_CODE_EXECUTOR=unsafe_local npm run sample -- samples/code_execution/agent.ts
  *   ADK_SAMPLE_CODE_EXECUTOR=container npm run sample -- samples/code_execution/agent.ts
+ *   ADK_SAMPLE_CODE_EXECUTOR=gke npm run sample -- samples/code_execution/agent.ts
  * Try "What is the standard deviation of 3, 7, 7, 19 and 24?".
  */
 
@@ -60,6 +60,7 @@ import {
   BaseCodeExecutor,
   BuiltInCodeExecutor,
   ContainerCodeExecutor,
+  GkeCodeExecutor,
   LlmAgent,
   UnsafeLocalCodeExecutor,
 } from '@google/adk';
@@ -162,16 +163,27 @@ function createCodeExecutor(): BaseCodeExecutor {
             process.env['ADK_SAMPLE_CONTAINER_IMAGE'] ?? 'python:3.12-slim',
         }),
       );
+    case 'gke':
+      return withPythonFences(
+        new GkeCodeExecutor({
+          namespace: process.env['ADK_SAMPLE_GKE_NAMESPACE'] || undefined,
+          image: process.env['ADK_SAMPLE_GKE_IMAGE'] || undefined,
+          kubeconfigPath:
+            process.env['ADK_SAMPLE_KUBECONFIG_PATH'] || undefined,
+          kubeconfigContext:
+            process.env['ADK_SAMPLE_KUBECONFIG_CONTEXT'] || undefined,
+        }),
+      );
     default:
       throw new Error(
-        `Unknown ADK_SAMPLE_CODE_EXECUTOR "${choice}". Use "built_in" (the default), "unsafe_local" or "container".`,
+        `Unknown ADK_SAMPLE_CODE_EXECUTOR "${choice}". Use "built_in" (the default), "unsafe_local", "container", or "gke".`,
       );
   }
 }
 
 export const rootAgent = new LlmAgent({
   name: 'data_science_agent',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-flash-latest',
   instruction: INSTRUCTION,
   codeExecutor: createCodeExecutor(),
 });

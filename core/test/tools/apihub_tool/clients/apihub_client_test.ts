@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {APIHubClient} from '@google/adk';
+import {APIHubClient, InputValidationError} from '@google/adk';
 import {GoogleAuth} from 'google-auth-library';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {extractResourceName} from '../../../../src/tools/apihub_tool/clients/apihub_client.js';
@@ -76,7 +76,7 @@ describe('APIHubClient', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(fetchMock).toHaveBeenCalledWith(
         'https://apihub.googleapis.com/v1/projects/test-project/locations/us-central1/apis',
-        {headers: EXPECTED_HEADERS},
+        {headers: EXPECTED_HEADERS, redirect: 'error'},
       );
     });
 
@@ -110,7 +110,7 @@ describe('APIHubClient', () => {
       expect(await client.getApi(API_NAME)).toEqual(MOCK_API_DETAIL);
       expect(fetchMock).toHaveBeenCalledWith(
         `https://apihub.googleapis.com/v1/${API_NAME}`,
-        {headers: EXPECTED_HEADERS},
+        {headers: EXPECTED_HEADERS, redirect: 'error'},
       );
     });
 
@@ -130,7 +130,7 @@ describe('APIHubClient', () => {
       );
       expect(fetchMock).toHaveBeenCalledWith(
         `https://apihub.googleapis.com/v1/${VERSION_NAME}`,
-        {headers: EXPECTED_HEADERS},
+        {headers: EXPECTED_HEADERS, redirect: 'error'},
       );
     });
 
@@ -151,7 +151,7 @@ describe('APIHubClient', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(fetchMock).toHaveBeenCalledWith(
         `https://apihub.googleapis.com/v1/${SPEC_NAME}:contents`,
-        {headers: EXPECTED_HEADERS},
+        {headers: EXPECTED_HEADERS, redirect: 'error'},
       );
     });
 
@@ -233,6 +233,87 @@ describe('APIHubClient', () => {
       );
       expect(fetchMock).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['bad..project', 'us-central1'],
+      ['../evil', 'us-central1'],
+      ['test-project', 'evil.com#'],
+      ['test-project', 'us-central1?q=1'],
+      ['test-project', '%2e%2e'],
+    ])(
+      'rejects unsafe listApis(%j, %j) before calling fetch',
+      async (project, location) => {
+        await expect(client.listApis(project, location)).rejects.toThrow(
+          InputValidationError,
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      'projects/test-project/locations/us-central1/apis/../secret',
+      'projects/test-project/locations/us-central1/apis/%2e%2e',
+      'projects/test-project/locations/us-central1/apis/api1?foo=1',
+      'projects/test-project/locations/us-central1/apis/api1:action',
+      'projects/test-project/locations/evil.com#/apis/api1',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1',
+    ])('rejects unsafe getApi(%j) before calling fetch', async (name) => {
+      await expect(client.getApi(name)).rejects.toThrow(InputValidationError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'projects/test-project/locations/us-central1/apis/api1',
+      'projects/test-project/locations/us-central1/apis/api1/versions/..',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1?x=1',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1:act',
+    ])(
+      'rejects unsafe getApiVersion(%j) before calling fetch',
+      async (name) => {
+        await expect(client.getApiVersion(name)).rejects.toThrow(
+          InputValidationError,
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '',
+      'projects/test-project/locations/us-central1/apis/api1/versions/..',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1?x=1',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1:act',
+    ])(
+      'rejects unsafe upstream versions[0] %j without fetching version',
+      async (badVersion) => {
+        fetchMock.mockResolvedValueOnce(
+          jsonResponse({name: API_NAME, versions: [badVersion]}),
+        );
+
+        await expect(client.getSpecContent(API_NAME)).rejects.toThrow(
+          InputValidationError,
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      '',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1/specs/..',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1/specs/s1?x=1',
+      'projects/test-project/locations/us-central1/apis/api1/versions/v1/specs/s1:delete',
+    ])(
+      'rejects unsafe upstream specs[0] %j without fetching spec contents',
+      async (badSpec) => {
+        fetchMock.mockResolvedValueOnce(
+          jsonResponse({name: VERSION_NAME, specs: [badSpec]}),
+        );
+
+        await expect(client.getSpecContent(VERSION_NAME)).rejects.toThrow(
+          InputValidationError,
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });
 
@@ -372,6 +453,24 @@ describe('extractResourceName', () => {
   ])('rejects $input', ({input, message}) => {
     expect(() => extractResourceName(input)).toThrow(message);
   });
+
+  it.each([
+    'https://console.cloud.google.com/apigee/api-hub/locations/us-central1/apis/api1/../../other/apis/evil?project=test-project',
+    'https://console.cloud.google.com/apigee/api-hub/locations/us-central1/apis/%2e%2e/api1?project=test-project',
+    'https://console.cloud.google.com/apigee/api-hub/locations/us-central1/apis/api1?project=../evil',
+    'https://console.cloud.google.com/apigee/api-hub/locations/us-central1/apis/api1?project=proj%2e%2e',
+    'projects/test-project/locations/evil.com#/apis/api1',
+    'projects/test-project/locations/us-central1/apis/api1:action',
+    'projects/test-project/locations/us-central1/apis/api1/versions/..',
+    'projects/test-project/locations/us-central1/apis/api1/versions/v1/specs/s1:delete',
+    'projects/test-project/locations/us-central1\\apis/api1',
+    'projects/test-project/locations/us-central1/apis/api1\r\n',
+  ])(
+    'rejects unsafe resource path or URL %j with InputValidationError',
+    (input) => {
+      expect(() => extractResourceName(input)).toThrow(InputValidationError);
+    },
+  );
 });
 
 describe('APIHubClient access tokens', () => {

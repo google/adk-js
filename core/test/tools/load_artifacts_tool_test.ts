@@ -6,14 +6,21 @@
 
 import {
   Context,
-  LOAD_ARTIFACTS,
+  InMemoryArtifactService,
+  InMemorySessionService,
+  InvocationContext,
+  LlmAgent,
   LlmRequest,
+  LOAD_ARTIFACTS,
   LoadArtifactsTool,
+  PluginManager,
+  ScopedArtifactService,
 } from '@google/adk';
 import {Blob, Part, Type} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {asSafePartForLlm} from '../../src/tools/load_artifacts_tool.js';
+import {logger} from '../../src/utils/logger.js';
 
 class StubToolContext {
   private artifactsByName: Record<string, Part>;
@@ -745,6 +752,142 @@ describe('LoadArtifactsTool', () => {
       c.parts?.some((p) => p.text === `Artifact ${artifactName} is:`),
     );
     expect(addedContent?.parts?.[1]?.text).toEqual('');
+  });
+
+  describe('argument validation and follow-up instructions', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function createRealToolContext(): Promise<{
+      toolContext: Context;
+      loadArtifactSpy: ReturnType<typeof vi.spyOn>;
+    }> {
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'artifacts-app',
+        userId: 'user-1',
+      });
+      const artifactService = new InMemoryArtifactService();
+      await artifactService.saveArtifact({
+        appName: 'artifacts-app',
+        userId: 'user-1',
+        sessionId: session.id,
+        filename: 'notes.txt',
+        artifact: {text: 'artifact notes'},
+      });
+      const scopedArtifacts = new ScopedArtifactService(
+        artifactService,
+        'artifacts-app',
+        'user-1',
+        session.id,
+      );
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-load-artifacts',
+        agent: new LlmAgent({
+          name: 'artifactsAgent',
+          model: 'gemini-flash-latest',
+        }),
+        session,
+        sessionService,
+        artifactService: scopedArtifacts,
+        pluginManager: new PluginManager([]),
+      });
+      const toolContext = new Context({invocationContext});
+      const loadArtifactSpy = vi.spyOn(toolContext, 'loadArtifact');
+      return {toolContext, loadArtifactSpy};
+    }
+
+    it('appends follow-up reload instructions when artifacts exist', async () => {
+      const {toolContext} = await createRealToolContext();
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      await new LoadArtifactsTool().processLlmRequest({
+        toolContext,
+        llmRequest,
+      });
+
+      const systemInstruction = String(
+        llmRequest.config?.systemInstruction ?? '',
+      );
+      expect(systemInstruction).toContain(
+        'Always call load_artifacts\n  before answering questions related to the artifacts',
+      );
+      expect(systemInstruction).toContain(
+        'Do not depend on prior answers about the\n  artifacts.',
+      );
+    });
+
+    it.each([
+      {label: 'a string', artifactNames: 'notes.txt'},
+      {label: 'null', artifactNames: null},
+      {label: 'an object', artifactNames: {name: 'notes.txt'}},
+      {
+        label: 'an array containing non-strings',
+        artifactNames: [123, 'notes.txt'],
+      },
+    ])(
+      'returns INVALID_ARGUMENTS from runAsync when artifact_names is $label',
+      async ({artifactNames}) => {
+        const {toolContext} = await createRealToolContext();
+        const result = await new LoadArtifactsTool().runAsync({
+          args: {artifact_names: artifactNames},
+          toolContext,
+        });
+
+        expect(result).toEqual({
+          error: "'artifact_names' must be an array of strings.",
+          error_code: 'INVALID_ARGUMENTS',
+        });
+      },
+    );
+
+    it.each([
+      {label: 'a string', artifactNames: 'notes.txt'},
+      {label: 'null', artifactNames: null},
+      {
+        label: 'an array with non-string items',
+        artifactNames: [{not: 'a string'}, 'notes.txt'],
+      },
+    ])(
+      'warns and skips loading in processLlmRequest when artifact_names is $label',
+      async ({artifactNames}) => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const {toolContext, loadArtifactSpy} = await createRealToolContext();
+        const llmRequest: LlmRequest = {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    name: 'load_artifacts',
+                    response: {artifact_names: artifactNames},
+                  },
+                },
+              ],
+            },
+          ],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+
+        await new LoadArtifactsTool().processLlmRequest({
+          toolContext,
+          llmRequest,
+        });
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Ignoring invalid artifact_names in load_artifacts response.',
+        );
+        expect(loadArtifactSpy).not.toHaveBeenCalled();
+        expect(llmRequest.contents).toHaveLength(1);
+      },
+    );
   });
 });
 

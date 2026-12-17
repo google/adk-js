@@ -56,7 +56,12 @@ function toAnyValue(value: unknown, seen: ReadonlySet<object>): AnyValue {
   const result: AnyValueMap = {};
   for (const [key, item] of Object.entries(value)) {
     if (item !== undefined) {
-      result[key] = toAnyValue(item, nextSeen);
+      Object.defineProperty(result, key, {
+        value: toAnyValue(item, nextSeen),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
   }
   return result;

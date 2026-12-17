@@ -20,8 +20,11 @@ import {Context} from '../agents/context.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
 
 import {InvocationContext} from '../agents/invocation_context.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
+import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {toGeminiSchema} from '../utils/gemini_schema_util.js';
 import {SchemaLike, toJsonSchema} from '../utils/schema.js';
+import {evaluateToolConfirmation} from './tool_confirmation.js';
 
 /**
  * Input parameters of the function tool.
@@ -302,9 +305,12 @@ export class FunctionTool<
 
       return await this.invokeExecute(validatedArgs, req);
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-      throw new Error(`Error in tool '${this.name}': ${errorMessage}`);
+      if (isInvocationCancellation(error, req.toolContext?.abortSignal)) {
+        throw error;
+      }
+      throw new Error(`Error in tool '${this.name}': ${formatError(error)}`, {
+        cause: error,
+      });
     }
   }
 
@@ -352,14 +358,14 @@ export class FunctionTool<
       req.toolContext,
     );
     if (isAsyncIterable(rawResult)) {
-      for await (const item of rawResult) {
+      for await (const item of toClosableAsyncIterable(rawResult)) {
         yield item;
       }
       return;
     }
     const awaited = await rawResult;
     if (isAsyncIterable(awaited)) {
-      for await (const item of awaited) {
+      for await (const item of toClosableAsyncIterable(awaited)) {
         yield item;
       }
       return;
@@ -431,23 +437,7 @@ export class FunctionTool<
         `Tool '${this.name}' requires confirmation but no tool context was provided.`,
       );
     }
-    if (!toolContext.toolConfirmation) {
-      toolContext.requestConfirmation({
-        hint:
-          `Please approve or reject the tool call ${this.name}() by ` +
-          'responding with a FunctionResponse with an expected ' +
-          'ToolConfirmation payload.',
-      });
-      toolContext.actions.skipSummarization = true;
-      return {
-        error:
-          'This tool call requires confirmation, please approve or reject.',
-      };
-    }
-    if (!toolContext.toolConfirmation.confirmed) {
-      return {error: 'This tool call is rejected.'};
-    }
-    return undefined;
+    return evaluateToolConfirmation({toolName: this.name, toolContext});
   }
 }
 

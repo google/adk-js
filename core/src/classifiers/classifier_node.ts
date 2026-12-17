@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {createEvent, Event} from '../events/event.js';
+import {
+  isDangerousPrototypeKey,
+  isInternalStateKey,
+} from '../sessions/internal_state.js';
 import {carryDeltaStamp} from '../sessions/state_write_order.js';
 import {experimental} from '../utils/experimental.js';
 import {BaseNode, BaseNodeConfig} from '../workflow/base_node.js';
@@ -22,13 +27,12 @@ import {
   Choice,
   ClassifierInput,
   isClassifierContentInput,
-  JsonValue,
   MAX_JSON_CONTENT_DEPTH,
   Question,
   serializeAnswer,
   setOwnProperty,
   validateAnswer,
-  validateClassifierInput,
+  validateJSONContent,
   validateQuestion,
 } from './types.js';
 
@@ -86,41 +90,39 @@ function formatRoutes(routes: Iterable<RouteValue>): string {
   return `[${formatted.join(', ')}]`;
 }
 
-function isNonDataObjectInstance(value: object): boolean {
+function validateAnswerKey(nodeName: string, answerKey: string): void {
+  if (typeof answerKey !== 'string' || answerKey.trim().length === 0) {
+    throw new InputValidationError(
+      `ClassifierNode '${nodeName}' answerKey must not be empty when set.`,
+    );
+  }
+  if (isInternalStateKey(answerKey)) {
+    throw new InputValidationError(
+      `ClassifierNode '${nodeName}' cannot use ADK-internal state key ${JSON.stringify(answerKey)} as answerKey.`,
+    );
+  }
+  if (isDangerousPrototypeKey(answerKey)) {
+    throw new InputValidationError(
+      `ClassifierNode '${nodeName}' cannot use disallowed prototype key ${JSON.stringify(answerKey)} as answerKey.`,
+    );
+  }
+}
+
+function isDataObject(value: unknown): value is Record<string, unknown> {
   return (
-    value instanceof Date ||
-    value instanceof Map ||
-    value instanceof Set ||
-    value instanceof WeakMap ||
-    value instanceof WeakSet ||
-    value instanceof RegExp ||
-    value instanceof Error ||
-    value instanceof Promise ||
-    value instanceof ArrayBuffer ||
-    ArrayBuffer.isView(value)
+    typeof value === 'object' &&
+    value !== null &&
+    Object.prototype.toString.call(value) === '[object Object]'
   );
 }
 
-function convertNodeValueToJson(
+function coerceNodeJson(
   value: unknown,
-  depth: number,
-  seen: Set<object>,
-): JsonValue {
-  if (
-    typeof value === 'string' ||
-    typeof value === 'boolean' ||
-    value === null
-  ) {
+  depth = 0,
+  seen = new Set<object>(),
+): unknown {
+  if (value === null || typeof value !== 'object') {
     return value;
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new Error('JSON content numbers must be finite.');
-    }
-    return value + 0;
-  }
-  if (typeof value !== 'object') {
-    throw new Error(`Unsupported value of type ${typeof value} in JSON input.`);
   }
   if (value instanceof Date) {
     if (Number.isNaN(value.getTime())) {
@@ -128,10 +130,8 @@ function convertNodeValueToJson(
     }
     return value.toISOString();
   }
-  if (isNonDataObjectInstance(value)) {
-    throw new Error(
-      `Unsupported ${value.constructor?.name ?? 'object'} instance in JSON input.`,
-    );
+  if (!Array.isArray(value) && !isDataObject(value)) {
+    return value;
   }
   if (depth >= MAX_JSON_CONTENT_DEPTH) {
     throw new Error(
@@ -144,14 +144,14 @@ function convertNodeValueToJson(
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => convertNodeValueToJson(item, depth + 1, seen));
+      return value.map((item) => coerceNodeJson(item, depth + 1, seen));
     }
-    const copy: Record<string, JsonValue> = {};
+    const copy: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
       if (entry === undefined) {
         continue;
       }
-      setOwnProperty(copy, key, convertNodeValueToJson(entry, depth + 1, seen));
+      setOwnProperty(copy, key, coerceNodeJson(entry, depth + 1, seen));
     }
     return copy;
   } finally {
@@ -169,19 +169,11 @@ function toClassifierInput(
     );
   }
   if (typeof nodeInput === 'string' || isClassifierContentInput(nodeInput)) {
-    try {
-      return validateClassifierInput(nodeInput);
-    } catch (error: unknown) {
-      throw new WorkflowDataError(
-        `ClassifierNode '${nodeName}' received an invalid input.`,
-        {cause: error},
-      );
-    }
+    return nodeInput;
   }
-  if (typeof nodeInput === 'object' && !isNonDataObjectInstance(nodeInput)) {
+  if (Array.isArray(nodeInput) || isDataObject(nodeInput)) {
     try {
-      const converted = convertNodeValueToJson(nodeInput, 0, new Set<object>());
-      return validateClassifierInput(converted);
+      return validateJSONContent(coerceNodeJson(nodeInput));
     } catch (error: unknown) {
       throw new WorkflowDataError(
         `ClassifierNode '${nodeName}' received an input that is not valid JSON content.`,
@@ -256,13 +248,8 @@ export class ClassifierNode extends BaseNode {
         `ClassifierNode '${this.name}' needs a threshold in [0, 1].`,
       );
     }
-    if (
-      config.answerKey !== undefined &&
-      config.answerKey.trim().length === 0
-    ) {
-      throw new Error(
-        `ClassifierNode '${this.name}' answerKey must not be empty when set.`,
-      );
+    if (config.answerKey !== undefined) {
+      validateAnswerKey(this.name, config.answerKey);
     }
 
     this.classifier = config.classifier;

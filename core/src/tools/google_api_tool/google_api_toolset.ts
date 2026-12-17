@@ -9,6 +9,7 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {ServiceAccount} from '../../auth/auth_credential.js';
 import {OpenIdConnectWithConfig} from '../../auth/auth_schemes.js';
 import {experimental} from '../../utils/experimental.js';
+import {mergeHeadersCaseInsensitive} from '../../utils/http_header_utils.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 import {OpenAPIToolset} from '../openapi_tool/openapi_toolset.js';
 import {RestApiTool} from '../openapi_tool/rest_api_tool.js';
@@ -35,8 +36,25 @@ export interface GoogleApiToolsetOptions {
   clientId?: string;
   clientSecret?: string;
   toolFilter?: ToolPredicate | string[];
+  /**
+   * Prefix that {@link BaseToolset.getToolsWithPrefix} prepends to each tool
+   * name as `${toolNamePrefix}_`.
+   */
+  toolNamePrefix?: string;
   scopes?: string[];
   serviceAccount?: ServiceAccount;
+  /**
+   * Default HTTP headers injected into every request executed by tools in this
+   * toolset without overwriting headers already set on the request.
+   */
+  additionalHeaders?: Record<string, string>;
+  /**
+   * Whether to allow requests to loopback, private, link-local (including
+   * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+   * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+   * local APIs. HTTP redirects are not followed regardless of this setting.
+   */
+  allowPrivateNetworkAccess?: boolean;
 }
 
 /**
@@ -67,17 +85,24 @@ export class GoogleApiToolset extends BaseToolset {
   private clientId?: string;
   private clientSecret?: string;
   private serviceAccount?: ServiceAccount;
+  private readonly additionalHeaders?: Record<string, string>;
+  private readonly allowPrivateNetworkAccess: boolean;
   private openapiToolset?: OpenAPIToolset;
   private loadingPromise?: Promise<void>;
   private tools: GoogleApiTool[] = [];
 
   constructor(options: GoogleApiToolsetOptions = {}) {
     const toolFilter = options.toolFilter ?? [];
-    super(toolFilter);
+    super({toolFilter, toolNamePrefix: options.toolNamePrefix});
     this.toolFilter = toolFilter;
     this.apiName = options.apiName;
     this.apiVersion = options.apiVersion;
     this.scopes = options.scopes ? [...options.scopes] : undefined;
+    this.additionalHeaders =
+      options.additionalHeaders !== undefined
+        ? mergeHeadersCaseInsensitive(options.additionalHeaders)
+        : undefined;
+    this.allowPrivateNetworkAccess = options.allowPrivateNetworkAccess ?? false;
     if (options.serviceAccount !== undefined) {
       this.serviceAccount = options.serviceAccount;
     } else {
@@ -126,6 +151,7 @@ export class GoogleApiToolset extends BaseToolset {
       specDict: openApiSpec,
       specType: 'yaml',
       authScheme,
+      allowPrivateNetworkAccess: this.allowPrivateNetworkAccess,
     });
   }
 
@@ -143,6 +169,7 @@ export class GoogleApiToolset extends BaseToolset {
               clientId: this.clientId,
               clientSecret: this.clientSecret,
               serviceAccount: this.serviceAccount,
+              additionalHeaders: this.additionalHeaders,
             }),
         );
         this.openapiToolset = openapiToolset;

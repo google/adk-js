@@ -259,6 +259,16 @@ export function getFunctionResponses(event: Event): FunctionResponse[] {
 }
 
 /**
+ * Returns whether `event` is a user-authored event without content parts, such
+ * as a `stateDelta`-only resume marker.
+ *
+ * @internal
+ */
+export function isContentlessUserEvent(event: Event): boolean {
+  return event.author === 'user' && !event.content?.parts?.length;
+}
+
+/**
  * Returns whether the event has a trailing code execution result.
  */
 export function hasTrailingCodeExecutionResult(event: Event): boolean {
@@ -393,6 +403,8 @@ const PRESERVE_KEYS_CAMEL_CASE = [
   'customMetadata',
   'content.parts.functionCall.args',
   'content.parts.functionResponse.response',
+  'actions.compaction.compactedContent.parts.functionCall.args',
+  'actions.compaction.compactedContent.parts.functionResponse.response',
   // Workflow: arbitrary node output, emitted route(s), and checkpointed node
   // state carry user-defined keys that must survive round-trips verbatim (a
   // node's original input is stashed under `actions.agentState` for HITL
@@ -400,6 +412,7 @@ const PRESERVE_KEYS_CAMEL_CASE = [
   'output',
   'route',
   'actions.agentState',
+  'actions.setModelResponse',
 ];
 
 /**
@@ -419,11 +432,14 @@ const PRESERVE_KEYS_SNAKE_CASE = [
   'custom_metadata',
   'content.parts.function_call.args',
   'content.parts.function_response.response',
+  'actions.compaction.compacted_content.parts.function_call.args',
+  'actions.compaction.compacted_content.parts.function_response.response',
   // Workflow: arbitrary node output, emitted route(s), and checkpointed node
   // state (see the camelCase list above).
   'output',
   'route',
   'actions.agent_state',
+  'actions.set_model_response',
 ];
 
 /**

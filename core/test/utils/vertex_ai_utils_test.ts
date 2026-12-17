@@ -96,5 +96,12 @@ describe('vertex_ai_utils', () => {
       const result = getExpressModeApiKey();
       expect(result).toBeUndefined();
     });
+
+    it('should prefer expressModeApiKey over GOOGLE_API_KEY when both are set', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = 'true';
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      const result = getExpressModeApiKey(undefined, undefined, 'my-api-key');
+      expect(result).toBe('my-api-key');
+    });
   });
 });

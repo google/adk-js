@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import {OpenAPIV3} from 'openapi-types';
 import {describe, expect, it} from 'vitest';
 import {
@@ -253,6 +254,113 @@ describe('auth_helpers', () => {
         /^Basic Authentication is not supported\.$/,
       );
     });
+
+    it.each([
+      '',
+      'X-Api-Key\r\nX-Injected: evil',
+      'X-Api-Key\nInjected',
+      'Bad Header',
+      'X-Key:value',
+      '__proto__',
+      'constructor',
+      'prototype',
+    ])(
+      'should reject invalid or prototype-key header name %j with InputValidationError',
+      (headerName) => {
+        const headers: Record<string, string> = {};
+        const credential: AuthCredential = {
+          authType: AuthCredentialTypes.API_KEY,
+          apiKey: 'secret_key',
+        };
+        const authScheme = createApiKeyScheme(headerName, 'header');
+
+        expect(() =>
+          applyCredential(
+            'https://example.com',
+            headers,
+            credential,
+            authScheme,
+          ),
+        ).toThrow(InputValidationError);
+        expect(headers).toEqual({});
+        expect(Object.getPrototypeOf(headers)).toBe(Object.prototype);
+      },
+    );
+
+    it('should percent-encode query parameter names when applying API keys', () => {
+      const headers: Record<string, string> = {};
+      const credential: AuthCredential = {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'key&val',
+      };
+      const authScheme = createApiKeyScheme('api key&admin=1', 'query');
+
+      const result = applyCredential(
+        'https://example.com/resource',
+        headers,
+        credential,
+        authScheme,
+      );
+
+      expect(result).toBe(
+        'https://example.com/resource?api%20key%26admin%3D1=key%26val',
+      );
+    });
+
+    it('replaces existing header-located apiKey and Authorization headers case-insensitively', () => {
+      const userAgentHeaders: Record<string, string> = {
+        'User-Agent': 'google-adk/1.0 (tool: sample)',
+      };
+      applyCredential(
+        'https://example.com',
+        userAgentHeaders,
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'custom-ua-key'},
+        createApiKeyScheme('user-agent', 'header'),
+      );
+      expect(userAgentHeaders).toEqual({'user-agent': 'custom-ua-key'});
+
+      const defaultAuthHeaders: Record<string, string> = {
+        authorization: 'stale-key',
+      };
+      applyCredential('https://example.com', defaultAuthHeaders, {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'fresh-key',
+      });
+      expect(defaultAuthHeaders).toEqual({Authorization: 'fresh-key'});
+
+      const bearerAuthHeaders: Record<string, string> = {
+        authorization: 'Bearer stale-token',
+      };
+      applyCredential('https://example.com', bearerAuthHeaders, {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'fresh-token'}},
+      });
+      expect(bearerAuthHeaders).toEqual({Authorization: 'Bearer fresh-token'});
+    });
+
+    it.each(['secret\r\nX-Evil: 1', 'secret\0null', 'secret\u{1F680}'])(
+      'rejects invalid credential header value %j with InputValidationError',
+      (badSecret) => {
+        expect(() =>
+          applyCredential(
+            'https://example.com',
+            {},
+            {authType: AuthCredentialTypes.API_KEY, apiKey: badSecret},
+            createApiKeyScheme('X-Api-Key', 'header'),
+          ),
+        ).toThrow(InputValidationError);
+        expect(() =>
+          applyCredential(
+            'https://example.com',
+            {},
+            {
+              authType: AuthCredentialTypes.HTTP,
+              http: {scheme: 'bearer', credentials: {token: badSecret}},
+            },
+          ),
+        ).toThrow(InputValidationError);
+      },
+    );
   });
 
   describe('createApiKeyScheme', () => {
