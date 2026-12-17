@@ -39,6 +39,7 @@ export type {
   BigQueryConnectionProperty,
   BigQueryDatasetReference,
   BigQueryDryRunResult,
+  BigQueryJobReference,
   BigQueryQueryOptions,
   BigQueryTableReference,
   GetBigQueryClientOptions,
@@ -58,6 +59,8 @@ export type {
 export {
   getDatasetInfo,
   getDatasetInfoParameters,
+  getJobInfo,
+  getJobInfoParameters,
   getTableInfo,
   getTableInfoParameters,
   listDatasetIds,
@@ -67,12 +70,14 @@ export {
 } from './bigquery/metadata_tool.js';
 export type {
   GetDatasetInfoArgs,
+  GetJobInfoArgs,
   GetTableInfoArgs,
   ListDatasetIdsArgs,
   ListTableIdsArgs,
 } from './bigquery/metadata_tool.js';
 export {
   analyzeContribution,
+  detectAnomalies,
   executeSql,
   executeSqlParameters,
   forecast,
@@ -81,6 +86,7 @@ export {
 } from './bigquery/query_tool.js';
 export type {
   AnalyzeContributionArgs,
+  DetectAnomaliesArgs,
   ExecuteSqlArgs,
   ExecuteSqlDryRunResult,
   ExecuteSqlDryRunSuccessResult,

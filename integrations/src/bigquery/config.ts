@@ -107,7 +107,8 @@ export interface BigQueryToolConfigOptions {
 
   /**
    * Google Cloud project ID used as a compute guardrail so SQL execution,
-   * forecast, and contribution analysis operations run only in this project.
+   * forecast, contribution analysis, and anomaly detection operations run only
+   * in this project.
    */
   computeProjectId?: string;
 
@@ -210,8 +211,8 @@ export class BigQueryToolConfig {
   readonly applicationName?: string;
 
   /**
-   * Google Cloud project ID restricting where SQL execution, forecast, and
-   * contribution analysis operations may run.
+   * Google Cloud project ID restricting where SQL execution, forecast,
+   * contribution analysis, and anomaly detection operations may run.
    */
   readonly computeProjectId?: string;
 

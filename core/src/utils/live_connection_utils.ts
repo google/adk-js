@@ -6,12 +6,40 @@
 
 import {
   Content,
+  type GenerateContentResponseUsageMetadata,
   GroundingMetadata,
   LiveServerMessage,
   Part,
+  type UsageMetadata,
 } from '@google/genai';
 import {LlmResponse} from '../models/llm_response.js';
 import {isGemini3xLive} from './model_name.js';
+
+type LiveUsageMetadata = UsageMetadata &
+  Pick<
+    GenerateContentResponseUsageMetadata,
+    'candidatesTokenCount' | 'candidatesTokensDetails'
+  >;
+
+/**
+ * Converts Live API `UsageMetadata` into `GenerateContentResponseUsageMetadata`,
+ * mapping `responseTokenCount` and `responseTokensDetails` to
+ * `candidatesTokenCount` and `candidatesTokensDetails` while preserving
+ * pre-populated candidate token fields when response token fields are absent.
+ */
+function toGenerateContentUsageMetadata(
+  usageMetadata: LiveUsageMetadata,
+): GenerateContentResponseUsageMetadata {
+  const {responseTokenCount, responseTokensDetails, ...rest} = usageMetadata;
+  const candidatesTokenCount = responseTokenCount ?? rest.candidatesTokenCount;
+  const candidatesTokensDetails =
+    responseTokensDetails ?? rest.candidatesTokensDetails;
+  return {
+    ...rest,
+    ...(candidatesTokenCount !== undefined ? {candidatesTokenCount} : {}),
+    ...(candidatesTokensDetails !== undefined ? {candidatesTokensDetails} : {}),
+  };
+}
 
 /**
  * Aggregator and mapper for Gemini Live WebSocket server messages.
@@ -35,7 +63,7 @@ export class LiveResponseAggregator {
   ): Generator<LlmResponse, void, void> {
     if (message.usageMetadata) {
       yield {
-        usageMetadata: message.usageMetadata,
+        usageMetadata: toGenerateContentUsageMetadata(message.usageMetadata),
         ...(this.modelVersion ? {modelVersion: this.modelVersion} : {}),
       };
     }

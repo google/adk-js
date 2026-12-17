@@ -13,6 +13,7 @@ import {
 import type {ResumabilityConfig} from '../apps/resumability_config.js';
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
+import type {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
 import {
   Event,
   getFunctionCalls,
@@ -44,6 +45,7 @@ import {
   REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from './framework_function_calls.js';
 import {LiveRequestQueue} from './live_request_queue.js';
+import {filterRewoundEvents} from './processors/content_processor_utils.js';
 import {RunConfig} from './run_config.js';
 import {TranscriptionEntry} from './transcription_entry.js';
 
@@ -179,6 +181,11 @@ export interface InvocationContextParams {
    * invocation completes.
    */
   eventsCompactionConfig?: EventsCompactionConfig;
+  /**
+   * Invocation-scoped {@link BaseCodeExecutor} override applied to the owning
+   * agent without mutating its shared `codeExecutor` property.
+   */
+  codeExecutor?: BaseCodeExecutor;
 }
 
 /**
@@ -253,6 +260,19 @@ class InvocationCostManager {
       );
     }
   }
+}
+
+interface CodeExecutorScope {
+  readonly agent?: BaseAgent;
+  readonly executor: BaseCodeExecutor;
+}
+
+function hasInheritedCodeExecutorScope(
+  params: InvocationContextParams,
+): params is InvocationContextParams & {
+  readonly codeExecutorScope?: CodeExecutorScope;
+} {
+  return Object.hasOwn(params, 'codeExecutorScope');
 }
 
 /**
@@ -388,6 +408,12 @@ export class InvocationContext {
    * whole invocation rather than resetting for each agent/sub-agent.
    */
   private readonly invocationCostManager: InvocationCostManager;
+
+  /**
+   * Invocation-scoped code executor override paired with the owning agent
+   * that received it, inherited across child-context spreads.
+   */
+  private readonly codeExecutorScope?: CodeExecutorScope;
 
   /**
    * The running streaming tools of this invocation.
@@ -528,6 +554,13 @@ export class InvocationContext {
         .invocationCostManager ?? new InvocationCostManager();
     this.liveRequestQueue = params.liveRequestQueue;
     this.liveSessionResumptionHandle = params.liveSessionResumptionHandle;
+    if (Object.hasOwn(params, 'codeExecutor')) {
+      this.codeExecutorScope = params.codeExecutor
+        ? {agent: params.agent, executor: params.codeExecutor}
+        : undefined;
+    } else if (hasInheritedCodeExecutorScope(params)) {
+      this.codeExecutorScope = params.codeExecutorScope;
+    }
   }
 
   /**
@@ -549,6 +582,24 @@ export class InvocationContext {
    */
   get isResumable(): boolean {
     return Boolean(this.resumabilityConfig?.isResumable);
+  }
+
+  /**
+   * Invocation-scoped {@link BaseCodeExecutor} override active for the current
+   * agent, or `undefined` when no override applies to this agent.
+   */
+  get codeExecutor(): BaseCodeExecutor | undefined {
+    if (!this.codeExecutorScope) {
+      return undefined;
+    }
+    if (this.codeExecutorScope.agent !== undefined) {
+      return this.agent === this.codeExecutorScope.agent
+        ? this.codeExecutorScope.executor
+        : undefined;
+    }
+    return !this.agent?.parentAgent
+      ? this.codeExecutorScope.executor
+      : undefined;
   }
 
   /**
@@ -638,8 +689,8 @@ export class InvocationContext {
   }
 
   /**
-   * Returns events from the current session, optionally filtered by the
-   * current invocation and/or branch.
+   * Returns active (non-rewound) events from the current session, optionally
+   * filtered by the current invocation and/or branch.
    *
    * @internal
    */
@@ -647,7 +698,10 @@ export class InvocationContext {
     currentInvocation?: boolean;
     currentBranch?: boolean;
   }): Event[] {
-    let results = this.session?.events ? [...this.session.events] : [];
+    const activeEvents = this.session?.events
+      ? filterRewoundEvents(this.session.events)
+      : [];
+    let results = activeEvents;
     if (options?.currentInvocation) {
       results = results.filter(
         (event) => event.invocationId === this.invocationId,
@@ -658,7 +712,7 @@ export class InvocationContext {
       const getBranchFcIds = () => {
         if (cachedBranchFcIds === undefined) {
           cachedBranchFcIds = collectBranchFunctionCallIds(
-            this.session?.events ?? [],
+            activeEvents,
             this.branch,
           );
         }
@@ -714,7 +768,7 @@ export class InvocationContext {
       return [];
     }
 
-    const events = this.session?.events ?? [];
+    const events = this.getEvents();
     let eventIndex = -1;
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].id === event.id) {

@@ -20,6 +20,7 @@ import {
   TaskStore,
 } from '@a2a-js/sdk/server';
 import {
+  A2A_METADATA_KEY,
   BaseAgent,
   BaseSessionService,
   Context,
@@ -691,6 +692,14 @@ describe('A2A Request Metadata Propagation', () => {
           'https://a2a.google.com/ext/tracing': {traceId: 'trace-xyz-789'},
           'https://custom.org/auth': {tenant: 'acme-corp'},
         });
+        expect(
+          echoAgent.capturedContext?.runConfig?.customMetadata?.[
+            A2A_METADATA_KEY
+          ],
+        ).toEqual({
+          'https://a2a.google.com/ext/tracing': {traceId: 'trace-xyz-789'},
+          'https://custom.org/auth': {tenant: 'acme-corp'},
+        });
       } finally {
         server.closeAllConnections();
         await new Promise<void>((resolve, reject) => {
@@ -735,6 +744,13 @@ describe('A2A Request Metadata Propagation', () => {
 
         expect(echoAgent.capturedContext).toBeDefined();
         expect(echoAgent.capturedContext?.a2aMetadata).toEqual({
+          'https://a2a.google.com/ext/routing': {targetRegion: 'us-central1'},
+        });
+        expect(
+          echoAgent.capturedContext?.runConfig?.customMetadata?.[
+            A2A_METADATA_KEY
+          ],
+        ).toEqual({
           'https://a2a.google.com/ext/routing': {targetRegion: 'us-central1'},
         });
       } finally {

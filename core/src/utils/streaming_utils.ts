@@ -296,6 +296,7 @@ class NonProgressiveStrategy implements StreamingStrategy {
               parts: parts,
             },
             usageMetadata: llmResponse.usageMetadata,
+            modelVersion: llmResponse.modelVersion,
             partial: false,
           };
           this.thoughtText = '';
@@ -380,6 +381,7 @@ export class GeminiStreamingResponseAggregator {
   private avgLogprobsTokenCount = 0;
   private hasUnweightedAvgLogprobs = false;
   private logprobsResult?: LogprobsResult;
+  private modelVersion?: string;
   private response?: GenerateContentResponse;
   private finishReason?: FinishReason;
 
@@ -438,6 +440,9 @@ export class GeminiStreamingResponseAggregator {
       if (llmResponse.citationMetadata) {
         this.citationMetadata = llmResponse.citationMetadata;
       }
+      if (llmResponse.modelVersion) {
+        this.modelVersion = llmResponse.modelVersion;
+      }
       this.recordLogprobs(llmResponse);
       if (llmResponse.finishReason) {
         this.finishReason = llmResponse.finishReason;
@@ -452,6 +457,9 @@ export class GeminiStreamingResponseAggregator {
     }
     if (llmResponse.citationMetadata) {
       this.citationMetadata = llmResponse.citationMetadata;
+    }
+    if (llmResponse.modelVersion) {
+      this.modelVersion = llmResponse.modelVersion;
     }
     this.recordLogprobs(llmResponse);
 
@@ -516,6 +524,7 @@ export class GeminiStreamingResponseAggregator {
           : candidate?.finishMessage,
       usageMetadata: this.usageMetadata,
       finishReason: finishReason,
+      modelVersion: this.modelVersion,
       partial: false,
     };
   }

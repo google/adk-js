@@ -14,6 +14,7 @@ import type {MikroORMOptions as MikroDBOptions} from './db/operations.js';
 
 import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
+import {createEventActions} from '../events/event_actions.js';
 import {formatError} from '../utils/error_utils.js';
 import {newId} from '../utils/id_provider.js';
 import {logger} from '../utils/logger.js';
@@ -369,6 +370,17 @@ function prepareEventForStorage(event: Event): Event {
   };
 }
 
+function storageEventToEvent(storageEvent: StorageEventEntity): Event {
+  const event = storageEvent.eventData;
+  if (!isPlainStateRecord(event)) {
+    return event;
+  }
+  return {
+    ...event,
+    actions: createEventActions(event.actions),
+  };
+}
+
 /**
  * Tracks the newest write-order stamp already applied by `appendEvent`
  * (committed storage keys and applied `temp:` keys) per `(state, key)` so
@@ -622,7 +634,7 @@ async function reloadStaleSessionEvents(
       },
       {orderBy: {timestamp: 'ASC'}},
     );
-    session.events = storageEvents.map((se) => se.eventData);
+    session.events = storageEvents.map(storageEventToEvent);
     upsertSessionEvent(session, event);
     const lastRev = getStorageRevisionMarker(session);
     if (lastRev) {
@@ -1035,7 +1047,7 @@ export class DatabaseSessionService extends BaseSessionService {
       appName,
       userId,
       state: mergedState,
-      events: storageEvents.map((se) => se.eventData),
+      events: storageEvents.map(storageEventToEvent),
       lastUpdateTime: storageSession.updateTime.getTime(),
     });
     const eventsComplete =

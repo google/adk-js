@@ -1412,13 +1412,17 @@ describe('AgentTool state', () => {
   });
 
   it('allows a wrapped child agent to read parent artifacts and save artifacts back to the parent session', async () => {
+    let childKeys: string[] | undefined;
     const child = new SequentialAgent({
       name: 'child',
       beforeAgentCallback: async (callbackContext) => {
         const artifact1 = await callbackContext.loadArtifact('artifact1');
-        await callbackContext.saveArtifact('artifact2', {
-          text: `${artifact1?.text ?? ''} 2`,
-        });
+        await callbackContext.saveArtifact(
+          'artifact2',
+          {text: `${artifact1?.text ?? ''} 2`},
+          {origin: 'childAgent'},
+        );
+        childKeys = await callbackContext.listArtifacts();
         return undefined;
       },
     });
@@ -1476,6 +1480,22 @@ describe('AgentTool state', () => {
     expect(loaded1).toEqual({text: 'test'});
     expect(loaded2).toEqual({text: 'test 2'});
     expect(loaded3).toEqual({text: 'test 2 3'});
+    expect(childKeys).toEqual(['artifact1', 'artifact2']);
+    expect(
+      await runner.artifactService?.listArtifactKeys({
+        appName: 'parentApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      }),
+    ).toEqual(['artifact1', 'artifact2', 'artifact3']);
+    const version2 = await runner.artifactService?.getArtifactVersion({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact2',
+      version: 0,
+    });
+    expect(version2?.customMetadata).toEqual({origin: 'childAgent'});
   });
 
   describe('plugin propagation', () => {

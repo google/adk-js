@@ -115,6 +115,74 @@ export function validateServerUrl(
 }
 
 const HTTP_OR_HTTPS_PREFIX_RE = /^https?:\/\//i;
+const RFC3986_PATH_SEGMENT_RE =
+  /^(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+$/;
+
+/**
+ * Validates and normalizes a reverse-proxy root-relative URL prefix for
+ * {@link AdkApiServer}.
+ *
+ * Trims surrounding whitespace and strips trailing slashes, treating `undefined`,
+ * `''`, and `'/'` as unset (`undefined`). Rejects non-root-relative values,
+ * control characters, interior whitespace, `'//'`, backslashes, query strings,
+ * fragments, characters requiring percent-encoding on the wire, malformed `%`
+ * escapes, and `.` / `..` / encoded separator path segments.
+ *
+ * @throws {InputValidationError} If `rawUrlPrefix` fails validation.
+ */
+export function validateUrlPrefix(rawUrlPrefix: unknown): string | undefined {
+  if (rawUrlPrefix === undefined || rawUrlPrefix === '') {
+    return undefined;
+  }
+  if (typeof rawUrlPrefix !== 'string' || hasControlChar(rawUrlPrefix)) {
+    throw new InputValidationError(
+      'urlPrefix must be a string without control characters.',
+    );
+  }
+  const trimmed = rawUrlPrefix.trim();
+  if (!trimmed) {
+    throw new InputValidationError('urlPrefix must not be blank.');
+  }
+  if (!trimmed.startsWith('/')) {
+    throw new InputValidationError(
+      "urlPrefix must start with '/' if provided.",
+    );
+  }
+  if (trimmed.includes('//')) {
+    throw new InputValidationError('urlPrefix must not contain "//".');
+  }
+  const normalized = stripTrailingSlashes(trimmed);
+  if (!normalized) {
+    return undefined;
+  }
+  for (const segment of normalized.slice(1).split('/')) {
+    if (!RFC3986_PATH_SEGMENT_RE.test(segment)) {
+      throw new InputValidationError(
+        'urlPrefix segments must contain only RFC 3986 path characters or valid %XX escapes.',
+      );
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new InputValidationError(
+        'urlPrefix contains invalid percent-encoding.',
+      );
+    }
+    if (
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      hasControlChar(decoded)
+    ) {
+      throw new InputValidationError(
+        'urlPrefix must not contain ".", "..", encoded separators, or encoded control characters.',
+      );
+    }
+  }
+  return normalized;
+}
 
 /**
  * Validates and trims Web UI `logoText` and `logoImageUrl` configuration when

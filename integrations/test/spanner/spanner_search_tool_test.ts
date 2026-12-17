@@ -912,6 +912,28 @@ describe('similaritySearch and Spanner search helpers', () => {
           'projects/p/locations/l/publishers/google/models/m',
       },
     },
+    {
+      label: 'empty vertex AI and GoogleSQL',
+      embeddingOptions: {
+        vertex_ai_embedding_model_name: '',
+        spanner_googlesql_embedding_model_name: 'EmbeddingsModel',
+      },
+    },
+    {
+      label: 'whitespace GoogleSQL and PostgreSQL',
+      embeddingOptions: {
+        spanner_googlesql_embedding_model_name: '   ',
+        spanner_postgresql_vertex_ai_embedding_model_endpoint:
+          'projects/p/locations/us-central1/publishers/google/models/text-embedding-005',
+      },
+    },
+    {
+      label: 'vertex AI and empty PostgreSQL',
+      embeddingOptions: {
+        vertex_ai_embedding_model_name: 'text-embedding-005',
+        spanner_postgresql_vertex_ai_embedding_model_endpoint: '',
+      },
+    },
   ])(
     'rejects $label in embedding_options without opening a Spanner client',
     async ({embeddingOptions}) => {
@@ -933,6 +955,29 @@ describe('similaritySearch and Spanner search helpers', () => {
       expect(withDatabaseSpy).not.toHaveBeenCalled();
     },
   );
+
+  it('accepts a single embedding model option when sibling options are explicitly undefined', async () => {
+    embedContentMock.mockResolvedValue({embeddings: [{values: [0.2, 0.3]}]});
+    const setup = setupFakeSearchSdk({
+      dialect: 'GOOGLE_STANDARD_SQL',
+      queryQueues: [[['doc1', 0.1]]],
+    });
+
+    const result = await similaritySearch({
+      ...baseIds,
+      query: 'hello',
+      embedding_column_to_search: 'embedding_col',
+      columns: ['col1'],
+      embedding_options: {
+        vertex_ai_embedding_model_name: 'text-embedding-005',
+        spanner_googlesql_embedding_model_name: undefined,
+      },
+      credentials: mockCredentials,
+    });
+
+    expect(result).toEqual({status: 'SUCCESS', rows: [['doc1', 0.1]]});
+    expect(setup.capturedRequests).toHaveLength(1);
+  });
 
   it('rejects output_dimensionality with spanner_googlesql_embedding_model_name and unsupported search options before opening Spanner', async () => {
     const withDatabaseSpy = vi.spyOn(SpannerClient.prototype, 'withDatabase');
@@ -2001,4 +2046,106 @@ describe('similaritySearch and Spanner search helpers', () => {
       expect(embedContentMock).not.toHaveBeenCalled();
     },
   );
+
+  it('validates PostgreSQL Vertex AI endpoints for publisher, project, location, model, and versioned suffixes', async () => {
+    for (const validEndpoint of [
+      'projects/p-1/locations/us-central1/publishers/google/models/text-embedding-005@001',
+      'projects/p-1/locations/us-central1/publishers/google/models/text-embedding-005.v1@001',
+      'projects/example.com:my-proj/locations/us-central1/publishers/google/models/text-embedding-005',
+    ]) {
+      expect(validatePostgresVertexEndpoint(validEndpoint)).toBe(validEndpoint);
+    }
+
+    for (const badEndpoint of [
+      'projects/p-1/locations/us-central1/publishers/other/models/text-embedding-005',
+      'projects/_bad/locations/us-central1/publishers/google/models/text-embedding-005',
+      'projects/p-1/locations/us.central1/publishers/google/models/text-embedding-005',
+      'projects/p-1/locations/us-central1/publishers/google/models/.hidden',
+      'projects/p-1/locations/us-central1/publishers/google/models/text..embedding',
+      'projects/p-1/locations/us-central1/publishers/google/models/text-embedding-005@',
+      'projects/p-1/locations/us-central1/publishers/google/models/text-embedding-005@.001',
+      'projects/p-1/locations/us-central1/publishers/google/models/text-embedding-005@001@002',
+      'projects/p-1/locations/us-central1/publishers/google/models/text-embedding-005@0..1',
+      'projects/p-1/locations/us-central1/publishers/google/models/m?q=1',
+    ]) {
+      expect(() => validatePostgresVertexEndpoint(badEndpoint)).toThrow(
+        'Invalid Vertex AI endpoint format',
+      );
+    }
+
+    const withDatabaseSpy = vi.spyOn(SpannerClient.prototype, 'withDatabase');
+    const badRes = await similaritySearch({
+      ...baseIds,
+      query: 'q',
+      embedding_column_to_search: 'embedding_col',
+      columns: ['col1'],
+      embedding_options: {
+        spanner_postgresql_vertex_ai_embedding_model_endpoint:
+          'projects/p-1/locations/us-central1/publishers/other/models/text-embedding-005',
+      },
+      credentials: mockCredentials,
+    });
+    expect(badRes).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringContaining(
+        'Invalid Vertex AI endpoint format',
+      ),
+    });
+    expect(withDatabaseSpy).not.toHaveBeenCalled();
+  });
+
+  it('accepts cross-project versioned PostgreSQL Vertex AI endpoints in similaritySearch', async () => {
+    const crossProjectEndpoint =
+      'projects/vertex-host-project/locations/us-central1/publishers/google/models/text-embedding-005@001';
+    const pgSetup = setupFakeSearchSdk({
+      dialect: 'POSTGRESQL',
+      queryQueues: [[[[0.1, 0.2, 0.3]]], [['pgCrossProject', 0.15]]],
+    });
+
+    const crossProjectRes = await similaritySearch({
+      ...baseIds,
+      query: 'cross-project endpoint query',
+      embedding_column_to_search: 'embedding_col',
+      columns: ['col1'],
+      embedding_options: {
+        spanner_postgresql_vertex_ai_embedding_model_endpoint:
+          crossProjectEndpoint,
+      },
+      credentials: mockCredentials,
+    });
+
+    expect(crossProjectRes).toEqual({
+      status: 'SUCCESS',
+      rows: [['pgCrossProject', 0.15]],
+    });
+    expect(pgSetup.capturedRequests[0]?.sql).toContain(
+      `'${crossProjectEndpoint}'`,
+    );
+  });
+
+  it('distinguishes undefined from empty string in generateSqlForEmbedding', () => {
+    expect(() =>
+      generateSqlForEmbedding({
+        dialect: 'POSTGRESQL',
+      }),
+    ).toThrow('A PostgreSQL embedding model endpoint is required.');
+    expect(() =>
+      generateSqlForEmbedding({
+        dialect: 'POSTGRESQL',
+        spannerPostgresqlVertexAiEmbeddingModelEndpoint: '',
+      }),
+    ).toThrow('Invalid Vertex AI endpoint format');
+
+    expect(() =>
+      generateSqlForEmbedding({
+        dialect: 'GOOGLE_STANDARD_SQL',
+      }),
+    ).toThrow('A GoogleSQL embedding model name is required.');
+    expect(() =>
+      generateSqlForEmbedding({
+        dialect: 'GOOGLE_STANDARD_SQL',
+        spannerGooglesqlEmbeddingModelName: '',
+      }),
+    ).toThrow('Invalid SQL identifier');
+  });
 });
