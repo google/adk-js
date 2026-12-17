@@ -73,3 +73,4 @@ export type {
   ReasoningEngineResourceName,
   ValidateGcpResourcePathOptions,
 } from './utils/resource_name_validation.js';
+export {loadYamlFile} from './utils/yaml_utils.js';
