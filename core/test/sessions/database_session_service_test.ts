@@ -36,6 +36,7 @@ import {
   getStateWriteStamp,
   recordStateWrite,
 } from '../../src/sessions/state_write_order.js';
+import {isJsonObject} from '../../src/utils/json_utils.js';
 
 type CapturedMikroOrm = Awaited<ReturnType<typeof MikroORM.init>>;
 
@@ -194,6 +195,72 @@ describe('DatabaseSessionService', () => {
         nested_key: {trace_id: 'trace-123'},
       },
     });
+  });
+
+  it('persists inputTranscription and outputTranscription in events.event_data', async () => {
+    const tempDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adk-db-transcription-'),
+    );
+    const dbPath = path.join(tempDir, 'sessions.db');
+    const sqliteService = new DatabaseSessionService(`sqlite://${dbPath}`);
+    let orm: CapturedMikroOrm | undefined;
+
+    try {
+      orm = await initCapturingOrm(sqliteService);
+      const session = await sqliteService.createSession({
+        appName: 'transcription-app',
+        userId: 'user-1',
+      });
+      const event = createEvent({
+        invocationId: 'inv-transcription',
+        author: 'user',
+        inputTranscription: {text: 'hello from user', finished: true},
+        outputTranscription: {text: 'hello from model', finished: true},
+      });
+
+      await sqliteService.appendEvent({session, event});
+
+      const reloaded = await sqliteService.getSession({
+        appName: 'transcription-app',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(reloaded?.events).toHaveLength(1);
+      expect(reloaded?.events[0]?.inputTranscription).toEqual({
+        text: 'hello from user',
+        finished: true,
+      });
+      expect(reloaded?.events[0]?.outputTranscription).toEqual({
+        text: 'hello from model',
+        finished: true,
+      });
+
+      const rows: unknown = await orm.em
+        .getConnection()
+        .execute('SELECT event_data FROM events WHERE id = ?', [event.id]);
+      if (!Array.isArray(rows) || rows.length !== 1 || !isJsonObject(rows[0])) {
+        throw new Error('Expected a single events row.');
+      }
+      const rawEventData = rows[0]['event_data'];
+      if (typeof rawEventData !== 'string') {
+        throw new Error('Expected event_data to be a JSON string.');
+      }
+      const storedPayload: unknown = JSON.parse(rawEventData);
+      if (!isJsonObject(storedPayload)) {
+        throw new Error('Expected event_data to parse to a JSON object.');
+      }
+      expect(storedPayload['input_transcription']).toEqual({
+        text: 'hello from user',
+        finished: true,
+      });
+      expect(storedPayload['output_transcription']).toEqual({
+        text: 'hello from model',
+        finished: true,
+      });
+    } finally {
+      await orm?.close(true);
+      await fs.rm(tempDir, {recursive: true, force: true});
+    }
   });
 
   describe('internal state boundaries and __proto__ hardening', () => {

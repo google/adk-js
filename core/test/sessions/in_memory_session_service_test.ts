@@ -976,6 +976,36 @@ describe('InMemorySessionService', () => {
       expect(retrievedSession?.lastUpdateTime).toBe(timestamp);
     });
 
+    it('persists inputTranscription and outputTranscription on appended events', async () => {
+      const session = await service.createSession({
+        appName: 'app',
+        userId: 'user',
+      });
+      const event = createEvent({
+        invocationId: 'inv-transcription',
+        author: 'user',
+        inputTranscription: {text: 'hello from user', finished: true},
+        outputTranscription: {text: 'hello from model', finished: true},
+      });
+
+      await service.appendEvent({session, event});
+
+      const retrievedSession = await service.getSession({
+        appName: 'app',
+        userId: 'user',
+        sessionId: session.id,
+      });
+      expect(retrievedSession?.events).toHaveLength(1);
+      expect(retrievedSession?.events[0]?.inputTranscription).toEqual({
+        text: 'hello from user',
+        finished: true,
+      });
+      expect(retrievedSession?.events[0]?.outputTranscription).toEqual({
+        text: 'hello from model',
+        finished: true,
+      });
+    });
+
     it('updates app state', async () => {
       const appName = 'app';
       const userId = 'user';
