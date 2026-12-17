@@ -15,7 +15,7 @@ import {
 import {withoutLiveMediaParts} from '../utils/content_utils.js';
 import {LiveResponseAggregator} from '../utils/live_connection_utils.js';
 import {logger} from '../utils/logger.js';
-import {isGemini35LiveTranslate, isGemini3xLive} from '../utils/model_name.js';
+import {isGemini3xLive, isGeminiLiveTranslate} from '../utils/model_name.js';
 
 import {BaseLlmConnection} from './base_llm_connection.js';
 import {LlmResponse} from './llm_response.js';
@@ -108,11 +108,11 @@ export class GeminiLlmConnection implements BaseLlmConnection {
     logger.debug('Sending LLM Blob:', blob);
     const isGemini3x = isGemini3xLive(this.modelVersion);
     const isNativeAudio = this.modelVersion?.includes('native-audio');
-    const isLiveTranslate = isGemini35LiveTranslate(this.modelVersion);
+    const isLiveTranslate = isGeminiLiveTranslate(this.modelVersion);
 
-    // Live Translate is excluded from the conversational 3.x routing above but
+    // Live Translate is excluded from the conversational 3+ routing above but
     // still sends audio/video over the realtime path (adk-python parity:
-    // `if self._is_gemini_3_x_live or self._is_gemini_3_5_live_translate:`).
+    // `if self._is_gemini_3_or_newer_live or self._is_gemini_live_translate:`).
     if (isGemini3x || isNativeAudio || isLiveTranslate) {
       if (blob.mimeType?.startsWith('audio/')) {
         this.geminiSession.sendRealtimeInput({audio: blob});

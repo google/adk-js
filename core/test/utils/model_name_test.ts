@@ -15,6 +15,7 @@ import {
   extractModelName,
   getGeminiMajorVersion,
   isGemini1Model,
+  isGeminiLiveTranslate,
   isGeminiModel,
   isGeminiModelIdCheckDisabled,
 } from '../../src/utils/model_name.js';
@@ -176,6 +177,30 @@ describe('isGemini3xFlashLive (deprecated alias)', () => {
     ]) {
       expect(isGemini3xFlashLive(model)).toBe(isGemini3xLive(model));
     }
+  });
+});
+
+describe('isGeminiLiveTranslate', () => {
+  it.each([
+    'gemini-3.5-live-translate',
+    'gemini-3.5-live-translate-preview',
+    'gemini-4-live-translate',
+    'gemini-live-translate-preview',
+    'models/gemini-4-live-translate',
+    `${MODEL_PATH_PREFIX}gemini-4-live-translate`,
+  ])('returns true for %s', (model) => {
+    expect(isGeminiLiveTranslate(model)).toBe(true);
+  });
+
+  it.each([
+    'gemini-4-live',
+    'gemini-3.8-live',
+    'gemini-3.5-flash-live',
+    'claude-3-live-translate',
+    undefined,
+    '',
+  ])('returns false for %s', (model) => {
+    expect(isGeminiLiveTranslate(model)).toBe(false);
   });
 });
 

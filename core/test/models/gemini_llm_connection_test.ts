@@ -353,8 +353,13 @@ describe('GeminiLlmConnection', () => {
       }
     });
 
-    it.each(['gemini-4-live', 'gemini-flash-live-preview'])(
-      'should use sendRealtimeInput with audio for Gemini 4+ and unnumbered Live model %s',
+    it.each([
+      'gemini-4-live',
+      'gemini-flash-live-preview',
+      'gemini-4-live-translate',
+      'gemini-live-translate-preview',
+    ])(
+      'should use sendRealtimeInput with audio for Gemini 4+, unnumbered, and Live Translate model %s',
       async (model) => {
         const connection = new GeminiLlmConnection(mockSession, model);
         const blob: Blob = {

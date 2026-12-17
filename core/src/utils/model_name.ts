@@ -140,8 +140,8 @@ export function isGemini1Model(modelString: string | undefined): boolean {
 /**
  * Checks whether the model is Gemini 2.0 or newer.
  *
- * Unnumbered `gemini-*` names (such as `gemini-flash-latest`) return `true`,
- * except legacy `gemini-pro`, `gemini-pro-vision`, `gemini-ultra`,
+ * Unnumbered lowercase `gemini-*` names (such as `gemini-flash-latest`) return
+ * `true`, except legacy `gemini-pro`, `gemini-pro-vision`, `gemini-ultra`,
  * `gemini-ultra-vision`, `gemini-exp-<digits>`, `gemini-live-2.5-*`, and
  * `gemini-robotics-er-1.5-*` names that predate Gemini 3.
  *
@@ -176,7 +176,29 @@ export function isGemini3xLive(modelString: string | undefined): boolean {
   return (
     isGeminiMajorOrNewer(modelName, 3) &&
     modelName.includes('-live') &&
-    !modelName.includes('-live-translate')
+    !isGeminiLiveTranslate(modelName)
+  );
+}
+
+/**
+ * Checks whether the model is a Gemini Live Translate model of any version.
+ *
+ * Live Translate ids contain `-live-translate` and are translation endpoints
+ * rather than conversational Live models, so they are excluded from
+ * {@link isGemini3xLive} while still using realtime `audio`/`video` transport.
+ *
+ * @param modelString Either a simple model name or path-based model name.
+ * @return `true` if it's a Gemini Live Translate model, `false` otherwise.
+ */
+export function isGeminiLiveTranslate(
+  modelString: string | undefined,
+): boolean {
+  if (!modelString) {
+    return false;
+  }
+  const modelName = extractModelName(modelString);
+  return (
+    modelName.startsWith('gemini-') && modelName.includes('-live-translate')
   );
 }
 
