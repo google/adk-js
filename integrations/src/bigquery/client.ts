@@ -380,7 +380,9 @@ export interface BigQuerySdkClient {
     options?: {projectId?: string},
   ): BigQuerySdkDataset;
   query(
-    options: BigQueryQueryOptions,
+    options: Omit<BigQueryQueryOptions, 'maximumBytesBilled'> & {
+      maximumBytesBilled?: string;
+    },
     resultsOptions?: BigQueryQueryResultsOptions,
   ): Promise<[Array<Record<string, unknown>>]>;
   createQueryJob(
@@ -423,6 +425,18 @@ export interface BigQueryQueryOptions {
    * Session or connection properties applied to the query job.
    */
   connectionProperties?: BigQueryConnectionProperty[];
+
+  /**
+   * Maximum number of bytes to bill for query execution, sent as a decimal
+   * string in {@link BigQueryClient.query} and ignored by
+   * {@link BigQueryClient.dryRun}.
+   */
+  maximumBytesBilled?: number;
+
+  /**
+   * Key-value labels attached to BigQuery query and dry-run jobs.
+   */
+  labels?: Record<string, string>;
 }
 
 /**
@@ -686,10 +700,14 @@ export class BigQueryClient {
       'location',
     );
     const sdk = await this.getSdkClient(effectiveProjectId);
-    const queryOptions: BigQueryQueryOptions = {
-      ...options,
+    const {maximumBytesBilled, ...restOptions} = options;
+    const queryOptions = {
+      ...restOptions,
       projectId: effectiveProjectId,
       location: effectiveLocation,
+      ...(maximumBytesBilled !== undefined
+        ? {maximumBytesBilled: String(maximumBytesBilled)}
+        : {}),
     };
     const resultsOptions: BigQueryQueryResultsOptions | undefined =
       options.maxResults !== undefined
@@ -738,6 +756,9 @@ export class BigQueryClient {
     }
     if (options.connectionProperties !== undefined) {
       jobOptions['connectionProperties'] = options.connectionProperties;
+    }
+    if (options.labels !== undefined) {
+      jobOptions['labels'] = options.labels;
     }
     const response = await sdk.createQueryJob(jobOptions);
     const job = response[0];

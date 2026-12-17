@@ -42,6 +42,7 @@ export const credentialsConfig = new BigQueryCredentialsConfig({
 
 export const toolConfig = new BigQueryToolConfig({
   writeMode: WriteMode.PROTECTED,
+  maximumBytesBilled: 100_000_000,
   maxQueryResultRows: 50,
   applicationName: 'bigquery-data-assistant',
 });
