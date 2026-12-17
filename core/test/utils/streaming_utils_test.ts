@@ -12,6 +12,7 @@ import {
   Part,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
+import type {LlmResponse} from '../../src/models/llm_response.js';
 import {JsonPathTracker} from '../../src/utils/json_path_tracker.js';
 import {
   GeminiStreamingResponseAggregator,
@@ -34,6 +35,19 @@ function createResponse(candidate: Candidate): GenerateContentResponse {
   response.candidates = [candidate];
 
   return response;
+}
+
+async function process(
+  aggregator: GeminiStreamingResponseAggregator,
+  responses: GenerateContentResponse[],
+): Promise<LlmResponse[]> {
+  const results: LlmResponse[] = [];
+  for (const response of responses) {
+    for await (const result of aggregator.processResponse(response)) {
+      results.push(result);
+    }
+  }
+  return results;
 }
 
 describe('GeminiStreamingResponseAggregator', () => {
@@ -1005,19 +1019,6 @@ describe('GeminiStreamingResponseAggregator', () => {
 });
 
 describe('GeminiStreamingResponseAggregator with inline audio', () => {
-  async function process(
-    aggregator: GeminiStreamingResponseAggregator,
-    responses: GenerateContentResponse[],
-  ) {
-    const results = [];
-    for (const response of responses) {
-      for await (const result of aggregator.processResponse(response)) {
-        results.push(result);
-      }
-    }
-    return results;
-  }
-
   const audioPart: Part = {inlineData: {mimeType: 'audio/pcm', data: 'AAAA'}};
 
   it('does not flush buffered text before a chunk that starts with inline data', async () => {
@@ -1575,5 +1576,279 @@ describe('GeminiStreamingResponseAggregator modelVersion propagation', () => {
     }
 
     expect(aggregator.close()).toBeUndefined();
+  });
+});
+
+describe('GeminiStreamingResponseAggregator thought signatures', () => {
+  const STOP = FinishReason.STOP;
+  const SAFETY = FinishReason.SAFETY;
+  const fcBase = {name: 'getWeather', args: {city: 'Seattle'}};
+  const fc = (s?: string, id?: string): Part => ({
+    functionCall: {...fcBase, ...(id ? {id} : {})},
+    ...(s ? {thoughtSignature: s} : {}),
+  });
+  const fcId = (s?: string): Part => fc(s, 'mocked-fc-id');
+  const audioPart: Part = {inlineData: {mimeType: 'audio/pcm', data: 'AAAA'}};
+  const sig = (thoughtSignature: string): Part => ({thoughtSignature});
+  const sigParts: Array<[string, Part]> = [
+    ['content-free', sig('call-context')],
+    ['empty-text', {text: '', thoughtSignature: 'call-context'}],
+  ];
+  const chunk = (parts: Part[], finishReason?: FinishReason) =>
+    createResponse({content: {role: 'model', parts}, finishReason});
+  const textChunk = (text: string, p: Part = {}, finishReason?: FinishReason) =>
+    chunk([{text, ...p}], finishReason);
+  const summary = (rs: LlmResponse[]) =>
+    rs.map((r) => [r.content?.parts, r.partial]);
+  const aggregate = async (
+    prog: boolean,
+    chunks: GenerateContentResponse[],
+  ) => {
+    const a = new GeminiStreamingResponseAggregator({isProgressiveMode: prog});
+    return {yielded: await process(a, chunks), closed: a.close()};
+  };
+
+  it('treats non-empty thoughtSignature parts as non-empty in isEmptyContentPart', () => {
+    expect(isEmptyContentPart(sig('call-context'))).toBe(false);
+    expect(isEmptyContentPart({text: '', thoughtSignature: 's'})).toBe(false);
+    expect(isEmptyContentPart({text: '', thoughtSignature: ''})).toBe(true);
+  });
+
+  describe.each([
+    {mode: 'progressive', isProgressiveMode: true},
+    {mode: 'non-progressive', isProgressiveMode: false},
+  ])('$mode mode', ({isProgressiveMode}) => {
+    it.each<[string, string | undefined, string | undefined, string]>([
+      ['from first chunk', 'sig-1', undefined, 'sig-1'],
+      ['from later chunk', undefined, 'sig-2', 'sig-2'],
+      ['from first of two', 'first-sig', 'second-sig', 'first-sig'],
+    ])(
+      'keeps the thought signature %s when merging text',
+      async (_l, s1, s2, expected) => {
+        const {closed} = await aggregate(isProgressiveMode, [
+          textChunk('Hello ', {thoughtSignature: s1}),
+          textChunk('world.', {thoughtSignature: s2}, STOP),
+        ]);
+        expect(closed?.content?.parts).toStrictEqual([
+          {text: 'Hello world.', thoughtSignature: expected},
+        ]);
+      },
+    );
+
+    it.each([
+      ['keeps separate signatures per run', 'answer-sig'],
+      ['resets on flush and omits when absent', undefined],
+    ] as const)('%s for thought and answer runs', async (_l, answerSig) => {
+      const {closed} = await aggregate(isProgressiveMode, [
+        textChunk('A', {thought: true, thoughtSignature: 't-sig'}),
+        textChunk('B', {thoughtSignature: answerSig}, STOP),
+      ]);
+      expect(closed?.content?.parts).toStrictEqual([
+        {text: 'A', thought: true, thoughtSignature: 't-sig'},
+        answerSig ? {text: 'B', thoughtSignature: answerSig} : {text: 'B'},
+      ]);
+    });
+
+    it.each(sigParts)(
+      'keeps a signature part (%s) verbatim before a trailing empty STOP chunk',
+      async (_l, part) => {
+        const first = textChunk('Hello.');
+        first.usageMetadata = {promptTokenCount: 10, totalTokenCount: 18};
+        const {yielded, closed} = await aggregate(isProgressiveMode, [
+          first,
+          chunk([part]),
+          textChunk('', {}, STOP),
+        ]);
+        expect(yielded.map((r) => r.partial)).toStrictEqual([true]);
+        expect(closed?.content?.parts).toStrictEqual([{text: 'Hello.'}, part]);
+        expect(closed?.usageMetadata).toEqual(first.usageMetadata);
+      },
+    );
+
+    it('preserves a thought-tagged empty-text signature verbatim before answer text', async () => {
+      const {yielded, closed} = await aggregate(isProgressiveMode, [
+        textChunk('', {thought: true, thoughtSignature: 'opaque'}),
+        textChunk('Ans.', {}, STOP),
+      ]);
+      expect(yielded).toHaveLength(1);
+      expect(closed?.content?.parts).toStrictEqual([
+        {text: '', thought: true, thoughtSignature: 'opaque'},
+        {text: 'Ans.'},
+      ]);
+    });
+
+    it('preserves a standalone signature-only STOP turn', async () => {
+      const {yielded, closed} = await aggregate(isProgressiveMode, [
+        chunk([sig('sig-only')], STOP),
+      ]);
+      expect(yielded).toHaveLength(0);
+      expect(closed).toMatchObject({partial: false, finishReason: STOP});
+      expect(closed?.content?.parts).toStrictEqual([sig('sig-only')]);
+    });
+
+    it.each(sigParts)(
+      'keeps a preceding %s signature-only chunk without duplicating it onto a function call',
+      async (_l, part) => {
+        const {yielded, closed} = await aggregate(isProgressiveMode, [
+          chunk([part]),
+          chunk([fc()], STOP),
+        ]);
+        expect(yielded).toHaveLength(1);
+        expect(
+          (isProgressiveMode ? closed : yielded[0])?.content?.parts,
+        ).toStrictEqual([part, fcId()]);
+        if (!isProgressiveMode) {
+          expect(yielded[0]?.partial).toBe(false);
+          expect(closed).toBeUndefined();
+        }
+      },
+    );
+
+    it('does not copy a text signature onto an unsigned function call', async () => {
+      const textPart: Part = {text: 'Note', thoughtSignature: 'text-sig'};
+      const {yielded, closed} = await aggregate(isProgressiveMode, [
+        chunk([textPart, fc()], STOP),
+      ]);
+      if (isProgressiveMode) {
+        expect(closed?.content?.parts).toStrictEqual([textPart, fcId()]);
+      } else {
+        expect(summary(yielded)).toStrictEqual([
+          [[textPart], false],
+          [[fcId()], false],
+        ]);
+        expect(closed).toBeUndefined();
+      }
+    });
+
+    it('still yields a signature-only chunk with a non-STOP error finish reason', async () => {
+      const {yielded, closed} = await aggregate(isProgressiveMode, [
+        chunk([sig('blocked-sig')], SAFETY),
+      ]);
+      expect(yielded).toHaveLength(1);
+      expect(yielded[0]).toMatchObject({finishReason: SAFETY, partial: true});
+      expect(closed).toMatchObject({partial: false, errorCode: SAFETY});
+      expect(closed?.content?.parts).toStrictEqual([sig('blocked-sig')]);
+    });
+  });
+
+  it('preserves and resets buffered thought signatures on non-progressive pre-tool flush', async () => {
+    const {yielded, closed} = await aggregate(false, [
+      textChunk('T1', {thought: true, thoughtSignature: 't-sig'}),
+      textChunk('A1', {thoughtSignature: 'text-sig'}),
+      chunk([fc('fc-sig')]),
+      textChunk('T2', {thought: true}),
+      textChunk('A2', {}, STOP),
+    ]);
+    expect(yielded.slice(2, 4).map((r) => r.content?.parts)).toStrictEqual([
+      [
+        {text: 'T1', thought: true, thoughtSignature: 't-sig'},
+        {text: 'A1', thoughtSignature: 'text-sig'},
+      ],
+      [fcId('fc-sig')],
+    ]);
+    expect(closed?.content?.parts).toStrictEqual([
+      {text: 'T2', thought: true},
+      {text: 'A2'},
+    ]);
+  });
+
+  it.each([
+    ['content-free', sigParts[0][1], undefined],
+    ['empty-text with metadata', sigParts[1][1], {promptTokenCount: 10}],
+  ] as const)(
+    'drops a trailing %s signature-only STOP chunk after a non-progressive function call',
+    async (_l, part, usage) => {
+      const trailing = chunk([part], STOP);
+      trailing.usageMetadata = usage;
+      const {yielded, closed} = await aggregate(false, [
+        chunk([fc()]),
+        trailing,
+      ]);
+      expect(summary(yielded)).toStrictEqual([[[fcId()], false]]);
+      expect(closed?.content).toBeUndefined();
+      expect(closed?.usageMetadata).toEqual(usage);
+      expect(Boolean(closed)).toBe(Boolean(usage));
+    },
+  );
+
+  it('preserves a signature-only chunk after a non-progressive function call on SAFETY', async () => {
+    const {yielded, closed} = await aggregate(false, [
+      chunk([fc()]),
+      chunk([sig('blocked')]),
+      createResponse({finishReason: SAFETY, finishMessage: 'Blocked'}),
+    ]);
+    expect(yielded).toHaveLength(2);
+    expect(yielded[1]?.finishReason).toBe(SAFETY);
+    expect(closed).toMatchObject({
+      partial: false,
+      errorCode: SAFETY,
+      errorMessage: 'Blocked',
+    });
+    expect(closed?.content?.parts).toStrictEqual([sig('blocked')]);
+  });
+
+  it('keeps a trailing signature-only STOP chunk after inline audio in non-progressive mode', async () => {
+    const {yielded, closed} = await aggregate(false, [
+      chunk([audioPart]),
+      chunk([sig('post')], STOP),
+    ]);
+    expect(summary(yielded)).toStrictEqual([[[audioPart], false]]);
+    expect(closed?.partial).toBe(false);
+    expect(closed?.content?.parts).toStrictEqual([sig('post')]);
+  });
+
+  it('preserves part order in mixed non-progressive text/signature/functionCall chunks', async () => {
+    const r1 = await aggregate(false, [
+      chunk([{text: 'A'}, sig('mid'), {text: 'B'}, fc()], STOP),
+    ]);
+    expect(summary(r1.yielded)).toStrictEqual([
+      [[{text: 'A'}, sig('mid'), {text: 'B'}], false],
+      [[fcId()], false],
+    ]);
+    expect(r1.closed).toBeUndefined();
+
+    const r2 = await aggregate(false, [chunk([fc(), sig('post')], STOP)]);
+    expect(summary(r2.yielded)).toStrictEqual([[[fcId(), sig('post')], false]]);
+    expect(r2.closed).toBeUndefined();
+  });
+
+  it.each<[string, GenerateContentResponse[], Part[]]>([
+    [
+      'separate chunk before inline audio',
+      [chunk([sig('s1')]), chunk([audioPart], STOP)],
+      [sig('s1'), audioPart],
+    ],
+    [
+      'same chunk with inline audio and function call',
+      [chunk([sig('s1'), audioPart, fc()], STOP)],
+      [sig('s1'), audioPart, fcId()],
+    ],
+  ])(
+    'prepends leading signature-only parts without buffered text (%s)',
+    async (_l, chunks, expectedParts) => {
+      const {yielded, closed} = await aggregate(false, chunks);
+      expect(summary(yielded)).toStrictEqual([[expectedParts, false]]);
+      expect(yielded[0]?.finishReason).toBe(STOP);
+      expect(closed).toBeUndefined();
+    },
+  );
+
+  it('keeps buffered text un-flushed across a signature-only chunk before inline audio', async () => {
+    const {yielded, closed} = await aggregate(false, [
+      textChunk('Hi '),
+      chunk([sig('mid')]),
+      chunk([audioPart]),
+      textChunk('bye', {}, STOP),
+    ]);
+    expect(summary(yielded)).toStrictEqual([
+      [[{text: 'Hi '}], true],
+      [[audioPart], false],
+      [[{text: 'bye'}], true],
+    ]);
+    expect(closed?.content?.parts).toStrictEqual([
+      {text: 'Hi '},
+      sig('mid'),
+      {text: 'bye'},
+    ]);
   });
 });
