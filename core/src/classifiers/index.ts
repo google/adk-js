@@ -10,7 +10,11 @@ export type {
   BaseClassifierParams,
 } from './base_classifier.js';
 export {ClassifierNode, isClassifierNode} from './classifier_node.js';
-export type {ClassifierNodeConfig} from './classifier_node.js';
+export type {
+  ClassifierNodeConfig,
+  QuestionsProvider,
+  RouteSelector,
+} from './classifier_node.js';
 export {
   GeminiDecisionsClassifier,
   isGeminiDecisionsClassifier,

@@ -5,14 +5,14 @@
  */
 
 import {
-  Answer,
+  type Answer,
   BaseClassifier,
-  ChoiceAnswer,
-  ClassifierInput,
+  type ChoiceAnswer,
+  type ClassifierInput,
   ClassifierNode,
-  ClassifierNodeConfig,
-  ClassifierRequest,
-  ClassifierResponse,
+  type ClassifierNodeConfig,
+  type ClassifierRequest,
+  type ClassifierResponse,
   createBinary,
   createBinaryAnswer,
   createChoice,
@@ -21,10 +21,15 @@ import {
   createRefusalAnswer,
   createScore,
   createScoreAnswer,
+  isAnswer,
   isBinaryAnswer,
+  isChoiceAnswer,
   isClassifierNode,
+  isRefusalAnswer,
   LlmClassifier,
-  Question,
+  type Question,
+  type QuestionsProvider,
+  type RouteSelector,
 } from '@google/adk/labs/classifiers';
 import {createUserContent} from '@google/genai';
 import {describe, expect, it} from 'vitest';
@@ -40,6 +45,8 @@ import {
   LlmRequest,
   LlmResponse,
   NodeSchemaValidationError,
+  ReadonlyContext,
+  type RouteValue,
   START,
   Workflow,
   WorkflowDataError,
@@ -62,11 +69,11 @@ interface RecordedCall {
 
 class FixedClassifier extends BaseClassifier {
   readonly calls: RecordedCall[] = [];
-  private readonly fixedAnswer?: Answer;
+  private readonly fixedAnswers?: Answer | Readonly<Record<string, Answer>>;
 
-  constructor(answer?: Answer) {
+  constructor(answers?: Answer | Readonly<Record<string, Answer>>) {
     super({model: 'fixed'});
-    this.fixedAnswer = answer;
+    this.fixedAnswers = answers;
   }
 
   protected override async classifyImpl({
@@ -79,9 +86,15 @@ class FixedClassifier extends BaseClassifier {
       clientLabels: getClientLabels(),
     });
     const answers: Record<string, Answer> = {};
-    if (this.fixedAnswer !== undefined) {
+    if (isAnswer(this.fixedAnswers)) {
       for (const name of Object.keys(questions)) {
-        answers[name] = this.fixedAnswer;
+        answers[name] = this.fixedAnswers;
+      }
+    } else if (this.fixedAnswers !== undefined) {
+      for (const name of Object.keys(questions)) {
+        if (Object.hasOwn(this.fixedAnswers, name)) {
+          answers[name] = this.fixedAnswers[name];
+        }
       }
     }
     return createClassifierResponse({
@@ -740,5 +753,1019 @@ describe('ClassifierNode', () => {
     expect(outputs[outputs.length - 1]).toBe(
       'Paged on-call (0.9): Production API returns 500',
     );
+  });
+});
+
+const URGENT = createBinary({instructions: 'Is this an outage?'});
+const FRUSTRATION = createScore({
+  instructions: 'How frustrated is the customer?',
+  criteria: ['Calm', 'Angry'],
+});
+
+class RawResponseClassifier extends BaseClassifier {
+  private readonly rawResponse: unknown;
+
+  constructor(rawResponse: unknown) {
+    super({model: 'raw-response'});
+    this.rawResponse = rawResponse;
+  }
+
+  protected override async classifyImpl(): Promise<ClassifierResponse> {
+    // Negative test fake returns malformed payloads bypassing ClassifierResponse checks.
+    return this.rawResponse as unknown as ClassifierResponse;
+  }
+}
+
+const TRIAGE_ANSWERS: Readonly<Record<string, Answer>> = {
+  department: makeChoiceAnswer('technical'),
+  urgent: createBinaryAnswer({probability: 0.9}),
+  frustration: createScoreAnswer({score: 1, probabilities: {0: 0, 1: 1}}),
+};
+
+const EXPECTED_SERIALIZED_TRIAGE_ANSWERS = {
+  department: {
+    type: 'choice',
+    choice: 'technical',
+    probabilities: {billing: 0.1, technical: 0.9},
+    confidence: null,
+  },
+  urgent: {
+    type: 'binary',
+    probability: 0.9,
+    confidence: null,
+  },
+  frustration: {
+    type: 'score',
+    score: 1,
+    probabilities: {'0': 0, '1': 1},
+    confidence: null,
+  },
+};
+
+function makeTriageQuestionsNode(
+  overrides: Partial<
+    Omit<ClassifierNodeConfig, 'name' | 'classifier' | 'questions'>
+  > = {},
+  answers: Readonly<Record<string, Answer>> = TRIAGE_ANSWERS,
+): {node: ClassifierNode; classifier: FixedClassifier} {
+  const classifier = new FixedClassifier(answers);
+  const node = new ClassifierNode({
+    name: 'triage',
+    classifier,
+    questions: {
+      department: TRIAGE,
+      urgent: URGENT,
+      frustration: FRUSTRATION,
+    },
+    ...overrides,
+  });
+  return {node, classifier};
+}
+
+function recordingNode(
+  name: string,
+  returnValue?: (input: unknown) => unknown,
+): {node: FnNode; inputs: unknown[]} {
+  const inputs: unknown[] = [];
+  const node = new FnNode(name, (_ctx, input) => {
+    inputs.push(input);
+    return returnValue ? returnValue(input) : input;
+  });
+  return {node, inputs};
+}
+
+function createSparseRoutes(): unknown[] {
+  const routes: unknown[] = [];
+  routes[1] = 'billing';
+  return routes;
+}
+
+function buildBookingQuestions(ctx: ReadonlyContext): Record<string, Question> {
+  const bookings = ctx.state.get<string[]>('bookings') ?? [];
+  const criteria: Record<string, null> = {};
+  for (const booking of bookings) {
+    criteria[booking] = null;
+  }
+  return {
+    booking: createChoice({
+      instructions: 'Which booking is the user asking about?',
+      criteria,
+    }),
+    urgent: URGENT,
+  };
+}
+
+describe('ClassifierNode multi-question and dynamic routing', () => {
+  it('asks all configured questions in one call and routes on routeQuestion', async () => {
+    const {node, classifier} = makeTriageQuestionsNode({
+      routeQuestion: 'department',
+      answerKey: 'triageAnswers',
+    });
+    const {node: billing, inputs: billingInputs} = recordingNode('billing');
+    const {node: technical, inputs: technicalInputs} =
+      recordingNode('technical');
+    const wf = new Workflow({
+      name: 'wfMultiQuestion',
+      edges: [
+        [START, node],
+        [node, {billing, technical}],
+      ],
+    });
+    const ic = createIc();
+
+    await driveWorkflow(wf, createUserContent('The API is down'), {ic});
+
+    expect(classifier.calls).toHaveLength(1);
+    expect(classifier.calls[0].questions).toEqual({
+      department: TRIAGE,
+      urgent: URGENT,
+      frustration: FRUSTRATION,
+    });
+    expect(billingInputs).toEqual([]);
+    expect(technicalInputs).toHaveLength(1);
+    const stored = ic.session.state['triageAnswers'];
+    expect(stored).toEqual(EXPECTED_SERIALIZED_TRIAGE_ANSWERS);
+    expect(JSON.parse(JSON.stringify(stored))).toEqual(stored);
+  });
+
+  it.each([
+    {name: 'below threshold', probability: 0.65, expected: false},
+    {name: 'at threshold', probability: 0.7, expected: true},
+  ])(
+    'routes a Binary routeQuestion $name ($probability)',
+    async ({probability, expected}) => {
+      const {node} = makeTriageQuestionsNode(
+        {
+          routeQuestion: 'urgent',
+          threshold: 0.7,
+        },
+        {
+          ...TRIAGE_ANSWERS,
+          urgent: createBinaryAnswer({probability}),
+        },
+      );
+      const {node: yes, inputs: yesInputs} = recordingNode('yes');
+      const {node: no, inputs: noInputs} = recordingNode('no');
+      const wf = new Workflow({
+        name: 'wfBinaryRouteQuestion',
+        edges: [
+          [START, node],
+          [node, {true: yes, false: no}],
+        ],
+      });
+
+      await driveWorkflow(wf, 'payload');
+
+      expect(yesInputs).toHaveLength(expected ? 1 : 0);
+      expect(noInputs).toHaveLength(expected ? 0 : 1);
+    },
+  );
+
+  it('stores all answers without routing when neither routeQuestion nor routeFn is set', async () => {
+    const {node} = makeTriageQuestionsNode({answerKey: 'triageAnswers'});
+    const {node: sink, inputs: received} = recordingNode('sink');
+    const wf = new Workflow({
+      name: 'wfNoRouter',
+      edges: [[START, node, sink]],
+    });
+    const ic = createIc();
+
+    await driveWorkflow(wf, 'ticket', {ic});
+
+    expect(received).toEqual(['ticket']);
+    expect(ic.session.state['triageAnswers']).toEqual(
+      EXPECTED_SERIALIZED_TRIAGE_ANSWERS,
+    );
+  });
+
+  it('routes across multiple answers using routeFn and declared routes', async () => {
+    const selector: RouteSelector = (response) => {
+      const department = response.answers['department'];
+      const urgent = response.answers['urgent'];
+      if (
+        isChoiceAnswer(department) &&
+        department.choice === 'technical' &&
+        isBinaryAnswer(urgent) &&
+        urgent.probability >= 0.7
+      ) {
+        return 'pageOncall';
+      }
+      return isChoiceAnswer(department) ? department.choice : null;
+    };
+    const {node} = makeTriageQuestionsNode({
+      routeFn: selector,
+      routes: ['billing', 'technical', 'pageOncall'],
+    });
+    const {node: page, inputs: pageInputs} = recordingNode('page');
+    const {node: rest, inputs: restInputs} = recordingNode('rest');
+    const wf = new Workflow({
+      name: 'wfRouteFn',
+      edges: [
+        [START, node],
+        [node, {pageOncall: page, billing: rest, technical: rest}],
+      ],
+    });
+
+    await driveWorkflow(wf, 'outage');
+
+    expect(pageInputs).toEqual(['outage']);
+    expect(restInputs).toEqual([]);
+  });
+
+  it.each<{name: string; fallbackValue: RouteValue[] | null | undefined}>([
+    {name: 'null', fallbackValue: null},
+    {name: 'undefined', fallbackValue: undefined},
+    {name: 'an empty array', fallbackValue: []},
+  ])(
+    'takes DEFAULT_ROUTE when routeFn returns $name on a refusal',
+    async ({fallbackValue}) => {
+      const {node} = makeTriageQuestionsNode(
+        {
+          routeFn: (response) => {
+            const department = response.answers['department'];
+            if (isRefusalAnswer(department)) {
+              return fallbackValue;
+            }
+            return isChoiceAnswer(department) ? department.choice : null;
+          },
+        },
+        {
+          ...TRIAGE_ANSWERS,
+          department: createRefusalAnswer(),
+        },
+      );
+      const {node: billing, inputs: billingInputs} = recordingNode('billing');
+      const {node: human, inputs: humanInputs} = recordingNode('human');
+      const wf = new Workflow({
+        name: 'wfRouteFnFallback',
+        edges: [
+          [START, node],
+          [node, {billing, [DEFAULT_ROUTE]: human}],
+        ],
+      });
+
+      await driveWorkflow(wf, 'unclear');
+
+      expect(billingInputs).toEqual([]);
+      expect(humanInputs).toEqual(['unclear']);
+    },
+  );
+
+  it('fans out to multiple branches when an async routeFn returns an array of routes', async () => {
+    const pick: RouteSelector = async () => ['billing', 'technical'];
+    const {node} = makeTriageQuestionsNode({
+      routeFn: pick,
+      routes: new Set(['billing', 'technical']),
+    });
+    const {node: billing, inputs: billingInputs} = recordingNode(
+      'billing',
+      () => undefined,
+    );
+    const {node: technical, inputs: technicalInputs} = recordingNode(
+      'technical',
+      () => undefined,
+    );
+    const wf = new Workflow({
+      name: 'wfFanOut',
+      edges: [
+        [START, node],
+        [node, {billing, technical}],
+      ],
+    });
+
+    await driveWorkflow(wf, 'both');
+
+    expect(billingInputs).toEqual(['both']);
+    expect(technicalInputs).toEqual(['both']);
+  });
+
+  it.each<{
+    name: string;
+    returnedRoute: unknown;
+    pattern: RegExp;
+  }>([
+    {
+      name: 'an undeclared scalar route',
+      returnedRoute: 'sales',
+      pattern: /not one of its routes/,
+    },
+    {
+      name: 'an undeclared route in an array',
+      returnedRoute: ['billing', 'sales'],
+      pattern: /not one of its routes/,
+    },
+    {
+      name: 'NaN',
+      returnedRoute: Number.NaN,
+      pattern: /a route is a boolean, finite number, or string/,
+    },
+    {
+      name: 'an invalid element in an array',
+      returnedRoute: ['billing', Number.NaN],
+      pattern: /a route is a boolean, finite number, or string/,
+    },
+    {
+      name: 'a sparse array',
+      returnedRoute: createSparseRoutes(),
+      pattern: /a route is a boolean, finite number, or string/,
+    },
+    {
+      name: 'a non-RouteValue object',
+      returnedRoute: {bad: true},
+      pattern: /a route is a boolean, finite number, or string/,
+    },
+  ])(
+    'throws WorkflowDataError when routeFn returns $name',
+    async ({returnedRoute, pattern}) => {
+      const {node} = makeTriageQuestionsNode({
+        // Negative test passes invalid runtime return types bypassing RouteSelector.
+        routeFn: (() => returnedRoute) as unknown as RouteSelector,
+        routes: ['billing', 'technical'],
+      });
+      const billing = new FnNode('billing', (_c, input) => input);
+      const technical = new FnNode('technical', (_c, input) => input);
+      const wf = new Workflow({
+        name: 'wfBadRouteFn',
+        edges: [
+          [START, node],
+          [node, {billing, technical}],
+        ],
+      });
+
+      await expect(driveWorkflow(wf, 'x')).rejects.toSatisfy(
+        (error: unknown) =>
+          isWorkflowDataError(error) && pattern.test(error.message),
+      );
+    },
+  );
+
+  it.each<{name: string; provider: QuestionsProvider}>([
+    {
+      name: 'a synchronous',
+      provider: (ctx) => buildBookingQuestions(ctx),
+    },
+    {
+      name: 'an asynchronous',
+      provider: async (ctx) => buildBookingQuestions(ctx),
+    },
+  ])(
+    'builds dynamic questions from session state via $name QuestionsProvider',
+    async ({provider}) => {
+      const classifier = new FixedClassifier({
+        booking: createChoiceAnswer({
+          choice: 'FR2',
+          probabilities: {FR1: 0.2, FR2: 0.8},
+        }),
+        urgent: createBinaryAnswer({probability: 0.1}),
+      });
+      const node = new ClassifierNode({
+        name: 'whichBooking',
+        classifier,
+        questions: provider,
+        routeQuestion: 'booking',
+        routes: ['FR1', 'FR2'],
+      });
+      const loadBookings = new FnNode('loadBookings', (ctx, input) => {
+        ctx.state.set('bookings', ['FR1', 'FR2']);
+        return input;
+      });
+      const {node: fr1, inputs: fr1Inputs} = recordingNode('fr1');
+      const {node: fr2, inputs: fr2Inputs} = recordingNode('fr2');
+      const wf = new Workflow({
+        name: 'wfProvider',
+        edges: [
+          [START, loadBookings, node],
+          [node, {FR1: fr1, FR2: fr2}],
+        ],
+      });
+
+      await driveWorkflow(wf, 'check booking');
+
+      const bookingQuestion = classifier.calls[0].questions['booking'];
+      expect(bookingQuestion.type).toBe('choice');
+      if (bookingQuestion.type === 'choice') {
+        expect(Object.keys(bookingQuestion.criteria)).toEqual(['FR1', 'FR2']);
+      }
+      expect(fr1Inputs).toEqual([]);
+      expect(fr2Inputs).toEqual(['check booking']);
+    },
+  );
+
+  it('throws WorkflowDataError when dynamic routeQuestion picks a route outside declared routes', async () => {
+    const classifier = new FixedClassifier({
+      booking: createChoiceAnswer({
+        choice: 'FR2',
+        probabilities: {FR1: 0.2, FR2: 0.8},
+      }),
+    });
+    const node = new ClassifierNode({
+      name: 'whichBooking',
+      classifier,
+      questions: buildBookingQuestions,
+      routeQuestion: 'booking',
+      routes: ['FR1'],
+    });
+    const loadBookings = new FnNode('loadBookings', (ctx, input) => {
+      ctx.state.set('bookings', ['FR1', 'FR2']);
+      return input;
+    });
+    const fr1 = new FnNode('fr1', (_c, input) => input);
+    const wf = new Workflow({
+      name: 'wfUndeclaredRoute',
+      edges: [
+        [START, loadBookings, node],
+        [node, {FR1: fr1}],
+      ],
+    });
+
+    await expect(driveWorkflow(wf, 'x')).rejects.toSatisfy(
+      (error: unknown) =>
+        isWorkflowDataError(error) &&
+        /not one of its routes/.test(error.message),
+    );
+  });
+
+  it('supports threshold on a Binary question returned by a QuestionsProvider', async () => {
+    const node = new ClassifierNode({
+      name: 'gate',
+      classifier: new FixedClassifier({
+        urgent: createBinaryAnswer({probability: 0.65}),
+      }),
+      questions: () => ({urgent: URGENT}),
+      routeQuestion: 'urgent',
+      routes: [true, false],
+      threshold: 0.7,
+    });
+    const {node: yes, inputs: yesInputs} = recordingNode('yes');
+    const {node: no, inputs: noInputs} = recordingNode('no');
+    const wf = new Workflow({
+      name: 'wfDynamicBinaryThreshold',
+      edges: [
+        [START, node],
+        [node, {true: yes, false: no}],
+      ],
+    });
+
+    await driveWorkflow(wf, 'x');
+
+    expect(yesInputs).toEqual([]);
+    expect(noInputs).toEqual(['x']);
+  });
+
+  it.each<{
+    name: string;
+    built: unknown;
+    routeQuestion?: string;
+    threshold?: number;
+    pattern: RegExp;
+  }>([
+    {
+      name: 'returns an empty map',
+      built: {},
+      pattern: /returned no questions/,
+    },
+    {
+      name: 'returns a non-object value',
+      built: 'notAnObject',
+      pattern: /did not return a plain object/,
+    },
+    {
+      name: 'returns a non-Question entry',
+      built: {q: 'nope'},
+      pattern: /did not return a plain object/,
+    },
+    {
+      name: 'returns a Score question for routeQuestion',
+      built: {q: FRUSTRATION},
+      routeQuestion: 'q',
+      pattern: /cannot pick a route/,
+    },
+    {
+      name: 'omits the configured routeQuestion',
+      built: {q: TRIAGE},
+      routeQuestion: 'other',
+      pattern: /is not one of the questions/,
+    },
+    {
+      name: 'returns a Choice with DEFAULT_ROUTE as a label',
+      built: {
+        q: createChoice({
+          criteria: {[DEFAULT_ROUTE]: 'fallback', billing: 'billing'},
+        }),
+      },
+      routeQuestion: 'q',
+      pattern: /reserved for DEFAULT_ROUTE/,
+    },
+    {
+      name: 'returns a Choice when threshold is set',
+      built: {department: TRIAGE},
+      routeQuestion: 'department',
+      threshold: 0.7,
+      pattern: /only applies to Binary/,
+    },
+  ])(
+    'throws WorkflowDataError before classify when QuestionsProvider $name',
+    async ({built, routeQuestion, threshold, pattern}) => {
+      const classifier = new FixedClassifier({});
+      const node = new ClassifierNode({
+        name: 'triage',
+        classifier,
+        // Negative test returns invalid question maps bypassing QuestionsProvider.
+        questions: (() => built) as unknown as QuestionsProvider,
+        routeQuestion,
+        threshold,
+      });
+      const sink = new FnNode('sink', (_c, input) => input);
+      const wf = new Workflow({
+        name: 'wfBadProvider',
+        edges: [
+          [START, node],
+          routeQuestion ? new Edge(node, sink, DEFAULT_ROUTE) : [node, sink],
+        ],
+      });
+
+      await expect(driveWorkflow(wf, 'x')).rejects.toSatisfy(
+        (error: unknown) =>
+          isWorkflowDataError(error) && pattern.test(error.message),
+      );
+      expect(classifier.calls).toEqual([]);
+    },
+  );
+
+  it('passes a ReadonlyContext without NodeContext mutation APIs to QuestionsProvider and routeFn', async () => {
+    const seenContexts: ReadonlyContext[] = [];
+    const seenHasNodeApis: boolean[] = [];
+    const seenTickets: unknown[] = [];
+
+    const node = new ClassifierNode({
+      name: 'triage',
+      classifier: new FixedClassifier({
+        department: makeChoiceAnswer('billing'),
+      }),
+      questions: (ctx) => {
+        seenContexts.push(ctx);
+        seenHasNodeApis.push(
+          'actions' in ctx || 'emit' in ctx || 'runNode' in ctx,
+        );
+        seenTickets.push(ctx.state.get('ticketId'));
+        return {department: TRIAGE};
+      },
+      routeFn: (_response, ctx) => {
+        seenContexts.push(ctx);
+        seenHasNodeApis.push(
+          'actions' in ctx || 'emit' in ctx || 'runNode' in ctx,
+        );
+        seenTickets.push(ctx.state.get('ticketId'));
+        return 'billing';
+      },
+      routes: ['billing'],
+    });
+    const billing = new FnNode('billing', (_c, input) => input);
+    const wf = new Workflow({
+      name: 'wfReadonlyContext',
+      edges: [
+        [START, node],
+        [node, {billing}],
+      ],
+    });
+    const ic = createIc({ticketId: 'ticket-42'});
+
+    await driveWorkflow(wf, 'x', {ic});
+
+    expect(seenContexts).toHaveLength(2);
+    for (const ctx of seenContexts) {
+      expect(ctx).toBeInstanceOf(ReadonlyContext);
+    }
+    expect(seenHasNodeApis).toEqual([false, false]);
+    expect(seenTickets).toEqual(['ticket-42', 'ticket-42']);
+  });
+
+  it.each<{name: string; rawResponse: unknown; pattern: RegExp}>([
+    {
+      name: 'non-object answers',
+      rawResponse: {answers: null},
+      pattern: /ClassifierResponse answers must be an object/,
+    },
+    {
+      name: 'an invalid answer on a non-route question',
+      rawResponse: {
+        answers: {
+          department: makeChoiceAnswer('billing'),
+          frustration: {type: 'score', score: -1, probabilities: {0: 1}},
+        },
+      },
+      pattern: /ScoreAnswer score must be a finite non-negative number/,
+    },
+  ])(
+    'throws WorkflowDataError when classifier returns $name',
+    async ({rawResponse, pattern}) => {
+      const node = new ClassifierNode({
+        name: 'triage',
+        classifier: new RawResponseClassifier(rawResponse),
+        questions: {
+          department: TRIAGE,
+          frustration: FRUSTRATION,
+        },
+        routeQuestion: 'department',
+      });
+      const billing = new FnNode('billing', (_c, input) => input);
+      const technical = new FnNode('technical', (_c, input) => input);
+      const wf = new Workflow({
+        name: 'wfInvalidResponse',
+        edges: [
+          [START, node],
+          [node, {billing, technical}],
+        ],
+      });
+
+      await expect(driveWorkflow(wf, 'x')).rejects.toSatisfy(
+        (error: unknown) =>
+          isWorkflowDataError(error) && pattern.test(error.message),
+      );
+    },
+  );
+
+  it.each<{name: string; config: Record<string, unknown>; pattern: RegExp}>([
+    {
+      name: 'missing both question and questions',
+      config: {},
+      pattern: /exactly one of question and questions/,
+    },
+    {
+      name: 'setting both question and questions',
+      config: {question: TRIAGE, questions: {q: TRIAGE}},
+      pattern: /exactly one of question and questions/,
+    },
+    {
+      name: 'empty questions object',
+      config: {questions: {}},
+      pattern: /at least one question/,
+    },
+    {
+      name: 'non-plain-object questions',
+      config: {questions: []},
+      pattern: /questions must be a plain object/,
+    },
+    {
+      name: 'question with routeFn',
+      config: {question: TRIAGE, routeFn: () => null},
+      pattern: /routeFn only applies to questions/,
+    },
+    {
+      name: 'question with routeQuestion',
+      config: {question: TRIAGE, routeQuestion: 'q'},
+      pattern: /routeQuestion only applies to questions/,
+    },
+    {
+      name: 'both routeQuestion and routeFn',
+      config: {
+        questions: {q: TRIAGE},
+        routeQuestion: 'q',
+        routeFn: () => null,
+      },
+      pattern: /at most one of routeQuestion and routeFn/,
+    },
+    {
+      name: 'routes with single question',
+      config: {question: TRIAGE, routes: ['billing']},
+      pattern: /routes only applies/,
+    },
+    {
+      name: 'routes with static questions and routeQuestion',
+      config: {
+        questions: {q: TRIAGE},
+        routeQuestion: 'q',
+        routes: ['billing'],
+      },
+      pattern: /routes only applies/,
+    },
+    {
+      name: 'routes with static questions and no router',
+      config: {
+        questions: {q: TRIAGE},
+        routes: ['billing'],
+      },
+      pattern: /routes only applies/,
+    },
+    {
+      name: 'empty routes',
+      config: {
+        questions: {q: TRIAGE},
+        routeFn: () => null,
+        routes: new Set<RouteValue>(),
+      },
+      pattern: /routes cannot be empty/,
+    },
+    {
+      name: 'DEFAULT_ROUTE in routes',
+      config: {
+        questions: {q: TRIAGE},
+        routeFn: () => null,
+        routes: ['billing', DEFAULT_ROUTE],
+      },
+      pattern: /reserved for DEFAULT_ROUTE/,
+    },
+    {
+      name: 'NaN in routes',
+      config: {
+        questions: {q: TRIAGE},
+        routeFn: () => null,
+        routes: [Number.NaN],
+      },
+      pattern: /boolean, finite number, or string/,
+    },
+    {
+      name: 'bare string passed as routes',
+      config: {
+        questions: {q: TRIAGE},
+        routeFn: () => null,
+        routes: 'billing',
+      },
+      pattern: /not a string/,
+    },
+    {
+      name: 'unknown routeQuestion name',
+      config: {questions: {q: TRIAGE}, routeQuestion: 'other'},
+      pattern: /is not one of the questions/,
+    },
+    {
+      name: 'prototype property name as routeQuestion',
+      config: {questions: {q: TRIAGE}, routeQuestion: 'toString'},
+      pattern: /is not one of the questions/,
+    },
+    {
+      name: 'Score routeQuestion',
+      config: {questions: {q: FRUSTRATION}, routeQuestion: 'q'},
+      pattern: /cannot pick a route/,
+    },
+    {
+      name: 'Choice routeQuestion with DEFAULT_ROUTE label',
+      config: {
+        questions: {
+          q: createChoice({
+            criteria: {[DEFAULT_ROUTE]: 'fallback', billing: 'billing'},
+          }),
+        },
+        routeQuestion: 'q',
+      },
+      pattern: /reserved for DEFAULT_ROUTE/,
+    },
+    {
+      name: 'threshold out of range',
+      config: {
+        questions: {q: URGENT},
+        routeQuestion: 'q',
+        threshold: -0.1,
+      },
+      pattern: /threshold in \[0, 1\]/,
+    },
+    {
+      name: 'threshold with no router',
+      config: {questions: {q: URGENT}, threshold: 0.7},
+      pattern: /only applies to Binary/,
+    },
+    {
+      name: 'threshold with routeFn',
+      config: {
+        questions: {q: URGENT},
+        routeFn: () => null,
+        threshold: 0.7,
+      },
+      pattern: /only applies to Binary/,
+    },
+    {
+      name: 'threshold with Choice routeQuestion',
+      config: {
+        questions: {q: TRIAGE},
+        routeQuestion: 'q',
+        threshold: 0.7,
+      },
+      pattern: /only applies to Binary/,
+    },
+    {
+      name: 'threshold with QuestionsProvider and no routeQuestion',
+      config: {
+        questions: () => ({q: URGENT}),
+        threshold: 0.7,
+      },
+      pattern: /only applies to Binary/,
+    },
+  ])(
+    'rejects invalid constructor configuration ($name)',
+    ({config, pattern}) => {
+      const classifier = new FixedClassifier({});
+      expect(
+        () =>
+          new ClassifierNode({
+            name: 'node',
+            classifier,
+            // Negative test passes invalid config combinations bypassing ClassifierNodeConfig.
+            ...(config as unknown as Omit<
+              ClassifierNodeConfig,
+              'name' | 'classifier'
+            >),
+          }),
+      ).toThrow(pattern);
+    },
+  );
+
+  it.each<{
+    name: string;
+    config: Partial<Omit<ClassifierNodeConfig, 'name' | 'classifier'>>;
+    buildEdges: (node: ClassifierNode, a: FnNode, b: FnNode) => Edge[];
+    pattern: RegExp;
+  }>([
+    {
+      name: 'no-router static node with routed edges',
+      config: {
+        questions: {department: TRIAGE},
+      },
+      buildEdges: (node, a) => [new Edge(node, a, 'billing')],
+      pattern: /emits no route/,
+    },
+    {
+      name: 'no-router provider node with routed edges',
+      config: {
+        questions: () => ({department: TRIAGE}),
+      },
+      buildEdges: (node, a) => [new Edge(node, a, 'billing')],
+      pattern: /emits no route/,
+    },
+    {
+      name: 'routeFn without routes and without fallback',
+      config: {
+        questions: {department: TRIAGE},
+        routeFn: () => 'billing',
+      },
+      buildEdges: (node, a) => [new Edge(node, a, 'billing')],
+      pattern: /picks its route at run time/,
+    },
+    {
+      name: 'provider with routeQuestion without routes and without fallback',
+      config: {
+        questions: () => ({department: TRIAGE}),
+        routeQuestion: 'department',
+      },
+      buildEdges: (node, a) => [new Edge(node, a, 'billing')],
+      pattern: /picks its route at run time/,
+    },
+    {
+      name: 'missing declared route without fallback',
+      config: {
+        questions: {department: TRIAGE},
+        routeFn: () => 'billing',
+        routes: ['billing', 'technical'],
+      },
+      buildEdges: (node, a) => [new Edge(node, a, 'billing')],
+      pattern: /no edge for routes \["technical"\]/,
+    },
+    {
+      name: 'unknown edge route against declared routes',
+      config: {
+        questions: {department: TRIAGE},
+        routeFn: () => 'billing',
+        routes: ['billing', 'technical'],
+      },
+      buildEdges: (node, a, b) => [
+        new Edge(node, a, 'billing'),
+        new Edge(node, b, 'sales'),
+      ],
+      pattern: /never emits: \["sales"\]/,
+    },
+    {
+      name: 'unknown edge route against static routeQuestion',
+      config: {
+        questions: {department: TRIAGE},
+        routeQuestion: 'department',
+      },
+      buildEdges: (node, a, b) => [
+        new Edge(node, a, 'billing'),
+        new Edge(node, b, 'sales'),
+      ],
+      pattern: /never emits: \["sales"\]/,
+    },
+    {
+      name: 'explicit string routes against boolean declared routes',
+      config: {
+        questions: {urgent: URGENT},
+        routeFn: () => true,
+        routes: [true, false],
+      },
+      buildEdges: (node, a, b) => [
+        new Edge(node, a, 'true'),
+        new Edge(node, b, 'false'),
+      ],
+      pattern: /never emits/,
+    },
+    {
+      name: 'explicit string integer edge against numeric declared routes',
+      config: {
+        questions: {department: TRIAGE},
+        routeFn: () => 1,
+        routes: [1, 2],
+      },
+      buildEdges: (node, a, b) => [
+        new Edge(node, a, '1'),
+        new Edge(node, b, 2),
+      ],
+      pattern: /never emits: \["1"\]/,
+    },
+  ])('fails graph validation for $name', ({config, buildEdges, pattern}) => {
+    const node = new ClassifierNode({
+      name: 'triage',
+      classifier: new FixedClassifier({}),
+      ...config,
+    });
+    const a = new FnNode('a', (_c, input) => input);
+    const b = new FnNode('b', (_c, input) => input);
+
+    expect(
+      () =>
+        new Workflow({
+          name: 'wfInvalidEdges',
+          edges: [[START, node], ...buildEdges(node, a, b)],
+        }),
+    ).toThrow(pattern);
+  });
+
+  it('allows dynamic routing without routes when a DEFAULT_ROUTE or unrouted fallback exists', () => {
+    const a = new FnNode('a', (_c, input) => input);
+    const b = new FnNode('b', (_c, input) => input);
+
+    const withDefault = makeTriageQuestionsNode({
+      routeFn: () => 'billing',
+    }).node;
+    expect(
+      () =>
+        new Workflow({
+          name: 'wfDefaultFallback',
+          edges: [
+            [START, withDefault],
+            [withDefault, {billing: a, [DEFAULT_ROUTE]: b}],
+          ],
+        }),
+    ).not.toThrow();
+
+    const withUnrouted = makeTriageQuestionsNode({
+      routeFn: () => 'billing',
+    }).node;
+    expect(
+      () =>
+        new Workflow({
+          name: 'wfUnroutedFallback',
+          edges: [
+            [START, withUnrouted],
+            [withUnrouted, {billing: a}],
+            [withUnrouted, b],
+          ],
+        }),
+    ).not.toThrow();
+  });
+
+  it('supports numeric-looking string routes, mixed numeric/string routes, and DEFAULT_ROUTE-only edges on no-router nodes', () => {
+    const a = new FnNode('a', (_c, input) => input);
+    const b = new FnNode('b', (_c, input) => input);
+
+    const numericNode = makeTriageQuestionsNode({
+      routeFn: () => '1',
+      routes: ['1', '2'],
+    }).node;
+    expect(
+      () =>
+        new Workflow({
+          name: 'wfNumericDeclaredRoutes',
+          edges: [
+            [START, numericNode],
+            [numericNode, {'1': a, '2': b}],
+          ],
+        }),
+    ).not.toThrow();
+
+    const mixedNode = makeTriageQuestionsNode({
+      routeFn: () => 1,
+      routes: [1, '1'],
+    }).node;
+    expect(
+      () =>
+        new Workflow({
+          name: 'wfMixedNumericStringRoutes',
+          edges: [
+            [START, mixedNode],
+            [mixedNode, {1: a}],
+          ],
+        }),
+    ).not.toThrow();
+
+    const noRouterNode = makeTriageQuestionsNode().node;
+    expect(
+      () =>
+        new Workflow({
+          name: 'wfNoRouterDefaultOnly',
+          edges: [
+            [START, noRouterNode],
+            new Edge(noRouterNode, a, DEFAULT_ROUTE),
+          ],
+        }),
+    ).not.toThrow();
   });
 });
