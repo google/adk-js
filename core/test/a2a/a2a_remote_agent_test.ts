@@ -45,6 +45,11 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  OTHER_AGENT_CONTEXT_PREAMBLE,
+  QUOTED_CONTENT_BEGIN,
+  QUOTED_CONTENT_END,
+} from '../../src/utils/fencing_utils.js';
 import {logger} from '../../src/utils/logger.js';
 
 const AGENT_NAME = 'remote_peer';
@@ -1896,8 +1901,11 @@ describe('RemoteA2AAgent', () => {
       );
 
       expect(sentParts).toEqual([
-        {kind: 'text', text: 'For context:'},
-        {kind: 'text', text: '[agentBeta] said: public reply'},
+        {kind: 'text', text: OTHER_AGENT_CONTEXT_PREAMBLE},
+        {
+          kind: 'text',
+          text: `[agentBeta] said:\n${QUOTED_CONTENT_BEGIN}\npublic reply\n${QUOTED_CONTENT_END}`,
+        },
         {kind: 'text', text: 'ping'},
       ]);
       expect(events).toHaveLength(1);
