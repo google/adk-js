@@ -7,6 +7,7 @@
 import {type BigQuery} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
 import {
+  BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
   BasePlugin,
@@ -21,6 +22,7 @@ import {
   type LlmRequest,
   type LlmResponse,
   LongRunningFunctionTool,
+  PluginManager,
 } from '@google/adk';
 import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
 import {FinishReason} from '@google/genai';
@@ -163,6 +165,22 @@ class FailingLlm extends ScriptedLlm {
   }
 }
 
+class FailingAgent extends BaseAgent {
+  protected override async *runAsyncImpl(
+    _ctx: InvocationContext,
+  ): AsyncGenerator<Event, void, void> {
+    yield* [];
+    throw new Error('agent crashed');
+  }
+
+  protected override async *runLiveImpl(
+    _ctx: InvocationContext,
+  ): AsyncGenerator<Event, void, void> {
+    yield* [];
+    throw new Error('Live execution is not used in this test.');
+  }
+}
+
 function fakeBigQuery(
   createTableImpl: () => Promise<unknown[]> = () => Promise.resolve([{}]),
 ) {
@@ -208,20 +226,21 @@ async function run({
   responses,
   prompt = 'What is the weather in Oslo?',
   model = new ScriptedLlm(responses),
-}: {
-  plugin: BigQueryAgentAnalyticsPlugin;
-  responses: LlmResponse[];
-  prompt?: string;
-  model?: BaseLlm;
-}) {
-  const capture = new ContextCapture();
-  const agent = new LlmAgent({
+  agent = new LlmAgent({
     name: 'weather_agent',
     description: 'Answers weather questions.',
     instruction: 'Answer weather questions.',
     model,
     tools: [getWeather, explode, rememberCity, bookTrip, deleteTrip],
-  });
+  }),
+}: {
+  plugin: BigQueryAgentAnalyticsPlugin;
+  responses: LlmResponse[];
+  prompt?: string;
+  model?: BaseLlm;
+  agent?: BaseAgent;
+}) {
+  const capture = new ContextCapture();
   const runner = new InMemoryRunner({
     agent,
     appName: 'weather_app',
@@ -332,6 +351,13 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
       'scripted-model',
     );
 
+    const toolCallResponse = rowsOf('LLM_RESPONSE')[0];
+    expect(toolCallResponse?.['error_message']).toBeNull();
+    expect(toolCallResponse?.['is_truncated']).toBe(false);
+    expect(json(toolCallResponse, 'content')).toEqual({
+      response: `call: ${getWeather.name}`,
+    });
+
     const toolCompleted = rowsOf('TOOL_COMPLETED')[0];
     const toolContent = JSON.stringify(json(toolCompleted, 'content'));
     expect(toolContent).toContain('get_weather');
@@ -361,45 +387,56 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     expect(eventTypes().at(-1)).toBe('INVOCATION_COMPLETED');
   });
 
-  it('logs agent lifecycle and error rows when a host reports them', async () => {
+  it('logs agent instruction and description on AGENT_STARTING', async () => {
     const {plugin} = makePlugin();
-    const {agent, invocationContext} = await run({
-      plugin,
-      responses: [textResponse('Hello.')],
-    });
-    appended.length = 0;
-    const callbackContext = new Context({invocationContext});
-
-    await plugin.beforeAgentCallback({agent, callbackContext});
-    await plugin.afterAgentCallback({agent, callbackContext});
-    await plugin.beforeAgentCallback({agent, callbackContext});
-    await plugin.onAgentErrorCallback({
-      agent,
-      callbackContext,
-      error: new Error('agent failed'),
-    });
-    await plugin.onRunErrorCallback({
-      invocationContext,
-      error: new Error('run failed'),
-    });
-    await plugin.flush();
+    await run({plugin, responses: [textResponse('Hello.')]});
     await plugin.shutdown();
 
-    expect(eventTypes()).toEqual([
-      'AGENT_STARTING',
-      'AGENT_COMPLETED',
-      'AGENT_STARTING',
-      'AGENT_ERROR',
-      'INVOCATION_ERROR',
-    ]);
     const starting = rowsOf('AGENT_STARTING')[0];
     expect(json(starting, 'content')).toBe('Answer weather questions.');
     expect(JSON.stringify(json(starting, 'attributes'))).toContain(
       'Answers weather questions.',
     );
-    const agentError = rowsOf('AGENT_ERROR')[0];
-    expect(agentError['error_message']).toBe('agent failed');
-    expect(rowsOf('INVOCATION_ERROR')[0]['error_message']).toBe('run failed');
+  });
+
+  it('logs AGENT_ERROR and INVOCATION_ERROR with linked spans when an agent fails', async () => {
+    const {plugin} = makePlugin();
+    await expect(
+      run({
+        plugin,
+        responses: [],
+        agent: new FailingAgent({name: 'failingAgent'}),
+      }),
+    ).rejects.toThrow('agent crashed');
+    await plugin.shutdown();
+
+    expect(eventTypes()).toEqual([
+      'USER_MESSAGE_RECEIVED',
+      'INVOCATION_STARTING',
+      'AGENT_STARTING',
+      'AGENT_ERROR',
+      'INVOCATION_ERROR',
+    ]);
+    const inv = rowsOf('INVOCATION_STARTING')[0];
+    const agent = rowsOf('AGENT_STARTING')[0];
+    expect(inv?.['span_id']).toEqual(expect.any(String));
+    expect(agent?.['span_id']).toEqual(expect.any(String));
+    expect(agent?.['span_id']).not.toBe(inv?.['span_id']);
+    expect(agent?.['parent_span_id']).toBe(inv?.['span_id']);
+    expect(rowsOf('AGENT_ERROR')[0]).toMatchObject({
+      span_id: agent?.['span_id'],
+      parent_span_id: inv?.['span_id'],
+      trace_id: inv?.['trace_id'],
+      status: 'ERROR',
+      error_message: 'agent crashed',
+    });
+    expect(rowsOf('INVOCATION_ERROR')[0]).toMatchObject({
+      span_id: inv?.['span_id'],
+      parent_span_id: inv?.['parent_span_id'],
+      trace_id: inv?.['trace_id'],
+      status: 'ERROR',
+      error_message: 'agent crashed',
+    });
   });
 
   it('keeps only allowlisted event types', async () => {
@@ -926,6 +963,62 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
         }),
       ]),
     });
+  });
+
+  it('forwards timeoutSeconds from close to shutdown', async () => {
+    const {plugin} = await primedPlugin();
+    const shutdownSpy = vi.spyOn(plugin, 'shutdown');
+
+    await plugin.close({timeoutSeconds: 2});
+
+    expect(shutdownSpy).toHaveBeenCalledOnce();
+    expect(shutdownSpy).toHaveBeenCalledWith({timeoutSeconds: 2});
+  });
+
+  it('shuts down when closed through PluginManager', async () => {
+    const {plugin} = await primedPlugin();
+    const shutdownSpy = vi.spyOn(plugin, 'shutdown');
+
+    await new PluginManager([plugin]).close();
+
+    expect(shutdownSpy).toHaveBeenCalledOnce();
+    expect(shutdownSpy).toHaveBeenCalledWith({});
+  });
+
+  it('truncates messages, prompts, and tool payloads past maxContentLength', async () => {
+    const {plugin, invocationContext} = await primedPlugin({
+      maxContentLength: 40,
+    });
+    const ctx = new Context({invocationContext});
+    const long = 'A'.repeat(50);
+    const cut = `${'A'.repeat(40)}...[TRUNCATED]`;
+    const base = {tool: getWeather, toolContext: ctx};
+    const msg = {role: 'user', parts: [{text: long}]};
+    const req: LlmRequest = {
+      contents: [msg],
+      config: {systemInstruction: long},
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    await plugin.onUserMessageCallback({invocationContext, userMessage: msg});
+    await plugin.beforeModelCallback({callbackContext: ctx, llmRequest: req});
+    await plugin.beforeToolCallback({...base, toolArgs: {param: long}});
+    await plugin.afterToolCallback({...base, toolArgs: {}, result: {r: long}});
+    const error = new Error('Oops');
+    await plugin.onToolErrorCallback({...base, toolArgs: {arg: long}, error});
+    await plugin.shutdown();
+    const prompt = [{role: 'user', content: cut}];
+    for (const [type, content] of [
+      ['USER_MESSAGE_RECEIVED', {text_summary: cut}],
+      ['LLM_REQUEST', {prompt, system_prompt: cut}],
+      ['TOOL_STARTING', {tool: getWeather.name, args: {param: cut}}],
+      ['TOOL_COMPLETED', {tool: getWeather.name, result: {r: cut}}],
+      ['TOOL_ERROR', {tool: getWeather.name, args: {arg: cut}}],
+    ] as const) {
+      expect(rowsOf(type)[0]?.['is_truncated']).toBe(true);
+      expect(json(rowsOf(type)[0], 'content')).toMatchObject(content);
+    }
+    expect(rowsOf('TOOL_ERROR')[0]?.['error_message']).toBe('Oops');
   });
 });
 
