@@ -28,7 +28,25 @@ export type {
   CreateEvalManagersOptions,
   EvalManagers,
 } from './cli/eval_storage.js';
+export {
+  DotAdkFolder,
+  dotAdkFolderForAgent,
+} from './cli/utils/dot_adk_folder.js';
+export type {DotAdkFolderForAgentOptions} from './cli/utils/dot_adk_folder.js';
 export {ADK_DISABLE_LOAD_DOTENV_ENV_VAR} from './cli/utils/envs.js';
+export {
+  PerAgentDatabaseSessionService,
+  PerAgentFileArtifactService,
+  createLocalArtifactService,
+  createLocalDatabaseSessionService,
+  createLocalSessionService,
+} from './cli/utils/local_storage.js';
+export type {
+  CreateLocalArtifactServiceOptions,
+  CreateLocalDatabaseSessionServiceOptions,
+  CreateLocalSessionServiceOptions,
+  PerAgentStorageOptions,
+} from './cli/utils/local_storage.js';
 export {
   isStrictlyInside,
   parseLocalFileUri,
