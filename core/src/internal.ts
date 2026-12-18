@@ -48,6 +48,7 @@ export {
   GoogleOAuthCredentialsImpl,
   isGoogleOAuthCredentialsImpl,
 } from './tools/google_credentials.js';
+export {isLiveArtifactPart} from './utils/content_utils.js';
 export {Aclosing} from './utils/context_utils.js';
 export {isEnvEnabled} from './utils/env_aware_utils.js';
 export {isInvocationCancellation} from './utils/error_utils.js';

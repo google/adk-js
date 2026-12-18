@@ -55,19 +55,24 @@ import {getServiceRegistry} from '../../src/cli/service_registry.js';
 import {runConformanceRecord} from '../../src/conformance/cli_record.js';
 import {runConformanceTest} from '../../src/conformance/cli_test.js';
 import {runIntegrationTests} from '../../src/integration/run_integration_tests.js';
-import {AdkApiServer} from '../../src/server/adk_api_server.js';
+import {
+  AdkApiServer,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+  type ServerOptions,
+} from '../../src/server/adk_api_server.js';
 import {AdkLogger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
-vi.mock('../../src/server/adk_api_server', () => {
-  return {
-    AdkApiServer: vi.fn(function () {
-      return {
-        start: vi.fn(),
-      };
-    }),
-  };
-});
+vi.mock('../../src/server/adk_api_server', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../src/server/adk_api_server.js')
+  >()),
+  AdkApiServer: vi.fn(function () {
+    return {
+      start: vi.fn(),
+    };
+  }),
+}));
 
 vi.mock('../../src/cli/cli_create', () => ({
   createAgent: vi.fn(),
@@ -4376,6 +4381,7 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4425,6 +4431,8 @@ describe('CLI Entrypoint', () => {
         '9001',
         '--allow_origins',
         'https://web.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://web-bucket/public/',
         '--allowed_hosts',
         'proxy.example.com',
         '--verbose',
@@ -4472,6 +4480,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: true,
         allowOrigins: 'https://web.example.com',
         allowedHosts: ['proxy.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -4503,6 +4512,7 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4551,6 +4561,8 @@ describe('CLI Entrypoint', () => {
         '9002',
         '--allow_origins',
         'https://api.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://api-bucket/public/',
         '--allowed_hosts',
         'gateway.example.com',
         '--verbose',
@@ -4595,6 +4607,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: false,
         allowOrigins: 'https://api.example.com',
         allowedHosts: ['gateway.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -4657,6 +4670,89 @@ describe('CLI Entrypoint', () => {
         }),
       );
     });
+
+    it.each(['web', 'api_server'])(
+      'forwards trimmed --allowed-file-uri-prefixes policy and omits fileUriPolicy when unset for %s',
+      async (commandName) => {
+        await parse([
+          commandName,
+          '--allowed-file-uri-prefixes',
+          ' gs://bucket-a/public/ , https://files.example.com/shared/ ',
+          './agents',
+        ]);
+
+        const firstCallOpts = vi.mocked(AdkApiServer).mock
+          .calls[0]?.[0] as ServerOptions;
+        expect(firstCallOpts.fileUriPolicy).toBeTypeOf('function');
+        expect(
+          firstCallOpts.fileUriPolicy?.('gs://bucket-a/public/doc.pdf'),
+        ).toBe(true);
+        expect(
+          firstCallOpts.fileUriPolicy?.(
+            'https://files.example.com/shared/img.png',
+          ),
+        ).toBe(true);
+        expect(
+          firstCallOpts.fileUriPolicy?.('gs://bucket-a/private/doc.pdf'),
+        ).toBe(false);
+
+        vi.mocked(AdkApiServer).mockClear();
+        vi.stubEnv(
+          ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+          'gs://env-bucket/public/',
+        );
+
+        await parse([commandName, './agents']);
+
+        const secondCallOpts = vi.mocked(AdkApiServer).mock
+          .calls[0]?.[0] as ServerOptions;
+        expect(Object.hasOwn(secondCallOpts, 'fileUriPolicy')).toBe(false);
+      },
+    );
+
+    it.each([
+      ['web', 'empty string', ''],
+      ['web', 'whitespace only', '   '],
+      ['web', 'trailing comma', 'gs://bucket-a/public/,'],
+      ['web', 'double comma', 'gs://bucket-a/public/,,gs://bucket-b/public/'],
+      ['web', 'dangerous scheme', 'file:///etc/passwd'],
+      ['api_server', 'empty string', ''],
+      ['api_server', 'whitespace only', '   '],
+      ['api_server', 'trailing comma', 'gs://bucket-a/public/,'],
+      [
+        'api_server',
+        'double comma',
+        'gs://bucket-a/public/,,gs://bucket-b/public/',
+      ],
+      ['api_server', 'dangerous scheme', 'file:///etc/passwd'],
+    ])(
+      'exits with code 1 when %s receives invalid --allowed_file_uri_prefixes (%s)',
+      async (commandName, _label, invalidValue) => {
+        const errorSpy = vi
+          .spyOn(AdkLogger.prototype, 'error')
+          .mockImplementation(() => {});
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw new Error('process.exit called');
+        });
+        try {
+          await expect(
+            parse([
+              commandName,
+              '--allowed_file_uri_prefixes',
+              invalidValue,
+              './agents',
+            ]),
+          ).rejects.toThrow('process.exit called');
+
+          expect(exitSpy).toHaveBeenCalledWith(1);
+          expect(AdkApiServer).not.toHaveBeenCalled();
+          expect(errorSpy).toHaveBeenCalled();
+        } finally {
+          exitSpy.mockRestore();
+          errorSpy.mockRestore();
+        }
+      },
+    );
 
     it('aligns registered options and forwarded parameters for deploy cloud_run', async () => {
       const deployCmd = program.commands.find((c) => c.name() === 'deploy');

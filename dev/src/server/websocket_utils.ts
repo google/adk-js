@@ -4,11 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {LiveRequest} from '@google/adk';
-import type {Modality} from '@google/genai';
+import {
+  denyAllFileUris,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+  InputValidationError,
+  type LiveRequest,
+  type LiveRequestQueue,
+} from '@google/adk';
+import {
+  assertAllowedContentFileUris,
+  collectContentFileUris,
+} from '@google/adk/internal';
+import type {Content, Modality} from '@google/genai';
 import type * as http from 'node:http';
 import type {Duplex} from 'node:stream';
 import {type RawData, WebSocket} from 'ws';
+import {isPlainRecord} from './record_utils.js';
 
 /** Maximum payload size accepted for a single or reassembled WebSocket message (16 MiB). */
 export const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -304,11 +316,192 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
  * to `LiveRequestQueue.send`.
  */
 export function isLiveRequestObject(value: unknown): value is LiveRequest {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
+  return isPlainRecord(value);
+}
+
+/** WebSocket close status and reason reported by {@link LiveInboundGate}. */
+export interface LiveInboundCloseError {
+  /** RFC 6455 close status code (`1008` for policy/validation, `1009` for overflow). */
+  readonly code: 1008 | 1009;
+  /** Close frame reason string. */
+  readonly reason: string;
+  /** Optional log message for the caller to record before closing. */
+  readonly logMessage?: string;
+}
+
+/** Options for {@link LiveInboundGate}. */
+export interface LiveInboundGateOptions {
+  /** Underlying bounded queue shared with the live runner. */
+  readonly queue: LiveRequestQueue;
+  /** Policy authorizing caller-supplied `fileData.fileUri` values. */
+  readonly fileUriPolicy: FileUriPolicy;
+  /** Context forwarded to `fileUriPolicy` for each collected URI. */
+  readonly uriContext: Omit<FileUriPolicyContext, 'mimeType'>;
+  /** Validates and normalizes non-nullish `LiveRequest.content` payloads. */
+  readonly validateContent: (rawContent: unknown) => Content | undefined;
+  /** Returns whether the WebSocket is still open to accept inbound frames. */
+  readonly isOpen: () => boolean;
+  /** Invoked when a frame fails validation or exceeds inbound queue bounds. */
+  readonly onCloseError: (error: LiveInboundCloseError) => void;
+}
+
+/**
+ * Serializes inbound WebSocket `LiveRequest` validation in front of a bounded
+ * {@link LiveRequestQueue} without duplicating queue capacity or watermark
+ * state.
+ *
+ * URI-free frames with no pending async validation take the synchronous
+ * `queue.trySend` fast path (zero extra microtasks and direct delivery to
+ * parked `get()` waiters). Frames carrying `fileData` URIs (and frames queued
+ * behind them) reserve capacity on `queue` via `tryReserve` and commit in FIFO
+ * order via `commitReservation` once `fileUriPolicy` approves them.
+ */
+export class LiveInboundGate {
+  private pendingValidations = 0;
+  private validationTail: Promise<void> = Promise.resolve();
+
+  constructor(private readonly options: LiveInboundGateOptions) {}
+
+  /**
+   * Validates and enqueues one parsed inbound `LiveRequest` frame, invoking
+   * `onCloseError` on content/policy violations (`1008`) or queue overflow
+   * (`1009`).
+   */
+  submit(parsed: LiveRequest, frameBytes: number): void {
+    if (this.options.queue.closed || !this.options.isOpen()) {
+      return;
+    }
+
+    const rawContent: unknown = parsed.content;
+    let liveRequest: LiveRequest = parsed;
+    let hasFileUris = false;
+    if (rawContent !== undefined && rawContent !== null) {
+      let validatedContent: Content | undefined;
+      try {
+        validatedContent = this.options.validateContent(rawContent);
+        hasFileUris = collectContentFileUris(validatedContent).length > 0;
+      } catch (error: unknown) {
+        this.options.onCloseError({
+          code: 1008,
+          reason:
+            error instanceof InputValidationError
+              ? error.message
+              : 'Invalid LiveRequest.content',
+          logMessage:
+            'Closing run_live WebSocket: invalid LiveRequest.content.',
+        });
+        return;
+      }
+      if (hasFileUris && this.options.fileUriPolicy === denyAllFileUris) {
+        this.options.onCloseError({
+          code: 1008,
+          reason: 'fileData.fileUri is not allowed',
+          logMessage:
+            'Closing run_live WebSocket: fileData.fileUri is not allowed.',
+        });
+        return;
+      }
+      if (validatedContent !== rawContent) {
+        liveRequest = {...parsed, content: validatedContent};
+      }
+    }
+
+    if (!hasFileUris && this.pendingValidations === 0) {
+      if (!this.options.queue.trySend(liveRequest, frameBytes)) {
+        if (!this.options.queue.closed) {
+          this.options.onCloseError({
+            code: 1009,
+            reason: 'Inbound message queue limit exceeded',
+            logMessage:
+              'Closing run_live WebSocket: inbound message queue limit exceeded.',
+          });
+        }
+      }
+      return;
+    }
+
+    if (!this.options.queue.tryReserve(frameBytes)) {
+      if (!this.options.queue.closed) {
+        this.options.onCloseError({
+          code: 1009,
+          reason: 'Inbound message queue limit exceeded',
+          logMessage:
+            'Closing run_live WebSocket: inbound message queue limit exceeded.',
+        });
+      }
+      return;
+    }
+
+    this.pendingValidations++;
+    const previousValidation = this.validationTail;
+    const currentValidation = (async () => {
+      let reservationConsumed = false;
+      try {
+        await previousValidation;
+        if (this.options.queue.closed || !this.options.isOpen()) {
+          return;
+        }
+        if (hasFileUris) {
+          try {
+            await assertAllowedContentFileUris(
+              liveRequest.content,
+              this.options.fileUriPolicy,
+              this.options.uriContext,
+            );
+          } catch {
+            if (!this.options.queue.closed && this.options.isOpen()) {
+              this.options.onCloseError({
+                code: 1008,
+                reason: 'fileData.fileUri is not allowed',
+                logMessage:
+                  'Closing run_live WebSocket: fileData.fileUri is not allowed.',
+              });
+            }
+            return;
+          }
+        }
+        if (this.options.queue.closed || !this.options.isOpen()) {
+          return;
+        }
+        reservationConsumed = true;
+        this.options.queue.commitReservation(liveRequest, frameBytes);
+      } finally {
+        this.pendingValidations--;
+        if (!reservationConsumed) {
+          this.options.queue.releaseReservation(frameBytes);
+        }
+      }
+    })();
+    this.validationTail = currentValidation;
   }
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
+
+  /**
+   * Waits for any queued async `fileUriPolicy` validations to settle, exiting
+   * promptly if the queue closes, the socket stops being open, or `abortSignal`
+   * fires.
+   */
+  async waitForPending(abortSignal: AbortSignal): Promise<void> {
+    while (
+      this.pendingValidations > 0 &&
+      !this.options.queue.closed &&
+      this.options.isOpen() &&
+      !abortSignal.aborted
+    ) {
+      const tail = this.validationTail;
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        abortSignal.addEventListener('abort', onAbort, {once: true});
+      });
+      try {
+        await Promise.race([tail, abortPromise]);
+      } finally {
+        if (onAbort !== undefined) {
+          abortSignal.removeEventListener('abort', onAbort);
+        }
+      }
+    }
+  }
 }
 
 /** Normalizes a `ws` message payload (`RawData`) into a single `Buffer`. */
