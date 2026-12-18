@@ -243,4 +243,10 @@ export type {
   ExecuteSpannerQueryResult,
   ExecuteSpannerQuerySuccessResult,
 } from './spanner/utils.js';
+export {
+  ContextToolset,
+  createContextScrapeTool,
+  createContextSearchTool,
+} from './context/context_tools.js';
+export type {ContextToolOptions} from './context/context_tools.js';
 export {version} from './version.js';
