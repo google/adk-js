@@ -102,6 +102,25 @@ describe('client_labels', () => {
       expect(adkLabel).not.toContain('remote_reasoning_engine');
     });
 
+    it('should omit agent engine telemetry tag when excludeRuntimeTag is true', () => {
+      process.env['GOOGLE_CLOUD_AGENT_ENGINE_ID'] = 'my-engine-id';
+      runWithClientLabel('my-context-label', () => {
+        const excluded = getClientLabels({excludeRuntimeTag: true});
+        const excludedAdkLabel = excluded.find((l) =>
+          l.startsWith('google-adk/'),
+        );
+        expect(excludedAdkLabel).toBeDefined();
+        expect(excludedAdkLabel).not.toContain('remote_reasoning_engine');
+        expect(excluded).toContain('my-context-label');
+
+        const included = getClientLabels({excludeRuntimeTag: false});
+        const includedAdkLabel = included.find((l) =>
+          l.startsWith('google-adk/'),
+        );
+        expect(includedAdkLabel).toContain('remote_reasoning_engine');
+      });
+    });
+
     it('should return exactly two labels in Node.js environment by default', () => {
       const labels = getClientLabels();
       expect(labels).toHaveLength(2);
@@ -157,6 +176,7 @@ describe('client_labels', () => {
 
     afterEach(() => {
       vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
       vi.restoreAllMocks();
     });
 
@@ -168,6 +188,25 @@ describe('client_labels', () => {
       });
       expect(Object.keys(headers)).toEqual(['x-goog-api-client', 'user-agent']);
       expect(headers['user-agent']).toMatch(/^google-adk\//);
+    });
+
+    it('getTrackingHeaders omits the runtime tag when excludeRuntimeTag is true', () => {
+      vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', 'my-engine-id');
+      runWithClientLabel('my-context-label', () => {
+        const excluded = getTrackingHeaders({excludeRuntimeTag: true});
+        expect(excluded['x-goog-api-client']).not.toContain(
+          'remote_reasoning_engine',
+        );
+        expect(excluded['user-agent']).not.toContain('remote_reasoning_engine');
+        expect(excluded['x-goog-api-client']).toContain('my-context-label');
+        expect(excluded['user-agent']).toContain('my-context-label');
+
+        const included = getTrackingHeaders({excludeRuntimeTag: false});
+        expect(included['x-goog-api-client']).toContain(
+          'remote_reasoning_engine',
+        );
+        expect(included['user-agent']).toContain('remote_reasoning_engine');
+      });
     });
 
     it('adds the tracking headers when there are no caller headers', () => {
