@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Content, Part} from '@google/genai';
 import {InputValidationError} from '../errors/input_validation_error.js';
+import {describeValueType} from './error_utils.js';
+import {logger} from './logger.js';
 import {
   assertSafeGcsBucketName,
   hasControlChar,
@@ -25,6 +28,19 @@ const CAMEL_CASE_KEY_RE = /_([a-z0-9])/g;
 
 const DISALLOWED_FILE_URI_MESSAGE =
   'Caller-supplied fileData.fileUri is not allowed by server policy.';
+const BLOCKED_FILE_URI_TEXT = '[Blocked file URI]';
+const FILE_DATA_FIELDS = ['fileData', 'file_data'] as const;
+const FUNCTION_RESPONSE_FIELDS = [
+  'functionResponse',
+  'function_response',
+] as const;
+
+type FileDataFieldName = (typeof FILE_DATA_FIELDS)[number];
+type FunctionResponseFieldName = (typeof FUNCTION_RESPONSE_FIELDS)[number];
+
+type ParseResult<T> =
+  | {readonly ok: true; readonly value: T}
+  | {readonly ok: false; readonly message: string};
 
 const ALWAYS_DISALLOWED_USER_PART_FIELDS = new Set([
   'functionCall',
@@ -107,6 +123,22 @@ export function denyAllFileUris(
   _context?: FileUriPolicyContext,
 ): boolean {
   return false;
+}
+
+/**
+ * Validates an optional {@link FileUriPolicy}, defaulting fail-closed to
+ * {@link denyAllFileUris}.
+ */
+export function resolveFileUriPolicy(
+  policy: FileUriPolicy | undefined,
+  label: string,
+): FileUriPolicy {
+  if (policy !== undefined && typeof policy !== 'function') {
+    throw new TypeError(
+      `${label} must be a function, got ${describeValueType(policy)}.`,
+    );
+  }
+  return policy ?? denyAllFileUris;
 }
 
 function normalizeHttpAuthority(
@@ -319,9 +351,9 @@ function extractValidatedParts(
   return parts;
 }
 
-function extractOptionalMimeType(
+function parseOptionalMimeType(
   fileData: Record<string, unknown>,
-): string | undefined {
+): ParseResult<string | undefined> {
   const rawCamel = Object.hasOwn(fileData, 'mimeType')
     ? fileData['mimeType']
     : undefined;
@@ -331,31 +363,31 @@ function extractOptionalMimeType(
   const camel = rawCamel === null ? undefined : rawCamel;
   const snake = rawSnake === null ? undefined : rawSnake;
   if (camel !== undefined && typeof camel !== 'string') {
-    throw new InputValidationError('fileData.mimeType must be a string.');
+    return {ok: false, message: 'fileData.mimeType must be a string.'};
   }
   if (snake !== undefined && typeof snake !== 'string') {
-    throw new InputValidationError('fileData.mime_type must be a string.');
+    return {ok: false, message: 'fileData.mime_type must be a string.'};
   }
   if (camel !== undefined && snake !== undefined && camel !== snake) {
-    throw new InputValidationError(
-      'fileData must not specify conflicting mimeType and mime_type values.',
-    );
+    return {
+      ok: false,
+      message:
+        'fileData must not specify conflicting mimeType and mime_type values.',
+    };
   }
   const value = camel ?? snake;
-  return value !== undefined && value.trim().length > 0 ? value : undefined;
+  return {
+    ok: true,
+    value: value !== undefined && value.trim().length > 0 ? value : undefined,
+  };
 }
 
-function collectFromFileDataField(
-  part: Record<string, unknown>,
-  fieldName: 'fileData' | 'file_data',
-  collected: CollectedFileUri[],
-): void {
-  const raw = Object.hasOwn(part, fieldName) ? part[fieldName] : undefined;
-  if (raw === undefined || raw === null) {
-    return;
-  }
+function parseFileDataEntries(
+  raw: unknown,
+  fieldName: FileDataFieldName,
+): ParseResult<CollectedFileUri[]> {
   if (!isPlainRecord(raw)) {
-    throw new InputValidationError(`Part ${fieldName} must be a plain object.`);
+    return {ok: false, message: `Part ${fieldName} must be a plain object.`};
   }
 
   const camelUri = Object.hasOwn(raw, 'fileUri') ? raw['fileUri'] : undefined;
@@ -369,27 +401,53 @@ function collectFromFileDataField(
     ([, value]) => value !== undefined && value !== null,
   );
   if (presentUris.length === 0) {
-    throw new InputValidationError(
-      `Part ${fieldName} must specify a non-empty fileUri.`,
-    );
+    return {
+      ok: false,
+      message: `Part ${fieldName} must specify a non-empty fileUri.`,
+    };
   }
 
-  const mimeType = extractOptionalMimeType(raw);
+  const mimeResult = parseOptionalMimeType(raw);
+  if (!mimeResult.ok) {
+    return mimeResult;
+  }
+
+  const entries: CollectedFileUri[] = [];
   for (const [uriField, uriValue] of presentUris) {
     if (typeof uriValue !== 'string' || uriValue.trim().length === 0) {
-      throw new InputValidationError(
-        `fileData.${uriField} must be a non-empty string.`,
-      );
+      return {
+        ok: false,
+        message: `fileData.${uriField} must be a non-empty string.`,
+      };
     }
-    collected.push(
-      mimeType !== undefined ? {uri: uriValue, mimeType} : {uri: uriValue},
+    entries.push(
+      mimeResult.value !== undefined
+        ? {uri: uriValue, mimeType: mimeResult.value}
+        : {uri: uriValue},
     );
   }
+  return {ok: true, value: entries};
+}
+
+function collectFromFileDataField(
+  part: Record<string, unknown>,
+  fieldName: FileDataFieldName,
+  collected: CollectedFileUri[],
+): void {
+  const raw = Object.hasOwn(part, fieldName) ? part[fieldName] : undefined;
+  if (raw === undefined || raw === null) {
+    return;
+  }
+  const parsed = parseFileDataEntries(raw, fieldName);
+  if (!parsed.ok) {
+    throw new InputValidationError(parsed.message);
+  }
+  collected.push(...parsed.value);
 }
 
 function collectFromFunctionResponseField(
   part: Record<string, unknown>,
-  fieldName: 'functionResponse' | 'function_response',
+  fieldName: FunctionResponseFieldName,
   collected: CollectedFileUri[],
 ): void {
   const raw = Object.hasOwn(part, fieldName) ? part[fieldName] : undefined;
@@ -401,8 +459,9 @@ function collectFromFunctionResponseField(
   }
   const nestedParts = extractValidatedParts(raw, `${fieldName}.parts`);
   for (const nestedPart of nestedParts) {
-    collectFromFileDataField(nestedPart, 'fileData', collected);
-    collectFromFileDataField(nestedPart, 'file_data', collected);
+    for (const fileField of FILE_DATA_FIELDS) {
+      collectFromFileDataField(nestedPart, fileField, collected);
+    }
   }
 }
 
@@ -430,12 +489,25 @@ export function collectContentFileUris(content: unknown): CollectedFileUri[] {
   const parts = extractValidatedParts(content, 'content.parts');
   const collected: CollectedFileUri[] = [];
   for (const part of parts) {
-    collectFromFileDataField(part, 'fileData', collected);
-    collectFromFileDataField(part, 'file_data', collected);
-    collectFromFunctionResponseField(part, 'functionResponse', collected);
-    collectFromFunctionResponseField(part, 'function_response', collected);
+    for (const fileField of FILE_DATA_FIELDS) {
+      collectFromFileDataField(part, fileField, collected);
+    }
+    for (const fnField of FUNCTION_RESPONSE_FIELDS) {
+      collectFromFunctionResponseField(part, fnField, collected);
+    }
   }
   return collected;
+}
+
+function buildBasePolicyContext(
+  context?: Omit<FileUriPolicyContext, 'mimeType'>,
+): Omit<FileUriPolicyContext, 'mimeType'> {
+  return {
+    ...(context?.source !== undefined ? {source: context.source} : {}),
+    ...(context?.appName !== undefined ? {appName: context.appName} : {}),
+    ...(context?.userId !== undefined ? {userId: context.userId} : {}),
+    ...(context?.sessionId !== undefined ? {sessionId: context.sessionId} : {}),
+  };
 }
 
 /**
@@ -468,12 +540,7 @@ export async function assertAllowedContentFileUris(
     return;
   }
 
-  const baseContext: Omit<FileUriPolicyContext, 'mimeType'> = {
-    ...(context?.source !== undefined ? {source: context.source} : {}),
-    ...(context?.appName !== undefined ? {appName: context.appName} : {}),
-    ...(context?.userId !== undefined ? {userId: context.userId} : {}),
-    ...(context?.sessionId !== undefined ? {sessionId: context.sessionId} : {}),
-  };
+  const baseContext = buildBasePolicyContext(context);
 
   for (const {uri, mimeType} of entries) {
     const policyContext: FileUriPolicyContext =
@@ -494,6 +561,235 @@ export async function assertAllowedContentFileUris(
       throw new InputValidationError(DISALLOWED_FILE_URI_MESSAGE);
     }
   }
+}
+
+/** Options for {@link sanitizeContentFileUris}. */
+export interface SanitizeContentFileUrisOptions {
+  /** Policy predicate deciding whether file URIs are allowed. Defaults to {@link denyAllFileUris}. */
+  readonly policy?: FileUriPolicy;
+  /** Caller context forwarded to `policy` alongside each entry's `mimeType`. */
+  readonly context?: Omit<FileUriPolicyContext, 'mimeType'>;
+}
+
+async function isPartFileDataAllowed(
+  record: Record<string, unknown>,
+  policy: FileUriPolicy,
+  baseContext: Omit<FileUriPolicyContext, 'mimeType'>,
+): Promise<boolean> {
+  const entries: CollectedFileUri[] = [];
+  for (const field of FILE_DATA_FIELDS) {
+    const raw = Object.hasOwn(record, field) ? record[field] : undefined;
+    if (raw === undefined || raw === null) {
+      continue;
+    }
+    const parsed = parseFileDataEntries(raw, field);
+    if (!parsed.ok) {
+      return false;
+    }
+    entries.push(...parsed.value);
+  }
+  if (entries.length === 0) {
+    return true;
+  }
+
+  for (const {uri, mimeType} of entries) {
+    const policyContext: FileUriPolicyContext =
+      mimeType !== undefined ? {...baseContext, mimeType} : {...baseContext};
+    let allowed: unknown;
+    try {
+      allowed = await policy(uri, policyContext);
+    } catch {
+      return false;
+    }
+    if (allowed !== true) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type SanitizedFunctionResponseResult =
+  | {readonly malformed: true}
+  | {
+      readonly malformed: false;
+      readonly modified: boolean;
+      readonly blockedCount: number;
+      readonly value: Record<string, unknown>;
+    };
+
+async function sanitizeFunctionResponseField(
+  rawFnResponse: unknown,
+  policy: FileUriPolicy,
+  baseContext: Omit<FileUriPolicyContext, 'mimeType'>,
+): Promise<SanitizedFunctionResponseResult> {
+  if (!isPlainRecord(rawFnResponse)) {
+    logger.warn(
+      'Blocked malformed functionResponse payload under file URI policy.',
+    );
+    return {malformed: true};
+  }
+  const rawParts = Object.hasOwn(rawFnResponse, 'parts')
+    ? rawFnResponse['parts']
+    : undefined;
+  if (rawParts === undefined || rawParts === null) {
+    return {
+      malformed: false,
+      modified: false,
+      blockedCount: 0,
+      value: rawFnResponse,
+    };
+  }
+  if (!Array.isArray(rawParts)) {
+    logger.warn(
+      'Blocked malformed functionResponse.parts payload under file URI policy.',
+    );
+    const {parts: _omitted, ...rest} = rawFnResponse;
+    return {malformed: false, modified: true, blockedCount: 1, value: rest};
+  }
+
+  const keptParts: Record<string, unknown>[] = [];
+  let blockedCount = 0;
+  for (let i = 0; i < rawParts.length; i++) {
+    const nestedPart: unknown = rawParts[i];
+    if (!isPlainRecord(nestedPart)) {
+      blockedCount++;
+      logger.warn(
+        'Blocked malformed nested part inside functionResponse under file URI policy.',
+      );
+      continue;
+    }
+    if (await isPartFileDataAllowed(nestedPart, policy, baseContext)) {
+      keptParts.push(nestedPart);
+    } else {
+      blockedCount++;
+      logger.warn(
+        'Blocked disallowed nested fileData URI in functionResponse under file URI policy.',
+      );
+    }
+  }
+
+  if (blockedCount === 0) {
+    return {
+      malformed: false,
+      modified: false,
+      blockedCount: 0,
+      value: rawFnResponse,
+    };
+  }
+
+  const {parts: _omitted, ...rest} = rawFnResponse;
+  return {
+    malformed: false,
+    modified: true,
+    blockedCount,
+    value: keptParts.length > 0 ? {...rest, parts: keptParts} : rest,
+  };
+}
+
+/**
+ * Sanitizes `fileData.fileUri` references across a `Content` payload without
+ * mutating the input.
+ *
+ * Replaces disallowed or malformed top-level `fileData` parts with
+ * `{text: '[Blocked file URI]'}`, strips disallowed nested
+ * `functionResponse.parts[].fileData` entries alongside sibling placeholder
+ * text parts, and never echoes blocked URIs into warnings or replacement text.
+ * Returns the original `content` reference when no part is modified.
+ */
+export async function sanitizeContentFileUris(
+  content: Content,
+  options: SanitizeContentFileUrisOptions = {},
+): Promise<Content> {
+  const policy = resolveFileUriPolicy(
+    options.policy,
+    'sanitizeContentFileUris policy',
+  );
+  const parts = content.parts;
+  if (parts === undefined || parts === null) {
+    return content;
+  }
+  if (!Array.isArray(parts)) {
+    logger.warn(
+      'Blocked malformed content.parts payload under file URI policy.',
+    );
+    return {
+      ...content,
+      parts: [{text: BLOCKED_FILE_URI_TEXT}],
+    };
+  }
+  if (parts.length === 0) {
+    return content;
+  }
+
+  const baseContext = buildBasePolicyContext(options.context);
+  const sanitizedParts: Part[] = [];
+  let modified = false;
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    const rawPart: unknown = part;
+    if (!isPlainRecord(rawPart)) {
+      modified = true;
+      logger.warn('Blocked malformed content part under file URI policy.');
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      continue;
+    }
+
+    if (!(await isPartFileDataAllowed(rawPart, policy, baseContext))) {
+      modified = true;
+      logger.warn('Blocked disallowed fileData URI under file URI policy.');
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      continue;
+    }
+
+    let updatedPart: Part = part;
+    let partMalformed = false;
+    let blockedNestedCount = 0;
+
+    for (const field of FUNCTION_RESPONSE_FIELDS) {
+      if (!Object.hasOwn(rawPart, field)) {
+        continue;
+      }
+      const rawFnResponse = rawPart[field];
+      if (rawFnResponse === undefined || rawFnResponse === null) {
+        continue;
+      }
+      const result = await sanitizeFunctionResponseField(
+        rawFnResponse,
+        policy,
+        baseContext,
+      );
+      if (result.malformed) {
+        partMalformed = true;
+        break;
+      }
+      if (result.modified) {
+        updatedPart = {...updatedPart, [field]: result.value};
+        blockedNestedCount += result.blockedCount;
+        modified = true;
+      }
+    }
+
+    if (partMalformed) {
+      modified = true;
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      continue;
+    }
+
+    sanitizedParts.push(updatedPart);
+    for (let j = 0; j < blockedNestedCount; j++) {
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+    }
+  }
+
+  if (!modified) {
+    return content;
+  }
+
+  return {
+    ...content,
+    parts: sanitizedParts,
+  };
 }
 
 /**

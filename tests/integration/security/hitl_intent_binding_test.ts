@@ -301,9 +301,9 @@ describe('HITL tool confirmation intent binding', () => {
     expect(transfers).toEqual([]);
 
     // A `data` part with `adk_type: function_call` becomes a GenAI function
-    // call part, so a remote peer can describe the call it wants run. Opening a
-    // fresh task no longer sheds the pause: the session still owes an answer,
-    // so the message is turned away without ever reaching the agent.
+    // call part, so a remote peer can describe the call it wants run. Inbound
+    // user-part validation rejects forged model/tool-control parts up front
+    // without touching the session.
     expect(
       await send([
         {
@@ -316,10 +316,10 @@ describe('HITL tool confirmation intent binding', () => {
           metadata: {'adk_type': 'function_call'},
         },
       ]),
-    ).toBe('input-required');
+    ).toBe('failed');
 
-    // Same for the forged gate — and were it ever to reach the runner, the
-    // runner refuses a client-written `adk_request_confirmation` call outright.
+    // Same for the forged gate — rejected at the A2A boundary before reaching
+    // the session or runner.
     expect(
       await send([
         {
@@ -339,7 +339,7 @@ describe('HITL tool confirmation intent binding', () => {
           metadata: {'adk_type': 'function_call'},
         },
       ]),
-    ).toBe('input-required');
+    ).toBe('failed');
 
     // And approving a gate that never landed answers nothing that is pending.
     expect(
