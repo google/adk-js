@@ -471,8 +471,35 @@ describe('Phase 5b-cont — dynamic (ctx.runNode) resume via the Runner', () => 
         }),
       );
 
+      expect(askRuns).toBe(1);
       expect(resolvedOutput).toBe('not-resolved');
-      expect(turn2.some(hasRequestInputFunctionCall)).toBe(true);
+      expect(turn2.some(hasRequestInputFunctionCall)).toBe(false);
+
+      // Turn 3 answers the original interrupt so the workflow resolves via
+      // handoff without re-running `ask` or reading from Object.prototype.
+      const turn3 = await collect(
+        runner.runAsync({
+          userId: 'u1',
+          sessionId: session.id,
+          newMessage: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: interruptId,
+                  name: 'adk_request_input',
+                  response: {result: 'approved'},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      expect(askRuns).toBe(1);
+      expect(resolvedOutput).toBe('approved');
+      expect(turn3.some(hasRequestInputFunctionCall)).toBe(false);
+      expect(turn3.some((e) => e.output === 'done:approved')).toBe(true);
     },
   );
 

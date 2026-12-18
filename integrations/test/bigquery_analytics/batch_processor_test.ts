@@ -376,29 +376,40 @@ describe('BatchProcessor drop accounting', () => {
     },
   );
 
-  it('logs the schema hint for a stream-level schema mismatch', async () => {
-    const errorSpy = vi.spyOn(logger, 'error');
-    const {appender, calls} = fakeAppender(() =>
-      Promise.reject(
-        grpcError(GRPC_CODE.INVALID_ARGUMENT, 'Schema mismatch: field x'),
-      ),
-    );
-    const processor = defaultProcessor(appender, {
-      retryConfig: noDelay(1),
-      batchSize: 2,
-    });
-    processor.start();
-    processor.append(row('e0'));
-    processor.append(row('e1'));
-    await processor.flush();
-    expect(calls).toHaveLength(1);
-    expect(processor.getDropStats().non_retryable).toBe(2);
-    expect(logged(errorSpy)).toContain(
-      'BigQuery Schema Mismatch: Schema mismatch: field x',
-    );
-    expect(logged(errorSpy)).not.toContain('Non-retryable BigQuery error');
-    await processor.close();
-  });
+  it.each([
+    [
+      'in-band',
+      () => inBand(GRPC_CODE.INVALID_ARGUMENT, 'Schema mismatch: field x'),
+    ],
+    [
+      'raised',
+      () =>
+        Promise.reject(
+          grpcError(GRPC_CODE.INVALID_ARGUMENT, 'Schema mismatch: field x'),
+        ),
+    ],
+  ] as const)(
+    'logs the schema hint for %s schema mismatch without throwing',
+    async (_mode, respond) => {
+      const errorSpy = vi.spyOn(logger, 'error');
+      const {appender, calls} = fakeAppender(respond);
+      const processor = defaultProcessor(appender, {
+        retryConfig: noDelay(1),
+        batchSize: 2,
+      });
+      processor.start();
+      processor.append(row('e0'));
+      processor.append(row('e1'));
+      await expect(processor.flush()).resolves.toBeUndefined();
+      expect(calls).toHaveLength(1);
+      expect(processor.getDropStats().non_retryable).toBe(2);
+      expect(logged(errorSpy)).toContain(
+        'BigQuery Schema Mismatch: Schema mismatch: field x',
+      );
+      expect(logged(errorSpy)).not.toContain('Non-retryable BigQuery error');
+      await processor.close();
+    },
+  );
 
   it.each([
     ['in-band', () => inBand(GRPC_CODE.PERMISSION_DENIED, 'permission denied')],

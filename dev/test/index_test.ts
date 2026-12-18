@@ -23,6 +23,8 @@ import {
   type AgentFileOptions,
   AgentLoader,
   type AgentLoadFailure,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+  allowFileUriPrefixes,
   type ApiCreateSessionRequest,
   type ArtifactServiceFactory,
   AUTH_TOKEN_ENV_VAR,
@@ -33,7 +35,11 @@ import {
   type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
   type ConformanceRunMode,
+  denyAllFileUris,
   FileModuleType,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+  type FileUriPolicySource,
   getServiceRegistry,
   googleIapAuthenticator,
   type GoogleIapAuthenticatorOptions,
@@ -209,6 +215,35 @@ describe('@google/adk-devtools entry point', () => {
     expect(iapOpts).toBeUndefined();
     expect(clientConfig.authToken).toBe('secret-token');
     expect(runReq.invocationId).toBe('inv-1');
+  });
+
+  it('re-exports FileUriPolicy helpers, env constant, and types', () => {
+    expect(ALLOWED_FILE_URI_PREFIXES_ENV_VAR).toBe(
+      'ADK_ALLOWED_FILE_URI_PREFIXES',
+    );
+    expect(denyAllFileUris).toBeTypeOf('function');
+    expect(allowFileUriPrefixes).toBeTypeOf('function');
+
+    const source: FileUriPolicySource = 'http';
+    const context: FileUriPolicyContext = {
+      source,
+      appName: 'demoApp',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      mimeType: 'application/pdf',
+    };
+    const policy: FileUriPolicy = allowFileUriPrefixes([
+      'gs://allowed-bucket/public/',
+    ]);
+    const serverOpts: ServerOptions = {
+      fileUriPolicy: policy,
+    };
+
+    expect(denyAllFileUris('gs://allowed-bucket/public/a.pdf', context)).toBe(
+      false,
+    );
+    expect(policy('gs://allowed-bucket/public/a.pdf', context)).toBe(true);
+    expect(serverOpts.fileUriPolicy).toBe(policy);
   });
 
   it('exports AdkWebServerClient, AdkWebServerClientOptions, and ApiCreateSessionRequest without colliding with @google/adk', async () => {

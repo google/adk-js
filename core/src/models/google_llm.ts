@@ -5,6 +5,7 @@
  */
 
 import {
+  ApiError,
   Blob,
   type CallableTool,
   type Content,
@@ -16,6 +17,7 @@ import {
   GoogleGenAI,
   HttpOptions,
   HttpRetryOptions,
+  type LiveConnectConfig,
   LiveServerMessage,
   type Part,
   type PartUnion,
@@ -37,6 +39,7 @@ import {
 } from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {isLevelEnabled, logger, LogLevel} from '../utils/logger.js';
+import {isGemini3OrNewer, isGeminiModel} from '../utils/model_name.js';
 import {GCP_DOMAIN_PREFIX_PATTERN} from '../utils/resource_name_validation.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
@@ -101,6 +104,39 @@ export interface GeminiParams {
 }
 
 const GEMINI_MODEL_SYMBOL = Symbol.for('google.adk.geminiModel');
+
+/**
+ * Guidance prepended to HTTP 429 (`RESOURCE_EXHAUSTED`) error messages.
+ *
+ * @internal
+ */
+export const RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE =
+  '\nOn how to mitigate this issue, please refer to:\n\nhttps://google.github.io/adk-docs/agents/models/google-gemini/#error-code-429-resource_exhausted\n';
+
+class ResourceExhaustedError extends ApiError {
+  constructor(apiError: Error) {
+    const message = apiError.message
+      ? `${RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE}\n\n${apiError.message}`
+      : RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE;
+    super({message, status: 429});
+    this.name = 'ResourceExhaustedError';
+    this.cause = apiError;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+function rethrowWithResourceExhaustedGuidance(error: unknown): never {
+  if (error instanceof ResourceExhaustedError) {
+    throw error;
+  }
+  if (
+    (error instanceof ApiError && error.status === 429) ||
+    (error instanceof Error && error.name === 'RateLimitError')
+  ) {
+    throw new ResourceExhaustedError(error);
+  }
+  throw error;
+}
 
 /**
  * Type guard to check if an object is an instance of Gemini.
@@ -219,13 +255,38 @@ export class Gemini extends BaseLlm {
   ): AsyncGenerator<LlmResponse, void> {
     await adaptComputerUseRequest(llmRequest);
     if (this.useInteractionsApi) {
-      yield* generateContentViaInteractions(this.apiClient, llmRequest, stream);
+      try {
+        yield* generateContentViaInteractions(
+          this.apiClient,
+          llmRequest,
+          stream,
+        );
+      } catch (error: unknown) {
+        rethrowWithResourceExhaustedGuidance(error);
+      }
       return;
     }
     this.preprocessRequest(llmRequest);
     this.maybeAppendUserContent(llmRequest);
 
     let requestToSend = llmRequest;
+    const resolvedModel = requestToSend.model ?? this.model;
+    if (
+      this.apiBackend === GoogleLLMVariant.GEMINI_API &&
+      requestToSend.config &&
+      requestToSend.config.toolConfig?.includeServerSideToolInvocations ==
+        null &&
+      mixesServerSideAndFunctionTools(requestToSend.config) &&
+      (!isGeminiModel(resolvedModel) || isGemini3OrNewer(resolvedModel))
+    ) {
+      // Apply the flag to a shallow copy rather than mutating llmRequest.config
+      // in place: Vertex AI rejects includeServerSideToolInvocations, and
+      // RoutedLlm may retry the same request on a Vertex AI fallback model.
+      requestToSend = {
+        ...requestToSend,
+        config: enableServerSideToolInvocations(requestToSend.config),
+      };
+    }
     let cacheMetadata: CacheMetadata | undefined;
     let cacheManager: GeminiContextCacheManager | undefined;
     if (llmRequest.cacheConfig) {
@@ -233,10 +294,10 @@ export class Gemini extends BaseLlm {
       // RoutedLlm still see the unstripped model, systemInstruction, tools, and
       // contents if this model call fails before yielding.
       requestToSend = {
-        ...llmRequest,
-        model: llmRequest.model ?? this.model,
-        contents: [...llmRequest.contents],
-        config: llmRequest.config ? {...llmRequest.config} : undefined,
+        ...requestToSend,
+        model: requestToSend.model ?? this.model,
+        contents: [...requestToSend.contents],
+        config: requestToSend.config ? {...requestToSend.config} : undefined,
       };
       const activeCacheManager = new GeminiContextCacheManager({
         genaiClient: this.apiClient,
@@ -349,6 +410,8 @@ export class Gemini extends BaseLlm {
         }
         yield llmResponse;
       }
+    } catch (error: unknown) {
+      rethrowWithResourceExhaustedGuidance(error);
     } finally {
       if (!cacheMetadataYielded && createdCacheName && cacheManager) {
         await cacheManager.cleanupCache(createdCacheName);
@@ -498,6 +561,21 @@ export class Gemini extends BaseLlm {
     }
 
     const modelVersion = llmRequest.model ?? this.model;
+    logger.info(
+      `Connecting to live model: ${modelVersion}, backend: ${this.apiBackend}`,
+    );
+    if (isLevelEnabled(LogLevel.DEBUG)) {
+      const responseModalities =
+        liveConnectConfig.responseModalities ??
+        liveConnectConfig.generationConfig?.responseModalities;
+      logger.debug(
+        `Connecting to live with model: ${modelVersion}, contents: ${llmRequest.contents.length}, response modalities: ${safeLogStringify(responseModalities ?? [])}`,
+      );
+      logger.debug(
+        `Live connect config: ${buildLiveConnectConfigLog(liveConnectConfig)}`,
+      );
+    }
+
     const messageQueue = new AsyncQueue<LiveServerMessage>();
 
     const liveSession = await this.liveApiClient.live.connect({
@@ -586,6 +664,57 @@ function removeDisplayNameIfPresent(
   if (dataObj && (dataObj as FileData).displayName) {
     (dataObj as FileData).displayName = undefined;
   }
+}
+
+/**
+ * Returns whether `config.tools` declares both a built-in server-side tool and
+ * at least one function declaration.
+ */
+function mixesServerSideAndFunctionTools(
+  config: GenerateContentConfig,
+): boolean {
+  if (!config.tools?.length) {
+    return false;
+  }
+  let hasFunctionDeclarations = false;
+  let hasServerSideTool = false;
+  for (const tool of config.tools) {
+    if (isCallableTool(tool)) {
+      continue;
+    }
+    if (tool.functionDeclarations?.length) {
+      hasFunctionDeclarations = true;
+    }
+    if (
+      tool.googleSearch != null ||
+      tool.googleMaps != null ||
+      tool.urlContext != null ||
+      tool.fileSearch != null ||
+      tool.codeExecution != null
+    ) {
+      hasServerSideTool = true;
+    }
+    if (hasFunctionDeclarations && hasServerSideTool) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns a shallow copy of `config` with
+ * `toolConfig.includeServerSideToolInvocations` set to `true`.
+ */
+function enableServerSideToolInvocations(
+  config: GenerateContentConfig,
+): GenerateContentConfig {
+  return {
+    ...config,
+    toolConfig: {
+      ...(config.toolConfig ?? {}),
+      includeServerSideToolInvocations: true,
+    },
+  };
 }
 
 export function geminiInitParams({
@@ -862,16 +991,19 @@ function buildFunctionDeclarationLog(funcDecl: FunctionDeclaration): string {
   }
   try {
     let paramStr = '{}';
-    if (funcDecl.parameters?.properties) {
+    if (
+      funcDecl.parameters?.properties &&
+      Object.keys(funcDecl.parameters.properties).length > 0
+    ) {
       paramStr = safeLogStringify(funcDecl.parameters.properties);
-    } else if (funcDecl.parametersJsonSchema !== undefined) {
+    } else if (funcDecl.parametersJsonSchema != null) {
       paramStr = safeLogStringify(funcDecl.parametersJsonSchema);
     }
 
     let returnStr = '';
     if (funcDecl.response) {
       returnStr = `-> ${safeLogStringify(funcDecl.response)}`;
-    } else if (funcDecl.responseJsonSchema !== undefined) {
+    } else if (funcDecl.responseJsonSchema != null) {
       returnStr = `-> ${safeLogStringify(funcDecl.responseJsonSchema)}`;
     }
 
@@ -915,6 +1047,24 @@ function buildContentLog(content: Content): string {
   }
 }
 
+function redactContentUnionForLog(contentUnion: ContentUnion): unknown {
+  if (typeof contentUnion === 'string') {
+    return contentUnion;
+  }
+  if (Array.isArray(contentUnion)) {
+    return contentUnion.map(redactPartUnionForLog);
+  }
+  if (isContentObject(contentUnion)) {
+    return Array.isArray(contentUnion.parts)
+      ? {
+          ...contentUnion,
+          parts: contentUnion.parts.map(redactPartForLog),
+        }
+      : contentUnion;
+  }
+  return redactPartForLog(contentUnion);
+}
+
 function buildSystemInstructionLog(
   systemInstruction: ContentUnion | undefined,
 ): string {
@@ -925,22 +1075,68 @@ function buildSystemInstructionLog(
     return systemInstruction;
   }
   try {
-    if (Array.isArray(systemInstruction)) {
-      return safeLogStringify(systemInstruction.map(redactPartUnionForLog));
-    }
-    if (isContentObject(systemInstruction)) {
-      const redactedContent: Content = Array.isArray(systemInstruction.parts)
-        ? {
-            ...systemInstruction,
-            parts: systemInstruction.parts.map(redactPartForLog),
-          }
-        : systemInstruction;
-      return safeLogStringify(redactedContent);
-    }
-    return safeLogStringify(redactPartForLog(systemInstruction));
+    return safeLogStringify(redactContentUnionForLog(systemInstruction));
   } catch {
     return '<error building system instruction log>';
   }
+}
+
+type ConfigLogEntryResult =
+  {action: 'skip'} | {action: 'replace'; value: unknown} | {action: 'copy'};
+
+function serializeConfigForLog(
+  config: object | undefined,
+  handleKey?: (key: string) => ConfigLogEntryResult,
+): string {
+  if (!config) {
+    return '{}';
+  }
+  try {
+    const configToLog: Record<string, unknown> = {};
+    for (const key of Object.keys(config)) {
+      if (key === 'httpOptions' || key === 'abortSignal') {
+        continue;
+      }
+      const handled = handleKey?.(key);
+      if (handled?.action === 'skip') {
+        continue;
+      }
+      const value: unknown =
+        handled?.action === 'replace'
+          ? handled.value
+          : Reflect.get(config, key);
+      if (value !== undefined) {
+        Object.defineProperty(configToLog, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    const sanitized = sanitizeForJson(configToLog, {rethrowGetterErrors: true});
+    return JSON.stringify(sanitized) ?? '{}';
+  } catch {
+    return CONFIG_LOG_ERROR;
+  }
+}
+
+function buildLiveConnectConfigLog(
+  liveConnectConfig: LiveConnectConfig,
+): string {
+  return serializeConfigForLog(liveConnectConfig, (key) => {
+    if (key !== 'systemInstruction') {
+      return {action: 'copy'};
+    }
+    const systemInstruction = liveConnectConfig.systemInstruction;
+    return {
+      action: 'replace',
+      value:
+        systemInstruction === undefined || systemInstruction === null
+          ? systemInstruction
+          : redactContentUnionForLog(systemInstruction),
+    };
+  });
 }
 
 function stripFunctionDeclarationsFromTool(tool: ToolUnion): unknown {
@@ -955,62 +1151,28 @@ function buildConfigLog(
   config: GenerateContentConfig | undefined,
   functionDeclToolIndex: number | undefined,
 ): string {
-  if (!config) {
-    return '{}';
-  }
-
-  try {
-    const configToLog: Record<string, unknown> = {};
-    for (const key of Object.keys(config)) {
-      if (
-        key === 'systemInstruction' ||
-        key === 'httpOptions' ||
-        key === 'abortSignal'
-      ) {
-        continue;
-      }
-
-      if (key === 'tools') {
-        const tools = config.tools;
-        if (
-          functionDeclToolIndex === undefined ||
-          !tools ||
-          tools.length === 0
-        ) {
-          continue;
-        }
-        const sanitizedTools = tools.map((tool, idx) =>
-          idx === functionDeclToolIndex
-            ? stripFunctionDeclarationsFromTool(tool)
-            : isCallableTool(tool)
-              ? '[CallableTool]'
-              : tool,
-        );
-        Object.defineProperty(configToLog, 'tools', {
-          value: sanitizedTools,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-        continue;
-      }
-
-      const propValue: unknown = Reflect.get(config, key);
-      if (propValue !== undefined) {
-        Object.defineProperty(configToLog, key, {
-          value: propValue,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
+  return serializeConfigForLog(config, (key) => {
+    if (key === 'systemInstruction') {
+      return {action: 'skip'};
     }
-
-    const sanitized = sanitizeForJson(configToLog, {rethrowGetterErrors: true});
-    return JSON.stringify(sanitized) ?? '{}';
-  } catch {
-    return CONFIG_LOG_ERROR;
-  }
+    if (key !== 'tools') {
+      return {action: 'copy'};
+    }
+    const tools = config?.tools;
+    if (functionDeclToolIndex === undefined || !tools || tools.length === 0) {
+      return {action: 'skip'};
+    }
+    return {
+      action: 'replace',
+      value: tools.map((tool, idx) =>
+        idx === functionDeclToolIndex
+          ? stripFunctionDeclarationsFromTool(tool)
+          : isCallableTool(tool)
+            ? '[CallableTool]'
+            : tool,
+      ),
+    };
+  });
 }
 
 /**

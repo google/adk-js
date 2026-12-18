@@ -1,10 +1,11 @@
 # Sessions
 
-A session is one conversation between a user and an application: the events it produced and the state it carries. This guide covers the `Session` shape, the `State` view of it, the `BaseSessionService` contract, and the three services that store sessions: `InMemorySessionService`, `DatabaseSessionService` and `VertexAiSessionService`.
+A session is one conversation between a user and an application: the events it produced and the state it carries. This guide covers the `Session` shape, the `State` view of it, the `BaseSessionService` contract, and the four services that store sessions: `InMemorySessionService`, `SqliteSessionService`, `DatabaseSessionService` and `VertexAiSessionService`.
 
-All three services implement the same contract, so the choice between them is a choice of storage:
+All four services implement the same contract, so the choice between them is a choice of storage:
 
 - `InMemorySessionService` - Sessions live in the process and are lost when it exits. It needs no setup, which suits tests, samples and local development.
+- `SqliteSessionService` - Sessions live in a local SQLite database file or `:memory:` database using Node's built-in `node:sqlite` module without external ORM or database driver packages.
 - `DatabaseSessionService` - Sessions live in a SQL database through MikroORM. It suits a deployment that already runs PostgreSQL, MySQL, MariaDB, SQL Server or SQLite.
 - `VertexAiSessionService` - Sessions live in Vertex AI Agent Engine Sessions. It suits an agent deployed to Agent Engine, where Google Cloud manages the storage.
 
@@ -16,7 +17,7 @@ You call a session service directly to create a session before the first turn, t
 
 ## Get started
 
-This example creates a session with `InMemorySessionService`, runs one turn through a `Runner`, and reads the session back. Swap in `DatabaseSessionService` or `VertexAiSessionService` to keep sessions somewhere durable; the calls do not change.
+This example creates a session with `InMemorySessionService`, runs one turn through a `Runner`, and reads the session back. Swap in `SqliteSessionService`, `DatabaseSessionService` or `VertexAiSessionService` to keep sessions somewhere durable; the calls do not change.
 
 ```ts
 import {InMemorySessionService, LlmAgent, Runner} from '@google/adk';
@@ -108,7 +109,7 @@ Inside an agent, the delta is what reaches storage. The `stateDelta` on an event
 | `deleteSession(request)`      | `Promise<void>`                 | Deletes a session.                                                                                 |
 | `appendEvent(request)`        | `Promise<Event>`                | Applies the event's `stateDelta` to the session and appends the event. Partial events are skipped. |
 
-`getSession` takes an optional `config` of type `GetSessionConfig`. `numRecentEvents` keeps only that many of the most recent events, and `afterTimestamp` keeps only events after that time in milliseconds. Use them to bound the size of a long session when you only need its tail.
+`getSession` takes an optional `config` of type `GetSessionConfig`. `numRecentEvents` keeps only that many of the most recent events, and `afterTimestamp` keeps only events after that time in milliseconds. Use them to bound the size of a long session when you only need its tail. `InMemorySessionService`, `SqliteSessionService` and `DatabaseSessionService` persist event fields such as `inputTranscription` and `outputTranscription` alongside `content` and `actions`.
 
 `listSessions` takes a `ListSessionsRequest`. `limit` sets the page size, `page` is a 1-based page number that takes precedence over `offset`, and `offset` is a zero-based index of the first session. `order` is `'asc'` or `'desc'` by last update time, and no order is applied when it is omitted. The response carries `sessions`, `page`, `limit`, `totalItems` and `totalPages`. Listed sessions carry no events, because loading every event of every session would make a list call as expensive as reading each session.
 
@@ -121,6 +122,22 @@ Each service has its own constructor, so the options are listed per service.
 `InMemorySessionService` takes no options. Sessions, app state and user state live in maps inside the instance, so two instances do not share anything.
 
 `createSession`, `getSession` and `deleteSession` remove leading and trailing whitespace from `sessionId`, so `' abc '` is stored, looked up and deleted as `'abc'`. An id passed to `createSession` that is empty or only whitespace gets a generated UUID instead. Calling `createSession` with a `sessionId` that already exists for the same `(appName, userId)` throws `AlreadyExistsError` without mutating state. Appending a partial event (`partial: true`) returns the event without modifying `session` or stored state. Appending an event to a session the service does not hold logs a warning and returns the event without mutating the caller's `session` or `event`.
+
+### SqliteSessionService
+
+`SqliteSessionService` is a Node.js-only session service backed by Node's built-in `node:sqlite` module (Node 22.5+, unflagged in 22.13+). Pass a `dbPath` string to `new SqliteSessionService(dbPath)`.
+
+| `dbPath` value                                                                                                                                                                                        | Target                                                                         |
+| :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------- |
+| `''`, `':memory:'`, `'sqlite://:memory:'`, `'sqlite:///:memory:'`, `'sqlite:///'`, `'sqlite://name?mode=memory&cache=shared'`, `'file::memory:?cache=shared'`, `'file:name?mode=memory&cache=shared'` | Persistent in-memory SQLite database retained on the instance until `close()`. |
+| `'sessions.db'`, `'sqlite://sessions.db'`, `'sqlite:///./sessions.db'`                                                                                                                                | File path relative to the current working directory.                           |
+| `'/var/data/sessions.db'`, `'sqlite:///var/data/sessions.db'`, `'sqlite:////var/data/sessions.db'`                                                                                                    | Absolute file path.                                                            |
+| `'sqlite:///C:/data/sessions.db'`                                                                                                                                                                     | Windows drive path (`C:/data/sessions.db`).                                    |
+| `'sqlite:///path/to/sessions.db?mode=ro'`                                                                                                                                                             | SQLite `file:` URI forwarding query parameters such as `?mode=ro`.             |
+
+The service loads `node:sqlite` lazily on first use, enables `PRAGMA busy_timeout = 30000` and `PRAGMA foreign_keys = ON`, checks that any pre-existing `events` table carries an `event_data` column (throwing if an incompatible legacy schema is present), and creates the `app_states`, `user_states`, `sessions`, and `events` tables. File-backed connections open and close per operation; call `init()` to verify schema readiness eagerly and `close()` to close an in-memory connection and reset schema readiness.
+
+State updates run inside `BEGIN IMMEDIATE` transactions with shallow-merge semantics that preserve explicit `null` values, clear keys set to `undefined`, and replace nested objects wholesale, while `getSession` and `listSessions` read inside `BEGIN` deferred transactions for cross-table snapshot consistency. `createSession` throws `AlreadyExistsError` on duplicate `(appName, userId, id)`, `appendEvent` upserts events by id (matching `InMemorySessionService` and `DatabaseSessionService`), serializes concurrent in-process appends per `Session` instance while respecting state write order, and throws `SessionNotFoundError` when the session row is missing or `StaleSessionError` when storage `update_time` exceeds `session.lastUpdateTime`. `deleteSession` cascades to `events`, and `isSqliteSessionService(obj)` guards `SqliteSessionService` instances across package copies. `createSession`, `getSession` and `deleteSession` trim whitespace from `sessionId` while preserving exact pre-existing padded rows.
 
 ### DatabaseSessionService
 
@@ -197,8 +214,10 @@ Callers should re-read the session with `getSession` and retry. For backward com
 
 These limits apply today.
 
+- `SqliteSessionService` requires Node.js 22.5+ (unflagged in 22.13+) with `node:sqlite` and is not available in browser entry points. Because `DatabaseSync` runs synchronously on the Node.js event loop, `PRAGMA busy_timeout = 30000` blocks the event loop for up to 30 seconds while waiting on cross-process write locks; `SqliteSessionService` is best suited for single-process or low-contention workloads.
 - `DatabaseSessionService` needs the MikroORM driver package for its scheme. A missing driver surfaces as an error the first time the service connects, not at import.
-- Only `InMemorySessionService` trims whitespace from a session id (`createSession`, `getSession` and `deleteSession`). `DatabaseSessionService` and `VertexAiSessionService` use the id as given.
+- `getSessionServiceFromUri('sqlite://...')` continues returning `DatabaseSessionService` for backward compatibility; construct `new SqliteSessionService(dbPath)` directly to use `node:sqlite`.
+- Only `InMemorySessionService` and `SqliteSessionService` trim whitespace from a session id (`createSession`, `getSession` and `deleteSession`). `DatabaseSessionService` and `VertexAiSessionService` use the id as given.
 - `DatabaseSessionService` reads `sqlite:///path` as an absolute path. A relative file needs the two-slash form, `sqlite://path`.
 - `InMemorySessionService` keeps everything in the process, so sessions do not survive a restart and are not shared between processes.
 - `VertexAiSessionService` is experimental and logs a warning when constructed. Its behavior can change in a later release, and it does not support Express Mode.

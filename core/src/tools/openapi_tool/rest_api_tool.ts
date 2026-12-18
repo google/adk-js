@@ -212,6 +212,8 @@ export class RestApiTool extends BaseTool {
     // Prepare request URL and parameters before auth so blocked targets never
     // trigger OAuth consent or dynamic header providers.
     const method = this.endpoint.method.toUpperCase();
+    const parameters = this.operationParser.getParameters();
+    const apiArgs = applyRequiredParameterDefaults(parameters, args);
     const {
       url: initialUrl,
       headers,
@@ -220,8 +222,8 @@ export class RestApiTool extends BaseTool {
       cookies,
     } = prepareRequestParams(
       this.endpoint,
-      this.operationParser.getParameters(),
-      args,
+      parameters,
+      apiArgs,
       this.name,
       this.operation.requestBody,
     );
@@ -330,7 +332,8 @@ export class RestApiTool extends BaseTool {
         error:
           `Tool ${this.name} execution failed. Analyze this execution error ` +
           `and your inputs. Retry with adjustments if applicable. But make ` +
-          `sure don't retry more than 3 times. Execution Error: ${errorDetails}`,
+          `sure don't retry more than 3 times. Execution Error: Status Code: ` +
+          `${response.status}, ${errorDetails}`,
       };
     }
 
@@ -345,6 +348,11 @@ export class RestApiTool extends BaseTool {
     } catch {
       return {text};
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'HTTP_ERROR');
   }
 }
 
@@ -479,6 +487,31 @@ function setOwnProperty<T>(
     enumerable: true,
     configurable: true,
   });
+}
+
+/**
+ * Returns a copy of `args` in which each required parameter that is omitted
+ * or `undefined` holds a clone of its non-null schema default.
+ */
+export function applyRequiredParameterDefaults(
+  parameters: readonly ApiParameter[],
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const resolvedArgs = {...args};
+  for (const param of parameters) {
+    if (
+      !param.required ||
+      (Object.hasOwn(resolvedArgs, param.name) &&
+        resolvedArgs[param.name] !== undefined)
+    ) {
+      continue;
+    }
+    const defaultVal = param.paramSchema?.default;
+    if (defaultVal !== undefined && defaultVal !== null) {
+      setOwnProperty(resolvedArgs, param.name, structuredClone(defaultVal));
+    }
+  }
+  return resolvedArgs;
 }
 
 /**

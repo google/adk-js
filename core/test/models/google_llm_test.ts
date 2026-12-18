@@ -7,6 +7,7 @@
 import {
   ComputerUseTool,
   Context,
+  type ContextCacheConfig,
   createCacheMetadata,
   createContextCacheConfig,
   createSession,
@@ -25,19 +26,24 @@ import {
   version,
 } from '@google/adk';
 import {
+  ApiError,
   type CallableTool,
   type Content,
   type ContentUnion,
   Environment,
   FinishReason,
   FunctionCallingConfigMode,
+  type GenerateContentConfig,
   GenerateContentResponse,
   GoogleGenAI,
   HttpOptions,
+  Language,
   Modality,
   Part,
   type SpeechConfig,
   type Tool,
+  type ToolConfig,
+  type ToolUnion,
   Type,
 } from '@google/genai';
 import {context, trace} from '@opentelemetry/api';
@@ -60,6 +66,7 @@ import {
 import {generateCacheFingerprint} from '../../src/models/gemini_context_cache_manager.js';
 import {
   buildRequestLog,
+  RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE,
   sanitizeForJson,
   type SanitizeForJsonOptions,
 } from '../../src/models/google_llm.js';
@@ -253,7 +260,7 @@ describe('GoogleLlm', () => {
     );
   });
 
-  describe('generateContentAsync streaming thoughtSignature propagation', () => {
+  describe('generateContentAsync streaming parallel function calls', () => {
     function makeStreamingChunk(
       parts: Record<string, unknown>[],
     ): GenerateContentResponse {
@@ -294,63 +301,20 @@ describe('GoogleLlm', () => {
       }
     }
 
-    it('should propagate thoughtSignature to subsequent function call parts missing it', async () => {
+    it('should emit parallel calls as one response, keeping the signature only on the first call', async () => {
       const signature = 'test-thought-signature-abc123';
 
-      // Chunk 1: function call WITH thoughtSignature
-      const chunk1 = makeStreamingChunk([
-        {
-          functionCall: {name: 'tool_a', args: {q: '1'}},
-          thoughtSignature: signature,
-        },
+      // Gemini streams parallel calls one per chunk and signs only the first.
+      const gemini = new GeminiWithStreamingChunks([
+        makeStreamingChunk([
+          {
+            functionCall: {name: 'tool_a', args: {q: '1'}},
+            thoughtSignature: signature,
+          },
+        ]),
+        makeStreamingChunk([{functionCall: {name: 'tool_b', args: {q: '2'}}}]),
+        makeStreamingChunk([{functionCall: {name: 'tool_c', args: {q: '3'}}}]),
       ]);
-      // Chunk 2: function call WITHOUT thoughtSignature
-      const chunk2 = makeStreamingChunk([
-        {functionCall: {name: 'tool_b', args: {q: '2'}}},
-      ]);
-      // Chunk 3: function call WITHOUT thoughtSignature
-      const chunk3 = makeStreamingChunk([
-        {functionCall: {name: 'tool_c', args: {q: '3'}}},
-      ]);
-
-      const gemini = new GeminiWithStreamingChunks([chunk1, chunk2, chunk3]);
-      const request: LlmRequest = {
-        contents: [{role: 'user', parts: [{text: 'do stuff'}]}],
-        config: {},
-        liveConnectConfig: {},
-        toolsDict: {},
-      };
-
-      const responses = [];
-      for await (const response of gemini.generateContentAsync(request, true)) {
-        responses.push(response);
-      }
-
-      // All function call parts should have the thoughtSignature
-      const functionCallResponses = responses.filter((r) =>
-        r.content?.parts?.some((p) => p.functionCall),
-      );
-
-      expect(functionCallResponses).toHaveLength(3);
-      for (const response of functionCallResponses) {
-        for (const part of response.content!.parts!) {
-          if (part.functionCall) {
-            expect(part.thoughtSignature).toBe(signature);
-          }
-        }
-      }
-    });
-
-    it('should not set thoughtSignature when no function call has one', async () => {
-      // All chunks lack thoughtSignature
-      const chunk1 = makeStreamingChunk([
-        {functionCall: {name: 'tool_a', args: {q: '1'}}},
-      ]);
-      const chunk2 = makeStreamingChunk([
-        {functionCall: {name: 'tool_b', args: {q: '2'}}},
-      ]);
-
-      const gemini = new GeminiWithStreamingChunks([chunk1, chunk2]);
       const request: LlmRequest = {
         contents: [{role: 'user', parts: [{text: 'do stuff'}]}],
         config: {},
@@ -366,15 +330,18 @@ describe('GoogleLlm', () => {
       const functionCallResponses = responses.filter((r) =>
         r.content?.parts?.some((p) => p.functionCall),
       );
-
-      expect(functionCallResponses).toHaveLength(2);
-      for (const response of functionCallResponses) {
-        for (const part of response.content!.parts!) {
-          if (part.functionCall) {
-            expect(part.thoughtSignature).toBeUndefined();
-          }
-        }
-      }
+      expect(functionCallResponses).toHaveLength(1);
+      expect(functionCallResponses[0].partial).toBeFalsy();
+      expect(
+        functionCallResponses[0].content!.parts!.map((p) => [
+          p.functionCall?.name,
+          p.thoughtSignature,
+        ]),
+      ).toEqual([
+        ['tool_a', signature],
+        ['tool_b', undefined],
+        ['tool_c', undefined],
+      ]);
     });
   });
 
@@ -1460,6 +1427,344 @@ describe('GoogleLlm', () => {
         expect(cleanedUp).toBe(true);
       });
     });
+
+    describe('HTTP 429 error wrapping', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      function makeRequest(): LlmRequest {
+        return {
+          contents: [{role: 'user', parts: [{text: 'hello'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+      }
+
+      it.each([true, false])(
+        'wraps HTTP 429 ApiError with mitigation guidance when stream=%s',
+        async (stream) => {
+          const llm = new Gemini({apiKey: 'test-key'});
+          const originalError = new ApiError({
+            status: 429,
+            message: 'Quota exceeded for model',
+          });
+          const generateStreamSpy = vi.fn().mockRejectedValue(originalError);
+          const generateContentSpy = vi.fn().mockRejectedValue(originalError);
+          llm.apiClient.models.generateContentStream = generateStreamSpy;
+          llm.apiClient.models.generateContent = generateContentSpy;
+
+          const rejection = llm
+            .generateContentAsync(makeRequest(), stream)
+            .next();
+          await expect(rejection).rejects.toBeInstanceOf(ApiError);
+          await expect(rejection).rejects.toThrow(
+            RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE,
+          );
+          await expect(rejection).rejects.toThrow('Quota exceeded for model');
+          await expect(rejection).rejects.toMatchObject({
+            name: 'ResourceExhaustedError',
+            status: 429,
+            cause: originalError,
+          });
+          expect(
+            stream ? generateStreamSpy : generateContentSpy,
+          ).toHaveBeenCalledTimes(1);
+          expect(
+            stream ? generateContentSpy : generateStreamSpy,
+          ).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([true, false])(
+        'propagates non-429 ApiError unwrapped when stream=%s',
+        async (stream) => {
+          const llm = new Gemini({apiKey: 'test-key'});
+          const serverError = new ApiError({
+            status: 500,
+            message: 'Internal server error',
+          });
+          const generateStreamSpy = vi.fn().mockRejectedValue(serverError);
+          const generateContentSpy = vi.fn().mockRejectedValue(serverError);
+          llm.apiClient.models.generateContentStream = generateStreamSpy;
+          llm.apiClient.models.generateContent = generateContentSpy;
+
+          await expect(
+            llm.generateContentAsync(makeRequest(), stream).next(),
+          ).rejects.toBe(serverError);
+          expect(
+            stream ? generateStreamSpy : generateContentSpy,
+          ).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it('wraps Interactions RateLimitError with mitigation guidance', async () => {
+        const llm = new Gemini({apiKey: 'test-key', useInteractionsApi: true});
+        const rateLimitError = new Error('Interactions quota exceeded');
+        rateLimitError.name = 'RateLimitError';
+        vi.spyOn(llm.apiClient.interactions, 'create').mockRejectedValue(
+          rateLimitError,
+        );
+
+        const rejection = llm.generateContentAsync(makeRequest(), false).next();
+        await expect(rejection).rejects.toBeInstanceOf(ApiError);
+        await expect(rejection).rejects.toThrow(
+          RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE,
+        );
+        await expect(rejection).rejects.toThrow('Interactions quota exceeded');
+        await expect(rejection).rejects.toMatchObject({
+          name: 'ResourceExhaustedError',
+          status: 429,
+          cause: rateLimitError,
+        });
+      });
+    });
+
+    describe('server-side tool invocations', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      const functionTool: Tool = {
+        functionDeclarations: [{name: 'getWeather'}],
+      };
+      const googleSearchTool: Tool = {googleSearch: {}};
+      const fileSearchTool: Tool = {
+        fileSearch: {fileSearchStoreNames: ['fileSearchStores/test']},
+      };
+      const singleMixedTool: Tool = {
+        googleSearch: {},
+        functionDeclarations: [{name: 'getWeather'}],
+      };
+      const mixedTools: ToolUnion[] = [googleSearchTool, functionTool];
+      const callableTool: CallableTool = {
+        tool: async () => ({
+          functionDeclarations: [{name: 'fromCallable'}],
+        }),
+        callTool: async () => [],
+      };
+
+      interface SendToolConfigRequestOptions {
+        model?: string;
+        requestModel?: string;
+        tools?: ToolUnion[];
+        toolConfig?: ToolConfig;
+        cacheConfig?: ContextCacheConfig;
+        vertexai?: boolean;
+        stream?: boolean;
+      }
+
+      async function sendToolConfigRequest(
+        options: SendToolConfigRequestOptions = {},
+      ): Promise<{
+        sentConfig: GenerateContentConfig | undefined;
+        cachedConfig: GenerateContentConfig | undefined;
+        llmRequest: LlmRequest;
+      }> {
+        const model = options.model ?? 'gemini-3-flash-preview';
+        const requestModel =
+          'requestModel' in options ? options.requestModel : model;
+        const llm = options.vertexai
+          ? new Gemini({
+              model,
+              vertexai: true,
+              project: 'test-project',
+              location: 'us-central1',
+            })
+          : new Gemini({model, apiKey: 'test-key'});
+
+        let cachedConfig: GenerateContentConfig | undefined;
+        const cacheSpy = options.cacheConfig
+          ? vi
+              .spyOn(
+                GeminiContextCacheManager.prototype,
+                'handleContextCaching',
+              )
+              .mockImplementation(async (req) => {
+                cachedConfig = req.config;
+                return undefined;
+              })
+          : undefined;
+
+        let sentConfig: GenerateContentConfig | undefined;
+        const spy = options.stream
+          ? vi
+              .spyOn(llm.apiClient.models, 'generateContentStream')
+              .mockImplementation(async (params) => {
+                sentConfig = params.config;
+                return (async function* () {
+                  yield new GenerateContentResponse();
+                })();
+              })
+          : vi
+              .spyOn(llm.apiClient.models, 'generateContent')
+              .mockImplementation(async (params) => {
+                sentConfig = params.config;
+                return new GenerateContentResponse();
+              });
+
+        const llmRequest: LlmRequest = {
+          model: requestModel,
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {
+            tools: options.tools ?? mixedTools,
+            ...(options.toolConfig ? {toolConfig: options.toolConfig} : {}),
+          },
+          cacheConfig: options.cacheConfig,
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        for await (const _ of llm.generateContentAsync(
+          llmRequest,
+          options.stream ?? false,
+        )) {
+          // Consume responses to complete the request.
+        }
+
+        if (cacheSpy) {
+          expect(cacheSpy).toHaveBeenCalledTimes(1);
+        }
+        expect(spy).toHaveBeenCalledTimes(1);
+        return {sentConfig, cachedConfig, llmRequest};
+      }
+
+      it.each<[string, SendToolConfigRequestOptions]>([
+        ['googleSearch', {tools: mixedTools}],
+        ['googleMaps', {tools: [{googleMaps: {}}, functionTool]}],
+        ['urlContext', {tools: [{urlContext: {}}, functionTool]}],
+        ['fileSearch', {tools: [fileSearchTool, functionTool]}],
+        ['codeExecution', {tools: [{codeExecution: {}}, functionTool]}],
+        ['single Tool with both kinds', {tools: [singleMixedTool]}],
+        ['non-Gemini model', {model: 'gemma-4-31b-it'}],
+        ['streaming request', {stream: true}],
+        ['omitted llmRequest.model on Gemini 3', {requestModel: undefined}],
+      ])(
+        'enables includeServerSideToolInvocations on Gemini API for %s',
+        async (_label, options) => {
+          const {sentConfig, llmRequest} = await sendToolConfigRequest(options);
+
+          expect(sentConfig?.toolConfig).toEqual({
+            includeServerSideToolInvocations: true,
+          });
+          expect(llmRequest.config?.toolConfig).toBeUndefined();
+        },
+      );
+
+      it.each<[string, SendToolConfigRequestOptions]>([
+        [
+          'omitted llmRequest.model on Gemini 2.5',
+          {model: 'gemini-2.5-flash', requestModel: undefined},
+        ],
+        ['pre-Gemini-3 prerelease model', {model: 'gemini-2.0rc1-flash'}],
+        ['built-in tool only', {tools: [googleSearchTool]}],
+        ['function declarations only', {tools: [functionTool]}],
+        [
+          'empty functionDeclarations',
+          {tools: [googleSearchTool, {functionDeclarations: []}]},
+        ],
+        [
+          'built-in tool with CallableTool',
+          {tools: [googleSearchTool, callableTool]},
+        ],
+        ['Vertex AI backend', {vertexai: true}],
+      ])('leaves toolConfig undefined for %s', async (_label, options) => {
+        const {sentConfig} = await sendToolConfigRequest(options);
+
+        expect(sentConfig?.toolConfig).toBeUndefined();
+      });
+
+      it.each([false, true])(
+        'preserves explicit includeServerSideToolInvocations=%s without copying toolConfig',
+        async (explicitValue) => {
+          const originalToolConfig: ToolConfig = {
+            includeServerSideToolInvocations: explicitValue,
+          };
+
+          const {sentConfig, llmRequest} = await sendToolConfigRequest({
+            toolConfig: originalToolConfig,
+          });
+
+          expect(sentConfig?.toolConfig).toBe(originalToolConfig);
+          expect(sentConfig?.toolConfig?.includeServerSideToolInvocations).toBe(
+            explicitValue,
+          );
+          expect(llmRequest.config?.toolConfig).toBe(originalToolConfig);
+        },
+      );
+
+      it('preserves sibling toolConfig fields on a shallow copy without mutating caller input', async () => {
+        const originalToolConfig: ToolConfig = {
+          functionCallingConfig: {
+            mode: FunctionCallingConfigMode.VALIDATED,
+          },
+        };
+
+        const {sentConfig, llmRequest} = await sendToolConfigRequest({
+          toolConfig: originalToolConfig,
+        });
+
+        expect(sentConfig?.toolConfig).toEqual({
+          functionCallingConfig: {
+            mode: FunctionCallingConfigMode.VALIDATED,
+          },
+          includeServerSideToolInvocations: true,
+        });
+        expect(sentConfig?.toolConfig).not.toBe(originalToolConfig);
+        expect(llmRequest.config?.toolConfig).toBe(originalToolConfig);
+        expect('includeServerSideToolInvocations' in originalToolConfig).toBe(
+          false,
+        );
+      });
+
+      it('preserves includeServerSideToolInvocations into context caching without mutating caller input', async () => {
+        const {cachedConfig, sentConfig, llmRequest} =
+          await sendToolConfigRequest({
+            cacheConfig: createContextCacheConfig(),
+          });
+
+        expect(cachedConfig?.toolConfig).toEqual({
+          includeServerSideToolInvocations: true,
+        });
+        expect(sentConfig?.toolConfig).toEqual({
+          includeServerSideToolInvocations: true,
+        });
+        expect(llmRequest.config?.toolConfig).toBeUndefined();
+      });
+
+      it('leaves toolConfig unchanged when useInteractionsApi is true', async () => {
+        const llm = new Gemini({
+          model: 'gemini-3-flash-preview',
+          apiKey: 'test-key',
+          useInteractionsApi: true,
+        });
+        const interactionsSpy = vi
+          .spyOn(llm.apiClient.interactions, 'create')
+          .mockResolvedValue({
+            id: 'inter-1',
+            status: 'completed',
+            steps: [
+              {type: 'model_output', content: [{type: 'text', text: 'ok'}]},
+            ],
+          });
+        const generateSpy = vi.spyOn(llm.apiClient.models, 'generateContent');
+        const llmRequest: LlmRequest = {
+          model: 'gemini-3-flash-preview',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {tools: mixedTools},
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        for await (const _ of llm.generateContentAsync(llmRequest, false)) {
+          // Consume responses to complete the request.
+        }
+
+        expect(interactionsSpy).toHaveBeenCalledTimes(1);
+        expect(generateSpy).not.toHaveBeenCalled();
+        expect(llmRequest.config?.toolConfig).toBeUndefined();
+      });
+    });
   });
 
   describe('generateContentAsync streaming', () => {
@@ -1806,16 +2111,14 @@ describe('GoogleLlm', () => {
 
       const responses = await collectResponses(gemini, true);
 
-      expect(responses).toHaveLength(4);
+      expect(responses).toHaveLength(3);
       expect(responses[1].partial).toBe(false);
       expect(responses[1].content?.parts).toEqual([{text: 'Hello'}]);
       expect(responses[1].usageMetadata).toEqual(usageMetadata);
+      // The call is held until the stream ends, in case more calls follow.
       expect(responses[2].partial).toBe(false);
       expect(responses[2].content?.parts).toEqual([functionCallPart]);
       expect(responses[2].usageMetadata).toEqual(usageMetadata);
-      expect(responses[3].partial).toBe(false);
-      expect(responses[3].content).toBeUndefined();
-      expect(responses[3].usageMetadata).toEqual(usageMetadata);
     });
 
     it('preserves separate thinking and text parts on the aggregated LlmResponse', async () => {
@@ -2290,6 +2593,56 @@ describe('GoogleLlm', () => {
       expect(request.liveConnectConfig.speechConfig).toEqual(
         requestVoice ? voiceConfig(requestVoice) : undefined,
       );
+    });
+
+    it('logs connect metadata and redacted liveConnectConfig without httpOptions', async () => {
+      const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      setLogLevel(LogLevel.DEBUG);
+      try {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        await llm.connect({
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          liveConnectConfig: {
+            responseModalities: [Modality.AUDIO],
+            abortSignal: new AbortController().signal,
+            httpOptions: {
+              headers: {Authorization: 'Bearer secret-token'},
+              baseUrl: 'https://signed.example.com/live?sig=secret-query',
+            },
+            systemInstruction: {
+              role: 'system',
+              parts: [
+                {inlineData: {mimeType: 'image/png', data: 'secret-bytes'}},
+              ],
+            },
+          },
+          config: {},
+          toolsDict: {},
+        });
+
+        expect(infoSpy).toHaveBeenCalledWith(
+          'Connecting to live model: gemini-2.5-flash, backend: GEMINI_API',
+        );
+        expect(debugSpy).toHaveBeenCalledWith(
+          'Connecting to live with model: gemini-2.5-flash, contents: 1, response modalities: ["AUDIO"]',
+        );
+        const configCall = debugSpy.mock.calls.find((call) =>
+          String(call[0]).startsWith('Live connect config: '),
+        );
+        const configLog = String(configCall?.[0] ?? '');
+        expect(configLog).toContain('"responseModalities":["AUDIO"]');
+        expect(configLog).toContain('"mimeType":"image/png"');
+        expect(configLog).not.toContain('httpOptions');
+        expect(configLog).not.toContain('abortSignal');
+        expect(configLog).not.toContain('secret-token');
+        expect(configLog).not.toContain('secret-query');
+        expect(configLog).not.toContain('secret-bytes');
+      } finally {
+        setLogLevel(LogLevel.ERROR);
+        vi.restoreAllMocks();
+      }
     });
   });
 
@@ -3049,9 +3402,72 @@ describe('Gemini context caching integration', () => {
       responses.push(response);
     }
 
-    expect(responses).toHaveLength(2);
+    expect(responses).toHaveLength(1);
+    expect(responses[0].partial).toBe(false);
     expect(responses[0].content?.parts?.[0]?.functionCall?.name).toBe(
       'lookupWeather',
+    );
+    expect(responses[0].cacheMetadata).toEqual(newCache);
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('yields a final cacheMetadata response when immediately flushed parts leave aggregator.close() empty', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const deleteMock = vi.fn().mockResolvedValue(undefined);
+    gemini.apiClient.caches.delete = deleteMock;
+
+    const nowSeconds = Date.now() / 1000;
+    const newCache = createCacheMetadata({
+      cacheName: 'cachedContents/codeStreamCache',
+      expireTime: nowSeconds + 3600,
+      fingerprint: 'c'.repeat(16),
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: nowSeconds,
+    });
+    vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'handleContextCaching',
+    ).mockResolvedValue(newCache);
+
+    gemini.apiClient.models.generateContentStream = vi.fn().mockResolvedValue([
+      {
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  executableCode: {
+                    code: 'print(1)',
+                    language: Language.PYTHON,
+                  },
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ],
+      },
+    ]);
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Run code'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+        cacheConfig: createContextCacheConfig(),
+      },
+      true,
+    )) {
+      responses.push(response);
+    }
+
+    expect(responses).toHaveLength(2);
+    expect(responses[0].content?.parts?.[0]?.executableCode?.code).toBe(
+      'print(1)',
     );
     expect(responses[1]).toEqual({
       partial: false,
@@ -3822,6 +4238,55 @@ describe('buildRequestLog', () => {
       expect(schemaGetterSpy).toHaveBeenCalledTimes(expectedCalls);
     },
   );
+
+  it('formats function declarations with Schema, JSON schema, empty properties fallback, and null schemas', () => {
+    const logOutput = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'fn1',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {p1: {type: Type.STRING}},
+                },
+                response: {type: Type.BOOLEAN},
+              },
+              {
+                name: 'fn2',
+                parameters: {type: Type.OBJECT, properties: {}},
+                parametersJsonSchema: {
+                  type: 'object',
+                  properties: {p2: {type: 'integer'}},
+                },
+                responseJsonSchema: {type: 'string'},
+              },
+              {
+                name: 'fn3',
+                parametersJsonSchema: null,
+                responseJsonSchema: null,
+              },
+            ],
+          },
+        ],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+
+    const functionsSection = logOutput.split('Functions:')[1] ?? '';
+    expect(functionsSection).toContain(
+      'fn1: {"p1":{"type":"STRING"}} -> {"type":"BOOLEAN"}',
+    );
+    expect(functionsSection).toContain(
+      'fn2: {"type":"object","properties":{"p2":{"type":"integer"}}} -> {"type":"string"}',
+    );
+    expect(functionsSection).toContain('fn3: {} ');
+    expect(functionsSection).not.toContain('null');
+  });
 });
 
 describe('sanitizeForJson', () => {

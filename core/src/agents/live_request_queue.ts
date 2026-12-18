@@ -24,21 +24,21 @@ export interface LiveRequest {
 
 /** Options for configuring bounded capacity and backpressure on {@link LiveRequestQueue}. */
 export interface LiveRequestQueueOptions {
-  /** Maximum number of buffered requests accepted by {@link LiveRequestQueue.trySend}. */
+  /** Maximum number of buffered and reserved requests accepted by {@link LiveRequestQueue.trySend} and {@link LiveRequestQueue.tryReserve}. */
   readonly maxSize?: number;
-  /** Maximum total serialized bytes of buffered requests accepted by {@link LiveRequestQueue.trySend}. */
+  /** Maximum total serialized bytes of buffered and reserved requests accepted by {@link LiveRequestQueue.trySend} and {@link LiveRequestQueue.tryReserve}. */
   readonly maxBytes?: number;
-  /** Buffered request count at or above which `onPause` is invoked. */
+  /** Buffered plus reserved request count at or above which `onPause` is invoked. */
   readonly highWaterMark?: number;
-  /** Buffered request count at or below which `onResume` is invoked; defaults to half of `highWaterMark`. */
+  /** Buffered plus reserved request count at or below which `onResume` is invoked; defaults to half of `highWaterMark`. */
   readonly lowWaterMark?: number;
-  /** Buffered byte count at or above which `onPause` is invoked. */
+  /** Buffered plus reserved byte count at or above which `onPause` is invoked. */
   readonly highWaterBytes?: number;
-  /** Buffered byte count at or below which `onResume` is invoked; defaults to half of `highWaterBytes`. */
+  /** Buffered plus reserved byte count at or below which `onResume` is invoked; defaults to half of `highWaterBytes`. */
   readonly lowWaterBytes?: number;
-  /** Callback invoked when buffered requests reach a configured high-water threshold. */
+  /** Callback invoked when buffered and reserved requests reach a configured high-water threshold. */
   readonly onPause?: () => void;
-  /** Callback invoked when buffered requests drain to or below configured low-water thresholds. */
+  /** Callback invoked when buffered and reserved requests drain to or below configured low-water thresholds. */
   readonly onResume?: () => void;
 }
 
@@ -118,6 +118,8 @@ export class LiveRequestQueue {
   private headIndex = 0;
   private queuedCount = 0;
   private queuedBytes = 0;
+  private reservedCount = 0;
+  private reservedBytes = 0;
   private readonly waiters: PromiseResolveFn[] = [];
   private isClosed = false;
   private paused = false;
@@ -173,14 +175,110 @@ export class LiveRequestQueue {
     const bytes = byteLength ?? this.measureRequestBytes(req);
     if (
       (this.countBounds.max !== undefined &&
-        this.queuedCount + 1 > this.countBounds.max) ||
+        this.totalCount + 1 > this.countBounds.max) ||
       (this.byteBounds.max !== undefined &&
-        this.queuedBytes + bytes > this.byteBounds.max)
+        this.totalBytes + bytes > this.byteBounds.max)
     ) {
       return false;
     }
 
     this.enqueue(req, bytes);
+    return true;
+  }
+
+  /**
+   * Reserves capacity for one in-flight request (for example while async
+   * validation is running), applying the same count/byte bounds and high-water
+   * pause trigger as {@link trySend}.
+   *
+   * @param byteLength Non-negative UTF-8 byte length of the pending request.
+   * @returns `true` if capacity was reserved, or `false` if the queue is
+   *     closed or a configured capacity bound would be exceeded.
+   * @throws {RangeError} When `byteLength` is not a non-negative safe integer.
+   */
+  tryReserve(byteLength = 0): boolean {
+    assertSafeInt({value: byteLength, name: 'byteLength', min: 0});
+    if (this.isClosed) {
+      return false;
+    }
+    if (
+      (this.countBounds.max !== undefined &&
+        this.totalCount + 1 > this.countBounds.max) ||
+      (this.byteBounds.max !== undefined &&
+        this.totalBytes + byteLength > this.byteBounds.max)
+    ) {
+      return false;
+    }
+    this.reservedCount++;
+    this.reservedBytes += byteLength;
+    this.maybePause();
+    return true;
+  }
+
+  /**
+   * Releases a previously acquired reservation (for example when validation
+   * rejects a pending request) and triggers `onResume` if total load drops to
+   * or below configured low-water thresholds. Safe to call after
+   * {@link clearAndClose}.
+   *
+   * @param byteLength Non-negative UTF-8 byte length originally reserved.
+   * @throws {RangeError} When `byteLength` is not a non-negative safe integer.
+   */
+  releaseReservation(byteLength = 0): void {
+    assertSafeInt({value: byteLength, name: 'byteLength', min: 0});
+    if (this.reservedCount === 0) {
+      return;
+    }
+    this.reservedCount--;
+    this.reservedBytes =
+      this.reservedCount === 0
+        ? 0
+        : Math.max(0, this.reservedBytes - byteLength);
+    this.maybeResume();
+  }
+
+  /**
+   * Atomically converts an active reservation into a delivered or buffered
+   * request without releasing and reacquiring backpressure watermarks.
+   *
+   * @param req The validated request to enqueue or deliver.
+   * @param byteLength Non-negative UTF-8 byte length originally reserved.
+   * @returns `true` if delivered or buffered, or `false` if the queue closed
+   *     before commit (releasing one reservation when present).
+   * @throws {RangeError} When `byteLength` is not a non-negative safe integer.
+   * @throws {Error} When the queue is open and no reservation is active.
+   */
+  commitReservation(req: LiveRequest, byteLength = 0): boolean {
+    assertSafeInt({value: byteLength, name: 'byteLength', min: 0});
+    if (this.isClosed) {
+      if (this.reservedCount > 0) {
+        this.reservedCount--;
+        this.reservedBytes =
+          this.reservedCount === 0
+            ? 0
+            : Math.max(0, this.reservedBytes - byteLength);
+      }
+      return false;
+    }
+    if (this.reservedCount === 0) {
+      throw new Error(
+        'Cannot commit a LiveRequestQueue reservation when none is active.',
+      );
+    }
+    this.reservedCount--;
+    this.reservedBytes =
+      this.reservedCount === 0
+        ? 0
+        : Math.max(0, this.reservedBytes - byteLength);
+
+    const resolve = this.waiters.shift();
+    if (resolve !== undefined) {
+      resolve(req);
+      this.maybeResume();
+      return true;
+    }
+
+    this.enqueue(req, byteLength);
     return true;
   }
 
@@ -275,20 +373,34 @@ export class LiveRequestQueue {
     this.headIndex = 0;
     this.queuedCount = 0;
     this.queuedBytes = 0;
+    this.reservedCount = 0;
+    this.reservedBytes = 0;
     this.paused = false;
     this.close();
+  }
+
+  private get totalCount(): number {
+    return this.queuedCount + this.reservedCount;
+  }
+
+  private get totalBytes(): number {
+    return this.queuedBytes + this.reservedBytes;
   }
 
   private enqueue(request: LiveRequest, bytes: number): void {
     this.entries.push({request, bytes});
     this.queuedCount++;
     this.queuedBytes += bytes;
+    this.maybePause();
+  }
+
+  private maybePause(): void {
     if (
       !this.paused &&
       ((this.countBounds.high !== undefined &&
-        this.queuedCount >= this.countBounds.high) ||
+        this.totalCount >= this.countBounds.high) ||
         (this.byteBounds.high !== undefined &&
-          this.queuedBytes >= this.byteBounds.high))
+          this.totalBytes >= this.byteBounds.high))
     ) {
       this.paused = true;
       this.onPause?.();
@@ -327,10 +439,10 @@ export class LiveRequestQueue {
     }
     const countDrained =
       this.countBounds.low === undefined ||
-      this.queuedCount <= this.countBounds.low;
+      this.totalCount <= this.countBounds.low;
     const bytesDrained =
       this.byteBounds.low === undefined ||
-      this.queuedBytes <= this.byteBounds.low;
+      this.totalBytes <= this.byteBounds.low;
     if (countDrained && bytesDrained) {
       this.paused = false;
       this.onResume?.();

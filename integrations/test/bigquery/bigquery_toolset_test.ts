@@ -370,6 +370,7 @@ describe('BigQueryToolset', () => {
       query: 'SELECT id FROM tbl',
       projectId: 'my-project',
       maxResults: 2,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(sqlResult).toEqual({
       status: 'SUCCESS',
@@ -524,6 +525,7 @@ describe('BigQueryToolset', () => {
     expect(dryRunSpy).toHaveBeenCalledWith({
       query: 'SELECT COUNT(*) FROM my_dataset.my_table',
       projectId: 'my-project',
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).toHaveBeenCalledOnce();
   });
@@ -572,17 +574,20 @@ describe('BigQueryToolset', () => {
       query: 'SELECT 1',
       projectId: 'my-project',
       createSession: true,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
       query: 'CREATE TEMP TABLE my_table AS SELECT 1',
       projectId: 'my-project',
       connectionProperties: [{key: 'session_id', value: 'toolset-bq-session'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).toHaveBeenCalledWith({
       query: 'CREATE TEMP TABLE my_table AS SELECT 1',
       projectId: 'my-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'toolset-bq-session'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 
@@ -615,6 +620,7 @@ describe('BigQueryToolset', () => {
       query: 'CREATE TABLE my_dataset.new_table AS SELECT 1',
       projectId: 'my-project',
       maxResults: 50,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 
@@ -903,6 +909,7 @@ describe('BigQueryToolset', () => {
       connectionProperties: [
         {key: 'session_id', value: 'toolset-contrib-session'},
       ],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
     expect(querySpy).toHaveBeenNthCalledWith(2, {
       query: expect.stringContaining(
@@ -913,6 +920,7 @@ describe('BigQueryToolset', () => {
       connectionProperties: [
         {key: 'session_id', value: 'toolset-contrib-session'},
       ],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
   });
 

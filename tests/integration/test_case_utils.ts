@@ -19,6 +19,8 @@ import {
   GoogleGenAI,
 } from '@google/genai';
 import {ChildProcessWithoutNullStreams} from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import {expect} from 'vitest';
 
 /**
@@ -421,4 +423,93 @@ export function getResponse(
     childProcess.stdout.once('end', onFinish);
     childProcess.stdout.once('close', onFinish);
   });
+}
+
+interface FixturePackageJson {
+  name?: string;
+  bin?: string | Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+}
+
+/**
+ * Links local `file:` dependencies declared in a fixture's `package.json`
+ * directly into `<projectPath>/node_modules` (along with any `bin` shims)
+ * instead of running `npm install`.
+ *
+ * Every integration fixture depends only on workspace packages (`@google/adk`,
+ * `@google/adk-devtools`) and/or fixture-local `file:./...` packages whose
+ * transitive dependencies are already installed in the repo root
+ * `node_modules`. Creating a real local `node_modules` directory with
+ * symlinks/junctions avoids 15 redundant `npm install` runs while keeping each
+ * fixture isolated from the root `node_modules`.
+ */
+export async function linkFixtureDependencies(
+  projectPath: string,
+): Promise<void> {
+  const pkg = JSON.parse(
+    await fs.readFile(path.join(projectPath, 'package.json'), 'utf-8'),
+  ) as FixturePackageJson;
+  const deps = {
+    ...(pkg.dependencies ?? {}),
+    ...(pkg.devDependencies ?? {}),
+  };
+
+  const nodeModulesDir = path.join(projectPath, 'node_modules');
+  await fs.rm(nodeModulesDir, {recursive: true, force: true});
+  await fs.mkdir(nodeModulesDir, {recursive: true});
+
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  for (const [depName, spec] of Object.entries(deps)) {
+    if (!spec.startsWith('file:')) {
+      throw new Error(
+        `linkFixtureDependencies only supports file: dependencies, got ${depName}: ${spec}`,
+      );
+    }
+
+    const targetDir = path.resolve(projectPath, spec.slice('file:'.length));
+    const linkPath = path.join(nodeModulesDir, ...depName.split('/'));
+    await fs.mkdir(path.dirname(linkPath), {recursive: true});
+    await fs.symlink(targetDir, linkPath, linkType);
+
+    const targetPkg = JSON.parse(
+      await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'),
+    ) as FixturePackageJson;
+    if (!targetPkg.bin) {
+      continue;
+    }
+
+    const binDir = path.join(nodeModulesDir, '.bin');
+    await fs.mkdir(binDir, {recursive: true});
+
+    const binEntries: Record<string, string> =
+      typeof targetPkg.bin === 'string'
+        ? {[depName.split('/').pop()!]: targetPkg.bin}
+        : targetPkg.bin;
+
+    for (const [binName, relBinPath] of Object.entries(binEntries)) {
+      const absBinPath = path.resolve(targetDir, relBinPath);
+      const binPath = path.join(binDir, binName);
+      if (process.platform === 'win32') {
+        await fs.writeFile(
+          `${binPath}.cmd`,
+          `@node "${absBinPath}" %*\r\n`,
+          'utf-8',
+        );
+        await fs.writeFile(
+          `${binPath}.ps1`,
+          `& node "${absBinPath}" @args\r\n`,
+          'utf-8',
+        );
+        await fs.writeFile(
+          binPath,
+          `#!/bin/sh\nexec node "${absBinPath.replace(/\\/g, '/')}" "$@"\n`,
+          'utf-8',
+        );
+      } else {
+        await fs.symlink(absBinPath, binPath);
+      }
+    }
+  }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@google/adk-devtools",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "Google ADK JS Development Tools",
   "author": "Google",
   "license": "Apache-2.0",
@@ -52,7 +52,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^0.11.0",
-    "@google/adk": "^2.6.0",
+    "@google/adk": "^2.7.0",
     "@mikro-orm/mariadb": "^7.2.5",
     "@mikro-orm/mssql": "^7.2.5",
     "@mikro-orm/mysql": "^7.2.5",
@@ -70,7 +70,7 @@
     "js-yaml": "^5.4.3",
     "ts-graphviz": "^1.0.1",
     "winston": "^3.19.0",
-    "ws": "^8.18.0",
+    "ws": "^8.23.3",
     "zod": "^4.6.7"
   }
 }

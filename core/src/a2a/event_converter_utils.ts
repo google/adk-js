@@ -24,6 +24,12 @@ import {createEventActions} from '../events/event_actions.js';
 import {withoutInternalMetadata} from '../events/internal_metadata.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+  resolveFileUriPolicy,
+  sanitizeContentFileUris,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {
   A2AEvent,
@@ -607,5 +613,54 @@ function convertA2APartsToAdkParts(
   return {
     parts,
     longRunningToolIds: [...longRunningToolIdSet],
+  };
+}
+
+/** Options for {@link enforceFileUriPolicyOnAdkEvent}. */
+export interface EnforceFileUriPolicyOptions {
+  /** Policy predicate deciding whether peer-supplied file URIs are allowed. */
+  readonly policy?: FileUriPolicy;
+  /** Caller context forwarded to `policy` alongside each part's `mimeType`. */
+  readonly context?: Omit<FileUriPolicyContext, 'mimeType'>;
+}
+
+/**
+ * Enforces a {@link FileUriPolicy} across an ADK event converted from a peer
+ * A2A payload without mutating the input event.
+ *
+ * Replaces disallowed or malformed top-level `fileData` parts with
+ * `{text: '[Blocked file URI]'}`, strips disallowed nested
+ * `functionResponse.parts[].fileData` entries with sibling placeholder text
+ * parts, and never echoes blocked URIs into warnings or replacement text.
+ *
+ * Note: When streaming artifact updates are aggregated by
+ * `A2ARemoteAgentRunProcessor`, non-thought text parts are concatenated without
+ * separators, so `{text: '[Blocked file URI]'}` adjacent to surrounding text
+ * chunks merges directly into the aggregated text.
+ */
+export async function enforceFileUriPolicyOnAdkEvent(
+  event: AdkEvent,
+  options: EnforceFileUriPolicyOptions = {},
+): Promise<AdkEvent> {
+  const policy = resolveFileUriPolicy(
+    options.policy,
+    'enforceFileUriPolicyOnAdkEvent policy',
+  );
+  const content = event.content;
+  if (!content) {
+    return event;
+  }
+
+  const sanitizedContent = await sanitizeContentFileUris(content, {
+    policy,
+    context: options.context,
+  });
+  if (sanitizedContent === content) {
+    return event;
+  }
+
+  return {
+    ...event,
+    content: sanitizedContent,
   };
 }

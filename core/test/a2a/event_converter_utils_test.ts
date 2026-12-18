@@ -17,13 +17,19 @@ import {
   type A2APartToGenAIPartConverter,
   type AdkEventToA2AEventsConverter,
   type AdkEventToA2AEventsConverterParams,
+  type FileUriPolicy,
   type GenAIPartToA2APartConverter,
+  allowFileUriPrefixes,
   convertEventToA2AEvents,
   createEvent,
   createEventActions,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
+import {
+  enforceFileUriPolicyOnAdkEvent,
+  toA2AMessage,
+  toAdkEvent,
+} from '../../src/a2a/event_converter_utils.js';
 import type {ExecutorContext} from '../../src/a2a/executor_context.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
 import {logger} from '../../src/utils/logger.js';
@@ -1564,6 +1570,101 @@ describe('event_converter_utils', () => {
         },
       ]);
       expect(partialArtifactIds.size).toBe(0);
+    });
+  });
+
+  describe('enforceFileUriPolicyOnAdkEvent', () => {
+    it('throws TypeError when options.policy is not a function', async () => {
+      const event = createEvent({
+        author: 'peer',
+        invocationId: 'inv-1',
+      });
+
+      await expect(
+        enforceFileUriPolicyOnAdkEvent(event, {
+          // Testing runtime guard against untyped JavaScript callers.
+          policy: 'allow' as unknown as FileUriPolicy,
+        }),
+      ).rejects.toThrow(TypeError);
+    });
+
+    it('returns the original event when content is absent or allowed, forwarding context', async () => {
+      const noContentEvent = createEvent({
+        author: 'peer',
+        invocationId: 'inv-1',
+      });
+      await expect(
+        enforceFileUriPolicyOnAdkEvent(noContentEvent),
+      ).resolves.toBe(noContentEvent);
+
+      const seen: unknown[] = [];
+      const prefixPolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+      const allowedEvent = createEvent({
+        author: 'peer',
+        invocationId: 'inv-1',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              fileData: {
+                fileUri: 'gs://public-bucket/doc.pdf',
+                mimeType: 'application/pdf',
+              },
+            },
+          ],
+        },
+      });
+
+      const result = await enforceFileUriPolicyOnAdkEvent(allowedEvent, {
+        policy: async (uri, context) => {
+          seen.push({uri, context});
+          return prefixPolicy(uri, context);
+        },
+        context: {
+          source: 'a2a',
+          appName: 'my-app',
+          userId: 'user-1',
+          sessionId: 'sess-1',
+        },
+      });
+
+      expect(result).toBe(allowedEvent);
+      expect(seen).toEqual([
+        {
+          uri: 'gs://public-bucket/doc.pdf',
+          context: {
+            source: 'a2a',
+            appName: 'my-app',
+            userId: 'user-1',
+            sessionId: 'sess-1',
+            mimeType: 'application/pdf',
+          },
+        },
+      ]);
+    });
+
+    it('returns a cloned event with sanitized content when a fileData URI is blocked', async () => {
+      const originalEvent = createEvent({
+        author: 'peer',
+        invocationId: 'inv-1',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'before'},
+            {fileData: {fileUri: 'gs://private-bucket/secret.txt'}},
+          ],
+        },
+      });
+      const snapshot = structuredClone(originalEvent.content);
+
+      const filtered = await enforceFileUriPolicyOnAdkEvent(originalEvent);
+
+      expect(originalEvent.content).toEqual(snapshot);
+      expect(filtered).not.toBe(originalEvent);
+      expect(filtered.content?.parts).toEqual([
+        {text: 'before'},
+        {text: '[Blocked file URI]'},
+      ]);
     });
   });
 });

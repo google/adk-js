@@ -9,6 +9,7 @@ import {describe, expect, it} from 'vitest';
 
 import {
   isAudioPart,
+  isGenAiPart,
   isLiveArtifactPart,
   LIVE_ARTIFACT_PATH_SEGMENT,
   withoutLiveMediaParts,
@@ -161,5 +162,28 @@ describe('withoutLiveMediaParts', () => {
     {name: 'the content has no part list', content: {role: 'user'}},
   ])('returns undefined when $name', ({content}) => {
     expect(withoutLiveMediaParts(content)).toBeUndefined();
+  });
+});
+
+describe('isGenAiPart', () => {
+  it('returns true for valid Part shapes and false for non-Part values', () => {
+    expect(isGenAiPart({text: 'hello'})).toBe(true);
+    expect(isGenAiPart(INLINE_IMAGE_PART)).toBe(true);
+    expect(isGenAiPart({thought: true})).toBe(true);
+    expect(isGenAiPart({mediaProcessing: 'STATIC'})).toBe(true);
+
+    for (const invalid of [
+      null,
+      [],
+      {},
+      new Date(),
+      {text: undefined},
+      {text: 'x', extra: 1},
+      {text: 123},
+      {inlineData: 'bad'},
+      {mediaProcessing: {}},
+    ]) {
+      expect(isGenAiPart(invalid)).toBe(false);
+    }
   });
 });

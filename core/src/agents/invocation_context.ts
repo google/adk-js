@@ -24,6 +24,7 @@ import {BaseMemoryService} from '../memory/base_memory_service.js';
 import {PluginManager} from '../plugins/plugin_manager.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
+import type {BaseTool} from '../tools/base_tool.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {isSegmentPrefix} from '../utils/branch_trie.js';
 import {newId} from '../utils/id_provider.js';
@@ -186,6 +187,10 @@ export interface InvocationContextParams {
    * agent without mutating its shared `codeExecutor` property.
    */
   codeExecutor?: BaseCodeExecutor;
+  /**
+   * Cache of resolved canonical tools for the current step of this invocation.
+   */
+  canonicalToolsCache?: BaseTool[];
 }
 
 /**
@@ -501,6 +506,11 @@ export class InvocationContext {
   eventsCompactionConfig?: EventsCompactionConfig;
 
   /**
+   * Cache of resolved canonical tools for the current step of this invocation.
+   */
+  canonicalToolsCache?: BaseTool[];
+
+  /**
    * @param params The parameters for creating an invocation context.
    */
   constructor(params: InvocationContextParams) {
@@ -561,6 +571,7 @@ export class InvocationContext {
     } else if (hasInheritedCodeExecutorScope(params)) {
       this.codeExecutorScope = params.codeExecutorScope;
     }
+    this.canonicalToolsCache = params.canonicalToolsCache;
   }
 
   /**
@@ -832,7 +843,15 @@ export class InvocationContext {
    * fields (`session`, …) stay shared by reference.
    */
   clone(overrides: Partial<InvocationContextParams> = {}): InvocationContext {
-    return new InvocationContext({...this, ...overrides});
+    const clearToolsCache =
+      'agent' in overrides &&
+      overrides.agent !== this.agent &&
+      !('canonicalToolsCache' in overrides);
+    return new InvocationContext({
+      ...this,
+      ...overrides,
+      ...(clearToolsCache ? {canonicalToolsCache: undefined} : {}),
+    });
   }
 }
 

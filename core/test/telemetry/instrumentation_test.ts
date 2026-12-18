@@ -14,6 +14,7 @@ import {
 import {
   type Attributes,
   context,
+  type HrTime,
   metrics,
   propagation,
   ROOT_CONTEXT,
@@ -54,23 +55,35 @@ import {
 } from 'vitest';
 
 import {
+  AuthSchemeType,
   BaseLlm,
   BaseLlmConnection,
+  BaseTool,
   type CacheMetadata,
   createEvent,
   createEventActions,
   createSession,
+  DiscoveryEngineSearchTool,
   Event,
+  type EventActions,
   FunctionNode,
   FunctionTool,
+  GoogleApiTool,
+  GoogleTool,
   InMemoryRunner,
   InvocationContext,
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  MCPSessionManager,
+  McpTool,
+  ParallelAgent,
   PluginManager,
+  RestApiTool,
   runWithAgentEngineContext,
+  SequentialAgent,
   type TelemetryConfig,
+  ToolConfirmation,
   ToolErrorType,
   ToolExecutionError,
   Workflow,
@@ -79,6 +92,7 @@ import {createCompactedEvent} from '../../src/events/compacted_event.js';
 import {ContextCompactionTrigger} from '../../src/plugins/base_plugin.js';
 import {
   type FetchFunction,
+  injectTraceContext,
   instrumentMcpFetch,
   type McpFetch,
   propagateTraceContext,
@@ -101,8 +115,10 @@ import {openAgentFrame} from '../../src/telemetry/api/internal/common/accumulato
 import {
   getToolResponseErrorType,
   resolveErrorType,
+  resolveToolResponseErrorType,
 } from '../../src/telemetry/api/internal/common/error.js';
 import {buildRequestOperationDetails} from '../../src/telemetry/api/internal/common/genai_messages.js';
+import {isJsonObject} from '../../src/utils/json_utils.js';
 import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
@@ -1261,36 +1277,51 @@ describe('recordToolExecution', () => {
     });
   }
 
-  function responseEvent(response: Record<string, unknown>): Event {
+  function responseEvent(
+    response: Record<string, unknown>,
+    options?: {name?: string; actions?: EventActions},
+  ): Event {
     return createEvent({
       id: EVENT_ID,
       author: 'test_agent',
+      actions: options?.actions,
       content: {
         parts: [
-          {functionResponse: {id: 'call-1', name: 'test_tool', response}},
+          {
+            functionResponse: {
+              id: 'call-1',
+              name: options?.name ?? 'test_tool',
+              response,
+            },
+          },
         ],
       },
     });
   }
 
   async function runTool(
-    response: Record<string, unknown>,
-    rawResult: unknown = response,
+    rawResult: unknown,
+    options?: {tool?: BaseTool; actions?: EventActions},
   ): Promise<ReadableSpan> {
+    const tool = options?.tool ?? createTool();
+    const response = isJsonObject(rawResult) ? rawResult : {result: rawResult};
     await recordToolExecution(
       {
-        tool: createTool(),
+        tool,
         args: {city: 'Paris'},
         invocationContext: createInvocationContext(),
       },
       async (scope) => {
         scope.recordSuccess({
-          functionResponseEvent: responseEvent(response),
+          functionResponseEvent: responseEvent(response, {
+            name: tool.name,
+            actions: options?.actions,
+          }),
           rawResult,
         });
       },
     );
-    return onlySpan('execute_tool test_tool');
+    return onlySpan(`execute_tool ${tool.name}`);
   }
 
   it('records the tool, the agent and the call', async () => {
@@ -1486,25 +1517,321 @@ describe('recordToolExecution', () => {
     },
   );
 
+  class StubDetectorTool extends BaseTool {
+    private readonly detector?: (response: unknown) => string | undefined;
+
+    constructor(options?: {
+      name?: string;
+      detectError?: (response: unknown) => string | undefined;
+    }) {
+      super({
+        name: options?.name ?? 'stubDetectorTool',
+        description: 'A configurable test tool.',
+      });
+      this.detector = options?.detectError;
+    }
+
+    override async runAsync(): Promise<unknown> {
+      return {result: 'ok'};
+    }
+
+    override detectErrorInResponse(response: unknown): string | undefined {
+      return this.detector
+        ? this.detector(response)
+        : super.detectErrorInResponse(response);
+    }
+  }
+
   it.each([
-    {response: {error: 'details', errorType: ''}},
-    {response: {error: 'details', error_type: '   '}},
-    {response: {error: 'details', errorCode: ''}},
-    {response: {error: 'details', error_code: '   '}},
-    {response: {error: null, errorType: ''}},
-    {response: {error: '', errorType: '   '}},
+    {
+      label: 'truthy error with empty errorType',
+      response: {error: 'details', errorType: ''},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'truthy error with whitespace error_type',
+      response: {error: 'details', error_type: '   '},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'truthy error with empty errorCode',
+      response: {error: 'details', errorCode: ''},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'truthy error with whitespace error_code',
+      response: {error: 'details', error_code: '   '},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'null error with empty errorType',
+      response: {error: null, errorType: ''},
+      functionToolError: undefined,
+    },
+    {
+      label: 'empty string error with whitespace errorType',
+      response: {error: '', errorType: '   '},
+      functionToolError: undefined,
+    },
   ])(
-    'ignores empty or whitespace error types in a tool response ($#)',
-    async ({response}) => {
+    'ignores empty or whitespace explicit error types and falls back on FunctionTool only for truthy error ($label)',
+    async ({response, functionToolError}) => {
       expect(getToolResponseErrorType(response)).toBeUndefined();
 
-      const span = await runTool(response);
+      const plainSpan = await runTool(response, {tool: new StubDetectorTool()});
+      expect(plainSpan.attributes['error.type']).toBeUndefined();
+      expect(plainSpan.status.code).toBe(SpanStatusCode.UNSET);
+      expect(plainSpan.events).toEqual([]);
+
+      const fnSpan = await runTool(response);
+      expect(fnSpan.attributes['error.type']).toBe(functionToolError);
+      expect(fnSpan.status.code).toBe(
+        functionToolError === undefined
+          ? SpanStatusCode.UNSET
+          : SpanStatusCode.ERROR,
+      );
+      expect(fnSpan.events).toEqual([]);
+    },
+  );
+
+  describe('per-tool response error detection', () => {
+    const restApiTool = new RestApiTool(
+      'restApiTool',
+      'Calls a REST endpoint.',
+      {baseUrl: 'https://api.example.com', path: '/items', method: 'get'},
+      {responses: {'200': {description: 'OK'}}},
+    );
+    const googleApiTool = new GoogleApiTool(
+      new RestApiTool(
+        'googleApiTool',
+        'Calls a Google API endpoint.',
+        {baseUrl: 'https://api.example.com', path: '/items', method: 'get'},
+        {responses: {'200': {description: 'OK'}}},
+      ),
+    );
+    const mcpTool = new McpTool(
+      {
+        name: 'mcpTool',
+        description: 'Calls an MCP tool.',
+        inputSchema: {type: 'object', properties: {}},
+      },
+      new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      }),
+    );
+    const googleTool = new GoogleTool({
+      name: 'googleTool',
+      description: 'Calls a Google tool.',
+      execute: () => ({status: 'OK'}),
+    });
+    const discoveryEngineTool = new DiscoveryEngineSearchTool({
+      name: 'discoveryTool',
+      dataStoreId:
+        'projects/test-proj/locations/global/collections/default_collection/dataStores/ds-1',
+    });
+
+    it.each([
+      {
+        label: 'FunctionTool with error payload',
+        tool: createTool(),
+        rawResult: {error: 'secret failure text'},
+        expected: 'TOOL_ERROR',
+      },
+      {
+        label: 'FunctionTool with non-error object',
+        tool: createTool(),
+        rawResult: {result: 'ok'},
+        expected: undefined,
+      },
+      {
+        label: 'FunctionTool with plain string',
+        tool: createTool(),
+        rawResult: 'plain string',
+        expected: undefined,
+      },
+      {
+        label: 'RestApiTool with HTTP error payload',
+        tool: restApiTool,
+        rawResult: {error: 'Status Code: 404, secret body'},
+        expected: 'HTTP_ERROR',
+      },
+      {
+        label: 'GoogleApiTool delegating error payload to RestApiTool',
+        tool: googleApiTool,
+        rawResult: {error: 'Status Code: 500, internal error'},
+        expected: 'HTTP_ERROR',
+      },
+      {
+        label: 'McpTool with isError true',
+        tool: mcpTool,
+        rawResult: {isError: true, content: [{type: 'text', text: 'failed'}]},
+        expected: 'MCP_TOOL_ERROR',
+      },
+      {
+        label: 'McpTool with isError false',
+        tool: mcpTool,
+        rawResult: {isError: false, content: [{type: 'text', text: 'ok'}]},
+        expected: undefined,
+      },
+      {
+        label: 'GoogleTool with status ERROR',
+        tool: googleTool,
+        rawResult: {status: 'ERROR', error_details: 'secret quota error'},
+        expected: 'TOOL_ERROR',
+      },
+      {
+        label: 'GoogleTool ignoring plain error field',
+        tool: googleTool,
+        rawResult: {error: 'not a GoogleTool status error'},
+        expected: undefined,
+      },
+      {
+        label: 'DiscoveryEngineSearchTool with status error',
+        tool: discoveryEngineTool,
+        rawResult: {status: 'error', error_message: 'secret search error'},
+        expected: 'TOOL_ERROR',
+      },
+      {
+        label: 'DiscoveryEngineSearchTool ignoring plain error field',
+        tool: discoveryEngineTool,
+        rawResult: {error: 'not a discovery status error'},
+        expected: undefined,
+      },
+    ])(
+      'classifies $label on resolveToolResponseErrorType and execute_tool span',
+      async ({tool, rawResult, expected}) => {
+        expect(resolveToolResponseErrorType({tool, rawResult})).toBe(expected);
+
+        const span = await runTool(rawResult, {tool});
+
+        expect(span.attributes['error.type']).toBe(expected);
+        if (expected === undefined) {
+          expect(span.status.code).toBe(SpanStatusCode.UNSET);
+        } else {
+          expect(span.status).toEqual({
+            code: SpanStatusCode.ERROR,
+            message: expected,
+          });
+        }
+      },
+    );
+
+    it.each([
+      {
+        label: 'requestedAuthConfigs is non-empty',
+        actions: createEventActions({
+          requestedAuthConfigs: {
+            'call-1': {
+              authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+              credentialKey: 'auth-pause-key',
+            },
+          },
+        }),
+      },
+      {
+        label: 'requestedToolConfirmations is non-empty',
+        actions: createEventActions({
+          requestedToolConfirmations: {
+            'call-1': new ToolConfirmation({
+              hint: 'Approve tool call',
+              confirmed: false,
+            }),
+          },
+        }),
+      },
+    ])('skips response error detection when $label', async ({actions}) => {
+      const tool = createTool();
+      const rawResult = {error: 'pause message', errorCode: 'E_PAUSED'};
+
+      expect(
+        resolveToolResponseErrorType({tool, rawResult, actions}),
+      ).toBeUndefined();
+
+      const span = await runTool(rawResult, {tool, actions});
 
       expect(span.attributes['error.type']).toBeUndefined();
       expect(span.status.code).toBe(SpanStatusCode.UNSET);
-      expect(span.events).toEqual([]);
-    },
-  );
+    });
+
+    it('normalizes whitespace detector output to undefined', async () => {
+      const tool = new StubDetectorTool({
+        name: 'whitespaceDetectorTool',
+        detectError: () => '   ',
+      });
+      expect(
+        resolveToolResponseErrorType({tool, rawResult: {result: 'ok'}}),
+      ).toBeUndefined();
+
+      const span = await runTool({result: 'ok'}, {tool});
+      expect(span.attributes['error.type']).toBeUndefined();
+      expect(span.status.code).toBe(SpanStatusCode.UNSET);
+    });
+
+    it('returns undefined without warning when a tool lacks detectErrorInResponse', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          resolveToolResponseErrorType({
+            tool: {},
+            rawResult: {error: 'legacy-tool-error'},
+          }),
+        ).toBeUndefined();
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('warns via resolveErrorType and returns undefined for hostile Proxy responses and throwing detectors', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const hostileProxy = new Proxy(
+          {},
+          {
+            getOwnPropertyDescriptor() {
+              throw new RangeError('sensitive-proxy-secret');
+            },
+          },
+        );
+
+        expect(
+          resolveToolResponseErrorType({
+            tool: createTool(),
+            rawResult: hostileProxy,
+          }),
+        ).toBeUndefined();
+
+        const throwingTool = new StubDetectorTool({
+          name: 'throwingDetectorTool',
+          detectError: () => {
+            throw new TypeError('sensitive-detector-secret');
+          },
+        });
+
+        expect(
+          resolveToolResponseErrorType({
+            tool: throwingTool,
+            rawResult: {result: 'ok'},
+          }),
+        ).toBeUndefined();
+
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          1,
+          'Failed to detect telemetry error type from tool response: RangeError',
+        );
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          2,
+          'Failed to detect telemetry error type from tool response: TypeError',
+        );
+        for (const [message] of warnSpy.mock.calls) {
+          expect(message).not.toContain('sensitive-');
+        }
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
 
   it('falls through to a later error field when an earlier field is empty', async () => {
     const response = {
@@ -4009,6 +4336,48 @@ describe('trace context propagation', () => {
     );
   }
 
+  describe('injectTraceContext', () => {
+    it('returns a carrier with traceparent inside an active span', () => {
+      const result = trace
+        .getTracer('test')
+        .startActiveSpan('caller', (span) => {
+          const carrier = injectTraceContext();
+          const {traceId, spanId} = span.spanContext();
+          span.end();
+          return {carrier, expected: `00-${traceId}-${spanId}-01`};
+        });
+
+      expect(result.carrier).toEqual({traceparent: result.expected});
+    });
+
+    it('returns undefined when no trace context is active', () => {
+      const carrier = context.with(ROOT_CONTEXT, () => injectTraceContext());
+
+      expect(carrier).toBeUndefined();
+    });
+
+    it('logs a warning via resolveErrorType and returns undefined when the propagator throws', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        let carrier: Record<string, string> | undefined = {stale: 'value'};
+        await withPropagator(failingPropagator, async () => {
+          trace.getTracer('test').startActiveSpan('caller', (span) => {
+            carrier = injectTraceContext();
+            span.end();
+          });
+        });
+
+        expect(carrier).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Failed to inject trace context: Error',
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
   describe('propagateTraceContext', () => {
     it('sends the active span as traceparent', async () => {
       const send = createSpyFetch();
@@ -4159,5 +4528,244 @@ describe('trace context propagation', () => {
       expect(onlySpan(ROOT_SPAN).parentSpanContext).toBeUndefined();
       warn.mockRestore();
     });
+  });
+});
+
+describe('span timestamp ordering', () => {
+  const ORDERING_ITERATIONS = 50;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function compareHrTime(a: HrTime, b: HrTime): number {
+    return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
+  }
+
+  function spanOperation(span: ReadableSpan): string {
+    const operation = span.attributes['gen_ai.operation.name'];
+    return typeof operation === 'string' ? operation : span.name;
+  }
+
+  function assertSpanOrdering(spans: readonly ReadableSpan[]): Set<string> {
+    const spansById = new Map(
+      spans.map((span) => [span.spanContext().spanId, span]),
+    );
+    const pairs = new Set<string>();
+    for (const child of spans) {
+      expect(
+        compareHrTime(child.endTime, child.startTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} < startTime ${JSON.stringify(child.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      const parentContext = child.parentSpanContext;
+      const parent =
+        parentContext && !parentContext.isRemote
+          ? spansById.get(parentContext.spanId)
+          : undefined;
+      if (
+        !parent ||
+        parent.spanContext().traceId !== child.spanContext().traceId
+      ) {
+        continue;
+      }
+      expect(
+        compareHrTime(child.startTime, parent.startTime),
+        `${child.name} startTime ${JSON.stringify(child.startTime)} < parent ${parent.name} startTime ${JSON.stringify(parent.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        compareHrTime(child.endTime, parent.endTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} > parent ${parent.name} endTime ${JSON.stringify(parent.endTime)}`,
+      ).toBeLessThanOrEqual(0);
+      pairs.add(`${spanOperation(child)}->${spanOperation(parent)}`);
+    }
+    return pairs;
+  }
+
+  class FastLlm extends BaseLlm {
+    constructor(private readonly toolCalls: readonly string[] = []) {
+      super({model: MODEL});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void> {
+      const hasResponse = llmRequest.contents.some((content) =>
+        content.parts?.some((part) => part.functionResponse !== undefined),
+      );
+      if (this.toolCalls.length > 0 && !hasResponse) {
+        yield {
+          content: {
+            role: 'model',
+            parts: this.toolCalls.map((name, index) => ({
+              functionCall: {id: `call-${index + 1}`, name, args: {}},
+            })),
+          },
+          finishReason: FinishReason.STOP,
+        };
+        return;
+      }
+      yield textResponse('done', {finishReason: FinishReason.STOP});
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connections are not supported.');
+    }
+  }
+
+  async function runOrderedIterations(
+    agent: ConstructorParameters<typeof InMemoryRunner>[0]['agent'],
+    onRun?: () => void,
+  ): Promise<Set<string>> {
+    const runner = new InMemoryRunner({agent, appName: 'test-app'});
+    const observedPairs = new Set<string>();
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      spanExporter.reset();
+      const session = await runner.sessionService.createSession({
+        appName: 'test-app',
+        userId: USER_ID,
+      });
+      await drain(
+        runner.runAsync({
+          userId: USER_ID,
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+        }),
+      );
+      for (const pair of assertSpanOrdering(spanExporter.getFinishedSpans())) {
+        observedPairs.add(pair);
+      }
+      onRun?.();
+    }
+    return observedPairs;
+  }
+
+  it('orders single-agent, tool, and merged tool spans across 50 runs', async () => {
+    const agent = new LlmAgent({
+      name: 'singleAgent',
+      model: new FastLlm(['echoTool', 'echoTool']),
+      tools: [
+        new FunctionTool({
+          name: 'echoTool',
+          description: 'Echoes input.',
+          execute: () => ({ok: true}),
+        }),
+      ],
+    });
+
+    const observedPairs = await runOrderedIterations(agent, () => {
+      const merged = onlySpan('execute_tool (merged)');
+      expect(compareHrTime(merged.startTime, merged.endTime)).toBe(0);
+    });
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders SequentialAgent parent and sub-agent spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new SequentialAgent({
+        name: 'sequentialAgent',
+        subAgents: [
+          new LlmAgent({name: 'firstAgent', model: new FastLlm()}),
+          new LlmAgent({name: 'secondAgent', model: new FastLlm()}),
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders ParallelAgent parent and sub-agent spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new ParallelAgent({
+        name: 'parallelAgent',
+        subAgents: [
+          new LlmAgent({name: 'branchOne', model: new FastLlm()}),
+          new LlmAgent({name: 'branchTwo', model: new FastLlm()}),
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders Workflow node, agent, and inference spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new Workflow({
+        name: 'orderWorkflow',
+        edges: [
+          [
+            'START',
+            new FunctionNode('stepNode', () => 'step-output'),
+            new LlmAgent({name: 'workflowAgent', model: new FastLlm()}),
+          ],
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('invoke_node->invoke_workflow');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+  });
+
+  it('deterministically orders direct instrumentation spans when Date.now advances faster than performance.now', async () => {
+    let perfMillis = performance.now();
+    let wallMillis = Math.ceil(performance.timeOrigin + perfMillis);
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      wallMillis += 1;
+      return wallMillis;
+    });
+    vi.spyOn(performance, 'now').mockImplementation(() => {
+      perfMillis += 0.01;
+      return perfMillis;
+    });
+
+    const invocationContext = createInvocationContext();
+    await drain(
+      recordAgentInvocation(
+        {agent: new LlmAgent({name: 'parentAgent'}), invocationContext},
+        async function* () {
+          yield* [];
+          await recordSendData(
+            {
+              invocationContext,
+              eventId: EVENT_ID,
+              data: [{role: 'user', parts: [{text: 'hi'}]}],
+            },
+            async () => {},
+          );
+          await recordCompaction(
+            {
+              invocationContext,
+              trigger: ContextCompactionTrigger.AgentControlled,
+            },
+            async () => {},
+          );
+          await recordContextCaching(() =>
+            recordCacheCreation(
+              {cacheContentsCount: 1, model: MODEL, ttlSeconds: 600},
+              async () => undefined,
+            ),
+          );
+          recordMergedToolCalls({responseEventId: 'merged-event-id'});
+        },
+      ),
+    );
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(6);
+    const observedPairs = assertSpanOrdering(spans);
+    expect(observedPairs).toContain('send_data->invoke_agent');
+    expect(observedPairs).toContain('compact_events->invoke_agent');
+    expect(observedPairs).toContain('handle_context_caching->invoke_agent');
+    expect(observedPairs).toContain('create_cache->handle_context_caching');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    const mergedSpan = onlySpan('execute_tool (merged)');
+    expect(compareHrTime(mergedSpan.startTime, mergedSpan.endTime)).toBe(0);
   });
 });

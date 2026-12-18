@@ -161,6 +161,8 @@ When an `LlmAgent` is configured with tools, `AnthropicLlm` and `Claude` transla
 3. **Tool choice**: When `tools` contains one or more function declarations, sets `tool_choice` to `{type: 'auto'}`.
 4. **Tool-use ID preservation and sanitization**: Client-generated `adk-*` function call and response IDs are preserved in `LlmRequest.contents` for Claude requests, and any missing or invalid `tool_use` / `tool_result` IDs (not matching `^[a-zA-Z0-9_-]{1,128}$`) are mapped consistently within each request to `toolu_fallback_<N>`.
 5. **Tool result serialization**: Converts each `functionResponse` part into a `tool_result` block:
+   - When `response.content` is a non-empty array, `{type: 'text', text}` entries contribute their `text`, string entries pass through unchanged, and other structured objects or primitives serialize with `JSON.stringify`, joined with `'\n'`.
+   - When `response.content` is a non-empty string, it passes through unchanged. Empty `response.content` values (`''` or `[]`) fall through to the full-object `JSON.stringify(response)` rule below.
    - When `'result'` is the sole key in `response`, string values of `response.result` are sent unchanged, non-null structured values (`object`, `array`, `number`, `boolean`) are serialized with `JSON.stringify(response.result)`, and `null` or `undefined` becomes `''`.
    - When `response` contains any other keys (including sibling keys alongside `'result'`), the non-empty `response` object is serialized with `JSON.stringify(response)`.
    - Sets `is_error: true` when `response.is_error`, `response.isError`, or `response.error` is truthy, and `false` otherwise.

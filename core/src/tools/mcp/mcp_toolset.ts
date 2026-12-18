@@ -88,6 +88,14 @@ export interface McpToolsetOptions {
    * and discovered {@link McpTool} calls.
    */
   headerProvider?: McpHeaderProvider;
+  /**
+   * Controls whether discovered tools send `outputSchema` as
+   * `responseJsonSchema` when `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL` is
+   * enabled: `true` always sends non-empty schemas, `false` never sends them,
+   * and `undefined` (default) drops schemas whose compact serialized length
+   * exceeds 16,384 UTF-16 code units.
+   */
+  includeOutputSchema?: boolean;
 }
 
 function isMcpToolsetOptions(
@@ -176,6 +184,7 @@ export class McpToolset extends BaseToolset {
   private readonly authConfig?: AuthConfig;
   private readonly requireConfirmation: McpRequireConfirmation;
   private readonly headerProvider?: McpHeaderProvider;
+  private readonly includeOutputSchema?: boolean;
 
   /**
    * @param options The connection parameters, tool filter, prefixing options,
@@ -219,6 +228,7 @@ export class McpToolset extends BaseToolset {
     this.authConfig = resolveAuthConfig(options, 'MCPToolset');
     this.requireConfirmation = options.requireConfirmation ?? false;
     this.headerProvider = options.headerProvider;
+    this.includeOutputSchema = options.includeOutputSchema;
   }
 
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
@@ -257,6 +267,7 @@ export class McpToolset extends BaseToolset {
         authConfig: this.authConfig,
         requireConfirmation: this.requireConfirmation,
         headerProvider: this.headerProvider,
+        includeOutputSchema: this.includeOutputSchema,
       });
     });
 

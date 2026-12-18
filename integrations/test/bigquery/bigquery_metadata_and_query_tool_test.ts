@@ -1144,6 +1144,41 @@ describe('getBigQueryClient and BigQueryClient', () => {
     }
     expect(sdkLoader).not.toHaveBeenCalled();
   });
+
+  it('sends maximumBytesBilled as a decimal string on query() and labels on query() and dryRun()', async () => {
+    const querySpy = vi.fn(async (): Promise<[[]]> => [[]]);
+    const createQueryJobSpy = vi.fn(async (): Promise<[BigQuerySdkJob]> => [
+      {id: 'job-1'},
+    ]);
+    class FakeBigQuery implements BigQuerySdkClient {
+      getDatasets = async (): Promise<[[]]> => [[]];
+      dataset = () => ({});
+      query = querySpy;
+      createQueryJob = createQueryJobSpy;
+    }
+    const clientOptions: InternalGetBigQueryClientOptions = {
+      projectId: 'client-proj',
+      sdkLoader: async () => ({BigQuery: FakeBigQuery}),
+    };
+    const client = getBigQueryClient(clientOptions);
+    const labels = {'adk-bigquery-tool': 'execute_sql'};
+    const options = {query: 'SELECT 1', maximumBytesBilled: 11_000_000, labels};
+
+    await client.query(options);
+    await client.dryRun(options);
+
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT 1',
+      projectId: 'client-proj',
+      maximumBytesBilled: '11000000',
+      labels,
+    });
+    expect(createQueryJobSpy).toHaveBeenCalledWith({
+      query: 'SELECT 1',
+      dryRun: true,
+      labels,
+    });
+  });
 });
 
 describe('BigQuery metadata tools', () => {
@@ -1769,6 +1804,7 @@ describe('executeSql query tool', () => {
           query: 'SELECT island, population FROM penguins',
           projectId: 'my_project',
           maxResults: 50,
+          labels: {'adk-bigquery-tool': 'execute_sql'},
         });
         return sampleRows;
       });
@@ -1818,6 +1854,7 @@ describe('executeSql query tool', () => {
       query: 'SELECT id FROM largeTable',
       projectId: 'my-project',
       maxResults: 10,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(result).toEqual({
       status: 'SUCCESS',
@@ -1897,6 +1934,7 @@ describe('executeSql query tool', () => {
         projectId: 'my_project',
         location: undefined,
         maxResults: 50,
+        labels: {'adk-bigquery-tool': 'execute_sql'},
       },
       {maxResults: 50},
     );
@@ -1982,6 +2020,7 @@ describe('executeSql query tool', () => {
       query: 'CREATE TABLE dataset.t AS SELECT 1',
       projectId: 'my_project',
       maxResults: 50,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 
@@ -2008,6 +2047,7 @@ describe('executeSql query tool', () => {
     expect(dryRunSpy).toHaveBeenCalledWith({
       query: 'SELECT id FROM dataset.t',
       projectId: 'my_project',
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).toHaveBeenCalledOnce();
   });
@@ -2232,6 +2272,7 @@ describe('executeSql query tool', () => {
         connectionProperties: [
           {key: 'session_id', value: 'test-bq-session-id'},
         ],
+        labels: {'adk-bigquery-tool': 'execute_sql'},
       });
     },
   );
@@ -2478,16 +2519,19 @@ describe('executeSql query tool', () => {
       query: 'SELECT 1',
       projectId: 'my_project',
       createSession: true,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
       query: 'SELECT 123 AS num',
       projectId: 'my_project',
       connectionProperties: [{key: 'session_id', value: 'test-bq-session-id'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(dryRunSpy).toHaveBeenNthCalledWith(3, {
       query: 'SELECT 123 AS num',
       projectId: 'my_project',
       connectionProperties: [{key: 'session_id', value: 'test-bq-session-id'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).toHaveBeenCalledTimes(2);
     for (const call of querySpy.mock.calls) {
@@ -2895,6 +2939,39 @@ describe('executeSql query tool', () => {
       {key: 'session_id', value: 'sess-EU'},
     ]);
   });
+
+  it('forwards maximumBytesBilled to query execution only and labels jobs with applicationName', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'SELECT'});
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([{num: 123}]);
+    const labels = {
+      'adk-bigquery-tool': 'execute_sql',
+      'adk-bigquery-application-name': 'test-app',
+    };
+
+    await executeSql({
+      project_id: 'my-project',
+      query: 'SELECT 123 AS num',
+      credentials: mockCredentials,
+      settings: {applicationName: 'test-app', maximumBytesBilled: 11_000_000},
+    });
+
+    expect(dryRunSpy).toHaveBeenCalledWith({
+      query: 'SELECT 123 AS num',
+      projectId: 'my-project',
+      labels,
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT 123 AS num',
+      projectId: 'my-project',
+      maxResults: 50,
+      maximumBytesBilled: 11_000_000,
+      labels,
+    });
+  });
 });
 
 describe('getExecuteSql and getExecuteSqlDescription', () => {
@@ -3049,6 +3126,7 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       projectId: 'my_project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'executor-bq-session'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 
@@ -3119,6 +3197,7 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
     expect(dryRunSpy).toHaveBeenCalledWith({
       query: 'SELECT 123 AS num',
       projectId: 'my_project',
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).not.toHaveBeenCalled();
   });
@@ -3222,6 +3301,7 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       query: 'SELECT 1',
       projectId: 'my_project',
       createSession: true,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
       query: 'CREATE TEMP TABLE my_temp AS SELECT 1',
@@ -3229,6 +3309,7 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       connectionProperties: [
         {key: 'session_id', value: 'dry-run-protected-session'},
       ],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
 
     const permanentResult = await executeSql(
@@ -3253,6 +3334,7 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       connectionProperties: [
         {key: 'session_id', value: 'dry-run-protected-session'},
       ],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).not.toHaveBeenCalled();
   });
@@ -3386,11 +3468,13 @@ describe('BigQuery tools without a project_id', () => {
     expect(dryRunSpy).toHaveBeenCalledWith({
       query: 'SELECT 1',
       projectId: 'env-gcp-project',
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(spy).toHaveBeenCalledWith({
       query: 'SELECT 1',
       projectId: 'env-gcp-project',
       maxResults: 50,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 });
@@ -3427,6 +3511,7 @@ describe('settings support, GoogleTool config protection, and cancellation', () 
       query: 'CREATE TABLE ds.tbl AS SELECT 1',
       projectId: 'my-project',
       maxResults: 2,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(result).toEqual({
       status: 'SUCCESS',
@@ -3998,6 +4083,7 @@ describe('forecast query tool', () => {
       id_cols: ['id1', 'id2'],
       credentials: mockCredentials,
       settings: new BigQueryToolConfig({
+        maximumBytesBilled: 11_000_000,
         applicationName: 'forecast-agent',
         location: 'us-central1',
       }),
@@ -4021,11 +4107,20 @@ describe('forecast query tool', () => {
     expect(dryRunSpy).toHaveBeenCalledWith({
       query: expectedQuery,
       projectId: 'test-project',
+      labels: {
+        'adk-bigquery-tool': 'forecast',
+        'adk-bigquery-application-name': 'forecast-agent',
+      },
     });
     expect(querySpy).toHaveBeenCalledWith({
       query: expectedQuery,
       projectId: 'test-project',
       maxResults: 50,
+      maximumBytesBilled: 11_000_000,
+      labels: {
+        'adk-bigquery-tool': 'forecast',
+        'adk-bigquery-application-name': 'forecast-agent',
+      },
     });
   });
 
@@ -4101,15 +4196,18 @@ ${historyData}
       expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
         query: historyData,
         projectId: 'test-project',
+        labels: {'adk-bigquery-tool': 'forecast'},
       });
       expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
         query: expectedQuery,
         projectId: 'test-project',
+        labels: {'adk-bigquery-tool': 'forecast'},
       });
       expect(querySpy).toHaveBeenCalledWith({
         query: expectedQuery,
         projectId: 'test-project',
         maxResults: 50,
+        labels: {'adk-bigquery-tool': 'forecast'},
       });
     },
   );
@@ -4153,6 +4251,7 @@ ${historyData}
         query: expectedQuery,
         projectId: 'test-project',
         maxResults: 50,
+        labels: {'adk-bigquery-tool': 'forecast'},
       });
     },
   );
@@ -4471,6 +4570,10 @@ ${historyData}
       query: expect.stringContaining('AI.FORECAST('),
       projectId: 'test-project',
       maxResults: 2,
+      labels: {
+        'adk-bigquery-tool': 'forecast',
+        'adk-bigquery-application-name': 'winner-agent',
+      },
     });
 
     const rawSchema = {
@@ -4695,6 +4798,7 @@ ${historyData}
       connectionProperties: [
         {key: 'session_id', value: 'protected-forecast-session'},
       ],
+      labels: {'adk-bigquery-tool': 'forecast'},
     });
     expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
       query: expect.stringContaining('AI.FORECAST('),
@@ -4702,6 +4806,7 @@ ${historyData}
       connectionProperties: [
         {key: 'session_id', value: 'protected-forecast-session'},
       ],
+      labels: {'adk-bigquery-tool': 'forecast'},
     });
     expect(querySpy).toHaveBeenCalledWith({
       query: expect.stringContaining('AI.FORECAST('),
@@ -4710,6 +4815,7 @@ ${historyData}
       connectionProperties: [
         {key: 'session_id', value: 'protected-forecast-session'},
       ],
+      labels: {'adk-bigquery-tool': 'forecast'},
     });
   });
 });
@@ -4853,12 +4959,20 @@ describe('analyzeContribution query tool', () => {
       projectId: 'test-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'contrib-session-1'}],
+      labels: {
+        'adk-bigquery-tool': 'analyze_contribution',
+        'adk-bigquery-application-name': 'contrib-agent',
+      },
     });
     expect(querySpy).toHaveBeenNthCalledWith(2, {
       query: expectedGetInsightsQuery,
       projectId: 'test-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'contrib-session-1'}],
+      labels: {
+        'adk-bigquery-tool': 'analyze_contribution',
+        'adk-bigquery-application-name': 'contrib-agent',
+      },
     });
   });
 
@@ -4949,6 +5063,7 @@ ${inputData}
       expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
         query: inputData,
         projectId: 'test-project',
+        labels: {'adk-bigquery-tool': 'analyze_contribution'},
       });
       expect(querySpy).toHaveBeenNthCalledWith(1, {
         query: expectedCreateModelQuery,
@@ -4957,6 +5072,7 @@ ${inputData}
         connectionProperties: [
           {key: 'session_id', value: 'contrib-subquery-session'},
         ],
+        labels: {'adk-bigquery-tool': 'analyze_contribution'},
       });
     },
   );
@@ -5010,6 +5126,7 @@ ${inputData}
         connectionProperties: [
           {key: 'session_id', value: 'contrib-prefix-table-session'},
         ],
+        labels: {'adk-bigquery-tool': 'analyze_contribution'},
       });
     },
   );
@@ -5059,6 +5176,7 @@ ${inputData}
       connectionProperties: [
         {key: 'session_id', value: 'contrib-custom-opts-session'},
       ],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
   });
 
@@ -5090,6 +5208,7 @@ ${inputData}
 
     const callerConfig = new BigQueryToolConfig({
       writeMode: WriteMode.ALLOWED,
+      maximumBytesBilled: 11_000_000,
       maxQueryResultRows: 2,
       applicationName: 'allowed-app',
       computeProjectId: 'allowed-project',
@@ -5125,9 +5244,14 @@ ${inputData}
       query: expect.stringContaining('ML.GET_INSIGHTS('),
       projectId: 'allowed-project',
       maxResults: 2,
+      maximumBytesBilled: 11_000_000,
       connectionProperties: [
         {key: 'session_id', value: 'contrib-allowed-upgraded-session'},
       ],
+      labels: {
+        'adk-bigquery-tool': 'analyze_contribution',
+        'adk-bigquery-application-name': 'allowed-app',
+      },
     });
   });
 
@@ -5172,12 +5296,14 @@ ${inputData}
       projectId: 'test-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'ephemeral-session-1'}],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
     expect(querySpy).toHaveBeenNthCalledWith(2, {
       query: expect.stringContaining('ML.GET_INSIGHTS('),
       projectId: 'test-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'ephemeral-session-1'}],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
   });
 
@@ -5392,6 +5518,7 @@ ${inputData}
       connectionProperties: [
         {key: 'session_id', value: 'contrib-escape-session'},
       ],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
   });
 
@@ -5931,6 +6058,7 @@ describe('detectAnomalies query tool', () => {
       projectId: 'test-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 's1'}],
+      labels: {'adk-bigquery-tool': 'detect_anomalies'},
     });
     expect(q(1)).toBe(
       `\n  SELECT * FROM ML.DETECT_ANOMALIES(MODEL ${m1}, STRUCT(0.95 AS anomaly_prob_threshold)) ORDER BY \`ts_timestamp\`\n  `,
@@ -5944,7 +6072,7 @@ describe('detectAnomalies query tool', () => {
   });
 
   it('supports custom horizon, hyphenated backticks, target_data modes, zero threshold, and settings forwarding', async () => {
-    mockProtectedSessionDryRun('s-custom');
+    const dryRunSpy = mockProtectedSessionDryRun('s-custom');
     const querySpy = vi
       .spyOn(BigQueryClient.prototype, 'query')
       .mockImplementation(async function (this: BigQueryClient) {
@@ -5977,6 +6105,10 @@ describe('detectAnomalies query tool', () => {
         'custom',
       ),
     ).toEqual({status: 'SUCCESS', rows: []});
+    expect(dryRunSpy.mock.calls[0]?.[0].labels).toEqual({
+      'adk-bigquery-tool': 'detect_anomalies',
+      'adk-bigquery-application-name': 'app',
+    });
     const m1 = modelNameOf(q(0));
     expect(q(0)).toBe(
       `\n  CREATE TEMP MODEL ${m1}\n    OPTIONS (MODEL_TYPE = 'ARIMA_PLUS', TIME_SERIES_TIMESTAMP_COL = 'event-ts', TIME_SERIES_DATA_COL = 'event-val', HORIZON = 20, TIME_SERIES_ID_COL = ['store-id', 'dim2'])\n  AS (\n${hq}\n)\n  `,
@@ -6066,6 +6198,7 @@ describe('detectAnomalies query tool', () => {
       .mockResolvedValueOnce(twoRows);
     const cfg = new BigQueryToolConfig({
       writeMode: WriteMode.ALLOWED,
+      maximumBytesBilled: 11_000_000,
       maxQueryResultRows: 2,
       applicationName: 'app',
       computeProjectId: 'p',
@@ -6084,7 +6217,12 @@ describe('detectAnomalies query tool', () => {
       query: expect.stringContaining('ML.DETECT_ANOMALIES('),
       projectId: 'p',
       maxResults: 2,
+      maximumBytesBilled: 11_000_000,
       connectionProperties: [{key: 'session_id', value: 's-allowed'}],
+      labels: {
+        'adk-bigquery-tool': 'detect_anomalies',
+        'adk-bigquery-application-name': 'app',
+      },
     });
     querySpy
       .mockClear()

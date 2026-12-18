@@ -9,6 +9,7 @@ import {promisify} from 'node:util';
 import {afterAll, beforeAll, describe, expect, it} from 'vitest';
 import {
   getResponse,
+  linkFixtureDependencies,
   PLATFORM_TIMEOUT_MULTIPLIER,
   sendInput,
 } from '../test_case_utils.js';
@@ -33,7 +34,7 @@ describe('Build setup', () => {
     const projectPath = `${dirname}/tests/integration/build_setup/${buildSetup}`;
 
     beforeAll(async () => {
-      await execAsync('npm install', {cwd: projectPath});
+      await linkFixtureDependencies(projectPath);
 
       if (buildSetup.startsWith('ts_')) {
         let buildResult;

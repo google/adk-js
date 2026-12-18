@@ -66,11 +66,6 @@
                     "cliHelp": "gws calendar --help"
                   }
                 }
-              },
-              "resources": {
-                "references": {},
-                "assets": {},
-                "scripts": {}
               }
             }
           }

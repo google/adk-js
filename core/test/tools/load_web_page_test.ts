@@ -311,6 +311,96 @@ describe('loadWebPage', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    it('decodes decimal and hexadecimal numeric HTML character references', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>It&#8217;s &#x2019; &#8212; &#39; &#x27; &#0039; &#x0027; ' +
+            '&#X27; &#169; &#128512; &#x1F600; &#65 &#x41</p>' +
+            '<p>one&#32;two&#32;three&#32;four</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        "It\u2019s \u2019 \u2014 ' ' ' ' ' \u00a9 \u{1f600} \u{1f600} A A\n" +
+          'one two three four',
+      );
+    });
+
+    it('remaps HTML C1 numeric character references (0x80..0x9f) per Windows-1252', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>Price &#128;5 &#x80;6 it&#146;s &#x92; &#151; raw &#129;</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('Price €5 €6 it’s ’ — raw \u0081');
+    });
+
+    it('replaces invalid, surrogate, and out-of-range numeric references with U+FFFD', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          `<p>bad &#0; &#xD800; &#xDFFF; &#1114112; &#x110000; &#${'9'.repeat(400)}; ` +
+            'ok &#xD7FF; &#xE000; &#x10FFFF; literal &#; &#x; &#X;</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        'bad \ufffd \ufffd \ufffd \ufffd \ufffd \ufffd ' +
+          'ok \ud7ff \ue000 \u{10ffff} literal &#; &#x; &#X;',
+      );
+    });
+
+    it('decodes entities in a single pass without double-decoding', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>&amp;#39; &amp;#8217; &amp;lt; &#38;lt; &#x26;#39; ' +
+            '&quot;ok&quot;&nbsp;x &mdash; &unknown;</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        '&#39; &#8217; &lt; &lt; &#39; "ok" x &mdash; &unknown;',
+      );
+    });
+
+    it('recovers unterminated numeric references while preserving escaped ampersands', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse('<p>foo&#32bar and foo&amp;#32bar stay visible</p>'),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('foo bar and foo&#32bar stay visible');
+    });
+
+    it('applies line filtering after decoding numeric NBSP and LF references', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>one&#32;two&#160;three&#32;four&#10;' +
+            'short line&#10;' +
+            'alpha beta gamma delta</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('one two\u00a0three four\nalpha beta gamma delta');
+    });
+
     it('returns an empty string when no line has enough words', async () => {
       resolveTo('93.184.216.34');
       fetchMock.mockResolvedValue(htmlResponse('<p>too short</p>'));
@@ -318,6 +408,55 @@ describe('loadWebPage', () => {
       const result = await loadWebPage('https://example.com/');
 
       expect(result).toBe('');
+    });
+
+    it.each([
+      [
+        'chinese',
+        '<html><body><nav>首页</nav>' +
+          '<p>2024款Model Y补贴后起售价为24.99万元。</p></body></html>',
+        '2024款Model Y补贴后起售价为24.99万元。',
+      ],
+      [
+        'japanese',
+        '<html><body><nav>ホーム</nav>' +
+          '<p>今月の注文分は4週間後に納車が始まります。</p></body></html>',
+        '今月の注文分は4週間後に納車が始まります。',
+      ],
+    ])(
+      'keeps %s lines, which are written without spaces',
+      async (_, html, expected) => {
+        resolveTo('93.184.216.34');
+        fetchMock.mockResolvedValue(htmlResponse(html));
+
+        expect(await loadWebPage('https://example.com/')).toBe(expected);
+      },
+    );
+
+    it.each([
+      // Each letter of an unspaced script counts as a word.
+      ['本月下单的车辆预计四周后开始交付。', true],
+      ['会员中心', true],
+      ['สวัสดีครับ', true],
+      ['首页', false],
+      ['ホーム', false],
+      ['ﾎｰﾑ', false],
+      ['𠮷𠮟', false],
+      // A full stop or a combining mark after those letters is not a word.
+      ['ホーム。', false],
+      ['你好吗。', false],
+      ['สวัส', false],
+      // Runs between those letters count once if they hold a letter or digit.
+      ['2024款Model', false],
+      ['2024款Model Y价', true],
+      // Punctuation-only tokens in spaced text still count as words.
+      ['- Home -', false],
+      ['- Home - About', true],
+    ])('keeps the line %j: %s', async (line, kept) => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(htmlResponse(`<p>${line}</p>`));
+
+      expect(await loadWebPage('https://example.com/')).toBe(kept ? line : '');
     });
   });
 

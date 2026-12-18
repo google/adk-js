@@ -20,6 +20,7 @@ import {
 } from '../../utils/file_extension_utils.js';
 import {materializeFiles} from '../../utils/file_utils.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
+import {detectSkillScriptErrorInResponse} from './error_detection.js';
 import {safeFormatError} from './log_utils.js';
 import type {SkillToolset} from './skill_toolset.js';
 
@@ -181,6 +182,14 @@ export class RunSkillScriptTool extends BaseTool {
         errorCode: 'EXECUTION_ERROR',
       };
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return (
+      BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR') ??
+      detectSkillScriptErrorInResponse(response)
+    );
   }
 }
 

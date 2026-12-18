@@ -78,10 +78,10 @@ console.log('User-scoped keys only:', userKeys); // ['user:report_theme.json']
 
 ## How it works
 
-1. **Zero-based revision numbering (`saveArtifact`)**: The first save for a given `{appName, userId, sessionId, filename}` tuple (or `{appName, userId, filename}` for user-scoped artifacts) stores revision `0` and returns `0`. Each subsequent save appends the next integer (`1`, `2`, ...) without overwriting prior revisions. `InMemoryArtifactService` and `GcsArtifactService` validate before mutating storage that `artifact` contains valid `inlineData` (with non-nullish `data`), `text`, or `fileData` (with non-empty `fileUri`, and an in-scope `artifact://` URI when `isArtifactRef(artifact)` is true), rejecting invalid inputs with `InputValidationError`; `FileArtifactService` throws `Error` when all three content fields or `fileData.fileUri` are absent. `InMemoryArtifactService` deep-clones stored and returned `Part` and `customMetadata` values (rejecting non-structured-cloneable values with `InputValidationError`) so caller mutations never alter persisted versions.
-2. **Session vs. user namespace (`user:` prefix and optional `sessionId`)**: Filenames that start with `'user:'` (for example, `'user:report_theme.json'`) are stored under the user's namespace (`{appName}/{userId}/user/...`) instead of a single session. When `sessionId` is provided, `listArtifactKeys` merges both the active session's keys and the user's `'user:'`-prefixed keys in lexicographical order, making `'user:'` artifacts readable from every session belonging to that `userId`. When `sessionId` is omitted (`undefined`), `listArtifactKeys({appName, userId})` returns only user-scoped keys across `InMemoryArtifactService`, `GcsArtifactService`, and `FileArtifactService`. For `saveArtifact`, `loadArtifact`, `deleteArtifact`, `listVersions`, `listArtifactVersions`, and `getArtifactVersion`, `InMemoryArtifactService` and `GcsArtifactService` accept an omitted `sessionId` for `'user:'`-prefixed filenames and reject an omitted or empty `sessionId` with `InputValidationError` for session-scoped filenames, whereas `FileArtifactService` stores omitted-`sessionId` artifacts in the user namespace (`users/{userId}/artifacts/`) and rejects an explicit empty string `sessionId: ''` with `InputValidationError`.
-3. **Loading latest or pinned revisions (`loadArtifact`)**: Leaving `version` as `undefined` loads the highest revision number for `filename`. Passing an explicit `version: number` retrieves that historical snapshot. If the artifact or version does not exist, `loadArtifact` resolves to `undefined` (`InMemoryArtifactService` also returns `undefined` for negative or non-integer versions, while `GcsArtifactService` rejects them with `InputValidationError`). On `InMemoryArtifactService` and `GcsArtifactService`, empty text (`{text: ''}`) and explicitly empty non-tombstone `inlineData` (for example `{inlineData: {data: '', mimeType: 'application/pdf'}}`) round-trip as saved, whereas rewind tombstones (`{inlineData: {mimeType: 'application/octet-stream', data: ''}}` with no other fields) resolve to `undefined`.
-4. **Version metadata inspection (`listArtifactVersions`, `getArtifactVersion`)**: `BaseArtifactService` exposes `listArtifactVersions` and `getArtifactVersion`, returning `ArtifactVersion` records carrying `version`, `canonicalUri`, `createTime` (Unix timestamp in milliseconds), `mimeType`, and `customMetadata`. `InMemoryArtifactService` populates `createTime` via `Date.now()` and records `mimeType` for `inlineData`, `text` (`'text/plain'`), and external `fileData` (leaving `mimeType` `undefined` for `artifact://` references). `GcsArtifactService` populates `createTime` from GCS `timeCreated`, strips reserved internal bookkeeping keys (`adkDisplayName`, `adkIsText`, `adkFileUri`, `adkFileMimeType`, and legacy `file_uri`) on save and read, preserves `fileData.displayName`, and resolves `listArtifactVersions` metadata concurrently.
+1. **Zero-based revision numbering (`saveArtifact`)**: The first save for a given `{appName, userId, sessionId, filename}` tuple (or `{appName, userId, filename}` for user-scoped artifacts) stores revision `0` and returns `0`. Each subsequent save appends the next integer (`1`, `2`, ...) without overwriting prior revisions. `InMemoryArtifactService`, `GcsArtifactService`, and `FileArtifactService` validate before mutating storage that `artifact` contains valid `inlineData` (with non-nullish `data`), `text`, or `fileData` (with non-empty `fileUri`, and an in-scope `artifact://` URI when `isArtifactRef(artifact)` is true), rejecting invalid inputs with `InputValidationError`. `FileArtifactService` reserves each version atomically through an exclusive `.{version}.pending` staging directory before renaming it to `{version}`, discarding failed writes without publishing partial versions, and rejects `metadata.json` filenames and `versions` path segments on `saveArtifact` with `InputValidationError`. `InMemoryArtifactService` deep-clones stored and returned `Part` and `customMetadata` values (rejecting non-structured-cloneable values with `InputValidationError`) so caller mutations never alter persisted versions.
+2. **Session vs. user namespace (`user:` prefix and optional `sessionId`)**: Filenames that start with `'user:'` (for example, `'user:report_theme.json'`) are stored under the user's namespace (`apps/{appName}/users/{userId}/artifacts/...` on disk, `{appName}/{userId}/user/...` in GCS) instead of a single session. When `sessionId` is provided, `listArtifactKeys` merges both the active session's keys and the user's `'user:'`-prefixed keys in lexicographical order, making `'user:'` artifacts readable from every session belonging to that `userId`. When `sessionId` is omitted (`undefined`), `listArtifactKeys({appName, userId})` returns only user-scoped keys across `InMemoryArtifactService`, `GcsArtifactService`, and `FileArtifactService`. For `saveArtifact`, `loadArtifact`, `deleteArtifact`, `listVersions`, `listArtifactVersions`, and `getArtifactVersion`, `InMemoryArtifactService` and `GcsArtifactService` accept an omitted `sessionId` for `'user:'`-prefixed filenames and reject an omitted or empty `sessionId` with `InputValidationError` for session-scoped filenames, whereas `FileArtifactService` stores omitted-`sessionId` artifacts in the app-scoped user namespace (`apps/{appName}/users/{userId}/artifacts/`) and rejects an explicit empty string `sessionId: ''` with `InputValidationError`.
+3. **Loading latest or pinned revisions (`loadArtifact`)**: Leaving `version` as `undefined` loads the highest revision number for `filename`. Passing an explicit `version: number` retrieves that historical snapshot. If the artifact or version does not exist, `loadArtifact` resolves to `undefined` (`InMemoryArtifactService` and `FileArtifactService` also return `undefined` for negative or non-integer versions, while `GcsArtifactService` rejects them with `InputValidationError`). Across `InMemoryArtifactService`, `GcsArtifactService`, and `FileArtifactService`, empty text (`{text: ''}`) and explicitly empty non-tombstone `inlineData` (for example `{inlineData: {data: '', mimeType: 'application/pdf'}}`) round-trip as saved, `inlineData.displayName` and `fileData.displayName` are preserved, and rewind tombstones (`{inlineData: {mimeType: 'application/octet-stream', data: ''}}` with no other fields) resolve to `undefined`. `FileArtifactService` decodes text payloads with strict UTF-8 and returns `undefined` when corrupted metadata leaves a binary payload unreadable as UTF-8.
+4. **Version metadata inspection (`listArtifactVersions`, `getArtifactVersion`)**: `BaseArtifactService` exposes `listArtifactVersions` and `getArtifactVersion`, returning `ArtifactVersion` records carrying `version`, `canonicalUri`, `createTime` (Unix timestamp in milliseconds), `mimeType`, and `customMetadata`. `InMemoryArtifactService` populates `createTime` via `Date.now()` and records `mimeType` for `inlineData`, `text` (`'text/plain'`), and external `fileData` (leaving `mimeType` `undefined` for `artifact://` references). `FileArtifactService` writes compact single-line camelCase `metadata.json` with `createTime` (`Date.now()`), defaults `customMetadata` to `{}`, derives `file://` `canonicalUri` from storage layout on read, and resolves `listArtifactVersions` metadata concurrently. `GcsArtifactService` populates `createTime` from GCS `timeCreated`, strips reserved internal bookkeeping keys (`adkDisplayName`, `adkIsText`, `adkFileUri`, `adkFileMimeType`, and legacy `file_uri`) on save and read, preserves `fileData.displayName`, and resolves `listArtifactVersions` metadata concurrently.
 5. **Session-scoped delegation (`ctx.artifactService`)**: When `Runner` constructs an `InvocationContext`, it wraps the configured `BaseArtifactService` in a `ScopedArtifactService` implementing `SessionArtifactService` (identifiable via `isSessionArtifactService`). Inside `BaseAgent.runAsyncImpl` or tool callbacks, callers pass `{filename, artifact, customMetadata?}` to `ctx.artifactService.saveArtifact(...)` without repeating `appName`, `userId`, or `sessionId`, and then record `{[filename]: revision}` on `EventActions.artifactDelta`.
 
 ## Configuration options
@@ -152,7 +152,7 @@ console.log('User-scoped keys only:', userKeys); // ['user:report_theme.json']
 
 ### Referencing existing artifacts with `artifact://` URIs
 
-Use `getArtifactUri`, `isArtifactRef`, and `parseArtifactUri` to store an alias pointing to an existing artifact version instead of duplicating its payload. `InMemoryArtifactService` and `GcsArtifactService` validate scope on `saveArtifact` (`appName`, `userId`, and `sessionId` for session-scoped URIs) and dereference chains recursively on `loadArtifact` up to 5 hops, throwing `InputValidationError` on scope escapes or cycles.
+Use `getArtifactUri`, `isArtifactRef`, and `parseArtifactUri` to store an alias pointing to an existing artifact version instead of duplicating its payload. `InMemoryArtifactService`, `FileArtifactService`, and `GcsArtifactService` validate scope on `saveArtifact` (`appName`, `userId`, and `sessionId` for session-scoped URIs) and dereference chains recursively on `loadArtifact` up to 5 hops, throwing `InputValidationError` on scope escapes or cycles.
 
 ```ts
 import {
@@ -187,6 +187,36 @@ await service.saveArtifact({
 
 const resolved = await service.loadArtifact({...scope, filename: 'alias.txt'});
 console.log(resolved?.text); // 'Shared content'
+```
+
+### Persisting artifacts locally with `FileArtifactService`
+
+Use `FileArtifactService` when artifact revisions and metadata must survive process restarts on local disk, organized under `apps/{appName}/users/{userId}/`.
+
+```ts
+import {FileArtifactService} from '@google/adk';
+
+const fileStore = new FileArtifactService('/tmp/adk-artifacts');
+const scope = {appName: 'reportingApp', userId: 'user-1', sessionId: 'sess-1'};
+
+await fileStore.saveArtifact({
+  ...scope,
+  filename: 'summary.md',
+  artifact: {text: '# Summary\nPersisted on disk.'},
+  customMetadata: {format: 'markdown'},
+});
+
+const reloaded = await new FileArtifactService(
+  '/tmp/adk-artifacts',
+).loadArtifact({
+  ...scope,
+  filename: 'summary.md',
+});
+const meta = await fileStore.getArtifactVersion({
+  ...scope,
+  filename: 'summary.md',
+});
+console.log(reloaded?.text, meta?.createTime, meta?.canonicalUri);
 ```
 
 ### Selecting a backend from a URI with `getArtifactServiceFromUri`
@@ -250,7 +280,7 @@ export class ReportWriterAgent extends BaseAgent {
 ## Limitations
 
 - **`GcsArtifactService` optional peer dependency and metadata handling**: `GcsArtifactService` dynamically imports `@google-cloud/storage` on first bucket access via `loadOptionalPeer`. Install `@google-cloud/storage` in projects that use `GcsArtifactService` or `gs://` URIs. `GcsArtifactService` stringifies `customMetadata` values (`String(value)`) and strips internal bookkeeping keys (`adkDisplayName`, `adkIsText`, `adkFileUri`, `adkFileMimeType`, and `file_uri`) on save and read.
-- **`FileArtifactService` lexical path validation and metadata scope**: `FileArtifactService` validates `userId` and `sessionId` against `SAFE_SEGMENT_RE` (`^[a-zA-Z0-9_@-][a-zA-Z0-9_.@-]{0,255}$`) and rejects filenames that resolve outside the target scope directory (`assertInsideRoot`). This check is a lexical path guard (`path.resolve` / `path.relative`), not an OS-level sandbox against symlinks or concurrent filesystem modification. `FileArtifactService` stores `fileData` URI pointers directly without dereferencing `artifact://` references and does not populate `createTime`.
+- **`FileArtifactService` path validation, layout isolation, and deletion semantics**: `FileArtifactService` validates `appName`, `userId`, and `sessionId` as single safe segments (forbidding `/`, `\`, `..`, empty/whitespace values, and control characters), rejects traversal/absolute/drive/UNC filenames and reserved `metadata.json` / `versions` names on `saveArtifact` with `InputValidationError`, and resolves paths with `realpath` containment checks. This containment check is not a kernel sandbox: it does not prevent TOCTOU races, hardlinks, or bind mounts. Pre-existing unscoped `root/users/{userId}/...` trees cannot be attributed to a single application and are neither read nor deleted. To migrate data from an earlier single-app root directory, move `users/` into `apps/{appName}/users/`. `deleteArtifact` deletes only the target artifact's `versions/` directory and prunes empty parents, preserving nested artifacts (such as keeping `doc/nested` when deleting `doc`) while propagating filesystem permission errors.
 - **Deletion removes all revisions**: `deleteArtifact` deletes the entire revision history of `filename` in the target scope; individual historical versions cannot be deleted selectively.
 
 ## Related samples

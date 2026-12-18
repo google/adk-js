@@ -423,4 +423,205 @@ describe('LiveRequestQueue bounded capacity and backpressure', () => {
     await expect(parked1).resolves.toEqual({close: true});
     await expect(parked2).resolves.toEqual({close: true});
   });
+
+  it('rejects invalid reservation byteLength values with RangeError', () => {
+    const queue = new LiveRequestQueue({maxBytes: 64});
+    for (const badBytes of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => queue.tryReserve(badBytes)).toThrow(RangeError);
+      expect(() => queue.releaseReservation(badBytes)).toThrow(RangeError);
+      expect(() => queue.commitReservation({}, badBytes)).toThrow(RangeError);
+    }
+  });
+
+  it('enforces combined queued and reserved capacity against maxSize and maxBytes', async () => {
+    const countQueue = new LiveRequestQueue({maxSize: 3});
+    expect(countQueue.trySend({content: createUserContent('q1')})).toBe(true);
+    expect(countQueue.tryReserve(10)).toBe(true);
+    expect(countQueue.tryReserve(10)).toBe(true);
+    expect(countQueue.trySend({content: createUserContent('over-send')})).toBe(
+      false,
+    );
+    expect(countQueue.tryReserve(10)).toBe(false);
+
+    countQueue.releaseReservation(10);
+    expect(countQueue.trySend({content: createUserContent('q2')})).toBe(true);
+    expect(countQueue.tryReserve(10)).toBe(false);
+    expect(
+      countQueue.commitReservation({content: createUserContent('c1')}, 10),
+    ).toBe(true);
+
+    await expect(countQueue.get()).resolves.toEqual({
+      content: createUserContent('q1'),
+    });
+    await expect(countQueue.get()).resolves.toEqual({
+      content: createUserContent('q2'),
+    });
+    await expect(countQueue.get()).resolves.toEqual({
+      content: createUserContent('c1'),
+    });
+
+    const byteQueue = new LiveRequestQueue({maxBytes: 100});
+    expect(byteQueue.trySend({content: createUserContent('b1')}, 40)).toBe(
+      true,
+    );
+    expect(byteQueue.tryReserve(50)).toBe(true);
+    expect(byteQueue.trySend({content: createUserContent('b2')}, 11)).toBe(
+      false,
+    );
+    expect(byteQueue.tryReserve(11)).toBe(false);
+    expect(byteQueue.tryReserve(10)).toBe(true);
+
+    byteQueue.releaseReservation(10);
+    expect(
+      byteQueue.commitReservation({content: createUserContent('b-commit')}, 50),
+    ).toBe(true);
+    expect(byteQueue.trySend({content: createUserContent('b-fit')}, 10)).toBe(
+      true,
+    );
+    expect(byteQueue.trySend({content: createUserContent('b-over')}, 1)).toBe(
+      false,
+    );
+  });
+
+  it('pauses on tryReserve and commits into buffer without spurious resume/pause flapping', async () => {
+    let pauseCount = 0;
+    let resumeCount = 0;
+    const queue = new LiveRequestQueue({
+      maxSize: 4,
+      maxBytes: 200,
+      highWaterMark: 2,
+      lowWaterMark: 1,
+      highWaterBytes: 100,
+      lowWaterBytes: 50,
+      onPause: () => pauseCount++,
+      onResume: () => resumeCount++,
+    });
+
+    // Single reservation hitting highWaterBytes committed into the buffer must
+    // not dip to 0 bytes and trigger a spurious onResume -> onPause flap.
+    expect(queue.tryReserve(100)).toBe(true);
+    expect(pauseCount).toBe(1);
+    expect(resumeCount).toBe(0);
+    expect(
+      queue.commitReservation({content: createUserContent('r0')}, 100),
+    ).toBe(true);
+    expect(pauseCount).toBe(1);
+    expect(resumeCount).toBe(0);
+    await expect(queue.get()).resolves.toEqual({
+      content: createUserContent('r0'),
+    });
+    expect(resumeCount).toBe(1);
+
+    expect(queue.tryReserve(60)).toBe(true);
+    expect(pauseCount).toBe(1);
+    expect(queue.tryReserve(60)).toBe(true);
+    expect(pauseCount).toBe(2);
+    expect(resumeCount).toBe(1);
+
+    // Committing into the buffer keeps total count/bytes unchanged: zero flap.
+    expect(
+      queue.commitReservation({content: createUserContent('r1')}, 60),
+    ).toBe(true);
+    expect(pauseCount).toBe(2);
+    expect(resumeCount).toBe(1);
+
+    // Releasing the second reservation drops total to 1 item / 60 bytes (> 50 lowWaterBytes): still paused.
+    queue.releaseReservation(60);
+    expect(resumeCount).toBe(1);
+
+    // Draining the buffered entry via get() drops to 0 items / 0 bytes: resumes once.
+    await expect(queue.get()).resolves.toEqual({
+      content: createUserContent('r1'),
+    });
+    expect(pauseCount).toBe(2);
+    expect(resumeCount).toBe(2);
+
+    // Direct delivery on commitReservation to a parked get() waiter resumes once.
+    expect(queue.tryReserve(100)).toBe(true);
+    expect(pauseCount).toBe(3);
+    const parked = queue.get();
+    expect(
+      queue.commitReservation({content: createUserContent('direct')}, 100),
+    ).toBe(true);
+    await expect(parked).resolves.toEqual({
+      content: createUserContent('direct'),
+    });
+    expect(pauseCount).toBe(3);
+    expect(resumeCount).toBe(3);
+
+    // Releasing a reservation directly below low-water resumes once.
+    expect(queue.tryReserve(100)).toBe(true);
+    expect(pauseCount).toBe(4);
+    queue.releaseReservation(100);
+    expect(resumeCount).toBe(4);
+  });
+
+  it('does not fire onResume on buffered commitReservation when lowWater equals highWater', async () => {
+    let pauseCount = 0;
+    let resumeCount = 0;
+    const queue = new LiveRequestQueue({
+      maxSize: 2,
+      maxBytes: 100,
+      highWaterMark: 1,
+      lowWaterMark: 1,
+      highWaterBytes: 50,
+      lowWaterBytes: 50,
+      onPause: () => pauseCount++,
+      onResume: () => resumeCount++,
+    });
+
+    expect(queue.tryReserve(50)).toBe(true);
+    expect(pauseCount).toBe(1);
+    expect(resumeCount).toBe(0);
+
+    // Committing into the buffer keeps load at the high-water threshold, so
+    // the queue must stay paused even though lowWater === highWater.
+    expect(
+      queue.commitReservation({content: createUserContent('buffered')}, 50),
+    ).toBe(true);
+    expect(pauseCount).toBe(1);
+    expect(resumeCount).toBe(0);
+
+    await expect(queue.get()).resolves.toEqual({
+      content: createUserContent('buffered'),
+    });
+    expect(resumeCount).toBe(1);
+  });
+
+  it('handles commitReservation errors, close(), and clearAndClose() reservation cleanup safely', () => {
+    let resumeCount = 0;
+    const queue = new LiveRequestQueue({
+      maxSize: 4,
+      highWaterMark: 1,
+      onResume: () => resumeCount++,
+    });
+
+    expect(() =>
+      queue.commitReservation({content: createUserContent('none')}, 10),
+    ).toThrow(
+      'Cannot commit a LiveRequestQueue reservation when none is active.',
+    );
+
+    expect(queue.tryReserve(10)).toBe(true);
+    queue.close();
+    expect(queue.tryReserve(10)).toBe(false);
+    expect(
+      queue.commitReservation({content: createUserContent('after-close')}, 10),
+    ).toBe(false);
+    expect(resumeCount).toBe(0);
+
+    const clearedQueue = new LiveRequestQueue({
+      maxSize: 4,
+      highWaterMark: 1,
+      onResume: () => resumeCount++,
+    });
+    expect(clearedQueue.tryReserve(20)).toBe(true);
+    clearedQueue.clearAndClose();
+    // Subsequent releaseReservation and commitReservation are safe no-ops without firing onResume.
+    expect(() => clearedQueue.releaseReservation(20)).not.toThrow();
+    expect(
+      clearedQueue.commitReservation({content: createUserContent('after')}, 20),
+    ).toBe(false);
+    expect(resumeCount).toBe(0);
+  });
 });

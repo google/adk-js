@@ -4,8 +4,9 @@ A plugin in the Agent Development Kit (ADK) is a class that observes or changes 
 
 The package exports these parts:
 
-- `BasePlugin` - The abstract base class. Each callback has a default implementation that does nothing, so a plugin overrides only the callbacks it needs.
-- `PluginManager` - Holds the registered plugins of a runner and calls each callback on them in registration order.
+- `BasePlugin` - The abstract base class. Each callback and `close()` has a default implementation that does nothing, so a plugin overrides only the hooks it needs.
+- `PluginManager` - Holds the registered plugins of a runner, calls each callback on them in registration order, and closes them concurrently on shutdown.
+- `PluginManagerOptions` - Optional `plugins` list and `closeTimeoutMs` configuration for `PluginManager`.
 - `PluginCallbackName` - A string-literal union of the `BasePlugin` callback method names that `PluginManager` calls.
 
 ## Introduction
@@ -134,13 +135,18 @@ A callback can also change its input in place, for example add text to `llmReque
 
 ### `PluginManager` members
 
-| Member                        | Description                                                                                            |
-| :---------------------------- | :----------------------------------------------------------------------------------------------------- |
-| `new PluginManager(plugins?)` | Registers each plugin of the optional array, in order.                                                 |
-| `registerPlugin(plugin)`      | Adds a plugin after the registered plugins. Throws for a duplicate instance or a duplicate name.       |
-| `getPlugin(pluginName)`       | Returns the plugin with that name, or `undefined`.                                                     |
-| `hasPlugins`                  | `true` when one plugin or more is registered.                                                          |
-| `run...` methods              | One method for each callback, for example `runBeforeToolCallback`. ADK calls them; you usually do not. |
+| Member                                                                 | Description                                                                                                                                                                                                                             |
+| :--------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new PluginManager(plugins?, options?)` / `new PluginManager(options)` | Accepts a `BasePlugin[]`, a `PluginManagerOptions` (`{plugins?, closeTimeoutMs?}`), or `(plugins, {closeTimeoutMs?})`. `closeTimeoutMs` defaults to `5000` ms; a non-positive, non-finite, or `> 2147483647` value throws `RangeError`. |
+| `registerPlugin(plugin)`                                               | Adds a plugin after the registered plugins. Throws for a duplicate instance or a duplicate name.                                                                                                                                        |
+| `getPlugin(pluginName)`                                                | Returns the plugin with that name, or `undefined`.                                                                                                                                                                                      |
+| `getPlugins()`                                                         | Returns a shallow copy of all registered plugins in registration order.                                                                                                                                                                 |
+| `hasPlugins`                                                           | `true` when one plugin or more is registered.                                                                                                                                                                                           |
+| `setSkipClosingPlugins(value)`                                         | When `true`, `close()` is a no-op so shared plugins owned by another component stay open. Pass `false` to re-enable closing.                                                                                                            |
+| `close()`                                                              | Concurrently calls `close()` on all registered plugins within `closeTimeoutMs`, logs individual timeouts or errors, and throws a summarizing `Error` if any plugin fails.                                                               |
+| `run...` methods                                                       | One method for each callback, for example `runBeforeToolCallback`. ADK calls them; you usually do not.                                                                                                                                  |
+
+Call `await runner.pluginManager.close()` during application shutdown when plugins hold resources.
 
 ### `ContextFilterPluginOptions`
 
@@ -161,6 +167,51 @@ A callback can also change its input in place, for example add text to `llmReque
 | :-------------------- | :-------- | :--------------------------------- | :-------------------------------------------------------------------------------------------------------------------- |
 | `name`                | `string`  | `'save_files_as_artifacts_plugin'` | The name of the plugin instance.                                                                                      |
 | `attachFileReference` | `boolean` | `true`                             | Attaches a `fileData` reference part when `getArtifactVersion` returns a model-accessible `gs:`/`http:`/`https:` URI. |
+
+### `MultimodalToolResultsPlugin`
+
+`new MultimodalToolResultsPlugin(options?)` lets tools return `@google/genai` `Part` values (a single `Part`, `Part[]`, or the normalized `{results: Part[]}` wrapper) and attaches them to the last non-transient `Content` of the next `LlmRequest` in `beforeModelCallback`. It returns `undefined` from `afterToolCallback` so subsequent plugins and agent callbacks continue running, and leaves saved parts pending when `llmRequest.contents` is empty.
+
+The package exports `MultimodalToolResultsPlugin`, `MultimodalToolResultsPluginOptions`, and `MultimodalToolResultsRetention` (`'next_model_call' | 'session'`).
+
+Because `@google/genai` `Part` values are plain objects at runtime, the plugin identifies parts by shape: any plain object (or `{results: [...]}` array of plain objects) whose keys are all valid `Part` fields — for example `{text: '...'}` or `{results: [{text: '...'}]}` — is captured and appended next to the function response (and retained across turns in `'session'` mode). Ordinary non-media tool results should include at least one non-`Part` field if they should not be captured.
+
+| Option      | Type                             | Default                            | Description                                                                                                                                                                                                                                                                                       |
+| :---------- | :------------------------------- | :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`      | `string`                         | `'multimodal_tool_results_plugin'` | The name of the plugin instance.                                                                                                                                                                                                                                                                  |
+| `retention` | `MultimodalToolResultsRetention` | `'next_model_call'`                | `'next_model_call'` attaches saved parts once and clears them. `'session'` retains non-`inlineData` parts (`fileData`, `text`, etc.) across turns (replacing prior turns on a new invocation), keeps `inlineData` one-shot, and deduplicates structurally. Unsupported values throw `RangeError`. |
+
+```ts
+import type {Part} from '@google/genai';
+import {
+  FunctionTool,
+  InMemoryRunner,
+  LlmAgent,
+  MultimodalToolResultsPlugin,
+} from '@google/adk';
+import {z} from 'zod';
+
+const fetchChart = new FunctionTool({
+  name: 'fetchChart',
+  description: 'Returns a chart reference part.',
+  parameters: z.object({uri: z.string()}),
+  execute: ({uri}): Part[] => [
+    {fileData: {fileUri: uri, mimeType: 'image/png'}},
+  ],
+});
+
+const chartAgent = new LlmAgent({
+  name: 'chartAssistant',
+  model: 'gemini-flash-latest',
+  tools: [fetchChart],
+});
+
+const chartRunner = new InMemoryRunner({
+  agent: chartAgent,
+  appName: 'multimodalApp',
+  plugins: [new MultimodalToolResultsPlugin({retention: 'session'})],
+});
+```
 
 ### `LoggingPluginOptions` and `toolResultClassification`
 
@@ -320,6 +371,7 @@ countCall('beforeToolCallback');
 `@google/adk` exports plugins that are ready to use. Each one extends `BasePlugin`:
 
 - `ContextFilterPlugin` (`ContextFilterPluginOptions`) - Trims older invocations or applies a custom content filter in `beforeModelCallback` without orphaning tool call/response pairs or framework-injected instructions and artifacts.
+- `MultimodalToolResultsPlugin` (`MultimodalToolResultsPluginOptions`, `MultimodalToolResultsRetention`) - Captures `Part`, `Part[]`, or `{results: Part[]}` tool outputs and attaches them to outgoing model requests for one model call or across turns.
 - `SaveFilesAsArtifactsPlugin` (`SaveFilesAsArtifactsPluginOptions`) - Saves `inlineData` uploads from user messages as artifacts, attaches optional `fileData` references, and flushes `actions.artifactDelta` on agent start (preferred over deprecated `RunConfig.saveInputBlobsAsArtifacts`).
 - `LoggingPlugin` (`LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`) - Logs the user message, the agent runs, the model requests and responses (including `finishReason`), the tool calls and tool result errors, and the events (including workflow `nodeInfo` paths, outputs and node errors).
 - `DebugLoggingPlugin` - Records the same interactions in detail for each invocation. It is in the Node.js entry point only.
@@ -340,4 +392,4 @@ countCall('beforeToolCallback');
 
 ## Related samples
 
-- [`samples/plugins/`](../../../samples/plugins/README.md) - Runnable `hello_world` agent registering `CountInvocationPlugin`, `GlobalInstructionPlugin`, `ReflectAndRetryToolPlugin`, `ContextFilterPlugin`, and `SaveFilesAsArtifactsPlugin`.
+- [`samples/plugins/`](../../../samples/plugins/README.md) - Runnable `hello_world` agent registering `CountInvocationPlugin` (with `close()`), `GlobalInstructionPlugin`, `ReflectAndRetryToolPlugin`, `ContextFilterPlugin`, and `SaveFilesAsArtifactsPlugin`, and calling `runner.pluginManager.close()` on exit.

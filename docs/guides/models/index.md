@@ -110,6 +110,10 @@ Pass a `GeminiParams` object to `new Gemini(...)` when you need custom credentia
 | `speechConfig`       | `SpeechConfig`           | `undefined`          | Per-agent speech configuration for live connections, overriding request-level `speechConfig`.    |
 | `useInteractionsApi` | `boolean`                | `false`              | Sends requests through the stateful Interactions API instead of `generateContent`.               |
 
+### Error handling
+
+`Gemini.generateContentAsync` (and subclasses `ApigeeLlm` and `Gemma`) intercepts HTTP 429 (`RESOURCE_EXHAUSTED`) `@google/genai` API errors (`ApiError` from `generateContent` and `RateLimitError` when `useInteractionsApi` is enabled) and rethrows an `ApiError` subclass with `status: 429`, `cause` set to the original error, and a link to the 429 mitigation guide prepended to `message`. Errors with any other status propagate unchanged.
+
 ### Gemma options
 
 `Gemma` adapts Gemma 3 models on the Gemini API by moving `systemInstruction` and `config.tools` function declarations into user prompt text, converting `functionCall` and `functionResponse` history parts to text, and parsing inline JSON (`GemmaFunctionCallModel`) from completed responses back into `functionCall` parts. Pass a `GemmaParams` object to `new Gemma(...)` when configuring options directly:
@@ -154,6 +158,8 @@ With streaming on, `Gemini` yields each text chunk as a partial response, and th
 `connect` returns a `BaseLlmConnection` for bidirectional streaming. `receive()` on a `Gemini` connection yields the messages of one turn and ends after the message that completes the turn. Call `receive()` again for the next turn. `LlmAgent` does this for you in `runLive`: it calls `receive()` again until a call yields nothing.
 
 When the model is interrupted, the connection yields the text it has so far, and then always yields a response with `interrupted: true`.
+
+`Gemini.connect` logs the target model and backend at `info` level and logs sanitized live connection metadata (`contents` count, `responseModalities`, and `liveConnectConfig` with `httpOptions`, `abortSignal`, and inline binary payloads omitted or redacted) at `debug` level. `GeminiLlmConnection.sendHistory` and `sendContent` redact inline binary payloads in debug logs, and `GeminiLlmConnection.sendRealtime` omits raw binary blob payloads from debug logs.
 
 `Gemini.connect` forwards `llmRequest.liveConnectConfig`, including `sessionResumption`, to the live session. Configuring `speechConfig` on `new Gemini(...)` or `new ApigeeLlm(...)` sets per-agent voice and speech options for live connections and overrides `llmRequest.liveConnectConfig.speechConfig` when set, while leaving `speechConfig` `undefined` preserves request-level settings such as `RunConfig.speechConfig`. On the Gemini API backend, `Gemini.connect` removes `sessionResumption.transparent` because only Vertex AI supports transparent resumption. Whenever the server sends `usageMetadata`, `receive()` yields an `LlmResponse` whose `usageMetadata` maps Live API `responseTokenCount` and `responseTokensDetails` to `candidatesTokenCount` and `candidatesTokensDetails`. Whenever the server sends `sessionResumptionUpdate`, `receive()` on the returned `BaseLlmConnection` yields an `LlmResponse` with `liveSessionResumptionUpdate`. Pass `newHandle` in `liveConnectConfig.sessionResumption.handle` on the next `connect` call to resume a live session. When the server plans to close the connection, `receive()` yields an `LlmResponse` with `goAway` so the caller can reconnect.
 

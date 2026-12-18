@@ -64,14 +64,25 @@ const OPTIONAL_SUBSYSTEM_PEERS = [
   'express',
 ];
 
+/**
+ * Lightweight OpenTelemetry API packages declared as non-optional peers so
+ * npm 7+ hoists a single global singleton registry shared with the host app.
+ */
+const REQUIRED_SINGLETON_PEERS = new Set([
+  '@opentelemetry/api',
+  '@opentelemetry/api-logs',
+]);
+const optionalPeers = Object.keys(pkg.peerDependencies).filter(
+  (peer) => !REQUIRED_SINGLETON_PEERS.has(peer),
+);
+
+const SEMVER_RANGE_PATTERN = /^[\^~><=]|x|\*/;
+
 describe('core/package.json install weight', () => {
-  it.each(Object.keys(pkg.peerDependencies))(
-    'declares the peer dependency %s optional',
-    (peer) => {
-      // Without this, npm 7+ downloads the peer for every consumer.
-      expect(pkg.peerDependenciesMeta?.[peer]?.optional).toBe(true);
-    },
-  );
+  it.each(optionalPeers)('declares the peer dependency %s optional', (peer) => {
+    // Without this, npm 7+ downloads the peer for every consumer.
+    expect(pkg.peerDependenciesMeta?.[peer]?.optional).toBe(true);
+  });
 
   it.each(OPTIONAL_SUBSYSTEM_PEERS)(
     '%s is an optional peer, not a hard dependency',
@@ -101,7 +112,7 @@ describe('core/package.json install weight', () => {
 
   it('has no peerDependenciesMeta entry without a matching peer', () => {
     expect(Object.keys(pkg.peerDependenciesMeta ?? {}).sort()).toEqual(
-      Object.keys(pkg.peerDependencies).sort(),
+      [...optionalPeers].sort(),
     );
   });
 
@@ -109,8 +120,17 @@ describe('core/package.json install weight', () => {
     'declares the dependency %s with a semver range (%s)',
     (_name, spec) => {
       // Exact version pins prevent npm/Yarn from deduplicating shared packages
-      // (such as `@opentelemetry/api`) across co-consumers.
-      expect(spec).toMatch(/^[\^~><=]|x|\*/);
+      // across co-consumers.
+      expect(spec).toMatch(SEMVER_RANGE_PATTERN);
+    },
+  );
+
+  it.each([...REQUIRED_SINGLETON_PEERS])(
+    'declares the required peer dependency %s with a semver range',
+    (name) => {
+      // Exact version pins prevent npm/Yarn from deduplicating shared singleton
+      // packages (such as `@opentelemetry/api`) across co-consumers.
+      expect(pkg.peerDependencies[name]).toMatch(SEMVER_RANGE_PATTERN);
     },
   );
 

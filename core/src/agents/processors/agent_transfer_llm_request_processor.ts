@@ -8,7 +8,11 @@ import {z} from 'zod';
 import {Event} from '../../events/event.js';
 import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
 import type {BaseTool} from '../../tools/base_tool.js';
+import {EnterpriseWebSearchTool} from '../../tools/enterprise_web_search_tool.js';
 import {FunctionTool} from '../../tools/function_tool.js';
+import {isGoogleSearchTool} from '../../tools/google_search_tool.js';
+import {isVertexAiSearchTool} from '../../tools/vertex_ai_search_tool.js';
+import {supportsBuiltinToolsWithFunctionCalling} from '../../utils/model_name.js';
 import {BaseAgent} from '../base_agent.js';
 import {Context} from '../context.js';
 import {InvocationContext} from '../invocation_context.js';
@@ -110,6 +114,52 @@ export function buildTransferTool(
 }
 
 /**
+ * Returns an error message when `agent` configures a built-in search tool that
+ * cannot be combined with function calling on `model`, or `undefined` when the
+ * configuration is compatible.
+ */
+function getIncompatibleBuiltinToolError(
+  agent: LlmAgent,
+  model: string | undefined,
+): string | undefined {
+  if (!agent.tools?.length || supportsBuiltinToolsWithFunctionCalling(model)) {
+    return undefined;
+  }
+
+  for (const tool of agent.tools) {
+    const isGoogleSearch = isGoogleSearchTool(tool);
+    if (isGoogleSearch || isVertexAiSearchTool(tool)) {
+      if (!tool.bypassMultiToolsLimit) {
+        const toolName = isGoogleSearch
+          ? 'GoogleSearchTool'
+          : 'VertexAiSearchTool';
+        return (
+          `Agent '${agent.name}' has sub-agent transfer targets but is ` +
+          `configured with ${toolName} without bypassMultiToolsLimit: true. ` +
+          'Gemini models before 3.0 do not allow built-in search tools to be ' +
+          'combined with function calling (agent delegation). To enable both ' +
+          'search and sub-agent delegation, use a Gemini 3+ model or set ' +
+          `bypassMultiToolsLimit: true on ${toolName}.`
+        );
+      }
+      continue;
+    }
+
+    if (tool instanceof EnterpriseWebSearchTool) {
+      return (
+        `Agent '${agent.name}' has sub-agent transfer targets but is ` +
+        'configured with EnterpriseWebSearchTool. Gemini models before 3.0 ' +
+        'do not allow EnterpriseWebSearchTool to be combined with function ' +
+        'calling (agent delegation). To enable both, use a Gemini 3+ model ' +
+        'or move EnterpriseWebSearchTool into a sub-agent.'
+      );
+    }
+  }
+
+  return undefined;
+}
+
+/**
  * Augments the {@link LlmRequest} to support agent transfer. When the current
  * agent has reachable transfer targets (sub-agents, peer agents, or a parent
  * agent), this processor registers a `transfer_to_agent` function tool and
@@ -123,6 +173,10 @@ export class AgentTransferLlmRequestProcessor extends BaseLlmRequestProcessor {
    * Appends transfer instructions and registers the `transfer_to_agent` tool
    * when the agent has reachable transfer targets.
    *
+   * On models before Gemini 3.0, throws when the agent combines an unbypassed
+   * built-in search tool with direct sub-agent transfer targets, and skips
+   * transfer setup when only parent or peer targets are reachable.
+   *
    * @param invocationContext - The current invocation context.
    * @param llmRequest - The request to augment with transfer instructions and the transfer tool.
    */
@@ -131,20 +185,29 @@ export class AgentTransferLlmRequestProcessor extends BaseLlmRequestProcessor {
     invocationContext: InvocationContext,
     llmRequest: LlmRequest,
   ): AsyncGenerator<Event, void, void> {
-    if (!isLlmAgent(invocationContext.agent)) {
+    const agent = invocationContext.agent;
+    if (!isLlmAgent(agent)) {
       return;
     }
 
-    const transferTargets = this.getTransferTargets(invocationContext.agent);
+    const transferTargets = this.getTransferTargets(agent);
     if (!transferTargets.length) {
       return;
     }
 
+    const errMsg = getIncompatibleBuiltinToolError(agent, llmRequest.model);
+    if (errMsg) {
+      const hasSubAgentTargets = transferTargets.some((target) =>
+        agent.subAgents.includes(target),
+      );
+      if (hasSubAgentTargets) {
+        throw new Error(errMsg);
+      }
+      return;
+    }
+
     appendInstructions(llmRequest, [
-      this.buildTargetAgentsInstructions(
-        invocationContext.agent,
-        transferTargets,
-      ),
+      this.buildTargetAgentsInstructions(agent, transferTargets),
     ]);
 
     const toolContext = new Context({invocationContext});

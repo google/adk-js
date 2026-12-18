@@ -17,6 +17,10 @@ export type Constructor = new (...args: unknown[]) => any;
  * Decorator to mark classes and methods as experimental.
  * Logs a warning once per item when the class is instantiated or the method is called.
  *
+ * This is the legacy label-only decorator: it warns and never blocks. To gate
+ * a class, method or function behind a feature flag, use `experimental` or
+ * `stable` from `core/src/features/feature_decorator.ts` instead.
+ *
  * Set the `ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS` environment variable to
  * `1`, `true`, `yes` or `on` to silence the warning. A suppressed item still
  * warns once after the variable is cleared.

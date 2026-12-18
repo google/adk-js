@@ -1100,5 +1100,70 @@ describe('MCPToolset', () => {
         pauseContext.actions.requestedToolConfirmations['fc-prefixed-1']?.hint,
       ).toContain('ops_test-tool()');
     });
+
+    it('forwards includeOutputSchema to discovered tools and omits empty outputSchema objects', async () => {
+      const oversizedOutputSchema: NonNullable<Tool['outputSchema']> = {
+        type: 'object',
+        properties: {
+          payload: {type: 'string', description: 'a'.repeat(17000)},
+        },
+      };
+      const mockListTools = () =>
+        vi.fn().mockResolvedValue({
+          tools: [
+            {
+              name: 'largeTool',
+              description: 'Tool with oversized output schema',
+              inputSchema: {type: 'object', properties: {}},
+              outputSchema: oversizedOutputSchema,
+            },
+            {
+              name: 'emptyOutputTool',
+              description: 'Tool with empty output schema',
+              inputSchema: {type: 'object', properties: {}},
+              outputSchema: {},
+            },
+          ],
+        });
+
+      vi.mocked(Client)
+        .mockImplementationOnce(function () {
+          return {
+            connect: noop(),
+            close: noop(),
+            listTools: mockListTools(),
+          } as unknown as Client;
+        })
+        .mockImplementationOnce(function () {
+          return {
+            connect: noop(),
+            close: noop(),
+            listTools: mockListTools(),
+          } as unknown as Client;
+        });
+
+      const includedTools = await new McpToolset({
+        connectionParams: stdioParams,
+        includeOutputSchema: true,
+      }).getTools();
+      expect(includedTools[0]?._getDeclaration()?.responseJsonSchema).toEqual(
+        oversizedOutputSchema,
+      );
+      const emptyDecl = includedTools[1]?._getDeclaration();
+      expect(emptyDecl).toBeDefined();
+      expect(
+        emptyDecl ? Object.hasOwn(emptyDecl, 'responseJsonSchema') : true,
+      ).toBe(false);
+
+      const excludedTools = await new McpToolset({
+        connectionParams: stdioParams,
+        includeOutputSchema: false,
+      }).getTools();
+      const excludedDecl = excludedTools[0]?._getDeclaration();
+      expect(excludedDecl).toBeDefined();
+      expect(
+        excludedDecl ? Object.hasOwn(excludedDecl, 'responseJsonSchema') : true,
+      ).toBe(false);
+    });
   });
 });

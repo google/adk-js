@@ -1090,6 +1090,74 @@ describe('Claude conversion helpers', () => {
       });
     });
 
+    it.each<{
+      name: string;
+      response: Record<string, unknown>;
+      expectedContent: string;
+    }>([
+      {
+        name: 'extracts text from a single MCP content array entry',
+        response: {
+          content: [{type: 'text', text: '{"name":"root","children":[]}'}],
+        },
+        expectedContent: '{"name":"root","children":[]}',
+      },
+      {
+        name: 'joins multiple text items in response.content with newlines',
+        response: {
+          content: [
+            {type: 'text', text: 'First part'},
+            {type: 'text', text: 'Second part'},
+          ],
+        },
+        expectedContent: 'First part\nSecond part',
+      },
+      {
+        name: 'serializes non-text objects and primitives in response.content as JSON',
+        response: {
+          content: [
+            {type: 'text', text: 'Header'},
+            {type: 'image', mimeType: 'image/png'},
+            'plain line',
+            42,
+            true,
+          ],
+        },
+        expectedContent:
+          'Header\n{"type":"image","mimeType":"image/png"}\nplain line\n42\ntrue',
+      },
+      {
+        name: 'passes non-empty string response.content through verbatim',
+        response: {content: 'Direct string result', status: 'ok'},
+        expectedContent: 'Direct string result',
+      },
+      {
+        name: 'falls through to JSON when response.content is an empty string',
+        response: {content: ''},
+        expectedContent: '{"content":""}',
+      },
+      {
+        name: 'falls through to JSON when response.content is an empty array with sibling keys',
+        response: {content: [], status: 'empty'},
+        expectedContent: '{"content":[],"status":"empty"}',
+      },
+    ])('$name', ({response, expectedContent}) => {
+      expect(
+        partToMessageBlock({
+          functionResponse: {
+            id: 'toolu-content',
+            name: 'contentTool',
+            response,
+          },
+        }),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: 'toolu-content',
+        content: expectedContent,
+        is_error: false,
+      });
+    });
+
     it('drops a thoughtSignature on a text part', () => {
       expect(partToMessageBlock({text: 'hi', thoughtSignature: 'sig'})).toEqual(
         {
