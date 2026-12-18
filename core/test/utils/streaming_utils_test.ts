@@ -237,6 +237,46 @@ describe('GeminiStreamingResponseAggregator', () => {
         },
       ]);
     });
+
+    it('preserves interleaved thought, text, and function call part order', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode: true,
+      });
+      const callA: FunctionCall = {name: 'getWeather', args: {city: 'Tokyo'}};
+      const callB: FunctionCall = {name: 'getWeather', args: {city: 'NYC'}};
+      const chunks: Part[][] = [
+        [{text: 'Thought 1a. ', thought: true}],
+        [{text: 'Thought 1b.', thought: true}],
+        [{text: 'Checking Tokyo. '}],
+        [{text: 'And New York.'}],
+        [{functionCall: {...callA}}],
+        [{text: 'Thought 2a. ', thought: true}],
+        [{text: 'Thought 2b.', thought: true}],
+        [{functionCall: {...callB}}],
+      ];
+
+      const partials = await process(
+        aggregator,
+        chunks.map((parts, idx) =>
+          createResponse({
+            content: {role: 'model', parts},
+            finishReason:
+              idx === chunks.length - 1 ? FinishReason.STOP : undefined,
+          }),
+        ),
+      );
+
+      expect(partials.map((r) => r.partial)).toEqual(chunks.map(() => true));
+      const finalResponse = aggregator.close();
+      expect(finalResponse?.partial).toBe(false);
+      expect(finalResponse?.content?.parts).toEqual([
+        {text: 'Thought 1a. Thought 1b.', thought: true},
+        {text: 'Checking Tokyo. And New York.'},
+        {functionCall: {...callA, id: 'mocked-fc-id'}},
+        {text: 'Thought 2a. Thought 2b.', thought: true},
+        {functionCall: {...callB, id: 'mocked-fc-id'}},
+      ]);
+    });
   });
 
   describe('Non-Progressive Mode', () => {

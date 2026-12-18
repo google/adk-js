@@ -977,4 +977,60 @@ describe('LlmAgent live transcription events', () => {
       },
     ]);
   });
+
+  it('forwards partial on live transcription events and persists only non-partial events', async () => {
+    const sessionService = new InMemorySessionService();
+    const sessionKey = {
+      appName: APP_NAME,
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+    };
+    await sessionService.createSession(sessionKey);
+    const initialResponses: LlmResponse[] = [
+      {inputTranscription: {text: 'What', finished: false}, partial: true},
+      {inputTranscription: {text: 'What now?', finished: true}, partial: false},
+      {outputTranscription: {text: 'It is', finished: false}, partial: true},
+      {outputTranscription: {text: 'Sunny.', finished: true}, partial: false},
+      {turnComplete: true},
+    ];
+    const runner = new Runner({
+      appName: APP_NAME,
+      agent: new LlmAgent({
+        name: AGENT_NAME,
+        model: new ScriptedLiveLlm({initialResponses}),
+      }),
+      sessionService,
+    });
+    const queue = new LiveRequestQueue();
+    queue.close();
+
+    const events: Event[] = [];
+    for await (const e of runner.runLive({
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+      liveRequestQueue: queue,
+    })) {
+      events.push(e);
+    }
+
+    const toTuple = (e: Event) => [
+      e.author,
+      e.partial,
+      e.inputTranscription?.text ?? e.outputTranscription?.text,
+    ];
+    expect(events.map(toTuple)).toEqual([
+      ['user', true, 'What'],
+      ['user', false, 'What now?'],
+      [AGENT_NAME, true, 'It is'],
+      [AGENT_NAME, false, 'Sunny.'],
+      [AGENT_NAME, undefined, undefined],
+    ]);
+    expect(events[4]?.turnComplete).toBe(true);
+    const session = await sessionService.getSession(sessionKey);
+    expect((session?.events ?? []).map(toTuple)).toEqual([
+      ['user', false, 'What now?'],
+      [AGENT_NAME, false, 'Sunny.'],
+      [AGENT_NAME, undefined, undefined],
+    ]);
+  });
 });
