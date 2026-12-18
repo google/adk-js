@@ -5,6 +5,7 @@
  */
 
 import {
+  ApiError,
   Blob,
   type CallableTool,
   type Content,
@@ -16,6 +17,7 @@ import {
   GoogleGenAI,
   HttpOptions,
   HttpRetryOptions,
+  type LiveConnectConfig,
   LiveServerMessage,
   type Part,
   type PartUnion,
@@ -101,6 +103,39 @@ export interface GeminiParams {
 }
 
 const GEMINI_MODEL_SYMBOL = Symbol.for('google.adk.geminiModel');
+
+/**
+ * Guidance prepended to HTTP 429 (`RESOURCE_EXHAUSTED`) error messages.
+ *
+ * @internal
+ */
+export const RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE =
+  '\nOn how to mitigate this issue, please refer to:\n\nhttps://google.github.io/adk-docs/agents/models/google-gemini/#error-code-429-resource_exhausted\n';
+
+class ResourceExhaustedError extends ApiError {
+  constructor(apiError: Error) {
+    const message = apiError.message
+      ? `${RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE}\n\n${apiError.message}`
+      : RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE;
+    super({message, status: 429});
+    this.name = 'ResourceExhaustedError';
+    this.cause = apiError;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+function rethrowWithResourceExhaustedGuidance(error: unknown): never {
+  if (error instanceof ResourceExhaustedError) {
+    throw error;
+  }
+  if (
+    (error instanceof ApiError && error.status === 429) ||
+    (error instanceof Error && error.name === 'RateLimitError')
+  ) {
+    throw new ResourceExhaustedError(error);
+  }
+  throw error;
+}
 
 /**
  * Type guard to check if an object is an instance of Gemini.
@@ -219,7 +254,15 @@ export class Gemini extends BaseLlm {
   ): AsyncGenerator<LlmResponse, void> {
     await adaptComputerUseRequest(llmRequest);
     if (this.useInteractionsApi) {
-      yield* generateContentViaInteractions(this.apiClient, llmRequest, stream);
+      try {
+        yield* generateContentViaInteractions(
+          this.apiClient,
+          llmRequest,
+          stream,
+        );
+      } catch (error: unknown) {
+        rethrowWithResourceExhaustedGuidance(error);
+      }
       return;
     }
     this.preprocessRequest(llmRequest);
@@ -349,6 +392,8 @@ export class Gemini extends BaseLlm {
         }
         yield llmResponse;
       }
+    } catch (error: unknown) {
+      rethrowWithResourceExhaustedGuidance(error);
     } finally {
       if (!cacheMetadataYielded && createdCacheName && cacheManager) {
         await cacheManager.cleanupCache(createdCacheName);
@@ -498,6 +543,21 @@ export class Gemini extends BaseLlm {
     }
 
     const modelVersion = llmRequest.model ?? this.model;
+    logger.info(
+      `Connecting to live model: ${modelVersion}, backend: ${this.apiBackend}`,
+    );
+    if (isLevelEnabled(LogLevel.DEBUG)) {
+      const responseModalities =
+        liveConnectConfig.responseModalities ??
+        liveConnectConfig.generationConfig?.responseModalities;
+      logger.debug(
+        `Connecting to live with model: ${modelVersion}, contents: ${llmRequest.contents.length}, response modalities: ${safeLogStringify(responseModalities ?? [])}`,
+      );
+      logger.debug(
+        `Live connect config: ${buildLiveConnectConfigLog(liveConnectConfig)}`,
+      );
+    }
+
     const messageQueue = new AsyncQueue<LiveServerMessage>();
 
     const liveSession = await this.liveApiClient.live.connect({
@@ -862,16 +922,19 @@ function buildFunctionDeclarationLog(funcDecl: FunctionDeclaration): string {
   }
   try {
     let paramStr = '{}';
-    if (funcDecl.parameters?.properties) {
+    if (
+      funcDecl.parameters?.properties &&
+      Object.keys(funcDecl.parameters.properties).length > 0
+    ) {
       paramStr = safeLogStringify(funcDecl.parameters.properties);
-    } else if (funcDecl.parametersJsonSchema !== undefined) {
+    } else if (funcDecl.parametersJsonSchema != null) {
       paramStr = safeLogStringify(funcDecl.parametersJsonSchema);
     }
 
     let returnStr = '';
     if (funcDecl.response) {
       returnStr = `-> ${safeLogStringify(funcDecl.response)}`;
-    } else if (funcDecl.responseJsonSchema !== undefined) {
+    } else if (funcDecl.responseJsonSchema != null) {
       returnStr = `-> ${safeLogStringify(funcDecl.responseJsonSchema)}`;
     }
 
@@ -915,6 +978,24 @@ function buildContentLog(content: Content): string {
   }
 }
 
+function redactContentUnionForLog(contentUnion: ContentUnion): unknown {
+  if (typeof contentUnion === 'string') {
+    return contentUnion;
+  }
+  if (Array.isArray(contentUnion)) {
+    return contentUnion.map(redactPartUnionForLog);
+  }
+  if (isContentObject(contentUnion)) {
+    return Array.isArray(contentUnion.parts)
+      ? {
+          ...contentUnion,
+          parts: contentUnion.parts.map(redactPartForLog),
+        }
+      : contentUnion;
+  }
+  return redactPartForLog(contentUnion);
+}
+
 function buildSystemInstructionLog(
   systemInstruction: ContentUnion | undefined,
 ): string {
@@ -925,22 +1006,68 @@ function buildSystemInstructionLog(
     return systemInstruction;
   }
   try {
-    if (Array.isArray(systemInstruction)) {
-      return safeLogStringify(systemInstruction.map(redactPartUnionForLog));
-    }
-    if (isContentObject(systemInstruction)) {
-      const redactedContent: Content = Array.isArray(systemInstruction.parts)
-        ? {
-            ...systemInstruction,
-            parts: systemInstruction.parts.map(redactPartForLog),
-          }
-        : systemInstruction;
-      return safeLogStringify(redactedContent);
-    }
-    return safeLogStringify(redactPartForLog(systemInstruction));
+    return safeLogStringify(redactContentUnionForLog(systemInstruction));
   } catch {
     return '<error building system instruction log>';
   }
+}
+
+type ConfigLogEntryResult =
+  {action: 'skip'} | {action: 'replace'; value: unknown} | {action: 'copy'};
+
+function serializeConfigForLog(
+  config: object | undefined,
+  handleKey?: (key: string) => ConfigLogEntryResult,
+): string {
+  if (!config) {
+    return '{}';
+  }
+  try {
+    const configToLog: Record<string, unknown> = {};
+    for (const key of Object.keys(config)) {
+      if (key === 'httpOptions' || key === 'abortSignal') {
+        continue;
+      }
+      const handled = handleKey?.(key);
+      if (handled?.action === 'skip') {
+        continue;
+      }
+      const value: unknown =
+        handled?.action === 'replace'
+          ? handled.value
+          : Reflect.get(config, key);
+      if (value !== undefined) {
+        Object.defineProperty(configToLog, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    const sanitized = sanitizeForJson(configToLog, {rethrowGetterErrors: true});
+    return JSON.stringify(sanitized) ?? '{}';
+  } catch {
+    return CONFIG_LOG_ERROR;
+  }
+}
+
+function buildLiveConnectConfigLog(
+  liveConnectConfig: LiveConnectConfig,
+): string {
+  return serializeConfigForLog(liveConnectConfig, (key) => {
+    if (key !== 'systemInstruction') {
+      return {action: 'copy'};
+    }
+    const systemInstruction = liveConnectConfig.systemInstruction;
+    return {
+      action: 'replace',
+      value:
+        systemInstruction === undefined || systemInstruction === null
+          ? systemInstruction
+          : redactContentUnionForLog(systemInstruction),
+    };
+  });
 }
 
 function stripFunctionDeclarationsFromTool(tool: ToolUnion): unknown {
@@ -955,62 +1082,28 @@ function buildConfigLog(
   config: GenerateContentConfig | undefined,
   functionDeclToolIndex: number | undefined,
 ): string {
-  if (!config) {
-    return '{}';
-  }
-
-  try {
-    const configToLog: Record<string, unknown> = {};
-    for (const key of Object.keys(config)) {
-      if (
-        key === 'systemInstruction' ||
-        key === 'httpOptions' ||
-        key === 'abortSignal'
-      ) {
-        continue;
-      }
-
-      if (key === 'tools') {
-        const tools = config.tools;
-        if (
-          functionDeclToolIndex === undefined ||
-          !tools ||
-          tools.length === 0
-        ) {
-          continue;
-        }
-        const sanitizedTools = tools.map((tool, idx) =>
-          idx === functionDeclToolIndex
-            ? stripFunctionDeclarationsFromTool(tool)
-            : isCallableTool(tool)
-              ? '[CallableTool]'
-              : tool,
-        );
-        Object.defineProperty(configToLog, 'tools', {
-          value: sanitizedTools,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-        continue;
-      }
-
-      const propValue: unknown = Reflect.get(config, key);
-      if (propValue !== undefined) {
-        Object.defineProperty(configToLog, key, {
-          value: propValue,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
+  return serializeConfigForLog(config, (key) => {
+    if (key === 'systemInstruction') {
+      return {action: 'skip'};
     }
-
-    const sanitized = sanitizeForJson(configToLog, {rethrowGetterErrors: true});
-    return JSON.stringify(sanitized) ?? '{}';
-  } catch {
-    return CONFIG_LOG_ERROR;
-  }
+    if (key !== 'tools') {
+      return {action: 'copy'};
+    }
+    const tools = config?.tools;
+    if (functionDeclToolIndex === undefined || !tools || tools.length === 0) {
+      return {action: 'skip'};
+    }
+    return {
+      action: 'replace',
+      value: tools.map((tool, idx) =>
+        idx === functionDeclToolIndex
+          ? stripFunctionDeclarationsFromTool(tool)
+          : isCallableTool(tool)
+            ? '[CallableTool]'
+            : tool,
+      ),
+    };
+  });
 }
 
 /**

@@ -14,8 +14,9 @@ import {
 
 import {withoutLiveMediaParts} from '../utils/content_utils.js';
 import {LiveResponseAggregator} from '../utils/live_connection_utils.js';
-import {logger} from '../utils/logger.js';
+import {isLevelEnabled, logger, LogLevel} from '../utils/logger.js';
 import {isGemini3xLive, isGeminiLiveTranslate} from '../utils/model_name.js';
+import {stringifyWithRedactedInlineData} from '../utils/redact_inline_data.js';
 
 import {BaseLlmConnection} from './base_llm_connection.js';
 import {LlmResponse} from './llm_response.js';
@@ -50,6 +51,12 @@ export class GeminiLlmConnection implements BaseLlmConnection {
       .filter((content): content is Content => content !== undefined);
 
     if (contents.length > 0) {
+      if (isLevelEnabled(LogLevel.DEBUG)) {
+        logger.debug(
+          'Sending history to live connection:',
+          stringifyWithRedactedInlineData(contents),
+        );
+      }
       const isGemini3x = isGemini3xLive(this.modelVersion);
       this.geminiSession.sendClientContent({
         turns: contents,
@@ -80,12 +87,22 @@ export class GeminiLlmConnection implements BaseLlmConnection {
       const functionResponses = content.parts
         .map((part) => part.functionResponse)
         .filter((fr): fr is FunctionResponse => !!fr);
-      logger.debug('Sending LLM function response:', functionResponses);
+      if (isLevelEnabled(LogLevel.DEBUG)) {
+        logger.debug(
+          'Sending LLM function response:',
+          stringifyWithRedactedInlineData(functionResponses),
+        );
+      }
       this.geminiSession.sendToolResponse({
         functionResponses,
       });
     } else {
-      logger.debug('Sending LLM new content', content);
+      if (isLevelEnabled(LogLevel.DEBUG)) {
+        logger.debug(
+          'Sending LLM new content:',
+          stringifyWithRedactedInlineData(content),
+        );
+      }
       const isGemini3x = isGemini3xLive(this.modelVersion);
       if (isGemini3x && content.parts.length === 1 && content.parts[0].text) {
         logger.debug('Using sendRealtimeInput for Gemini 3.x text input');
@@ -105,7 +122,8 @@ export class GeminiLlmConnection implements BaseLlmConnection {
    * @param blob The blob to send to the model.
    */
   async sendRealtime(blob: Blob): Promise<void> {
-    logger.debug('Sending LLM Blob:', blob);
+    // The blob is binary and can be very large, so omit its payload from logs.
+    logger.debug('Sending LLM Blob.');
     const isGemini3x = isGemini3xLive(this.modelVersion);
     const isNativeAudio = this.modelVersion?.includes('native-audio');
     const isLiveTranslate = isGeminiLiveTranslate(this.modelVersion);
@@ -133,6 +151,7 @@ export class GeminiLlmConnection implements BaseLlmConnection {
    * Sends an activity start signal to the model.
    */
   async sendActivityStart(): Promise<void> {
+    logger.debug('Sending LLM activity start signal.');
     this.geminiSession.sendRealtimeInput({activityStart: {}});
   }
 
@@ -140,6 +159,7 @@ export class GeminiLlmConnection implements BaseLlmConnection {
    * Sends an activity end signal to the model.
    */
   async sendActivityEnd(): Promise<void> {
+    logger.debug('Sending LLM activity end signal.');
     this.geminiSession.sendRealtimeInput({activityEnd: {}});
   }
 
