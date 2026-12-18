@@ -26,6 +26,7 @@ vi.mock('node:fs', async (importOriginal) => {
     closeSync: vi.fn(actual.closeSync),
     lstatSync: vi.fn(actual.lstatSync),
     openSync: vi.fn(actual.openSync),
+    symlinkSync: vi.fn(actual.symlinkSync),
   };
 });
 
@@ -601,6 +602,109 @@ describe('cli/utils/logs', () => {
       expect(content).not.toContain('%(lineno)d');
       expect(content).not.toContain('%(message)s');
     });
+
+    it('writes the tail -F command for the latest symlink to stderr when symlink creation succeeds', () => {
+      const writes = silenceStderr();
+      const subFolder = uniqueSubFolder();
+
+      const logPath = logToTmpFolder({
+        subFolder,
+        logFilePrefix: 'tailSuccess',
+        logFileTimestamp: '20260101_000001',
+      });
+      const latestLink = path.join(
+        path.dirname(logPath),
+        'tailSuccess.latest.log',
+      );
+
+      expect(writes).toContain(`To access latest log: tail -F ${latestLink}\n`);
+    });
+
+    it('falls back to logFilepath on stderr and logs formatted warnings when symlink creation fails', () => {
+      const writes = silenceStderr();
+      const subFolder = uniqueSubFolder();
+      vi.mocked(fs.symlinkSync).mockImplementationOnce(() => {
+        throw Object.assign(new Error('Operation not permitted'), {
+          code: 'EPERM',
+        });
+      });
+
+      const firstPath = logToTmpFolder({
+        subFolder,
+        logFilePrefix: 'tailFail',
+        logFileTimestamp: '20260101_000001',
+      });
+
+      expect(writes).toContain(`To access latest log: tail -F ${firstPath}\n`);
+      const firstContent = fs.readFileSync(firstPath, 'utf-8');
+      expect(firstContent).toContain(
+        'WARNING - Failed to create symlink to latest log: Operation not permitted',
+      );
+
+      vi.mocked(fs.symlinkSync).mockImplementationOnce(() => {
+        throw {code: 'ENOTSUP', detail: 'symlinks unsupported'};
+      });
+
+      const secondPath = logToTmpFolder({
+        subFolder,
+        logFilePrefix: 'tailFail',
+        logFileTimestamp: '20260101_000002',
+      });
+
+      expect(writes).toContain(`To access latest log: tail -F ${secondPath}\n`);
+      const secondContent = fs.readFileSync(secondPath, 'utf-8');
+      expect(secondContent).toContain('WARNING - Failed to create symlink');
+      expect(secondContent).toContain('symlinks unsupported');
+      expect(secondContent).not.toContain('[object Object]');
+    });
+
+    it('preserves an existing regular file at .latest.log and warns instead of overwriting it', () => {
+      const writes = silenceStderr();
+      const subFolder = uniqueSubFolder();
+      const logDir = path.join(os.tmpdir(), subFolder);
+      fs.mkdirSync(logDir, {recursive: true});
+      const latestLink = path.join(logDir, 'preserveRegular.latest.log');
+      fs.writeFileSync(latestLink, 'important-regular-file', 'utf-8');
+
+      const logPath = logToTmpFolder({
+        subFolder,
+        logFilePrefix: 'preserveRegular',
+        logFileTimestamp: '20260101_000001',
+      });
+
+      expect(fs.lstatSync(latestLink).isSymbolicLink()).toBe(false);
+      expect(fs.readFileSync(latestLink, 'utf-8')).toBe(
+        'important-regular-file',
+      );
+      expect(writes).toContain(`To access latest log: tail -F ${logPath}\n`);
+      expect(fs.readFileSync(logPath, 'utf-8')).toContain(
+        `Cannot create symlink for latest log file: file exists at ${latestLink}`,
+      );
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'replaces an existing dangling symlink at .latest.log',
+      () => {
+        const writes = silenceStderr();
+        const subFolder = uniqueSubFolder();
+        const logDir = path.join(os.tmpdir(), subFolder);
+        fs.mkdirSync(logDir, {recursive: true});
+        const latestLink = path.join(logDir, 'danglingLink.latest.log');
+        fs.symlinkSync(path.join(logDir, 'nonexistent.log'), latestLink);
+
+        const logPath = logToTmpFolder({
+          subFolder,
+          logFilePrefix: 'danglingLink',
+          logFileTimestamp: '20260101_000001',
+        });
+
+        expect(fs.lstatSync(latestLink).isSymbolicLink()).toBe(true);
+        expect(fs.realpathSync(latestLink)).toBe(fs.realpathSync(logPath));
+        expect(writes).toContain(
+          `To access latest log: tail -F ${latestLink}\n`,
+        );
+      },
+    );
   });
 
   describe('setupAdkLogger', () => {
