@@ -39,6 +39,7 @@ import {
 } from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {isLevelEnabled, logger, LogLevel} from '../utils/logger.js';
+import {isGemini3OrNewer, isGeminiModel} from '../utils/model_name.js';
 import {GCP_DOMAIN_PREFIX_PATTERN} from '../utils/resource_name_validation.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
@@ -269,6 +270,23 @@ export class Gemini extends BaseLlm {
     this.maybeAppendUserContent(llmRequest);
 
     let requestToSend = llmRequest;
+    const resolvedModel = requestToSend.model ?? this.model;
+    if (
+      this.apiBackend === GoogleLLMVariant.GEMINI_API &&
+      requestToSend.config &&
+      requestToSend.config.toolConfig?.includeServerSideToolInvocations ==
+        null &&
+      mixesServerSideAndFunctionTools(requestToSend.config) &&
+      (!isGeminiModel(resolvedModel) || isGemini3OrNewer(resolvedModel))
+    ) {
+      // Apply the flag to a shallow copy rather than mutating llmRequest.config
+      // in place: Vertex AI rejects includeServerSideToolInvocations, and
+      // RoutedLlm may retry the same request on a Vertex AI fallback model.
+      requestToSend = {
+        ...requestToSend,
+        config: enableServerSideToolInvocations(requestToSend.config),
+      };
+    }
     let cacheMetadata: CacheMetadata | undefined;
     let cacheManager: GeminiContextCacheManager | undefined;
     if (llmRequest.cacheConfig) {
@@ -276,10 +294,10 @@ export class Gemini extends BaseLlm {
       // RoutedLlm still see the unstripped model, systemInstruction, tools, and
       // contents if this model call fails before yielding.
       requestToSend = {
-        ...llmRequest,
-        model: llmRequest.model ?? this.model,
-        contents: [...llmRequest.contents],
-        config: llmRequest.config ? {...llmRequest.config} : undefined,
+        ...requestToSend,
+        model: requestToSend.model ?? this.model,
+        contents: [...requestToSend.contents],
+        config: requestToSend.config ? {...requestToSend.config} : undefined,
       };
       const activeCacheManager = new GeminiContextCacheManager({
         genaiClient: this.apiClient,
@@ -646,6 +664,57 @@ function removeDisplayNameIfPresent(
   if (dataObj && (dataObj as FileData).displayName) {
     (dataObj as FileData).displayName = undefined;
   }
+}
+
+/**
+ * Returns whether `config.tools` declares both a built-in server-side tool and
+ * at least one function declaration.
+ */
+function mixesServerSideAndFunctionTools(
+  config: GenerateContentConfig,
+): boolean {
+  if (!config.tools?.length) {
+    return false;
+  }
+  let hasFunctionDeclarations = false;
+  let hasServerSideTool = false;
+  for (const tool of config.tools) {
+    if (isCallableTool(tool)) {
+      continue;
+    }
+    if (tool.functionDeclarations?.length) {
+      hasFunctionDeclarations = true;
+    }
+    if (
+      tool.googleSearch != null ||
+      tool.googleMaps != null ||
+      tool.urlContext != null ||
+      tool.fileSearch != null ||
+      tool.codeExecution != null
+    ) {
+      hasServerSideTool = true;
+    }
+    if (hasFunctionDeclarations && hasServerSideTool) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns a shallow copy of `config` with
+ * `toolConfig.includeServerSideToolInvocations` set to `true`.
+ */
+function enableServerSideToolInvocations(
+  config: GenerateContentConfig,
+): GenerateContentConfig {
+  return {
+    ...config,
+    toolConfig: {
+      ...(config.toolConfig ?? {}),
+      includeServerSideToolInvocations: true,
+    },
+  };
 }
 
 export function geminiInitParams({
