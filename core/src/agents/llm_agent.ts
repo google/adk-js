@@ -120,6 +120,7 @@ import {
   getTransferTargets,
 } from './processors/agent_transfer_llm_request_processor.js';
 import {
+  applyLiveAffectiveAndProactivityConfig,
   BASIC_LLM_REQUEST_PROCESSOR,
   resolveShouldUseSetModelResponseTool,
 } from './processors/basic_llm_request_processor.js';
@@ -460,21 +461,25 @@ function inheritUnsetModelFields(
 /**
  * Copies the live-relevant fields from the run config onto the live connect
  * config so the model connection is opened with the caller's modalities,
- * speech, transcription, and proactivity settings.
+ * speech, transcription, and model-filtered affective dialog and proactivity
+ * settings.
  */
 const LIVE_KEYS = [
   'responseModalities',
   'speechConfig',
   'realtimeInputConfig',
   'contextWindowCompression',
-  'proactivity',
-  'enableAffectiveDialog',
 ] as const;
 
-function applyLiveRunConfig(
-  runConfig: InvocationContext['runConfig'],
-  llmRequest: LlmRequest,
-): void {
+function applyLiveRunConfig({
+  runConfig,
+  llmRequest,
+  model,
+}: {
+  runConfig: InvocationContext['runConfig'];
+  llmRequest: LlmRequest;
+  model: string | undefined;
+}): void {
   if (!runConfig) return;
   const liveConfig = (llmRequest.liveConnectConfig ??= {});
   for (const k of LIVE_KEYS) {
@@ -482,6 +487,12 @@ function applyLiveRunConfig(
       (liveConfig as Record<string, unknown>)[k] = runConfig[k];
     }
   }
+  applyLiveAffectiveAndProactivityConfig({
+    liveConnectConfig: liveConfig,
+    runConfig,
+    model: llmRequest.model ?? model,
+    preserveWhenUnset: true,
+  });
   if (
     runConfig.outputAudioTranscription != null &&
     shouldIncludeOutputAudioTranscription(
@@ -1930,10 +1941,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       );
     }
 
+    const llm = await this.resolveLlm(invocationContext);
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
+
     // =========================================================================
     // Apply live-only request config from the run config.
     // =========================================================================
-    applyLiveRunConfig(invocationContext.runConfig, llmRequest);
+    applyLiveRunConfig({
+      runConfig: invocationContext.runConfig,
+      llmRequest,
+      model: llm.model,
+    });
 
     // Seed the invocation handle from runConfig.sessionResumption so an
     // initial connect with a caller-provided handle skips history replay and
@@ -1942,11 +1962,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       llmRequest.liveConnectConfig?.sessionResumption?.handle;
     if (!invocationContext.liveSessionResumptionHandle && configuredHandle) {
       invocationContext.liveSessionResumptionHandle = configuredHandle;
-    }
-
-    const llm = await this.resolveLlm(invocationContext);
-    if (invocationContext.abortSignal?.aborted) {
-      return;
     }
     let reconnectAttempts = 0;
 

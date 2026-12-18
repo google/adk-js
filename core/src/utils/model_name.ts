@@ -156,6 +156,65 @@ export function isGemini2OrAbove(modelString: string | undefined): boolean {
 }
 
 /**
+ * Returns whether the model is a Gemini 3.0 or newer model.
+ *
+ * @param modelString Either a simple model name or a path-based model name.
+ * @return `true` if the model is Gemini 3.0 or newer, `false` otherwise.
+ */
+export function isGemini3OrNewer(modelString: string | undefined): boolean {
+  if (!modelString) {
+    return false;
+  }
+  return isGeminiMajorOrNewer(extractModelName(modelString), 3);
+}
+
+/**
+ * Returns whether the model is a Gemini 1.x or 2.x model, including legacy
+ * pre-Gemini-3 unnumbered names.
+ *
+ * @param modelString Either a simple model name or a path-based model name.
+ * @return `true` if the model is a pre-Gemini-3 Gemini model, `false` otherwise.
+ */
+export function isGemini1Or2Model(modelString: string | undefined): boolean {
+  if (!modelString) {
+    return false;
+  }
+  const modelName = extractModelName(modelString);
+  const major = parseGeminiMajorVersion(modelName);
+  if (major !== undefined) {
+    return major === 1 || major === 2;
+  }
+  return PRE_GEMINI_3_UNNUMBERED_NAME_PATTERN.test(modelName);
+}
+
+/**
+ * Returns whether the model accepts built-in tools alongside function
+ * declarations in the same request.
+ *
+ * @param modelString Either a simple model name or a path-based model name.
+ * @return `true` for Gemini 3.0 and newer models, `false` otherwise.
+ */
+export function supportsBuiltinToolsWithFunctionCalling(
+  modelString: string | undefined,
+): boolean {
+  return isGemini3OrNewer(modelString);
+}
+
+function isGeminiLiveTranslateName(modelName: string): boolean {
+  return (
+    modelName.startsWith('gemini-') && modelName.includes('-live-translate')
+  );
+}
+
+function isGeminiLiveMajorOrNewer(modelName: string, major: number): boolean {
+  return (
+    isGeminiMajorOrNewer(modelName, major) &&
+    modelName.includes('-live') &&
+    !isGeminiLiveTranslateName(modelName)
+  );
+}
+
+/**
  * Checks whether the model is a Gemini 3.0 or newer Live model.
  *
  * Matches numbered Gemini 3+ and unnumbered current Live models (such as
@@ -172,12 +231,7 @@ export function isGemini3xLive(modelString: string | undefined): boolean {
   if (!modelString) {
     return false;
   }
-  const modelName = extractModelName(modelString);
-  return (
-    isGeminiMajorOrNewer(modelName, 3) &&
-    modelName.includes('-live') &&
-    !isGeminiLiveTranslate(modelName)
-  );
+  return isGeminiLiveMajorOrNewer(extractModelName(modelString), 3);
 }
 
 /**
@@ -196,21 +250,32 @@ export function isGeminiLiveTranslate(
   if (!modelString) {
     return false;
   }
-  const modelName = extractModelName(modelString);
-  return (
-    modelName.startsWith('gemini-') && modelName.includes('-live-translate')
-  );
+  return isGeminiLiveTranslateName(extractModelName(modelString));
 }
 
 /**
- * Check if the model is a Gemini 3.5 Live Translate model.
+ * Returns whether the model is a Gemini 4.0 or newer Live model, including
+ * unnumbered current Live aliases.
  *
- * Live Translate ids contain "-live" but are translation endpoints rather
- * than conversational Live models, so they must not take the Gemini 3.x Live
- * conversational path. Mirrors adk-python's `is_gemini_3_5_live_translate`.
+ * @param modelString Either a simple model name or a path-based model name.
+ * @return `true` if the model is a Gemini 4.0 or newer Live model, `false` otherwise.
+ */
+export function isGemini4OrNewerLive(modelString: string | undefined): boolean {
+  if (!modelString) {
+    return false;
+  }
+  return isGeminiLiveMajorOrNewer(extractModelName(modelString), 4);
+}
+
+/**
+ * Returns whether the model is a Gemini 3.5 Live Translate model.
  *
- * @param modelString Either a simple model name or path-based model name
- * @return true if it's a Gemini 3.5 Live Translate model, false otherwise.
+ * Live Translate IDs contain `-live` but are translation endpoints rather
+ * than conversational Live models, so they are excluded from the
+ * conversational Live path.
+ *
+ * @param modelString Either a simple model name or a path-based model name.
+ * @return `true` if the model is a Gemini 3.5 Live Translate model, `false` otherwise.
  */
 export function isGemini35LiveTranslate(
   modelString: string | undefined,
