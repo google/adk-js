@@ -14,6 +14,7 @@ import {
   Outcome,
   Part,
   SafetyPolicy,
+  ThinkingLevel,
   Tool,
 } from '@google/genai';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
@@ -55,6 +56,7 @@ export interface ExtendedInteractionSSEEvent extends Omit<
   delta?: {
     type: string;
     text?: string;
+    content?: Interactions.Content;
     name?: string;
     id?: string;
     arguments?: string | Record<string, unknown>;
@@ -255,13 +257,16 @@ export function convertContentToSteps(content: Content): Interactions.Step[] {
             },
           } as Interactions.CodeExecutionCallStep);
         } else if (part.thought) {
-          const step: Interactions.ThoughtStep = {
-            type: 'thought',
-          };
           if (part.thoughtSignature) {
-            step.signature = part.thoughtSignature;
+            steps.push({
+              type: 'thought',
+              signature: part.thoughtSignature,
+            } as Interactions.ThoughtStep);
+          } else if (!part.text) {
+            steps.push({
+              type: 'thought',
+            } as Interactions.ThoughtStep);
           }
-          steps.push(step);
         } else {
           const mediaContent = convertPartToMediaContent(part);
           if (mediaContent) {
@@ -412,13 +417,24 @@ export function convertStepToParts(step: Interactions.Step): Part[] {
     }
     case 'thought': {
       const thoughtStep = step as Interactions.ThoughtStep;
-      const part: Part = {
-        thought: true,
-      };
-      if (thoughtStep.signature) {
-        part.thoughtSignature = thoughtStep.signature;
+      const parts: Part[] = [];
+      if (thoughtStep.summary) {
+        for (const content of thoughtStep.summary) {
+          if (content.type === 'text' && content.text) {
+            parts.push({text: content.text, thought: true});
+          }
+        }
       }
-      return [part];
+      if (thoughtStep.signature) {
+        parts.push({
+          thought: true,
+          thoughtSignature: thoughtStep.signature,
+        });
+      }
+      if (parts.length > 0) {
+        return parts;
+      }
+      return [{thought: true}];
     }
     default:
       return [];
@@ -730,6 +746,21 @@ export function convertInteractionEventToLlmResponse(
           interactionId: interactionId,
         };
       }
+    } else if (delta.type === 'thought_summary') {
+      const summaryContent = delta.content;
+      const text =
+        summaryContent?.type === 'text' ? summaryContent.text || '' : '';
+      if (text) {
+        const part: Part = {text, thought: true};
+        aggregatedParts.push(part);
+        return {
+          content: {role: 'model', parts: [part]},
+          partial: true,
+          turnComplete: false,
+          interactionId: interactionId,
+        };
+      }
+      return null;
     } else if (delta.type === 'arguments_delta') {
       const activePart = findLastPart(
         aggregatedParts,
@@ -755,8 +786,15 @@ export function convertInteractionEventToLlmResponse(
             !p.partMetadata.isComplete
           ),
       );
-      if (activePart && delta.signature) {
-        activePart.thoughtSignature = delta.signature;
+      if (delta.signature) {
+        if (activePart) {
+          activePart.thoughtSignature = delta.signature;
+        } else {
+          aggregatedParts.push({
+            thought: true,
+            thoughtSignature: delta.signature,
+          });
+        }
       }
       return null;
     } else if (
@@ -808,6 +846,12 @@ export function convertInteractionEventToLlmResponse(
       }
       if (activePart.thought) {
         delete activePart.partMetadata;
+        if (!activePart.thoughtSignature && !activePart.text) {
+          const activeIndex = aggregatedParts.lastIndexOf(activePart);
+          if (activeIndex !== -1) {
+            aggregatedParts.splice(activeIndex, 1);
+          }
+        }
         return null;
       }
     }
@@ -887,6 +931,24 @@ export function buildGenerationConfig(
     config.frequencyPenalty !== null
   ) {
     generationConfig['frequency_penalty'] = config.frequencyPenalty;
+  }
+  if (config.thinkingConfig) {
+    const {thinkingLevel, includeThoughts} = config.thinkingConfig;
+    if (typeof thinkingLevel === 'string') {
+      const normalizedLevel = thinkingLevel.trim().toLowerCase();
+      if (
+        normalizedLevel &&
+        normalizedLevel !==
+          ThinkingLevel.THINKING_LEVEL_UNSPECIFIED.toLowerCase()
+      ) {
+        generationConfig['thinking_level'] = normalizedLevel;
+      }
+    }
+    if (typeof includeThoughts === 'boolean') {
+      generationConfig['thinking_summaries'] = includeThoughts
+        ? 'auto'
+        : 'none';
+    }
   }
   return generationConfig;
 }
