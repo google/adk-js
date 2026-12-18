@@ -352,7 +352,9 @@ class NonProgressiveStrategy implements StreamingStrategy {
   ): AsyncGenerator<LlmResponse, void, void> {
     const parts = llmResponse.content?.parts;
     if (!parts?.length) {
-      yield llmResponse;
+      yield isErrorFinishReason(llmResponse.finishReason)
+        ? {...llmResponse, partial: true}
+        : llmResponse;
       return;
     }
 
@@ -626,7 +628,7 @@ export class GeminiStreamingResponseAggregator {
       this.lastAvgLogprobs !== undefined ||
       this.logprobsResult !== undefined;
 
-    if (!finalParts && !hasMetadata) {
+    if (!finalParts && !hasMetadata && !isErrorFinishReason(finishReason)) {
       return undefined;
     }
 
