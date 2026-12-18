@@ -546,6 +546,7 @@ export abstract class BaseAgent<
     return new InvocationContext({
       ...parentContext,
       agent: this,
+      canonicalToolsCache: undefined,
     });
   }
 

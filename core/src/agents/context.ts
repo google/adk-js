@@ -6,6 +6,7 @@
 
 import {Part} from '@google/genai';
 
+import type {ArtifactVersion} from '../artifacts/base_artifact_service.js';
 import {AuthCredential} from '../auth/auth_credential.js';
 import {AuthHandler} from '../auth/auth_handler.js';
 import {AuthConfig} from '../auth/auth_tool.js';
@@ -160,6 +161,30 @@ export class Context extends ReadonlyContext {
     defineOwnProperty(this.eventActions.artifactDelta, filename, version);
 
     return version;
+  }
+
+  /**
+   * Gets artifact version metadata for an artifact attached to the current
+   * session.
+   *
+   * @param filename The filename of the artifact.
+   * @param version The version of the artifact. If not provided, the latest
+   *     version is returned.
+   * @return A promise that resolves to the artifact version metadata, or
+   *     `undefined` if not found.
+   */
+  async getArtifactVersion(
+    filename: string,
+    version?: number,
+  ): Promise<ArtifactVersion | undefined> {
+    if (!this.invocationContext.artifactService) {
+      throw new Error('Artifact service is not initialized.');
+    }
+
+    return this.invocationContext.artifactService.getArtifactVersion({
+      filename,
+      version,
+    });
   }
 
   private requireCredentialService(): BaseCredentialService {

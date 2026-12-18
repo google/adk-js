@@ -330,5 +330,41 @@ describe('FeatureRegistry', () => {
         expect(getFeatureConfig(name)).toBeDefined();
       }
     });
+
+    it('registers JSON_SCHEMA_FOR_FUNC_DECL as STABLE with defaultOn true and honors disable env and overrides', async () => {
+      delete process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'];
+      const {logger} = await import('../../src/utils/logger.js');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const registry = await import('../../src/features/feature_registry.js');
+
+      expect(
+        registry.getFeatureConfig(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toEqual({
+        stage: FeatureStage.STABLE,
+        defaultOn: true,
+      });
+      expect(
+        registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      process.env['ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL'] = '1';
+      expect(
+        registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toBe(false);
+
+      await registry.withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        true,
+        () => {
+          expect(
+            registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+          ).toBe(true);
+        },
+      );
+      expect(
+        registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toBe(false);
+    });
   });
 });

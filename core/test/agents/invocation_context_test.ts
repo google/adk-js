@@ -7,6 +7,7 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  type BaseTool,
   type ContextCacheConfig,
   createContextCacheConfig,
   createEvent,
@@ -15,6 +16,7 @@ import {
   createRunConfig,
   createSession,
   Event,
+  FunctionTool,
   InMemoryCredentialService,
   InvocationContext,
   isLlmCallsLimitExceededError,
@@ -1776,5 +1778,77 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
     });
     expect(hasPausedTrailingEvent(ctx)).toBe(true);
     expect(isLastBranchEventPaused(rootCtx)).toBe(true);
+  });
+
+  it('manages canonicalToolsCache defaults, clone clearing on agent change, and child context isolation', async () => {
+    const toolA = new FunctionTool({
+      name: 'toolA',
+      description: 'Tool A',
+      execute: () => ({ok: true}),
+    });
+    const toolB = new FunctionTool({
+      name: 'toolB',
+      description: 'Tool B',
+      execute: () => ({ok: true}),
+    });
+    let observedChildCache: BaseTool[] | undefined = [toolA];
+
+    class CacheObserverAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        observedChildCache = context.canonicalToolsCache;
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const agentA = new LlmAgent({name: 'agentA'});
+    const agentB = new LlmAgent({name: 'agentB'});
+    const childObserver = new CacheObserverAgent({name: 'childObserver'});
+
+    const emptyCtx = new InvocationContext({
+      invocationId: 'inv-cache-default',
+      agent: agentA,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+    expect(emptyCtx.canonicalToolsCache).toBeUndefined();
+
+    const cachedTools: BaseTool[] = [toolA];
+    const cachedCtx = new InvocationContext({
+      invocationId: 'inv-cache-populated',
+      agent: agentA,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      canonicalToolsCache: cachedTools,
+    });
+    expect(cachedCtx.canonicalToolsCache).toBe(cachedTools);
+    expect(cachedCtx.clone().canonicalToolsCache).toBe(cachedTools);
+    expect(cachedCtx.clone({agent: agentA}).canonicalToolsCache).toBe(
+      cachedTools,
+    );
+    expect(
+      cachedCtx.clone({agent: agentB}).canonicalToolsCache,
+    ).toBeUndefined();
+    expect(
+      cachedCtx.clone({agent: agentB, canonicalToolsCache: [toolB]})
+        .canonicalToolsCache,
+    ).toEqual([toolB]);
+
+    for await (const _ of childObserver.runAsync(cachedCtx)) {
+      // drain
+    }
+    expect(observedChildCache).toBeUndefined();
   });
 });

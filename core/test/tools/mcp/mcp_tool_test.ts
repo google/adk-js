@@ -11,11 +11,13 @@ import {
   AuthCredentialTypes,
   AuthScheme,
   AuthSchemeType,
+  BaseToolset,
   Context,
   createEvent,
   createSession,
   CredentialManager,
   type Event,
+  FeatureName,
   getFunctionResponses,
   InMemoryCredentialService,
   InputValidationError,
@@ -35,6 +37,7 @@ import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   serviceAccountSchemeCredential,
   ToolConfirmation,
+  withTemporaryFeatureOverride,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -283,7 +286,7 @@ describe('MCPTool', () => {
       expect(tool.description).toBe('');
     });
 
-    it('builds a FunctionDeclaration with converted inputSchema and outputSchema', () => {
+    it('builds a FunctionDeclaration with converted inputSchema and outputSchema when JSON_SCHEMA_FOR_FUNC_DECL is disabled', async () => {
       const mcpTool: Tool = {
         name: 'weather-tool',
         description: 'Gets weather for a city',
@@ -305,27 +308,33 @@ describe('MCPTool', () => {
 
       const tool = new MCPTool(mcpTool, sessionManager);
 
-      expect(tool._getDeclaration()).toEqual({
-        name: 'weather-tool',
-        description: 'Gets weather for a city',
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            city: {type: Type.STRING, description: 'City name'},
-          },
-          required: ['city'],
+      await withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        false,
+        () => {
+          expect(tool._getDeclaration()).toEqual({
+            name: 'weather-tool',
+            description: 'Gets weather for a city',
+            parameters: {
+              type: Type.OBJECT,
+              properties: {
+                city: {type: Type.STRING, description: 'City name'},
+              },
+              required: ['city'],
+            },
+            response: {
+              type: Type.OBJECT,
+              properties: {
+                temperature: {type: Type.NUMBER},
+              },
+              required: ['temperature'],
+            },
+          });
         },
-        response: {
-          type: Type.OBJECT,
-          properties: {
-            temperature: {type: Type.NUMBER},
-          },
-          required: ['temperature'],
-        },
-      });
+      );
     });
 
-    it('leaves response undefined in FunctionDeclaration when outputSchema is omitted', () => {
+    it('leaves response undefined in FunctionDeclaration when outputSchema is omitted and JSON_SCHEMA_FOR_FUNC_DECL is disabled', async () => {
       const mcpTool: Tool = {
         name: 'simple-tool',
         inputSchema: {
@@ -336,15 +345,236 @@ describe('MCPTool', () => {
 
       const tool = new MCPTool(mcpTool, sessionManager);
 
-      expect(tool._getDeclaration()).toEqual({
-        name: 'simple-tool',
-        description: undefined,
-        parameters: {
-          type: Type.OBJECT,
-          properties: {},
+      await withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        false,
+        () => {
+          expect(tool._getDeclaration()).toEqual({
+            name: 'simple-tool',
+            description: '',
+            parameters: {
+              type: Type.OBJECT,
+              properties: {},
+            },
+            response: undefined,
+          });
         },
-        response: undefined,
+      );
+    });
+
+    it('emits parametersJsonSchema and omits responseJsonSchema when outputSchema is absent', () => {
+      const inputSchema: Tool['inputSchema'] = {
+        type: 'object',
+        properties: {query: {type: 'string'}},
+        required: ['query'],
+      };
+      const tool = new McpTool({
+        mcpTool: {
+          name: 'searchTool',
+          inputSchema,
+        },
+        mcpSessionManager: sessionManager,
       });
+
+      const declaration = tool._getDeclaration();
+      expect(declaration).toEqual({
+        name: 'searchTool',
+        description: '',
+        parametersJsonSchema: inputSchema,
+      });
+      expect(Object.hasOwn(declaration, 'responseJsonSchema')).toBe(false);
+    });
+
+    it('emits parametersJsonSchema and responseJsonSchema for a small outputSchema by default', () => {
+      const inputSchema: Tool['inputSchema'] = {
+        type: 'object',
+        properties: {city: {type: 'string'}},
+      };
+      const outputSchema: NonNullable<Tool['outputSchema']> = {
+        type: 'object',
+        properties: {temperature: {type: 'number'}},
+        required: ['temperature'],
+      };
+      const tool = new McpTool({
+        mcpTool: {
+          name: 'smallOutputTool',
+          description: 'Returns city weather',
+          inputSchema,
+          outputSchema,
+        },
+        mcpSessionManager: sessionManager,
+      });
+
+      expect(tool._getDeclaration()).toEqual({
+        name: 'smallOutputTool',
+        description: 'Returns city weather',
+        parametersJsonSchema: inputSchema,
+        responseJsonSchema: outputSchema,
+      });
+    });
+
+    function buildOutputSchemaOfLength(
+      targetLength: number,
+      fillChar = 'a',
+    ): NonNullable<Tool['outputSchema']> {
+      const base: NonNullable<Tool['outputSchema']> = {
+        type: 'object',
+        properties: {payload: {type: 'string', description: ''}},
+      };
+      const overhead = JSON.stringify(base).length;
+      const unitsPerChar = fillChar.length;
+      const repeatCount = Math.floor((targetLength - overhead) / unitsPerChar);
+      const remainder = (targetLength - overhead) % unitsPerChar;
+      const description = fillChar.repeat(repeatCount) + 'x'.repeat(remainder);
+      return {
+        type: 'object',
+        properties: {payload: {type: 'string', description}},
+      };
+    }
+
+    it('enforces the exact 16,384 UTF-16 code unit cap for ASCII and non-ASCII output schemas', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const exactAscii = buildOutputSchemaOfLength(16 * 1024, 'a');
+        expect(JSON.stringify(exactAscii).length).toBe(16 * 1024);
+        const exactAsciiTool = new McpTool({
+          mcpTool: {
+            name: 'exactAsciiCapTool',
+            inputSchema: {type: 'object', properties: {}},
+            outputSchema: exactAscii,
+          },
+          mcpSessionManager: sessionManager,
+        });
+        expect(exactAsciiTool._getDeclaration().responseJsonSchema).toEqual(
+          exactAscii,
+        );
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        const overAscii = buildOutputSchemaOfLength(16 * 1024 + 1, 'a');
+        expect(JSON.stringify(overAscii).length).toBe(16 * 1024 + 1);
+        const overAsciiTool = new McpTool({
+          mcpTool: {
+            name: 'overAsciiCapTool',
+            inputSchema: {type: 'object', properties: {}},
+            outputSchema: overAscii,
+          },
+          mcpSessionManager: sessionManager,
+        });
+        expect(
+          overAsciiTool._getDeclaration().responseJsonSchema,
+        ).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+
+        // Supplementary-plane emoji occupies 2 UTF-16 code units each.
+        const exactEmoji = buildOutputSchemaOfLength(16 * 1024, '😀');
+        expect(JSON.stringify(exactEmoji).length).toBe(16 * 1024);
+        const exactEmojiTool = new McpTool({
+          mcpTool: {
+            name: 'exactEmojiCapTool',
+            inputSchema: {type: 'object', properties: {}},
+            outputSchema: exactEmoji,
+          },
+          mcpSessionManager: sessionManager,
+        });
+        expect(exactEmojiTool._getDeclaration().responseJsonSchema).toEqual(
+          exactEmoji,
+        );
+
+        const overEmoji = buildOutputSchemaOfLength(16 * 1024 + 2, '😀');
+        expect(JSON.stringify(overEmoji).length).toBe(16 * 1024 + 2);
+        const overEmojiTool = new McpTool({
+          mcpTool: {
+            name: 'overEmojiCapTool',
+            inputSchema: {type: 'object', properties: {}},
+            outputSchema: overEmoji,
+          },
+          mcpSessionManager: sessionManager,
+        });
+        expect(
+          overEmojiTool._getDeclaration().responseJsonSchema,
+        ).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('honors includeOutputSchema true and false overrides', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const oversizedSchema = buildOutputSchemaOfLength(16 * 1024 + 50, 'a');
+        const forceInclude = new McpTool({
+          mcpTool: {
+            name: 'forceIncludeOutputTool',
+            inputSchema: {type: 'object', properties: {}},
+            outputSchema: oversizedSchema,
+          },
+          mcpSessionManager: sessionManager,
+          includeOutputSchema: true,
+        });
+        expect(forceInclude._getDeclaration().responseJsonSchema).toEqual(
+          oversizedSchema,
+        );
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        const forceExclude = new McpTool({
+          mcpTool: {
+            name: 'forceExcludeOutputTool',
+            inputSchema: {type: 'object', properties: {}},
+            outputSchema: {
+              type: 'object',
+              properties: {ok: {type: 'boolean'}},
+            },
+          },
+          mcpSessionManager: sessionManager,
+          includeOutputSchema: false,
+        });
+        const excludedDecl = forceExclude._getDeclaration();
+        expect(Object.hasOwn(excludedDecl, 'responseJsonSchema')).toBe(false);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('warns once per server tool name across toolNamePrefix proxies and logs debug afterwards', async () => {
+      const oversizedSchema = buildOutputSchemaOfLength(16 * 1024 + 100, 'a');
+      const unprefixed = new McpTool({
+        mcpTool: {
+          name: 'sharedServerOversizedTool',
+          inputSchema: {type: 'object', properties: {}},
+          outputSchema: oversizedSchema,
+        },
+        mcpSessionManager: sessionManager,
+      });
+      class SingleToolToolset extends BaseToolset {
+        override async getTools() {
+          return [unprefixed];
+        }
+      }
+      const [prefixedProxy] = await new SingleToolToolset({
+        toolNamePrefix: 'ops',
+      }).getToolsWithPrefix();
+
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      try {
+        expect(unprefixed._getDeclaration().responseJsonSchema).toBeUndefined();
+        expect(
+          prefixedProxy?._getDeclaration()?.responseJsonSchema,
+        ).toBeUndefined();
+
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("MCP tool 'sharedServerOversizedTool'"),
+        );
+        expect(debugSpy).toHaveBeenCalledTimes(1);
+        expect(debugSpy).toHaveBeenCalledWith(
+          expect.stringContaining("MCP tool 'ops_sharedServerOversizedTool'"),
+        );
+      } finally {
+        warnSpy.mockRestore();
+        debugSpy.mockRestore();
+      }
     });
   });
 
