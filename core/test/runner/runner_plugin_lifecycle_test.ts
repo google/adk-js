@@ -283,6 +283,7 @@ describe('plugin lifecycle toolset cleanup', () => {
         ),
       );
       const close = vi.spyOn(h.runner, 'close');
+      const pluginClose = vi.spyOn(h.plugin, 'close');
       let releaseCompletion!: () => void;
       const completionGate = new Promise<void>((resolve) => {
         releaseCompletion = resolve;
@@ -334,7 +335,8 @@ describe('plugin lifecycle toolset cleanup', () => {
       } else {
         expect(error).toBeUndefined();
       }
-      expect(close).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      expect(pluginClose).not.toHaveBeenCalled();
       expect(toolset.close).toHaveBeenCalledTimes(1);
       expect(order).toEqual(
         outcome === 'error'
