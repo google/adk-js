@@ -7,6 +7,7 @@
 import {AGENT_CARD_PATH, AgentCard} from '@a2a-js/sdk';
 import * as adk from '@google/adk';
 import {
+  allowFileUriPrefixes,
   AlreadyExistsError,
   App,
   BaseAgent,
@@ -18,9 +19,11 @@ import {
   BasePlugin,
   BaseSessionService,
   BaseToolset,
+  bearerTokenAuthenticator,
   createEvent,
   createResumabilityConfig,
   createSession,
+  denyAllFileUris,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalSet,
@@ -29,6 +32,8 @@ import {
   EvalSetsManager,
   EvalStatus,
   Event,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
   FunctionTool,
   getFunctionCalls,
   getRegisteredEvalMetrics,
@@ -95,6 +100,7 @@ import type {
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
   type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
@@ -466,6 +472,7 @@ describe('AdkWebServer', () => {
 
   beforeEach(async () => {
     vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
+    vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, undefined);
     agentLoader = {
       listAgents: () => Promise.resolve(['testApp']),
       getAgentFile: () =>
@@ -5012,7 +5019,6 @@ describe('AdkWebServer', () => {
               run_config: {
                 max_llm_calls: 5,
                 speech_config: {language_code: 'en-US'},
-                a2a_metadata: {kept_key: 1},
               },
               state_delta: {some_key: 1},
             },
@@ -5021,7 +5027,6 @@ describe('AdkWebServer', () => {
           expect(spy.mock.calls[0][0].runConfig).toEqual({
             maxLlmCalls: 5,
             speechConfig: {languageCode: 'en-US'},
-            a2aMetadata: {kept_key: 1},
           });
           expect(spy.mock.calls[0][0].stateDelta).toEqual({some_key: 1});
         } finally {
@@ -5042,6 +5047,7 @@ describe('AdkWebServer', () => {
                 allow_remote_tool_confirmation: true,
                 plain_text_tool_confirmation: true,
                 telemetry: {capture_message_content: true},
+                a2a_metadata: {kept_key: 1},
                 max_llm_calls: 0,
                 streaming_mode: 'sse',
               },
@@ -8015,6 +8021,1005 @@ describe('AdkWebServer', () => {
       }
     });
   });
+
+  describe('FileUriPolicy, inbound validation, and RunConfig allowlist hardening', () => {
+    const startPolicyServer = async (
+      extraOptions: Partial<ServerOptions> = {},
+    ): Promise<AdkApiServer> => {
+      const policyServer = new AdkApiServer({
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+        ...extraOptions,
+      });
+      await policyServer.start();
+      onTestFinished(async () => {
+        await policyServer.stop();
+      });
+      return policyServer;
+    };
+
+    const sendA2aFileMessage = async ({
+      endpointUrl,
+      uri,
+      mimeType = 'application/pdf',
+      authorization,
+    }: {
+      readonly endpointUrl: string;
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly authorization?: string;
+    }): Promise<{
+      status: number;
+      body: {
+        result?: {status?: {state?: string}};
+        error?: {code: number; message: string};
+      };
+    }> => {
+      const response = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authorization ? {Authorization: authorization} : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'a2a-file-uri-req',
+          method: 'message/send',
+          params: {
+            message: {
+              kind: 'message',
+              messageId: 'a2a-file-uri-msg',
+              role: 'user',
+              parts: [{kind: 'file', file: {uri, mimeType}}],
+            },
+          },
+        }),
+      });
+      return {
+        status: response.status,
+        body: (await response.json()) as {
+          result?: {status?: {state?: string}};
+          error?: {code: number; message: string};
+        },
+      };
+    };
+
+    it('validates fileUriPolicy and ADK_ALLOWED_FILE_URI_PREFIXES at startup', () => {
+      expect(
+        () =>
+          new AdkApiServer({
+            agentLoader,
+            // Exercise runtime TypeError guard for untyped JS callers.
+            fileUriPolicy: 'not-a-function' as unknown as FileUriPolicy,
+          }),
+      ).toThrow(TypeError);
+
+      for (const badEnv of [
+        'gs://bucket-a/public/,',
+        'gs://bucket-a/public/,,gs://bucket-b/public/',
+        ',gs://bucket-a/public/',
+        'file:///etc/passwd',
+      ]) {
+        vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, badEnv);
+        expect(() => new AdkApiServer({agentLoader})).toThrow(
+          InputValidationError,
+        );
+      }
+
+      // Explicit fileUriPolicy overrides an invalid environment variable.
+      vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, 'file:///etc/passwd');
+      expect(
+        () =>
+          new AdkApiServer({
+            agentLoader,
+            fileUriPolicy: denyAllFileUris,
+          }),
+      ).not.toThrow();
+
+      // Whitespace-only env variable is treated as unset (defaults to denyAllFileUris).
+      vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, '   \t  ');
+      expect(() => new AdkApiServer({agentLoader})).not.toThrow();
+    });
+
+    it('defaults whitespace-only ADK_ALLOWED_FILE_URI_PREFIXES to fail-closed denyAllFileUris', async () => {
+      vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, '   ');
+      const policyServer = await startPolicyServer();
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 'ws-env-sess',
+      });
+
+      const res = await fetch(`${policyServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'ws-env-sess',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://bucket-a/public/doc.pdf'}}],
+          },
+        }),
+      });
+      expect(res.status).toBe(400);
+    });
+
+    it.each([
+      [
+        'fileData.fileUri blocked by default',
+        {
+          role: 'user',
+          parts: [{fileData: {fileUri: 'gs://bucket/secret.pdf'}}],
+        },
+      ],
+      [
+        'nested functionResponse.parts fileData.fileUri',
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'readFile',
+                response: {ok: true},
+                parts: [{fileData: {fileUri: 'gs://bucket/nested.pdf'}}],
+              },
+            },
+          ],
+        },
+      ],
+      ['model role', {role: 'model', parts: [{text: 'hi'}]}],
+      ['system role', {role: 'system', parts: [{text: 'hi'}]}],
+      ['developer role', {role: 'developer', parts: [{text: 'hi'}]}],
+      ['empty string role', {role: '', parts: [{text: 'hi'}]}],
+      ['non-string role', {role: 42, parts: [{text: 'hi'}]}],
+      ['non-plain message array', ['not-an-object']],
+      ['non-plain message number', 123],
+      [
+        'functionCall part',
+        {role: 'user', parts: [{functionCall: {name: 'foo', args: {}}}]},
+      ],
+      [
+        'executableCode part',
+        {
+          role: 'user',
+          parts: [{executableCode: {code: '1+1', language: 'PYTHON'}}],
+        },
+      ],
+      [
+        'codeExecutionResult part',
+        {
+          role: 'user',
+          parts: [{codeExecutionResult: {outcome: 'OUTCOME_OK', output: '2'}}],
+        },
+      ],
+      [
+        'thoughtSignature part',
+        {role: 'user', parts: [{text: 'hi', thoughtSignature: 'sig'}]},
+      ],
+      [
+        'thought: true part',
+        {role: 'user', parts: [{text: 'hi', thought: true}]},
+      ],
+    ])(
+      'rejects %s up front before session lookup or runner execution across HTTP and Reasoning Engine run routes',
+      async (_label, badMessage) => {
+        const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+        const getOrCreateSpy = vi.spyOn(sessionService, 'getOrCreateSession');
+        const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+        try {
+          for (const route of ['/run', '/run_sse']) {
+            const res = await fetch(`${server.url}${route}`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                appName: 'testApp',
+                userId: 'u1',
+                sessionId: 'missing-session',
+                newMessage: badMessage,
+              }),
+            });
+            expect(res.status, route).toBe(400);
+            expect(res.headers.get('content-type')).toContain(
+              'application/json',
+            );
+            const payload = (await res.json()) as {error?: string};
+            expect(payload.error).toBeTruthy();
+          }
+
+          for (const route of [
+            '/api/reasoning_engine',
+            '/api/stream_reasoning_engine',
+          ]) {
+            const res = await fetch(`${server.url}${route}`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                class_method: 'async_stream_query',
+                input: {
+                  app_name: 'testApp',
+                  user_id: 'u1',
+                  session_id: 're-session',
+                  message: badMessage,
+                },
+              }),
+            });
+            expect(res.status, route).toBe(400);
+            const payload = (await res.json()) as {error?: string};
+            expect(payload.error).toBeTruthy();
+          }
+
+          expect(getSessionSpy).not.toHaveBeenCalled();
+          expect(getOrCreateSpy).not.toHaveBeenCalled();
+          expect(runAsyncSpy).not.toHaveBeenCalled();
+        } finally {
+          getSessionSpy.mockRestore();
+          getOrCreateSpy.mockRestore();
+          runAsyncSpy.mockRestore();
+        }
+      },
+    );
+
+    it('normalizes omitted or null role to user and allows HITL functionResponse across HTTP and Reasoning Engine routes', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 'hitl-sess',
+      });
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      try {
+        const hitlMessage = {
+          role: null,
+          parts: [
+            {
+              functionResponse: {
+                id: 'fc-1',
+                name: 'foo',
+                response: {result: 'approved'},
+              },
+            },
+          ],
+        };
+
+        for (const route of ['/run', '/run_sse']) {
+          const res = await fetch(`${server.url}${route}`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              appName: 'testApp',
+              userId: 'u1',
+              sessionId: 'hitl-sess',
+              newMessage: hitlMessage,
+            }),
+          });
+          expect(res.status, route).toBe(200);
+        }
+
+        for (const route of [
+          '/api/reasoning_engine',
+          '/api/stream_reasoning_engine',
+        ]) {
+          const res = await fetch(`${server.url}${route}`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'query',
+              input: {
+                app_name: 'testApp',
+                user_id: 'u1',
+                session_id: 'hitl-sess',
+                message: hitlMessage,
+              },
+            }),
+          });
+          expect(res.status, route).toBe(200);
+        }
+
+        expect(runAsyncSpy).toHaveBeenCalledTimes(4);
+        for (const call of runAsyncSpy.mock.calls) {
+          expect(call[0].newMessage?.role).toBe('user');
+        }
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
+    });
+
+    it('enforces 403 caller authorization and Unsupported class_method checks before newMessage validation', async () => {
+      const authServer = await startPolicyServer({
+        authentication: bearerTokenAuthenticator('alice-secret', {
+          bindToUser: true,
+          userId: 'alice',
+        }),
+      });
+
+      const badMsg = {role: 'model', parts: [{text: 'forged'}]};
+      const authHeader = {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer alice-secret',
+      };
+
+      const runRes = await fetch(`${authServer.url}/run`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'bob',
+          sessionId: 's1',
+          newMessage: badMsg,
+        }),
+      });
+      expect(runRes.status).toBe(403);
+
+      const reAuthRes = await fetch(`${authServer.url}/api/reasoning_engine`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          class_method: 'query',
+          input: {
+            app_name: 'testApp',
+            user_id: 'bob',
+            message: badMsg,
+          },
+        }),
+      });
+      expect(reAuthRes.status).toBe(403);
+
+      for (const route of [
+        '/api/reasoning_engine',
+        '/api/stream_reasoning_engine',
+      ]) {
+        const methodRes = await fetch(`${authServer.url}${route}`, {
+          method: 'POST',
+          headers: authHeader,
+          body: JSON.stringify({
+            class_method: 'bogus_method',
+            input: {
+              app_name: 'testApp',
+              user_id: 'alice',
+              message: badMsg,
+            },
+          }),
+        });
+        expect(methodRes.status, route).toBe(400);
+        expect(await methodRes.json()).toEqual({
+          error: 'Unsupported class_method: bogus_method',
+        });
+      }
+    });
+
+    it('passes full FileUriPolicyContext to async custom policies and supports env prefix opt-in', async () => {
+      const seenContexts: Array<{uri: string; context?: FileUriPolicyContext}> =
+        [];
+      const customPolicy: FileUriPolicy = async (uri, ctx) => {
+        seenContexts.push({uri, context: ctx});
+        await Promise.resolve();
+        if (uri === 'gs://throw-bucket/boom.pdf') {
+          throw new Error('policy lookup failed');
+        }
+        return uri.startsWith('gs://allowed-bucket/');
+      };
+      const policyServer = await startPolicyServer({
+        fileUriPolicy: customPolicy,
+      });
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 'ctx-sess',
+      });
+
+      const okRun = await fetch(`${policyServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'ctx-sess',
+          newMessage: {
+            role: 'user',
+            parts: [
+              {
+                fileData: {
+                  fileUri: 'gs://allowed-bucket/report.pdf',
+                  mimeType: 'application/pdf',
+                },
+              },
+            ],
+          },
+        }),
+      });
+      expect(okRun.status).toBe(200);
+
+      const okRe = await fetch(`${policyServer.url}/api/reasoning_engine`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          class_method: 'query',
+          input: {
+            app_name: 'testApp',
+            user_id: 'u1',
+            session_id: 'ctx-sess',
+            message: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    name: 'fetchDoc',
+                    response: {ok: true},
+                    parts: [
+                      {
+                        fileData: {
+                          fileUri: 'gs://allowed-bucket/nested.png',
+                          mimeType: 'image/png',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      });
+      expect(okRe.status).toBe(200);
+
+      const throwRun = await fetch(`${policyServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'ctx-sess',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://throw-bucket/boom.pdf'}}],
+          },
+        }),
+      });
+      expect(throwRun.status).toBe(400);
+
+      expect(seenContexts.slice(0, 2)).toEqual([
+        {
+          uri: 'gs://allowed-bucket/report.pdf',
+          context: {
+            source: 'http',
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'ctx-sess',
+            mimeType: 'application/pdf',
+          },
+        },
+        {
+          uri: 'gs://allowed-bucket/nested.png',
+          context: {
+            source: 'reasoning_engine',
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'ctx-sess',
+            mimeType: 'image/png',
+          },
+        },
+      ]);
+
+      vi.stubEnv(
+        ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+        ' gs://env-bucket/public/ , https://cdn.example.com/assets/ ',
+      );
+      const envServer = await startPolicyServer();
+      const allowedEnvRes = await fetch(`${envServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'ctx-sess',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://env-bucket/public/a.txt'}}],
+          },
+        }),
+      });
+      expect(allowedEnvRes.status).toBe(200);
+
+      const blockedEnvRes = await fetch(`${envServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'ctx-sess',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://env-bucket/private/a.txt'}}],
+          },
+        }),
+      });
+      expect(blockedEnvRes.status).toBe(400);
+    });
+
+    it('exempts top-level live-session artifact URIs on session import, strips interaction_id, and blocks disallowed URIs/events without creating a session', async () => {
+      const liveImportRes = await fetch(
+        `${server.url}/apps/testApp/users/u1/sessions`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            sessionId: 'imported-live',
+            events: [
+              {
+                author: 'agent',
+                interaction_id: 'int-should-drop',
+                content: {
+                  role: 'model',
+                  parts: [
+                    {
+                      file_data: {
+                        file_uri:
+                          'artifact://otherApp/otherUser/otherSession/_adk_live/turn-1.wav',
+                        mime_type: 'audio/wav',
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        },
+      );
+      expect(liveImportRes.status).toBe(200);
+      const createdLive = (await liveImportRes.json()) as Session;
+      expect(createdLive.events).toHaveLength(1);
+      expect(createdLive.events[0].interactionId).toBeUndefined();
+      expect(createdLive.events[0].content?.parts?.[0]?.fileData?.fileUri).toBe(
+        'artifact://otherApp/otherUser/otherSession/_adk_live/turn-1.wav',
+      );
+
+      const badEvents: Array<[string, Record<string, unknown>]> = [
+        [
+          'non-live artifact:// URI',
+          {
+            author: 'agent',
+            content: {
+              role: 'model',
+              parts: [
+                {fileData: {fileUri: 'artifact://testApp/u1/s1/report.pdf'}},
+              ],
+            },
+          },
+        ],
+        [
+          'gs:// URI',
+          {
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://bucket/secret.pdf'}}],
+            },
+          },
+        ],
+        [
+          'nested live artifact:// inside functionResponse alongside top-level live artifact',
+          {
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  fileData: {
+                    fileUri: 'artifact://testApp/u1/s1/_adk_live/ok.wav',
+                    mimeType: 'audio/wav',
+                  },
+                  functionResponse: {
+                    name: 'tool',
+                    response: {ok: true},
+                    parts: [
+                      {
+                        fileData: {
+                          fileUri:
+                            'artifact://testApp/u1/s1/_adk_live/nested.wav',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        [
+          'malformed fileData on live artifact part',
+          {
+            author: 'agent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  fileData: {
+                    fileUri: 'artifact://testApp/u1/s1/_adk_live/ok.wav',
+                    mimeType: 123,
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        ['system author', {author: 'system', content: {parts: [{text: 'x'}]}}],
+        [
+          'forged user functionCall',
+          {
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [{functionCall: {name: 'foo', args: {}}}],
+            },
+          },
+        ],
+      ];
+
+      const createSessionSpy = vi.spyOn(sessionService, 'createSession');
+      try {
+        for (const [index, [label, badEvent]] of badEvents.entries()) {
+          const sid1 = `blocked-body-${index}`;
+          const res1 = await fetch(
+            `${server.url}/apps/testApp/users/u1/sessions`,
+            {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({sessionId: sid1, events: [badEvent]}),
+            },
+          );
+          expect(res1.status, `POST .../sessions (${label})`).toBe(400);
+
+          const sid2 = `blocked-param-${index}`;
+          const res2 = await fetch(
+            `${server.url}/apps/testApp/users/u1/sessions/${sid2}`,
+            {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({events: [badEvent]}),
+            },
+          );
+          expect(res2.status, `POST .../sessions/:id (${label})`).toBe(400);
+        }
+        expect(createSessionSpy).not.toHaveBeenCalled();
+      } finally {
+        createSessionSpy.mockRestore();
+      }
+    });
+
+    it('enforces fileUriPolicy on invocation.userContent on eval-case PUT while allowing finalResponse, intermediateResponses, and scenario-only cases', async () => {
+      const fakeEvalSets = new AsyncFakeEvalSetsManager();
+      await fakeEvalSets.createEvalSet('testApp', 'setOne');
+      await fakeEvalSets.addEvalCase('testApp', 'setOne', {
+        evalId: 'caseOne',
+        conversation: [{userContent: {role: 'user', parts: [{text: 'init'}]}}],
+      });
+
+      const seenEvalContexts: Array<{
+        uri: string;
+        context?: FileUriPolicyContext;
+      }> = [];
+      const evalServer = await startPolicyServer({
+        evalSetsManager: fakeEvalSets,
+        fileUriPolicy: (uri, ctx) => {
+          seenEvalContexts.push({uri, context: ctx});
+          return uri.startsWith('gs://eval-allowed/');
+        },
+      });
+      const updateSpy = vi.spyOn(fakeEvalSets, 'updateEvalCase');
+      try {
+        const evalRoutes = [
+          '/apps/testApp/eval-sets/setOne/eval-cases/caseOne',
+          '/apps/testApp/eval_sets/setOne/evals/caseOne',
+        ];
+        const blockedUserContentBody = {
+          evalId: 'caseOne',
+          conversation: [
+            {
+              userContent: {
+                role: 'user',
+                parts: [{fileData: {fileUri: 'gs://eval-blocked/u.pdf'}}],
+              },
+            },
+          ],
+        };
+
+        for (const route of evalRoutes) {
+          const res = await fetch(`${evalServer.url}${route}`, {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(blockedUserContentBody),
+          });
+          expect(res.status, `${route} (userContent)`).toBe(400);
+        }
+        expect(updateSpy).not.toHaveBeenCalled();
+
+        // Expected output fields (finalResponse and intermediateResponses) are
+        // comparison data that never reach a model, so fileData URIs in them
+        // are accepted even when fileUriPolicy would reject them.
+        const allowedWithOutputUrisBody = {
+          evalId: 'caseOne',
+          conversation: [
+            {
+              userContent: {
+                role: 'user',
+                parts: [{fileData: {fileUri: 'gs://eval-allowed/u.pdf'}}],
+              },
+              finalResponse: {
+                role: 'model',
+                parts: [{fileData: {fileUri: 'gs://eval-blocked/f.pdf'}}],
+              },
+              intermediateData: {
+                toolUses: [],
+                intermediateResponses: [
+                  [
+                    'subAgent',
+                    [{fileData: {fileUri: 'gs://eval-blocked/i.pdf'}}],
+                  ],
+                ],
+              },
+            },
+          ],
+        };
+        for (const route of evalRoutes) {
+          const allowedRes = await fetch(`${evalServer.url}${route}`, {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(allowedWithOutputUrisBody),
+          });
+          expect(allowedRes.status, `${route} (allowed userContent)`).toBe(200);
+        }
+        expect(updateSpy).toHaveBeenCalledTimes(evalRoutes.length);
+        expect(
+          seenEvalContexts.some(
+            (entry) =>
+              entry.uri === 'gs://eval-allowed/u.pdf' &&
+              entry.context?.source === 'eval' &&
+              entry.context?.appName === 'testApp',
+          ),
+        ).toBe(true);
+        expect(
+          seenEvalContexts.some(
+            (entry) =>
+              entry.uri === 'gs://eval-blocked/f.pdf' ||
+              entry.uri === 'gs://eval-blocked/i.pdf',
+          ),
+        ).toBe(false);
+
+        const scenarioRes = await fetch(
+          `${evalServer.url}/apps/testApp/eval-sets/setOne/eval-cases/caseOne`,
+          {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              evalId: 'caseOne',
+              conversationScenario: {
+                startingPrompt: 'Hello',
+                conversationPlan: 'Ask one question',
+              },
+            }),
+          },
+        );
+        expect(scenarioRes.status).toBe(200);
+      } finally {
+        updateSpy.mockRestore();
+      }
+    });
+
+    it('enforces the closed 10-key toCallerRunConfig allowlist, validates maxLlmCalls and streamingMode, and strips prototype keys', async () => {
+      const spy = vi.spyOn(Runner.prototype, 'runAsync');
+      try {
+        const rawPayload = JSON.stringify({
+          class_method: 'query',
+          input: {
+            user_id: 'u1',
+            message: 'Hello',
+            run_config: {
+              streaming_mode: 'sse',
+              max_llm_calls: 12,
+              speech_config: {language_code: 'en-US'},
+              response_modalities: ['TEXT'],
+              output_audio_transcription: {},
+              input_audio_transcription: {},
+              enable_affective_dialog: true,
+              proactivity: {proactive_audio: true},
+              realtime_input_config: {automatic_activity_detection: {}},
+              context_window_compression: {trigger_tokens: 1000},
+              support_cfc: true,
+              save_input_blobs_as_artifacts: true,
+              pause_on_tool_calls: true,
+              a2a_metadata: {injected: true},
+              save_live_blob: true,
+              session_resumption: {handle: 'h'},
+              allow_remote_tool_confirmation: true,
+              plain_text_tool_confirmation: true,
+              remote_delivered: true,
+              telemetry: {capture_message_content: true},
+              custom_metadata: {injected: true},
+              unknown_key: 'dropped',
+            },
+          },
+        });
+        // Inject raw JSON prototype-polluting keys on top-level and nested objects.
+        const pollutedPayload = rawPayload
+          .replace(
+            '"language_code":"en-US"',
+            '"language_code":"en-US","__proto__":{"polluted":true},"constructor":"bad","prototype":"bad"',
+          )
+          .replace(
+            '"unknown_key":"dropped"',
+            '"unknown_key":"dropped","__proto__":{"topPolluted":true},"constructor":"bad","prototype":"bad"',
+          );
+
+        const res = await fetch(`${server.url}/api/reasoning_engine`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: pollutedPayload,
+        });
+        expect(res.status).toBe(200);
+
+        const receivedConfig = spy.mock.calls[0][0].runConfig;
+        expect(receivedConfig).toEqual({
+          streamingMode: StreamingMode.SSE,
+          maxLlmCalls: 12,
+          speechConfig: {languageCode: 'en-US'},
+          responseModalities: ['TEXT'],
+          outputAudioTranscription: {},
+          inputAudioTranscription: {},
+          enableAffectiveDialog: true,
+          proactivity: {proactiveAudio: true},
+          realtimeInputConfig: {automaticActivityDetection: {}},
+          contextWindowCompression: {triggerTokens: 1000},
+        });
+        expect(receivedConfig).toBeDefined();
+        expect(receivedConfig?.speechConfig).toBeDefined();
+        if (receivedConfig && receivedConfig.speechConfig) {
+          expect(Object.getPrototypeOf(receivedConfig)).toBe(Object.prototype);
+          expect(Object.getPrototypeOf(receivedConfig.speechConfig)).toBe(
+            Object.prototype,
+          );
+          expect('topPolluted' in receivedConfig).toBe(false);
+          expect('polluted' in receivedConfig.speechConfig).toBe(false);
+          expect(Reflect.get(receivedConfig, 'topPolluted')).toBeUndefined();
+          expect(
+            Reflect.get(receivedConfig.speechConfig, 'polluted'),
+          ).toBeUndefined();
+          for (const key of ['__proto__', 'constructor', 'prototype']) {
+            expect(Object.hasOwn(receivedConfig, key)).toBe(false);
+            expect(Object.hasOwn(receivedConfig.speechConfig, key)).toBe(false);
+          }
+        }
+
+        spy.mockClear();
+        for (const [badMaxCalls, badStreamingMode] of [
+          [0, 'bidi'],
+          [-5, 'invalid'],
+          [1.5, 123],
+          [Number.MAX_SAFE_INTEGER + 1, 'bidi'],
+          ['5', ''],
+        ] as const) {
+          const checkRes = await fetch(`${server.url}/api/reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'query',
+              input: {
+                user_id: 'u1',
+                message: 'Hello',
+                run_config: {
+                  max_llm_calls: badMaxCalls,
+                  streaming_mode: badStreamingMode,
+                },
+              },
+            }),
+          });
+          expect(checkRes.status).toBe(200);
+        }
+        for (const call of spy.mock.calls) {
+          expect(call[0].runConfig).toEqual({});
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('forwards fileUriPolicy end-to-end through initA2A() for default deny-all, custom async policy, env fallback, and urlPrefix mounts', async () => {
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => {});
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      try {
+        // 1. Default deny-all blocks fileData URIs without running the agent.
+        const defaultA2aServer = await startPolicyServer({a2a: true});
+        const defaultBlocked = await sendA2aFileMessage({
+          endpointUrl: `${defaultA2aServer.url}/a2a/testApp/jsonrpc`,
+          uri: 'gs://allowed-a2a/doc.pdf',
+        });
+        expect(defaultBlocked.status).toBe(200);
+        expect(defaultBlocked.body.result?.status?.state).toBe('failed');
+        expect(runAsyncSpy).not.toHaveBeenCalled();
+
+        // 2. Custom async policy receives source: 'a2a' context and allows/blocks accordingly.
+        const a2aContexts: Array<{
+          uri: string;
+          context?: FileUriPolicyContext;
+        }> = [];
+        const customA2aServer = await startPolicyServer({
+          a2a: true,
+          fileUriPolicy: async (uri, ctx) => {
+            a2aContexts.push({uri, context: ctx});
+            await Promise.resolve();
+            return uri.startsWith('gs://allowed-a2a/');
+          },
+        });
+        const customAllowed = await sendA2aFileMessage({
+          endpointUrl: `${customA2aServer.url}/a2a/testApp/jsonrpc`,
+          uri: 'gs://allowed-a2a/doc.pdf',
+        });
+        expect(customAllowed.status).toBe(200);
+        expect(customAllowed.body.result?.status?.state).toBe('completed');
+        expect(a2aContexts[0]).toEqual({
+          uri: 'gs://allowed-a2a/doc.pdf',
+          context: expect.objectContaining({
+            source: 'a2a',
+            appName: 'testApp',
+            mimeType: 'application/pdf',
+          }),
+        });
+
+        const customBlocked = await sendA2aFileMessage({
+          endpointUrl: `${customA2aServer.url}/a2a/testApp/jsonrpc`,
+          uri: 'gs://blocked-a2a/doc.pdf',
+        });
+        expect(customBlocked.status).toBe(200);
+        expect(customBlocked.body.result?.status?.state).toBe('failed');
+
+        // 3. Env fallback ADK_ALLOWED_FILE_URI_PREFIXES forwards into initA2A().
+        vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, 'gs://env-a2a/public/');
+        const envA2aServer = await startPolicyServer({a2a: true});
+        const envAllowed = await sendA2aFileMessage({
+          endpointUrl: `${envA2aServer.url}/a2a/testApp/jsonrpc`,
+          uri: 'gs://env-a2a/public/file.pdf',
+        });
+        expect(envAllowed.status).toBe(200);
+        expect(envAllowed.body.result?.status?.state).toBe('completed');
+
+        const envBlocked = await sendA2aFileMessage({
+          endpointUrl: `${envA2aServer.url}/a2a/testApp/jsonrpc`,
+          uri: 'gs://env-a2a/private/file.pdf',
+        });
+        expect(envBlocked.status).toBe(200);
+        expect(envBlocked.body.result?.status?.state).toBe('failed');
+        vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, undefined);
+
+        // 4. urlPrefix mount inherits fileUriPolicy via sharedA2aOptions for both allowed and blocked URIs.
+        const prefixedA2aServer = await startPolicyServer({
+          a2a: true,
+          urlPrefix: '/api/v1',
+          fileUriPolicy: allowFileUriPrefixes(['gs://prefixed-a2a/public/']),
+        });
+        const prefixedAllowed = await sendA2aFileMessage({
+          endpointUrl: `${prefixedA2aServer.url}/api/v1/a2a/testApp/jsonrpc`,
+          uri: 'gs://prefixed-a2a/public/ok.pdf',
+        });
+        expect(prefixedAllowed.status).toBe(200);
+        expect(prefixedAllowed.body.result?.status?.state).toBe('completed');
+
+        const prefixedBlocked = await sendA2aFileMessage({
+          endpointUrl: `${prefixedA2aServer.url}/api/v1/a2a/testApp/jsonrpc`,
+          uri: 'gs://prefixed-a2a/private/no.pdf',
+        });
+        expect(prefixedBlocked.status).toBe(200);
+        expect(prefixedBlocked.body.result?.status?.state).toBe('failed');
+      } finally {
+        runAsyncSpy.mockRestore();
+        consoleErrorSpy.mockRestore();
+      }
+    });
+  });
 });
 
 interface RawResponse {
@@ -8156,6 +9161,7 @@ describe('AdkApiServer path validation', () => {
 
   beforeEach(async () => {
     vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
+    vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, undefined);
     delete process.env[AGENT_SECRET_KEY];
     delete process.env[OUTSIDE_SECRET_KEY];
     rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-path-validation-'));
@@ -9356,6 +10362,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
 
   beforeEach(async () => {
     vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
+    vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, undefined);
     tempDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'adk-path-validation-test-'),
     );
