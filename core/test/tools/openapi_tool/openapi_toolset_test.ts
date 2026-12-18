@@ -15,6 +15,7 @@ import {
   PluginManager,
   ReadonlyContext,
   RestApiTool,
+  version,
 } from '@google/adk';
 import * as yaml from 'js-yaml';
 import {OpenAPIV3} from 'openapi-types';
@@ -316,6 +317,7 @@ describe('OpenAPIToolset', () => {
           authType: AuthCredentialTypes.API_KEY,
           apiKey: 'my-key',
         },
+        allowPrivateNetworkAccess: true,
       });
       const toolContext = new Context({
         invocationContext: new InvocationContext({
@@ -334,9 +336,14 @@ describe('OpenAPIToolset', () => {
       const headersByUrl = new Map(
         fetchMock.mock.calls.map(([url, init]) => [url, init?.headers]),
       );
-      expect(headersByUrl.get('https://api.example.com/health')).toEqual({});
-      expect(headersByUrl.get('https://api.example.com/optional')).toEqual({});
+      expect(headersByUrl.get('https://api.example.com/health')).toEqual({
+        'User-Agent': `google-adk/${version} (tool: health)`,
+      });
+      expect(headersByUrl.get('https://api.example.com/optional')).toEqual({
+        'User-Agent': `google-adk/${version} (tool: optional)`,
+      });
       expect(headersByUrl.get('https://api.example.com/secret')).toEqual({
+        'User-Agent': `google-adk/${version} (tool: secret)`,
         'X-API-Key': 'my-key',
       });
     });
