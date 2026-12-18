@@ -41,10 +41,10 @@ test's offline or model-backed list, or it fails for being uncovered.
 npx vitest run --project integration tests/integration/docs_samples
 ```
 
-The CLI is interactive: type a message and press Enter to send it to the
-workflow; type `exit` to quit. Node events print as `[<node_name>]: <output>`
-and the last line is the workflow's output. A node that emits only `output` (no
-display content) prints nothing — that is expected.
+Type a message and press Enter to send it to the workflow. Type `exit` to quit.
+The CLI prints node results as `[<node_name>]: <result>`. It prints an event's
+display text when available. For a non-partial event without display text, it
+prints the event's `output` if present.
 
 Pipe a single message, or script a multi-turn run with `--replay` (a JSON file
 of queries, resolved relative to the working directory):
