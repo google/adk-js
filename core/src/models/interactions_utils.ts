@@ -9,11 +9,15 @@ import {
   FinishReason,
   GenerateContentConfig,
   GoogleGenAI,
+  GroundingChunk,
+  GroundingMetadata,
+  GroundingSupport,
   Interactions,
   Language,
   Outcome,
   Part,
   SafetyPolicy,
+  SearchEntryPoint,
   Tool,
 } from '@google/genai';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
@@ -45,6 +49,16 @@ export interface ExtendedFunctionCallStep
   signature?: string;
 }
 
+/**
+ * Accumulates grounding metadata across streamed Interactions API events.
+ */
+export interface InteractionStreamGroundingState {
+  webSearchQueries: string[];
+  groundingChunks: GroundingChunk[];
+  groundingSupports: GroundingSupport[];
+  searchEntryPoint?: SearchEntryPoint;
+}
+
 // Runtime event types can be more relaxed than compile-time
 export interface ExtendedInteractionSSEEvent extends Omit<
   Interactions.InteractionSSEEvent,
@@ -58,6 +72,9 @@ export interface ExtendedInteractionSSEEvent extends Omit<
     name?: string;
     id?: string;
     arguments?: string | Record<string, unknown>;
+    result?: string | Interactions.GoogleSearchResult[];
+    is_error?: boolean;
+    annotations?: Interactions.Annotation[];
     thought_signature?: string;
     signature?: string;
     data?: string;
@@ -246,14 +263,33 @@ export function convertContentToSteps(content: Content): Interactions.Step[] {
           }
           steps.push(step);
         } else if (part.executableCode) {
-          steps.push({
+          const step: Interactions.CodeExecutionCallStep = {
             type: 'code_execution_call',
             id: part.executableCode.id ?? '',
             arguments: {
               code: part.executableCode.code || '',
               language: 'python',
             },
-          } as Interactions.CodeExecutionCallStep);
+          };
+          if (part.thoughtSignature) {
+            step.signature = part.thoughtSignature;
+          }
+          steps.push(step);
+        } else if (part.codeExecutionResult) {
+          const isError =
+            part.codeExecutionResult.outcome === Outcome.OUTCOME_FAILED ||
+            part.codeExecutionResult.outcome ===
+              Outcome.OUTCOME_DEADLINE_EXCEEDED;
+          const step: Interactions.CodeExecutionResultStep = {
+            type: 'code_execution_result',
+            call_id: part.codeExecutionResult.id ?? '',
+            result: part.codeExecutionResult.output || '',
+            is_error: isError,
+          };
+          if (part.thoughtSignature) {
+            step.signature = part.thoughtSignature;
+          }
+          steps.push(step);
         } else if (part.thought) {
           const step: Interactions.ThoughtStep = {
             type: 'thought',
@@ -387,28 +423,36 @@ export function convertStepToParts(step: Interactions.Step): Part[] {
     case 'code_execution_call': {
       const codeExecutionCallStep = step as Interactions.CodeExecutionCallStep;
       const args = codeExecutionCallStep.arguments || {};
-      return [
-        {
-          executableCode: {
-            code: args.code || '',
-            language: (args.language || 'PYTHON').toUpperCase() as Language,
-          },
+      const part: Part = {
+        executableCode: {
+          ...(codeExecutionCallStep.id ? {id: codeExecutionCallStep.id} : {}),
+          code: args.code || '',
+          language: (args.language || 'PYTHON').toUpperCase() as Language,
         },
-      ];
+      };
+      if (codeExecutionCallStep.signature) {
+        part.thoughtSignature = codeExecutionCallStep.signature;
+      }
+      return [part];
     }
     case 'code_execution_result': {
       const codeExecutionResultStep =
         step as Interactions.CodeExecutionResultStep;
-      return [
-        {
-          codeExecutionResult: {
-            output: codeExecutionResultStep.result || '',
-            outcome: codeExecutionResultStep.is_error
-              ? Outcome.OUTCOME_FAILED
-              : Outcome.OUTCOME_OK,
-          },
+      const part: Part = {
+        codeExecutionResult: {
+          ...(codeExecutionResultStep.call_id
+            ? {id: codeExecutionResultStep.call_id}
+            : {}),
+          output: codeExecutionResultStep.result || '',
+          outcome: codeExecutionResultStep.is_error
+            ? Outcome.OUTCOME_FAILED
+            : Outcome.OUTCOME_OK,
         },
-      ];
+      };
+      if (codeExecutionResultStep.signature) {
+        part.thoughtSignature = codeExecutionResultStep.signature;
+      }
+      return [part];
     }
     case 'thought': {
       const thoughtStep = step as Interactions.ThoughtStep;
@@ -584,26 +628,144 @@ function findLastPart(
   return undefined;
 }
 
-/**
- * Extract the latest model generated parts from a list of steps.
- */
-export function getLatestModelParts(steps: Interactions.Step[]): Part[] {
+function createInteractionStreamGroundingState(): InteractionStreamGroundingState {
+  return {
+    webSearchQueries: [],
+    groundingChunks: [],
+    groundingSupports: [],
+  };
+}
+
+function buildGroundingMetadata(
+  state?: InteractionStreamGroundingState,
+): GroundingMetadata | undefined {
+  if (!state) {
+    return undefined;
+  }
+  const hasQueries = state.webSearchQueries.length > 0;
+  const hasChunks = state.groundingChunks.length > 0;
+  const hasSupports = state.groundingSupports.length > 0;
+  const hasEntryPoint = state.searchEntryPoint !== undefined;
+  if (!hasQueries && !hasChunks && !hasSupports && !hasEntryPoint) {
+    return undefined;
+  }
+  const metadata: GroundingMetadata = {};
+  if (hasQueries) {
+    metadata.webSearchQueries = [...state.webSearchQueries];
+  }
+  if (hasChunks) {
+    metadata.groundingChunks = [...state.groundingChunks];
+  }
+  if (hasSupports) {
+    metadata.groundingSupports = [...state.groundingSupports];
+  }
+  if (hasEntryPoint) {
+    metadata.searchEntryPoint = state.searchEntryPoint;
+  }
+  return metadata;
+}
+
+function extractSearchEntryPoint(
+  results?: Interactions.GoogleSearchResult[],
+): SearchEntryPoint | undefined {
+  if (!Array.isArray(results)) {
+    return undefined;
+  }
+  for (const item of results) {
+    if (item?.search_suggestions) {
+      return {renderedContent: item.search_suggestions};
+    }
+  }
+  return undefined;
+}
+
+function extractUrlCitationGrounding(
+  annotations: Interactions.Annotation[] | undefined,
+  chunkIndexOffset: number,
+): {groundingChunks: GroundingChunk[]; groundingSupports: GroundingSupport[]} {
+  const groundingChunks: GroundingChunk[] = [];
+  const groundingSupports: GroundingSupport[] = [];
+  if (!Array.isArray(annotations)) {
+    return {groundingChunks, groundingSupports};
+  }
+  for (const annotation of annotations) {
+    if (!annotation || annotation.type !== 'url_citation') {
+      continue;
+    }
+    const chunkIndex = chunkIndexOffset + groundingChunks.length;
+    groundingChunks.push({
+      web: {
+        uri: annotation.url,
+        title: annotation.title,
+      },
+    });
+    groundingSupports.push({
+      segment: {
+        startIndex: annotation.start_index,
+        endIndex: annotation.end_index,
+      },
+      groundingChunkIndices: [chunkIndex],
+    });
+  }
+  return {groundingChunks, groundingSupports};
+}
+
+function getLatestModelSteps(steps: Interactions.Step[]): Interactions.Step[] {
   if (!steps || steps.length === 0) {
     return [];
   }
 
-  const latestParts: Part[] = [];
+  const latestSteps: Interactions.Step[] = [];
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i];
-    if (
-      step.type === 'user_input' ||
-      step.type === 'function_result' ||
-      step.type === 'code_execution_result'
-    ) {
+    if (step.type === 'user_input' || step.type === 'function_result') {
       break;
     }
+    latestSteps.unshift(step);
+  }
+  return latestSteps;
+}
+
+function extractGroundingMetadataFromSteps(
+  steps: Interactions.Step[],
+): GroundingMetadata | undefined {
+  const state = createInteractionStreamGroundingState();
+  for (const step of steps) {
+    if (step.type === 'google_search_call') {
+      const queries = step.arguments?.queries;
+      if (queries && queries.length > 0) {
+        state.webSearchQueries.push(...queries);
+      }
+    } else if (step.type === 'google_search_result') {
+      const entryPoint = extractSearchEntryPoint(step.result);
+      if (entryPoint) {
+        state.searchEntryPoint = entryPoint;
+      }
+    } else if (step.type === 'model_output' && step.content) {
+      for (const content of step.content) {
+        if (content.type === 'text' && content.annotations) {
+          const {groundingChunks, groundingSupports} =
+            extractUrlCitationGrounding(
+              content.annotations,
+              state.groundingChunks.length,
+            );
+          state.groundingChunks.push(...groundingChunks);
+          state.groundingSupports.push(...groundingSupports);
+        }
+      }
+    }
+  }
+  return buildGroundingMetadata(state);
+}
+
+/**
+ * Extract the latest model generated parts from a list of steps.
+ */
+export function getLatestModelParts(steps: Interactions.Step[]): Part[] {
+  const latestParts: Part[] = [];
+  for (const step of getLatestModelSteps(steps)) {
     const parts = convertStepToParts(step);
-    latestParts.unshift(...parts);
+    latestParts.push(...parts);
   }
   return latestParts;
 }
@@ -629,7 +791,12 @@ export function convertInteractionToLlmResponse(
     };
   }
 
-  const parts = getLatestModelParts(interaction.steps || []);
+  const latestSteps = getLatestModelSteps(interaction.steps || []);
+  const parts: Part[] = [];
+  for (const step of latestSteps) {
+    parts.push(...convertStepToParts(step));
+  }
+  const groundingMetadata = extractGroundingMetadataFromSteps(latestSteps);
 
   let content: Content | undefined = undefined;
   if (parts.length > 0) {
@@ -657,6 +824,7 @@ export function convertInteractionToLlmResponse(
 
   return {
     content: content,
+    ...(groundingMetadata ? {groundingMetadata} : {}),
     usageMetadata: usageMetadata,
     finishReason: finishReason,
     turnComplete:
@@ -673,6 +841,7 @@ export function convertInteractionEventToLlmResponse(
   event: ExtendedInteractionSSEEvent,
   aggregatedParts: Part[],
   interactionId?: string,
+  groundingState?: InteractionStreamGroundingState,
 ): LlmResponse | null {
   const eventType = event.event_type || event.eventType;
 
@@ -711,6 +880,78 @@ export function convertInteractionEventToLlmResponse(
       aggregatedParts.push(part);
       return null;
     }
+    if (step.type === 'code_execution_call' && step.arguments?.code) {
+      const part: Part = {
+        executableCode: {
+          ...(step.id ? {id: step.id} : {}),
+          code: step.arguments.code,
+          language: (
+            step.arguments.language || 'PYTHON'
+          ).toUpperCase() as Language,
+        },
+      };
+      if (step.signature) {
+        part.thoughtSignature = step.signature;
+      }
+      aggregatedParts.push(part);
+      return {
+        content: {role: 'model', parts: [part]},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    }
+    if (
+      step.type === 'code_execution_result' &&
+      typeof step.result === 'string' &&
+      step.result.length > 0
+    ) {
+      const part: Part = {
+        codeExecutionResult: {
+          ...(step.call_id ? {id: step.call_id} : {}),
+          output: step.result,
+          outcome: step.is_error ? Outcome.OUTCOME_FAILED : Outcome.OUTCOME_OK,
+        },
+      };
+      if (step.signature) {
+        part.thoughtSignature = step.signature;
+      }
+      aggregatedParts.push(part);
+      return {
+        content: {role: 'model', parts: [part]},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    }
+    if (
+      step.type === 'google_search_call' &&
+      step.arguments?.queries &&
+      step.arguments.queries.length > 0
+    ) {
+      const queries = [...step.arguments.queries];
+      groundingState?.webSearchQueries.push(...queries);
+      return {
+        groundingMetadata: {webSearchQueries: queries},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    }
+    if (step.type === 'google_search_result') {
+      const searchEntryPoint = extractSearchEntryPoint(step.result);
+      if (searchEntryPoint) {
+        if (groundingState) {
+          groundingState.searchEntryPoint = searchEntryPoint;
+        }
+        return {
+          groundingMetadata: {searchEntryPoint},
+          partial: true,
+          turnComplete: false,
+          interactionId: interactionId,
+        };
+      }
+    }
   } else if (eventType === 'step.delta') {
     const stepDelta = event as unknown as Interactions.StepDelta;
     const delta = stepDelta.delta;
@@ -730,6 +971,91 @@ export function convertInteractionEventToLlmResponse(
           interactionId: interactionId,
         };
       }
+    } else if (delta.type === 'code_execution_call') {
+      const code = delta.arguments?.code;
+      if (!code) {
+        return null;
+      }
+      const part: Part = {
+        executableCode: {
+          code,
+          language: (
+            delta.arguments.language || 'PYTHON'
+          ).toUpperCase() as Language,
+        },
+      };
+      if (delta.signature) {
+        part.thoughtSignature = delta.signature;
+      }
+      aggregatedParts.push(part);
+      return {
+        content: {role: 'model', parts: [part]},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    } else if (delta.type === 'code_execution_result') {
+      const part: Part = {
+        codeExecutionResult: {
+          output: typeof delta.result === 'string' ? delta.result : '',
+          outcome: delta.is_error ? Outcome.OUTCOME_FAILED : Outcome.OUTCOME_OK,
+        },
+      };
+      if (delta.signature) {
+        part.thoughtSignature = delta.signature;
+      }
+      aggregatedParts.push(part);
+      return {
+        content: {role: 'model', parts: [part]},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    } else if (delta.type === 'google_search_call') {
+      const queries = delta.arguments?.queries;
+      if (!queries || queries.length === 0) {
+        return null;
+      }
+      const queryList = [...queries];
+      groundingState?.webSearchQueries.push(...queryList);
+      return {
+        groundingMetadata: {webSearchQueries: queryList},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    } else if (delta.type === 'google_search_result') {
+      const searchEntryPoint = extractSearchEntryPoint(delta.result);
+      if (!searchEntryPoint) {
+        return null;
+      }
+      if (groundingState) {
+        groundingState.searchEntryPoint = searchEntryPoint;
+      }
+      return {
+        groundingMetadata: {searchEntryPoint},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
+    } else if (delta.type === 'text_annotation_delta') {
+      const {groundingChunks, groundingSupports} = extractUrlCitationGrounding(
+        delta.annotations,
+        groundingState?.groundingChunks.length ?? 0,
+      );
+      if (groundingChunks.length === 0) {
+        return null;
+      }
+      if (groundingState) {
+        groundingState.groundingChunks.push(...groundingChunks);
+        groundingState.groundingSupports.push(...groundingSupports);
+      }
+      return {
+        groundingMetadata: {groundingChunks, groundingSupports},
+        partial: true,
+        turnComplete: false,
+        interactionId: interactionId,
+      };
     } else if (delta.type === 'arguments_delta') {
       const activePart = findLastPart(
         aggregatedParts,
@@ -812,11 +1138,13 @@ export function convertInteractionEventToLlmResponse(
       }
     }
   } else if (eventType === 'interaction.completed') {
+    const groundingMetadata = buildGroundingMetadata(groundingState);
     return {
       content:
         aggregatedParts.length > 0
           ? {role: 'model', parts: [...aggregatedParts]}
           : undefined,
+      ...(groundingMetadata ? {groundingMetadata} : {}),
       partial: false,
       turnComplete: true,
       finishReason: FinishReason.STOP,
@@ -826,11 +1154,13 @@ export function convertInteractionEventToLlmResponse(
     const statusUpdate = event as unknown as ExtendedInteractionStatusUpdate;
     const status = statusUpdate.status;
     if (status === 'completed' || status === 'requires_action') {
+      const groundingMetadata = buildGroundingMetadata(groundingState);
       return {
         content:
           aggregatedParts.length > 0
             ? {role: 'model', parts: [...aggregatedParts]}
             : undefined,
+        ...(groundingMetadata ? {groundingMetadata} : {}),
         partial: false,
         turnComplete: true,
         finishReason: FinishReason.STOP,
@@ -993,6 +1323,7 @@ export async function* generateContentViaInteractions(
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
     const aggregatedParts: Part[] = [];
+    const groundingState = createInteractionStreamGroundingState();
     for await (const event of toClosableAsyncIterable(responses)) {
       const interactionId = extractStreamInteractionId(event);
       if (interactionId) {
@@ -1002,15 +1333,23 @@ export async function* generateContentViaInteractions(
         event,
         aggregatedParts,
         currentInteractionId,
+        groundingState,
       );
       if (llmResponse) {
         yield llmResponse;
       }
     }
 
-    if (aggregatedParts.length > 0) {
+    const finalGroundingMetadata = buildGroundingMetadata(groundingState);
+    if (aggregatedParts.length > 0 || finalGroundingMetadata) {
       yield {
-        content: {role: 'model', parts: aggregatedParts},
+        content:
+          aggregatedParts.length > 0
+            ? {role: 'model', parts: aggregatedParts}
+            : undefined,
+        ...(finalGroundingMetadata
+          ? {groundingMetadata: finalGroundingMetadata}
+          : {}),
         partial: false,
         turnComplete: true,
         finishReason: FinishReason.STOP,

@@ -31,6 +31,7 @@ import {
   extractSystemInstruction,
   generateContentViaInteractions,
   getLatestUserContents,
+  InteractionStreamGroundingState,
 } from '../../src/models/interactions_utils.js';
 
 describe('interactions_utils', () => {
@@ -334,6 +335,31 @@ describe('interactions_utils', () => {
             code: 'print("hello")',
             language: 'python',
           },
+        },
+      ]);
+    });
+
+    it('should convert model code execution result to code_execution_result step', () => {
+      const content: Content = {
+        role: 'model',
+        parts: [
+          {
+            codeExecutionResult: {
+              id: 'ce-1',
+              output: '42\n',
+              outcome: Outcome.OUTCOME_OK,
+            },
+            thoughtSignature: 'sig-res',
+          },
+        ],
+      };
+      expect(convertContentToSteps(content)).toEqual([
+        {
+          type: 'code_execution_result',
+          call_id: 'ce-1',
+          result: '42\n',
+          is_error: false,
+          signature: 'sig-res',
         },
       ]);
     });
@@ -2350,6 +2376,505 @@ describe('interactions_utils', () => {
         responses.push(res);
       }
       expect(responses[0].interactionId).toBe('int-camel-case');
+    });
+  });
+
+  describe('streamed and non-streamed code execution and Google Search', () => {
+    function createGroundingState(): InteractionStreamGroundingState {
+      return {
+        webSearchQueries: [],
+        groundingChunks: [],
+        groundingSupports: [],
+      };
+    }
+
+    it('converts code_execution_call delta into partial executableCode part', () => {
+      const aggregatedParts: Part[] = [];
+      const response = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'code_execution_call',
+            arguments: {code: 'print(1 + 1)', language: 'python'},
+            signature: 'sig-code-1',
+          },
+        },
+        aggregatedParts,
+        'int-code',
+      );
+
+      expect(response).toEqual({
+        content: {
+          role: 'model',
+          parts: [
+            {
+              executableCode: {code: 'print(1 + 1)', language: Language.PYTHON},
+              thoughtSignature: 'sig-code-1',
+            },
+          ],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-code',
+      });
+      expect(aggregatedParts).toEqual([
+        {
+          executableCode: {code: 'print(1 + 1)', language: Language.PYTHON},
+          thoughtSignature: 'sig-code-1',
+        },
+      ]);
+    });
+
+    it('ignores code_execution_call delta when code is missing or empty', () => {
+      const aggregatedParts: Part[] = [];
+      expect(
+        convertInteractionEventToLlmResponse(
+          {
+            event_type: 'step.delta',
+            delta: {
+              type: 'code_execution_call',
+              arguments: {code: '', language: 'python'},
+            },
+          },
+          aggregatedParts,
+          'int-code',
+        ),
+      ).toBeNull();
+      expect(aggregatedParts).toEqual([]);
+    });
+
+    it('converts code_execution_result delta for success and error outcomes', () => {
+      const aggregatedParts: Part[] = [];
+      const okResponse = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'code_execution_result',
+            result: '2\n',
+            is_error: false,
+          },
+        },
+        aggregatedParts,
+        'int-code',
+      );
+      expect(okResponse).toEqual({
+        content: {
+          role: 'model',
+          parts: [
+            {
+              codeExecutionResult: {
+                output: '2\n',
+                outcome: Outcome.OUTCOME_OK,
+              },
+            },
+          ],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-code',
+      });
+
+      const errResponse = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'code_execution_result',
+            result: 'ZeroDivisionError',
+            is_error: true,
+          },
+        },
+        aggregatedParts,
+        'int-code',
+      );
+      expect(errResponse?.content?.parts).toEqual([
+        {
+          codeExecutionResult: {
+            output: 'ZeroDivisionError',
+            outcome: Outcome.OUTCOME_FAILED,
+          },
+        },
+      ]);
+      expect(aggregatedParts).toHaveLength(2);
+    });
+
+    it('converts google_search_call, google_search_result, and text_annotation_delta into partial and final groundingMetadata', () => {
+      const aggregatedParts: Part[] = [];
+      const groundingState = createGroundingState();
+
+      const searchCallRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'google_search_call',
+            arguments: {queries: ['adk-js release', 'gemini interactions api']},
+          },
+        },
+        aggregatedParts,
+        'int-search',
+        groundingState,
+      );
+      expect(searchCallRes).toEqual({
+        groundingMetadata: {
+          webSearchQueries: ['adk-js release', 'gemini interactions api'],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-search',
+      });
+
+      const searchResultRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'google_search_result',
+            result: [{search_suggestions: '<div>Search chips</div>'}],
+          },
+        },
+        aggregatedParts,
+        'int-search',
+        groundingState,
+      );
+      expect(searchResultRes).toEqual({
+        groundingMetadata: {
+          searchEntryPoint: {renderedContent: '<div>Search chips</div>'},
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-search',
+      });
+
+      convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {type: 'text', text: 'ADK-JS 2.5 is out.'},
+        },
+        aggregatedParts,
+        'int-search',
+        groundingState,
+      );
+
+      const annotationRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'text_annotation_delta',
+            annotations: [
+              {type: 'file_citation', file_id: 'f1'} as any,
+              {
+                type: 'url_citation',
+                url: 'https://example.com/adk',
+                title: 'ADK Docs',
+                start_index: 0,
+                end_index: 10,
+              },
+            ],
+          },
+        },
+        aggregatedParts,
+        'int-search',
+        groundingState,
+      );
+      expect(annotationRes).toEqual({
+        groundingMetadata: {
+          groundingChunks: [
+            {web: {uri: 'https://example.com/adk', title: 'ADK Docs'}},
+          ],
+          groundingSupports: [
+            {
+              segment: {startIndex: 0, endIndex: 10},
+              groundingChunkIndices: [0],
+            },
+          ],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-search',
+      });
+
+      const completedRes = convertInteractionEventToLlmResponse(
+        {event_type: 'interaction.completed'},
+        aggregatedParts,
+        'int-search',
+        groundingState,
+      );
+      expect(completedRes).toEqual({
+        content: {role: 'model', parts: [{text: 'ADK-JS 2.5 is out.'}]},
+        groundingMetadata: {
+          webSearchQueries: ['adk-js release', 'gemini interactions api'],
+          searchEntryPoint: {renderedContent: '<div>Search chips</div>'},
+          groundingChunks: [
+            {web: {uri: 'https://example.com/adk', title: 'ADK Docs'}},
+          ],
+          groundingSupports: [
+            {
+              segment: {startIndex: 0, endIndex: 10},
+              groundingChunkIndices: [0],
+            },
+          ],
+        },
+        partial: false,
+        turnComplete: true,
+        finishReason: FinishReason.STOP,
+        interactionId: 'int-search',
+      });
+    });
+
+    it('handles populated step.start events for code execution and Google Search without duplicating empty starts', () => {
+      const aggregatedParts: Part[] = [];
+      const groundingState = createGroundingState();
+
+      // Empty step.start produces nothing
+      expect(
+        convertInteractionEventToLlmResponse(
+          {
+            event_type: 'step.start',
+            step: {type: 'code_execution_call', id: 'c0', arguments: {}},
+          } as any,
+          aggregatedParts,
+          'int-start',
+          groundingState,
+        ),
+      ).toBeNull();
+
+      // Populated step.start emits parts and grounding
+      const codeRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.start',
+          step: {
+            type: 'code_execution_call',
+            id: 'c1',
+            arguments: {code: 'print(42)', language: 'python'},
+          },
+        } as any,
+        aggregatedParts,
+        'int-start',
+        groundingState,
+      );
+      expect(codeRes?.content?.parts).toEqual([
+        {
+          executableCode: {
+            id: 'c1',
+            code: 'print(42)',
+            language: Language.PYTHON,
+          },
+        },
+      ]);
+
+      const resultRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.start',
+          step: {
+            type: 'code_execution_result',
+            call_id: 'c1',
+            result: '42\n',
+            is_error: false,
+          },
+        } as any,
+        aggregatedParts,
+        'int-start',
+        groundingState,
+      );
+      expect(resultRes?.content?.parts).toEqual([
+        {
+          codeExecutionResult: {
+            id: 'c1',
+            output: '42\n',
+            outcome: Outcome.OUTCOME_OK,
+          },
+        },
+      ]);
+
+      const queryRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.start',
+          step: {
+            type: 'google_search_call',
+            id: 's1',
+            arguments: {queries: ['answer to everything']},
+          },
+        } as any,
+        aggregatedParts,
+        'int-start',
+        groundingState,
+      );
+      expect(queryRes?.groundingMetadata).toEqual({
+        webSearchQueries: ['answer to everything'],
+      });
+    });
+
+    it('streams code execution parts and accumulated groundingMetadata through generateContentViaInteractions', async () => {
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield {
+            event_type: 'interaction.created',
+            interaction: {id: 'int-stream-tools'},
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {
+              type: 'google_search_call',
+              arguments: {queries: ['pi digits']},
+            },
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {
+              type: 'code_execution_call',
+              arguments: {code: 'print(round(3.14159, 2))', language: 'python'},
+            },
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {
+              type: 'code_execution_result',
+              result: '3.14\n',
+              is_error: false,
+            },
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {type: 'text', text: 'Pi is about 3.14.'},
+          };
+          yield {event_type: 'interaction.completed'};
+        },
+      };
+
+      const mockApiClient = {
+        interactions: {create: vi.fn().mockResolvedValue(mockStream)},
+      };
+      const llmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Compute pi'}]}],
+      };
+
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient as any,
+        llmRequest as any,
+        true,
+      )) {
+        responses.push(res);
+      }
+
+      expect(responses[0].groundingMetadata).toEqual({
+        webSearchQueries: ['pi digits'],
+      });
+      expect(responses[1].content?.parts).toEqual([
+        {
+          executableCode: {
+            code: 'print(round(3.14159, 2))',
+            language: Language.PYTHON,
+          },
+        },
+      ]);
+      expect(responses[2].content?.parts).toEqual([
+        {
+          codeExecutionResult: {
+            output: '3.14\n',
+            outcome: Outcome.OUTCOME_OK,
+          },
+        },
+      ]);
+      const finalResponse = responses.find((r) => r.turnComplete);
+      expect(finalResponse?.content?.parts).toEqual([
+        {
+          executableCode: {
+            code: 'print(round(3.14159, 2))',
+            language: Language.PYTHON,
+          },
+        },
+        {
+          codeExecutionResult: {
+            output: '3.14\n',
+            outcome: Outcome.OUTCOME_OK,
+          },
+        },
+        {text: 'Pi is about 3.14.'},
+      ]);
+      expect(finalResponse?.groundingMetadata).toEqual({
+        webSearchQueries: ['pi digits'],
+      });
+    });
+
+    it('keeps server-side code execution parts and extracts groundingMetadata in non-streaming convertInteractionToLlmResponse', () => {
+      const interaction = {
+        id: 'int-unary-tools',
+        status: 'completed',
+        steps: [
+          {type: 'user_input', content: [{type: 'text', text: 'Run it'}]},
+          {
+            type: 'google_search_call',
+            id: 's1',
+            arguments: {queries: ['latest news']},
+          },
+          {
+            type: 'google_search_result',
+            call_id: 's1',
+            result: [{search_suggestions: '<div>News</div>'}],
+          },
+          {
+            type: 'code_execution_call',
+            id: 'c1',
+            arguments: {code: 'print(9)', language: 'python'},
+          },
+          {
+            type: 'code_execution_result',
+            call_id: 'c1',
+            result: '9\n',
+            is_error: false,
+          },
+          {
+            type: 'model_output',
+            content: [
+              {
+                type: 'text',
+                text: 'Result is 9.',
+                annotations: [
+                  {
+                    type: 'url_citation',
+                    url: 'https://example.com/news',
+                    title: 'News',
+                    start_index: 0,
+                    end_index: 6,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response.content?.parts).toEqual([
+        {
+          executableCode: {
+            id: 'c1',
+            code: 'print(9)',
+            language: Language.PYTHON,
+          },
+        },
+        {
+          codeExecutionResult: {
+            id: 'c1',
+            output: '9\n',
+            outcome: Outcome.OUTCOME_OK,
+          },
+        },
+        {text: 'Result is 9.'},
+      ]);
+      expect(response.groundingMetadata).toEqual({
+        webSearchQueries: ['latest news'],
+        searchEntryPoint: {renderedContent: '<div>News</div>'},
+        groundingChunks: [
+          {web: {uri: 'https://example.com/news', title: 'News'}},
+        ],
+        groundingSupports: [
+          {
+            segment: {startIndex: 0, endIndex: 6},
+            groundingChunkIndices: [0],
+          },
+        ],
+      });
     });
   });
 });
