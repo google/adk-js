@@ -13,6 +13,7 @@ import {
 } from '@opentelemetry/api';
 
 import {GenAiAttr, SUPPORT_ID_ATTR} from '../common/attributes.js';
+import {nowHrTime} from './clock.js';
 import {getTracer} from './tracer.js';
 
 /**
@@ -67,6 +68,7 @@ export function startWorkflowSpan({
   return getTracer().startSpan(
     workflowName ? `invoke_workflow ${workflowName}` : 'invoke_workflow',
     {
+      startTime: nowHrTime(),
       attributes: {
         [GenAiAttr.OPERATION_NAME]: 'invoke_workflow',
         [GenAiAttr.CONVERSATION_ID]: sessionId,

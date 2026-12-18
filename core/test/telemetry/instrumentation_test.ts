@@ -14,6 +14,7 @@ import {
 import {
   type Attributes,
   context,
+  type HrTime,
   metrics,
   propagation,
   ROOT_CONTEXT,
@@ -68,8 +69,10 @@ import {
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  ParallelAgent,
   PluginManager,
   runWithAgentEngineContext,
+  SequentialAgent,
   type TelemetryConfig,
   ToolErrorType,
   ToolExecutionError,
@@ -4159,5 +4162,244 @@ describe('trace context propagation', () => {
       expect(onlySpan(ROOT_SPAN).parentSpanContext).toBeUndefined();
       warn.mockRestore();
     });
+  });
+});
+
+describe('span timestamp ordering', () => {
+  const ORDERING_ITERATIONS = 50;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function compareHrTime(a: HrTime, b: HrTime): number {
+    return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
+  }
+
+  function spanOperation(span: ReadableSpan): string {
+    const operation = span.attributes['gen_ai.operation.name'];
+    return typeof operation === 'string' ? operation : span.name;
+  }
+
+  function assertSpanOrdering(spans: readonly ReadableSpan[]): Set<string> {
+    const spansById = new Map(
+      spans.map((span) => [span.spanContext().spanId, span]),
+    );
+    const pairs = new Set<string>();
+    for (const child of spans) {
+      expect(
+        compareHrTime(child.endTime, child.startTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} < startTime ${JSON.stringify(child.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      const parentContext = child.parentSpanContext;
+      const parent =
+        parentContext && !parentContext.isRemote
+          ? spansById.get(parentContext.spanId)
+          : undefined;
+      if (
+        !parent ||
+        parent.spanContext().traceId !== child.spanContext().traceId
+      ) {
+        continue;
+      }
+      expect(
+        compareHrTime(child.startTime, parent.startTime),
+        `${child.name} startTime ${JSON.stringify(child.startTime)} < parent ${parent.name} startTime ${JSON.stringify(parent.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        compareHrTime(child.endTime, parent.endTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} > parent ${parent.name} endTime ${JSON.stringify(parent.endTime)}`,
+      ).toBeLessThanOrEqual(0);
+      pairs.add(`${spanOperation(child)}->${spanOperation(parent)}`);
+    }
+    return pairs;
+  }
+
+  class FastLlm extends BaseLlm {
+    constructor(private readonly toolCalls: readonly string[] = []) {
+      super({model: MODEL});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void> {
+      const hasResponse = llmRequest.contents.some((content) =>
+        content.parts?.some((part) => part.functionResponse !== undefined),
+      );
+      if (this.toolCalls.length > 0 && !hasResponse) {
+        yield {
+          content: {
+            role: 'model',
+            parts: this.toolCalls.map((name, index) => ({
+              functionCall: {id: `call-${index + 1}`, name, args: {}},
+            })),
+          },
+          finishReason: FinishReason.STOP,
+        };
+        return;
+      }
+      yield textResponse('done', {finishReason: FinishReason.STOP});
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connections are not supported.');
+    }
+  }
+
+  async function runOrderedIterations(
+    agent: ConstructorParameters<typeof InMemoryRunner>[0]['agent'],
+    onRun?: () => void,
+  ): Promise<Set<string>> {
+    const runner = new InMemoryRunner({agent, appName: 'test-app'});
+    const observedPairs = new Set<string>();
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      spanExporter.reset();
+      const session = await runner.sessionService.createSession({
+        appName: 'test-app',
+        userId: USER_ID,
+      });
+      await drain(
+        runner.runAsync({
+          userId: USER_ID,
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+        }),
+      );
+      for (const pair of assertSpanOrdering(spanExporter.getFinishedSpans())) {
+        observedPairs.add(pair);
+      }
+      onRun?.();
+    }
+    return observedPairs;
+  }
+
+  it('orders single-agent, tool, and merged tool spans across 50 runs', async () => {
+    const agent = new LlmAgent({
+      name: 'singleAgent',
+      model: new FastLlm(['echoTool', 'echoTool']),
+      tools: [
+        new FunctionTool({
+          name: 'echoTool',
+          description: 'Echoes input.',
+          execute: () => ({ok: true}),
+        }),
+      ],
+    });
+
+    const observedPairs = await runOrderedIterations(agent, () => {
+      const merged = onlySpan('execute_tool (merged)');
+      expect(compareHrTime(merged.startTime, merged.endTime)).toBe(0);
+    });
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders SequentialAgent parent and sub-agent spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new SequentialAgent({
+        name: 'sequentialAgent',
+        subAgents: [
+          new LlmAgent({name: 'firstAgent', model: new FastLlm()}),
+          new LlmAgent({name: 'secondAgent', model: new FastLlm()}),
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders ParallelAgent parent and sub-agent spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new ParallelAgent({
+        name: 'parallelAgent',
+        subAgents: [
+          new LlmAgent({name: 'branchOne', model: new FastLlm()}),
+          new LlmAgent({name: 'branchTwo', model: new FastLlm()}),
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders Workflow node, agent, and inference spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new Workflow({
+        name: 'orderWorkflow',
+        edges: [
+          [
+            'START',
+            new FunctionNode('stepNode', () => 'step-output'),
+            new LlmAgent({name: 'workflowAgent', model: new FastLlm()}),
+          ],
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('invoke_node->invoke_workflow');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+  });
+
+  it('deterministically orders direct instrumentation spans when Date.now advances faster than performance.now', async () => {
+    let perfMillis = performance.now();
+    let wallMillis = Math.ceil(performance.timeOrigin + perfMillis);
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      wallMillis += 1;
+      return wallMillis;
+    });
+    vi.spyOn(performance, 'now').mockImplementation(() => {
+      perfMillis += 0.01;
+      return perfMillis;
+    });
+
+    const invocationContext = createInvocationContext();
+    await drain(
+      recordAgentInvocation(
+        {agent: new LlmAgent({name: 'parentAgent'}), invocationContext},
+        async function* () {
+          yield* [];
+          await recordSendData(
+            {
+              invocationContext,
+              eventId: EVENT_ID,
+              data: [{role: 'user', parts: [{text: 'hi'}]}],
+            },
+            async () => {},
+          );
+          await recordCompaction(
+            {
+              invocationContext,
+              trigger: ContextCompactionTrigger.AgentControlled,
+            },
+            async () => {},
+          );
+          await recordContextCaching(() =>
+            recordCacheCreation(
+              {cacheContentsCount: 1, model: MODEL, ttlSeconds: 600},
+              async () => undefined,
+            ),
+          );
+          recordMergedToolCalls({responseEventId: 'merged-event-id'});
+        },
+      ),
+    );
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(6);
+    const observedPairs = assertSpanOrdering(spans);
+    expect(observedPairs).toContain('send_data->invoke_agent');
+    expect(observedPairs).toContain('compact_events->invoke_agent');
+    expect(observedPairs).toContain('handle_context_caching->invoke_agent');
+    expect(observedPairs).toContain('create_cache->handle_context_caching');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    const mergedSpan = onlySpan('execute_tool (merged)');
+    expect(compareHrTime(mergedSpan.startTime, mergedSpan.endTime)).toBe(0);
   });
 });

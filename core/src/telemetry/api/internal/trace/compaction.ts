@@ -14,6 +14,7 @@ import type {Event} from '../../../../events/event.js';
 import {toSnakeCaseName} from '../../../../utils/case_utils.js';
 import {GenAiAttr} from '../common/attributes.js';
 import {guessGeminiSystemName} from '../common/provider_name.js';
+import {nowHrTime} from './clock.js';
 import {getTracer} from './tracer.js';
 
 /** Parameters for {@link startCompactionSpan}. */
@@ -29,6 +30,7 @@ export function startCompactionSpan({
 }: StartCompactionSpanParams): Span {
   const triggerName = toSnakeCaseName(trigger);
   return getTracer().startSpan(`compact_events ${triggerName}`, {
+    startTime: nowHrTime(),
     attributes: {
       [GenAiAttr.SYSTEM]: guessGeminiSystemName(),
       [GenAiAttr.OPERATION_NAME]: 'compact_events',
