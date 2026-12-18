@@ -319,4 +319,14 @@ describe('InMemoryRunner', () => {
 
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('forwards pluginCloseTimeoutMs to Runner and PluginManager', () => {
+    expect(
+      () =>
+        new InMemoryRunner({
+          agent: new MockAgent('timeoutAgent'),
+          pluginCloseTimeoutMs: 0,
+        }),
+    ).toThrow(RangeError);
+  });
 });
