@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.7.0](https://github.com/google/adk-js/compare/devtools-v2.6.0...devtools-v2.7.0) (2026-12-18)
+
+
+### Features
+
+* add EventActions.rewindBeforeInvocationId and span content controls ([#1564](https://github.com/google/adk-js/issues/1564)) ([f08b049](https://github.com/google/adk-js/commit/f08b0491ecfb5374ab7f952767e3e7b3f0d82af9))
+* **cli:** add --url_prefix and ADK_DISABLE_LOAD_DOTENV support ([#1647](https://github.com/google/adk-js/issues/1647)) ([d3f55fb](https://github.com/google/adk-js/commit/d3f55fba94d546fe4ffe8fbccf11f10eb3d6dad5))
+* **cli:** add ServiceRegistry, eval_set commands, and 409 session conflict ([#1624](https://github.com/google/adk-js/issues/1624)) ([d634df0](https://github.com/google/adk-js/commit/d634df0212a6576a2f7e19685bcc32fec0898e59))
+* **sessions:** add Vertex AI session options, throw AlreadyExistsError, and fix appendEvent ([#1608](https://github.com/google/adk-js/issues/1608)) ([f69b944](https://github.com/google/adk-js/commit/f69b944d6d2b6e5a205f844aaf6d907d92e66c4f))
+
+
+### Bug Fixes
+
+* **dev:** bump ADK_WEB_VERSION to v1.0.8 to resolve mermaid and yaml CVEs ([#1662](https://github.com/google/adk-js/issues/1662)) ([3539b8c](https://github.com/google/adk-js/commit/3539b8cfa66952244b6a3771bae10a4ee0217a11))
+* **dev:** enforce FileUriPolicy, inbound part validation, and RunConfig allowlist on server ([#1615](https://github.com/google/adk-js/issues/1615)) ([2a04170](https://github.com/google/adk-js/commit/2a04170d0baf273739c4377f4e703872311f74f7))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.6.0 to ^2.7.0
+
 ## [2.6.0](https://github.com/google/adk-js/compare/devtools-v2.5.0...devtools-v2.6.0) (2026-12-10)
 
 
