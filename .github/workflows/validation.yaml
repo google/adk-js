@@ -54,10 +54,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    env:
-      # Shared cross-platform browser cache directory; on Windows runner.temp is
-      # already covered by the Windows Defender exclusions below.
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
@@ -117,18 +113,27 @@ jobs:
       - name: Build packages
         run: npm run build
 
-      - name: Get Playwright version
-        id: playwright-version
+      # Shared cross-platform browser cache directory; on Windows RUNNER_TEMP
+      # (D:\a\_temp) is already under the D:\a Windows Defender exclusion above.
+      - name: Configure Playwright cache
+        id: playwright-cache-config
         shell: bash
         run: |
-          echo "version=$(node -p "require('./node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const version = require('./node_modules/playwright-core/package.json').version;
+            const browsersPath = path.join(process.env.RUNNER_TEMP, 'ms-playwright');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + '\n');
+            fs.appendFileSync(process.env.GITHUB_ENV, 'PLAYWRIGHT_BROWSERS_PATH=' + browsersPath + '\n');
+          "
 
       - name: Cache Playwright browser
         id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-cache-config.outputs.version }}
 
       # Only Linux needs `--with-deps` (for apt shared libraries); on Windows
       # Server it invokes `Install-WindowsFeature Media-Foundation` via DISM,
