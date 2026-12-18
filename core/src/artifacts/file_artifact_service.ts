@@ -716,7 +716,12 @@ export class FileArtifactService implements BaseArtifactService {
 
     // Delete only this artifact's versions/ directory so nested artifacts
     // under the same parent directory (e.g. "doc/nested") stay intact.
-    await fs.rm(versionsDir, {recursive: true, force: true});
+    await fs.rm(versionsDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
     await pruneEmptyDirs(artifactDir, scopeRoot);
   }
 
