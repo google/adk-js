@@ -904,6 +904,29 @@ describe('part_converter_utils', () => {
         parts: [],
       });
     });
+
+    it('preserves signature-only parts in toGenAIContent without throwing', () => {
+      const message: Message = {
+        kind: 'message',
+        messageId: 'msg-sig-only',
+        role: 'agent',
+        parts: [
+          {
+            kind: 'data',
+            data: {},
+            metadata: {
+              adk_type: 'thought_signature',
+              adk_thought_signature: 'opaque-signature-only',
+            },
+          },
+        ],
+      };
+
+      expect(toGenAIContent(message)).toEqual({
+        role: 'model',
+        parts: [{thoughtSignature: 'opaque-signature-only'}],
+      });
+    });
   });
 
   describe('end-to-end conversion', () => {
@@ -1006,6 +1029,192 @@ describe('part_converter_utils', () => {
         metadata: {'adk_type': 'code_execution_result'},
       };
       expect(toA2APart(toGenAIPart(a2aPart))).toEqual(a2aPart);
+    });
+
+    it('preserves thoughtSignature across GenAI -> A2A -> GenAI round trips for all part types', () => {
+      const cases: Array<{input: GenAIPart; expectedRoundTrip: GenAIPart}> = [
+        {
+          input: {
+            functionCall: {id: 'call-1', name: 'lookup', args: {key: 'x'}},
+            thoughtSignature: 'opaque-signature-call',
+          },
+          expectedRoundTrip: {
+            functionCall: {id: 'call-1', name: 'lookup', args: {key: 'x'}},
+            thoughtSignature: 'opaque-signature-call',
+          },
+        },
+        {
+          input: {
+            functionResponse: {id: 'call-1', name: 'lookup', response: {ok: 1}},
+            thoughtSignature: 'opaque-signature-response',
+          },
+          expectedRoundTrip: {
+            functionResponse: {id: 'call-1', name: 'lookup', response: {ok: 1}},
+            thoughtSignature: 'opaque-signature-response',
+          },
+        },
+        {
+          input: {
+            executableCode: {code: 'print(1)', language: Language.PYTHON},
+            thoughtSignature: 'opaque-signature-code',
+          },
+          expectedRoundTrip: {
+            executableCode: {code: 'print(1)', language: Language.PYTHON},
+            thoughtSignature: 'opaque-signature-code',
+          },
+        },
+        {
+          input: {
+            codeExecutionResult: {outcome: Outcome.OUTCOME_OK, output: '1'},
+            thoughtSignature: 'opaque-signature-result',
+          },
+          expectedRoundTrip: {
+            codeExecutionResult: {outcome: Outcome.OUTCOME_OK, output: '1'},
+            thoughtSignature: 'opaque-signature-result',
+          },
+        },
+        {
+          input: {
+            text: 'thinking summary',
+            thoughtSignature: 'opaque-signature-text',
+          },
+          expectedRoundTrip: {
+            text: 'thinking summary',
+            thought: false,
+            thoughtSignature: 'opaque-signature-text',
+          },
+        },
+        {
+          input: {
+            text: 'internal reasoning',
+            thought: true,
+            thoughtSignature: 'opaque-signature-thought-text',
+          },
+          expectedRoundTrip: {
+            text: 'internal reasoning',
+            thought: true,
+            thoughtSignature: 'opaque-signature-thought-text',
+          },
+        },
+        {
+          input: {
+            text: '',
+            thoughtSignature: 'opaque-signature-empty-text',
+          },
+          expectedRoundTrip: {
+            text: '',
+            thought: false,
+            thoughtSignature: 'opaque-signature-empty-text',
+          },
+        },
+        {
+          input: {
+            fileData: {
+              fileUri: 'gs://bucket/video.mp4',
+              mimeType: 'video/mp4',
+            },
+            videoMetadata: {fps: 24},
+            thoughtSignature: 'opaque-signature-file-uri',
+          },
+          expectedRoundTrip: {
+            fileData: {
+              fileUri: 'gs://bucket/video.mp4',
+              mimeType: 'video/mp4',
+            },
+            videoMetadata: {fps: 24},
+            thoughtSignature: 'opaque-signature-file-uri',
+          },
+        },
+        {
+          input: {
+            inlineData: {data: 'aGVsbG8=', mimeType: 'image/png'},
+            thoughtSignature: 'opaque-signature-inline',
+          },
+          expectedRoundTrip: {
+            inlineData: {data: 'aGVsbG8=', mimeType: 'image/png'},
+            thoughtSignature: 'opaque-signature-inline',
+          },
+        },
+        {
+          input: {
+            thoughtSignature: 'opaque-signature-only',
+          },
+          expectedRoundTrip: {
+            thoughtSignature: 'opaque-signature-only',
+          },
+        },
+        {
+          input: {
+            thought: true,
+            thoughtSignature: 'opaque-signature-thought-only',
+          },
+          expectedRoundTrip: {
+            thought: true,
+            thoughtSignature: 'opaque-signature-thought-only',
+          },
+        },
+      ];
+
+      for (const {input, expectedRoundTrip} of cases) {
+        const wire = toA2APart(input);
+        expect(wire.metadata?.['adk_thought_signature']).toBe(
+          input.thoughtSignature,
+        );
+        expect(toGenAIPart(wire)).toEqual(expectedRoundTrip);
+        expect(toA2APart(toGenAIPart(wire))).toEqual(wire);
+      }
+    });
+
+    it('preserves thoughtSignature alongside long-running metadata on functionCall', () => {
+      const part: GenAIPart = {
+        functionCall: {id: 'lr-1', name: 'approve', args: {}},
+        thoughtSignature: 'sig-lr',
+      };
+      const wire = toA2APart(part, ['lr-1']);
+      expect(wire).toEqual({
+        kind: 'data',
+        data: {id: 'lr-1', name: 'approve', args: {}},
+        metadata: {
+          adk_type: 'function_call',
+          adk_is_long_running: true,
+          adk_thought_signature: 'sig-lr',
+        },
+      });
+      expect(toGenAIPart(wire)).toEqual(part);
+    });
+
+    it('ignores non-string or empty adk_thought_signature metadata values', () => {
+      for (const badValue of ['', 123, true, {nested: 'sig'}, null]) {
+        expect(
+          toGenAIPart({
+            kind: 'text',
+            text: 'hello',
+            metadata: {adk_thought_signature: badValue},
+          }),
+        ).toEqual({text: 'hello', thought: false});
+
+        expect(
+          toGenAIPart({
+            kind: 'data',
+            data: {id: 'c1', name: 'fn', args: {}},
+            metadata: {
+              adk_type: 'function_call',
+              adk_thought_signature: badValue,
+            },
+          }),
+        ).toEqual({functionCall: {id: 'c1', name: 'fn', args: {}}});
+
+        expect(
+          toGenAIPart({
+            kind: 'data',
+            data: {},
+            metadata: {
+              adk_type: 'thought_signature',
+              adk_thought_signature: badValue,
+            },
+          }),
+        ).toEqual({text: '{}'});
+      }
     });
   });
 });
