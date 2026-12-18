@@ -15,9 +15,13 @@ import {
   extractModelName,
   getGeminiMajorVersion,
   isGemini1Model,
+  isGemini1Or2Model,
+  isGemini3OrNewer,
+  isGemini4OrNewerLive,
   isGeminiLiveTranslate,
   isGeminiModel,
   isGeminiModelIdCheckDisabled,
+  supportsBuiltinToolsWithFunctionCalling,
 } from '../../src/utils/model_name.js';
 
 const MODEL_PATH_PREFIX =
@@ -508,4 +512,169 @@ describe('isGeminiModelIdCheckDisabled', () => {
       expect(isGeminiModelIdCheckDisabled()).toBe(false);
     },
   );
+});
+
+describe('isGemini3OrNewer', () => {
+  it.each([
+    'gemini-3-flash-preview',
+    'gemini-3.0-flash',
+    'gemini-3.5-flash',
+    'gemini-4-live',
+    'gemini-4.0-pro',
+    'gemini-5-live',
+    'gemini-flash-latest',
+    'gemini-pro-latest',
+    'gemini-flash-live-preview',
+    'models/gemini-3-flash-preview',
+    'models/gemini-flash-latest',
+    `${MODEL_PATH_PREFIX}gemini-4-live`,
+    `${MODEL_PATH_PREFIX}gemini-flash-latest`,
+  ])('returns true for Gemini 3+ or current alias %s', (model) => {
+    expect(isGemini3OrNewer(model)).toBe(true);
+  });
+
+  it.each([
+    'gemini-1.5-pro',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash',
+    'gemini-pro',
+    'gemini-pro-vision',
+    'gemini-ultra',
+    'gemini-ultra-vision',
+    'gemini-exp-1206',
+    'gemini-live-2.5-flash-native-audio',
+    'gemini-robotics-er-1.5-preview',
+    'models/gemini-pro',
+    `${MODEL_PATH_PREFIX}gemini-2.5-flash`,
+    'gemini-',
+    'gemini-3.',
+    'claude-3-sonnet',
+    '',
+    undefined,
+  ])(
+    'returns false for pre-Gemini-3, malformed, or non-Gemini input %s',
+    (model) => {
+      expect(isGemini3OrNewer(model)).toBe(false);
+    },
+  );
+});
+
+describe('isGemini1Or2Model', () => {
+  it.each([
+    'gemini-1.0-pro',
+    'gemini-1.5-pro',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash',
+    'gemini-pro',
+    'gemini-pro-vision',
+    'gemini-ultra',
+    'gemini-ultra-vision',
+    'gemini-exp-1206',
+    'gemini-live-2.5-flash-native-audio',
+    'gemini-robotics-er-1.5-preview',
+    'models/gemini-2.5-flash',
+    `${MODEL_PATH_PREFIX}gemini-2.5-flash`,
+  ])(
+    'returns true for Gemini 1.x/2.x or legacy unnumbered model %s',
+    (model) => {
+      expect(isGemini1Or2Model(model)).toBe(true);
+    },
+  );
+
+  it.each([
+    'gemini-3-flash-preview',
+    'gemini-3.5-flash',
+    'gemini-4-live',
+    'gemini-5-live',
+    'gemini-flash-latest',
+    'gemini-flash-live-preview',
+    `${MODEL_PATH_PREFIX}gemini-4-live`,
+    'gemini-',
+    'gemini-1.',
+    'gemini-2.',
+    'gemini-3.',
+    'gemini-0.9-test',
+    'gemini--flash',
+    'gemini-Flash-latest',
+    'models/gemini-3.',
+    'claude-3-sonnet',
+    'gpt-4',
+    '',
+    undefined,
+  ])(
+    'returns false for Gemini 3+, current aliases, malformed, or non-Gemini input %s',
+    (model) => {
+      expect(isGemini1Or2Model(model)).toBe(false);
+    },
+  );
+});
+
+describe('isGemini4OrNewerLive', () => {
+  it.each([
+    'gemini-4-live',
+    'gemini-4.1-flash-live',
+    'gemini-5-live',
+    'gemini-flash-live-preview',
+    'models/gemini-4-live',
+    `${MODEL_PATH_PREFIX}gemini-4-live`,
+    `${MODEL_PATH_PREFIX}gemini-flash-live-preview`,
+  ])(
+    'returns true for Gemini 4+ or unnumbered current Live model %s',
+    (model) => {
+      expect(isGemini4OrNewerLive(model)).toBe(true);
+    },
+  );
+
+  it.each([
+    'gemini-2.5-flash-live',
+    'gemini-live-2.5-flash-native-audio',
+    'gemini-3-flash-live',
+    'gemini-3.5-flash-live-preview',
+    'gemini-3.8-live',
+    'gemini-4.0-pro',
+    'gemini-flash-latest',
+    'gemini-3.5-live-translate',
+    'gemini-4-live-translate',
+    'models/gemini-4-live-translate',
+    `${MODEL_PATH_PREFIX}gemini-4-live-translate`,
+    'gemini-live-translate-preview',
+    'claude-3-sonnet',
+    '',
+    undefined,
+  ])(
+    'returns false for pre-4.0, non-Live, or Live Translate input %s',
+    (model) => {
+      expect(isGemini4OrNewerLive(model)).toBe(false);
+    },
+  );
+});
+
+describe('supportsBuiltinToolsWithFunctionCalling', () => {
+  it.each([
+    'gemini-3-flash-preview',
+    'gemini-3.5-flash',
+    'gemini-4-live',
+    'gemini-5-live',
+    'gemini-flash-latest',
+    'gemini-flash-live-preview',
+    'models/gemini-3.5-flash',
+    `${MODEL_PATH_PREFIX}gemini-3.5-flash`,
+  ])('returns true for %s', (model) => {
+    expect(supportsBuiltinToolsWithFunctionCalling(model)).toBe(true);
+  });
+
+  it.each([
+    'gemini-1.5-pro',
+    'gemini-2.5-flash',
+    'gemini-pro',
+    'gemini-exp-1206',
+    'gemini-live-2.5-flash-native-audio',
+    'gemini-robotics-er-1.5-preview',
+    `${MODEL_PATH_PREFIX}gemini-2.5-flash`,
+    'claude-3-sonnet',
+    '',
+    undefined,
+  ])('returns false for %s', (model) => {
+    expect(supportsBuiltinToolsWithFunctionCalling(model)).toBe(false);
+  });
 });

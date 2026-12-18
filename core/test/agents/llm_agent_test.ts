@@ -82,6 +82,7 @@ import {
   Schema,
   Type,
   type GroundingMetadata,
+  type ProactivityConfig,
 } from '@google/genai';
 import {
   afterEach,
@@ -3136,8 +3137,11 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
   class ScriptedLiveLlm extends BaseLlm {
     lastConnectedRequest?: LlmRequest;
 
-    constructor(private readonly connection: ScriptedLiveConnection) {
-      super({model: 'gemini-2.0-flash'});
+    constructor(
+      private readonly connection: ScriptedLiveConnection,
+      model = 'gemini-2.0-flash',
+    ) {
+      super({model});
     }
 
     async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
@@ -3865,6 +3869,204 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     );
     expect(explicitCfcConfig?.responseModalities).toEqual([Modality.TEXT]);
     expect(explicitCfcConfig?.outputAudioTranscription).toEqual({});
+  });
+
+  describe('liveConnectConfig affective dialog and proactivity gating in runLive', () => {
+    interface ProactivityConfigWithVideo extends ProactivityConfig {
+      proactiveVideo?: boolean;
+    }
+
+    async function runLiveWithModel({
+      model,
+      runConfig,
+      requestProcessors,
+    }: {
+      model: string;
+      runConfig: ReturnType<typeof createRunConfig>;
+      requestProcessors?: BaseLlmRequestProcessor[];
+    }): Promise<LlmRequest['liveConnectConfig'] | undefined> {
+      const connection = new ScriptedLiveConnection([
+        {
+          content: {role: 'model', parts: [{text: 'done'}]},
+          turnComplete: true,
+        },
+      ]);
+      const llm = new ScriptedLiveLlm(connection, model);
+      const agent = new LlmAgent({
+        name: 'liveGatingAgent',
+        model: llm,
+        ...(requestProcessors !== undefined ? {requestProcessors} : {}),
+      });
+      const liveRequestQueue = new LiveRequestQueue();
+      liveRequestQueue.close();
+      const ctx = new InvocationContext({
+        invocationId: 'inv-live-gating',
+        session: createSession({
+          id: 'sess-live-gating',
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        agent,
+        liveRequestQueue,
+        runConfig,
+        pluginManager: new PluginManager(),
+      });
+      for await (const _ of agent.runLive(ctx)) {
+        // drain
+      }
+      return llm.lastConnectedRequest?.liveConnectConfig;
+    }
+
+    it.each([
+      'gemini-2.5-flash-live',
+      'gemini-live-2.5-flash-native-audio',
+      'gemini-3.5-live-translate',
+      'gemini-4-live-translate',
+      'gemini-live-translate-preview',
+    ])(
+      'preserves enableAffectiveDialog and proactivity in runLive for %s',
+      async (model) => {
+        const liveConfig = await runLiveWithModel({
+          model,
+          runConfig: createRunConfig({
+            enableAffectiveDialog: true,
+            proactivity: {proactiveAudio: true},
+          }),
+        });
+
+        expect(liveConfig?.enableAffectiveDialog).toBe(true);
+        expect(liveConfig?.proactivity).toEqual({proactiveAudio: true});
+      },
+    );
+
+    it.each([
+      {
+        name: 'default requestProcessors',
+        requestProcessors: undefined,
+      },
+      {
+        name: 'custom requestProcessors omitting BasicLlmRequestProcessor',
+        requestProcessors: [],
+      },
+    ])(
+      'strips enableAffectiveDialog and proactivity in runLive for Gemini 3.x Live with $name',
+      async ({requestProcessors}) => {
+        for (const model of [
+          'gemini-3.5-flash-live-preview',
+          'gemini-3.8-live',
+        ]) {
+          const proactivity: ProactivityConfigWithVideo = {
+            proactiveAudio: true,
+            proactiveVideo: true,
+          };
+          const explicitRunConfig = createRunConfig({
+            enableAffectiveDialog: true,
+            proactivity,
+          });
+          const explicitConfig = await runLiveWithModel({
+            model,
+            runConfig: explicitRunConfig,
+            requestProcessors,
+          });
+
+          expect(explicitConfig?.enableAffectiveDialog).toBeUndefined();
+          expect(explicitConfig?.proactivity).toBeUndefined();
+          expect(
+            explicitConfig ? 'enableAffectiveDialog' in explicitConfig : false,
+          ).toBe(false);
+          expect(explicitConfig ? 'proactivity' in explicitConfig : false).toBe(
+            false,
+          );
+          expect(explicitRunConfig.proactivity).toEqual({
+            proactiveAudio: true,
+            proactiveVideo: true,
+          });
+
+          const defaultConfig = await runLiveWithModel({
+            model,
+            runConfig: createRunConfig(),
+            requestProcessors,
+          });
+
+          expect(defaultConfig?.enableAffectiveDialog).toBeUndefined();
+          expect(defaultConfig?.proactivity).toBeUndefined();
+          expect(
+            defaultConfig ? 'enableAffectiveDialog' in defaultConfig : false,
+          ).toBe(false);
+        }
+      },
+    );
+
+    it.each([
+      {
+        name: 'default requestProcessors',
+        requestProcessors: undefined,
+      },
+      {
+        name: 'custom requestProcessors omitting BasicLlmRequestProcessor',
+        requestProcessors: [],
+      },
+    ])(
+      'strips enableAffectiveDialog and proactiveAudio while preserving other proactivity fields in runLive for Gemini 4+ Live with $name',
+      async ({requestProcessors}) => {
+        for (const model of ['gemini-4-live', 'gemini-flash-live-preview']) {
+          for (const proactiveVideo of [true, false]) {
+            const proactivity: ProactivityConfigWithVideo = {
+              proactiveAudio: true,
+              proactiveVideo,
+            };
+            const runConfig = createRunConfig({
+              enableAffectiveDialog: true,
+              proactivity,
+            });
+            const liveConfig = await runLiveWithModel({
+              model,
+              runConfig,
+              requestProcessors,
+            });
+
+            expect(liveConfig?.enableAffectiveDialog).toBeUndefined();
+            expect(
+              liveConfig ? 'enableAffectiveDialog' in liveConfig : false,
+            ).toBe(false);
+            expect(liveConfig?.proactivity).toEqual({proactiveVideo});
+            expect(liveConfig?.proactivity).not.toBe(proactivity);
+            expect(
+              liveConfig?.proactivity !== undefined &&
+                'proactiveAudio' in liveConfig.proactivity,
+            ).toBe(false);
+            expect(runConfig.proactivity).toEqual({
+              proactiveAudio: true,
+              proactiveVideo,
+            });
+          }
+
+          for (const emptyOrAudioOnly of [
+            {proactiveAudio: true},
+            {} satisfies ProactivityConfig,
+          ]) {
+            const collapsedConfig = await runLiveWithModel({
+              model,
+              runConfig: createRunConfig({
+                proactivity: emptyOrAudioOnly,
+              }),
+              requestProcessors,
+            });
+
+            expect(collapsedConfig?.enableAffectiveDialog).toBeUndefined();
+            expect(collapsedConfig?.proactivity).toBeUndefined();
+            expect(
+              collapsedConfig
+                ? 'enableAffectiveDialog' in collapsedConfig
+                : false,
+            ).toBe(false);
+            expect(
+              collapsedConfig ? 'proactivity' in collapsedConfig : false,
+            ).toBe(false);
+          }
+        }
+      },
+    );
   });
 
   it('keeps one event id across partial chunks and final event of a streamed response, minting a fresh id only after a complete event', async () => {
