@@ -42,7 +42,11 @@ import {
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import type {CallToolResult, Tool} from '@modelcontextprotocol/sdk/types.js';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {context, propagation, ROOT_CONTEXT, trace} from '@opentelemetry/api';
+import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
+import {W3CTraceContextPropagator} from '@opentelemetry/core';
+import {BasicTracerProvider} from '@opentelemetry/sdk-trace-base';
+import {afterAll, afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_confirmation_llm_request_processor.js';
 import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 // The logger singleton is internal (not part of the public API), so it is
@@ -1813,6 +1817,93 @@ describe('MCPTool', () => {
         badApiKeyTool.runAsync({args: {}, toolContext}),
       ).rejects.toThrow(InputValidationError);
       expect(createSessionSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('trace context propagation', () => {
+    const echoToolDef: Tool = {
+      name: 'echo',
+      description: 'Echoes text.',
+      inputSchema: {
+        type: 'object',
+        properties: {text: {type: 'string'}},
+      },
+    };
+
+    let contextManager: AsyncLocalStorageContextManager;
+    let tracerProvider: BasicTracerProvider;
+
+    beforeAll(() => {
+      trace.disable();
+      context.disable();
+      propagation.disable();
+      contextManager = new AsyncLocalStorageContextManager().enable();
+      tracerProvider = new BasicTracerProvider();
+      context.setGlobalContextManager(contextManager);
+      trace.setGlobalTracerProvider(tracerProvider);
+      propagation.setGlobalPropagator(new W3CTraceContextPropagator());
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    afterAll(async () => {
+      await tracerProvider.shutdown();
+      propagation.disable();
+      trace.disable();
+      context.disable();
+      contextManager.disable();
+    });
+
+    it('injects _meta traceparent into session.callTool params inside an active span', async () => {
+      const {callTool, sessionManager} = createMcpToolHarness();
+      const tool = new McpTool(echoToolDef, sessionManager);
+
+      const expectedTraceparent = await trace
+        .getTracer('test')
+        .startActiveSpan('mcp-caller', async (span) => {
+          try {
+            await tool.runAsync({
+              args: {text: 'hello'},
+              toolContext: createMcpToolContext(),
+            });
+            const {traceId, spanId} = span.spanContext();
+            return `00-${traceId}-${spanId}-01`;
+          } finally {
+            span.end();
+          }
+        });
+
+      expect(callTool).toHaveBeenCalledWith(
+        {
+          name: 'echo',
+          arguments: {text: 'hello'},
+          _meta: {traceparent: expectedTraceparent},
+        },
+        undefined,
+        {},
+      );
+    });
+
+    it('omits _meta from session.callTool params when no trace context is active', async () => {
+      const {callTool, sessionManager} = createMcpToolHarness();
+      const tool = new McpTool(echoToolDef, sessionManager);
+
+      await context.with(ROOT_CONTEXT, () =>
+        tool.runAsync({
+          args: {text: 'hello'},
+          toolContext: createMcpToolContext(),
+        }),
+      );
+
+      expect(callTool).toHaveBeenCalledTimes(1);
+      const sentParams = callTool.mock.calls[0][0];
+      expect(sentParams).toEqual({
+        name: 'echo',
+        arguments: {text: 'hello'},
+      });
+      expect(Object.hasOwn(sentParams, '_meta')).toBe(false);
     });
   });
 });
