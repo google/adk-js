@@ -702,6 +702,10 @@ describe('env_aware_utils', () => {
       expect(base64ByteLength('YWJj')).toBe(3);
       expect(base64ByteLength('YWJj\nYWJj\r\n\t ')).toBe(6);
       expect(base64ByteLength('YWJj\u00a0\u3000\u2028\ufeff')).toBe(3);
+      // Dense alternating whitespace triggers the char-code fallback path.
+      expect(base64ByteLength('A '.repeat(1500) + '=\t\u00a0\u3000')).toBe(
+        Math.floor((1500 * 3) / 4),
+      );
     });
   });
 });

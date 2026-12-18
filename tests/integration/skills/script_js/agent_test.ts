@@ -3,13 +3,15 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import {exec, spawn} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import {promisify} from 'node:util';
 import {afterAll, beforeAll, describe, expect, it} from 'vitest';
-import {normalizeLineEndings, sendInput} from '../../test_case_utils.js';
+import {
+  linkFixtureDependencies,
+  normalizeLineEndings,
+  sendInput,
+} from '../../test_case_utils.js';
 
-const execAsync = promisify(exec);
 const dirname = process.cwd();
 const PROJECT_PATH = `${dirname}/tests/integration/skills/script_js`;
 // The agent writes script output into a dedicated subdirectory of the project
@@ -33,7 +35,7 @@ const TEST_EXECUTION_TIMEOUT = 60000;
  */
 describe('Agent with skills that generates JS script and runs it locally', () => {
   beforeAll(async () => {
-    await execAsync('npm install', {cwd: PROJECT_PATH});
+    await linkFixtureDependencies(PROJECT_PATH);
   }, TEST_EXECUTION_TIMEOUT);
 
   it(
