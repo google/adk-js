@@ -88,6 +88,11 @@ export class GoogleApiTool extends BaseTool {
     return this.restApiTool.runAsync(request);
   }
 
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return this.restApiTool.detectErrorInResponse(response);
+  }
+
   /**
    * Configures OpenID Connect OAuth2 client credentials on the underlying
    * {@link RestApiTool}, restoring its original auth scheme if service account

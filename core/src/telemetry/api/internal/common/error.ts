@@ -6,6 +6,10 @@
 
 import {ApiError} from '@google/genai';
 
+import type {EventActions} from '../../../../events/event_actions.js';
+import type {BaseTool} from '../../../../tools/base_tool.js';
+import {logger} from '../../../../utils/logger.js';
+
 /**
  * Normalizes a candidate error classification by trimming strings and
  * stringifying finite numbers.
@@ -97,6 +101,65 @@ export function getToolResponseErrorType(result: unknown): string | undefined {
   } catch {
     // Telemetry should not change tool behavior if a custom response object
     // throws when its fields are inspected.
+    return undefined;
+  }
+}
+
+/** Parameters for {@link resolveToolResponseErrorType}. */
+export interface ResolveToolResponseErrorTypeParams {
+  readonly tool: Partial<Pick<BaseTool, 'detectErrorInResponse'>>;
+  readonly rawResult: unknown;
+  readonly actions?: EventActions;
+}
+
+function hasOwnEntries(record: unknown): boolean {
+  return (
+    typeof record === 'object' &&
+    record !== null &&
+    Object.keys(record).length > 0
+  );
+}
+
+function hasPendingToolInterrupt(actions?: EventActions): boolean {
+  if (!actions) {
+    return false;
+  }
+  return (
+    hasOwnEntries(actions.requestedAuthConfigs) ||
+    hasOwnEntries(actions.requestedToolConfirmations)
+  );
+}
+
+/**
+ * Resolves the telemetry `error.type` for a tool response payload.
+ *
+ * Skips detection when the tool is pausing for authentication or confirmation.
+ * Explicit response error fields (`errorType`, `error_type`, `errorCode`,
+ * `error_code`) take precedence over the tool's `detectErrorInResponse` hook.
+ * Errors thrown while inspecting a hostile response or running a custom
+ * detector are logged and suppressed so telemetry never breaks tool execution.
+ */
+export function resolveToolResponseErrorType({
+  tool,
+  rawResult,
+  actions,
+}: ResolveToolResponseErrorTypeParams): string | undefined {
+  try {
+    if (hasPendingToolInterrupt(actions)) {
+      return undefined;
+    }
+    const explicit = getToolResponseErrorType(rawResult);
+    if (explicit !== undefined) {
+      return explicit;
+    }
+    if (typeof tool.detectErrorInResponse !== 'function') {
+      return undefined;
+    }
+    return normalizeErrorClassification(tool.detectErrorInResponse(rawResult));
+  } catch (error: unknown) {
+    logger.warn(
+      `Failed to detect telemetry error type from tool response: ${resolveErrorType(error)}`,
+    );
     return undefined;
   }
 }

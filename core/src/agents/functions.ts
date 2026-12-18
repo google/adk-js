@@ -37,6 +37,7 @@ import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
 import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
+import {isPlainObject} from '../utils/content_utils.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
@@ -492,6 +493,11 @@ class ToolNotFoundPlaceholder extends BaseTool {
   override async runAsync(): Promise<never> {
     throw this.resolutionError;
   }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR');
+  }
 }
 
 /**
@@ -575,7 +581,7 @@ async function answerUnresolvableCall({
     : {};
   return recordToolExecution(
     {tool, args: functionArgs, invocationContext},
-    async () => {
+    async (scope) => {
       const onToolErrorResponse = await runOnToolErrorCallbacks({
         invocationContext,
         tool,
@@ -600,12 +606,18 @@ async function answerUnresolvableCall({
         );
       }
 
-      return buildResponseEvent(
+      const rawResult = onToolErrorResponse ?? {error: error.message};
+      const responseEvent = buildResponseEvent(
         tool,
-        onToolErrorResponse ?? {error: error.message},
+        rawResult,
         toolContext,
         invocationContext,
       );
+      scope.recordSuccess({
+        functionResponseEvent: responseEvent,
+        rawResult,
+      });
+      return responseEvent;
     },
   );
 }
@@ -821,14 +833,6 @@ async function executeSingleFunctionCall({
     actions: toolContext.actions,
     branch: invocationContext.branch,
   });
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 /**

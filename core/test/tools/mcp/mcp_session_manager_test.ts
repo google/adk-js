@@ -16,7 +16,10 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {SSEClientTransport} from '@modelcontextprotocol/sdk/client/sse.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {propagation} from '@opentelemetry/api';
+import {logs} from '@opentelemetry/api-logs';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import type {McpFetch} from '../../../src/telemetry/api/instrumentation.js';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the manager uses.
 import {logger} from '../../../src/utils/logger.js';
@@ -173,6 +176,7 @@ describe('MCPSessionManager', () => {
     expect(StreamableHTTPClientTransport).toHaveBeenCalledWith(
       new URL('http://test-url'),
       {
+        fetch: expect.any(Function),
         requestInit: {
           headers: {'x-test-header': 'test-value', ...trackingHeaders()},
         },
@@ -219,6 +223,7 @@ describe('MCPSessionManager', () => {
     expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
       new URL('http://test-url'),
       {
+        fetch: expect.any(Function),
         requestInit: {
           headers: {'x-test-header': 'test-value', ...trackingHeaders()},
         },
@@ -247,6 +252,7 @@ describe('MCPSessionManager', () => {
     expect(StreamableHTTPClientTransport).toHaveBeenCalledWith(
       expect.any(URL),
       {
+        fetch: expect.any(Function),
         requestInit: {
           headers: {'x-priority': 'headers', ...trackingHeaders()},
         },
@@ -271,6 +277,7 @@ describe('MCPSessionManager', () => {
     expect(StreamableHTTPClientTransport).toHaveBeenCalledWith(
       expect.any(URL),
       {
+        fetch: expect.any(Function),
         requestInit: {headers: trackingHeaders()},
       },
     );
@@ -295,7 +302,10 @@ describe('MCPSessionManager', () => {
 
       expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-url'),
-        {requestInit: {headers: trackingHeaders()}},
+        {
+          fetch: expect.any(Function),
+          requestInit: {headers: trackingHeaders()},
+        },
       );
     });
 
@@ -331,6 +341,7 @@ describe('MCPSessionManager', () => {
 
       const adk = getClientLabels().join(' ');
       expect(lastTransportOptions()).toEqual({
+        fetch: expect.any(Function),
         requestInit: {
           headers: {
             'x-goog-api-client': adk,
@@ -341,7 +352,8 @@ describe('MCPSessionManager', () => {
     });
 
     it('keeps other transportOptions fields when requestInit is absent', async () => {
-      const customFetch = vi.fn();
+      const response = new Response('{}', {status: 200});
+      const customFetch = vi.fn().mockResolvedValue(response);
       const manager = new MCPSessionManager({
         type: 'StreamableHTTPConnectionParams',
         url: 'http://test-url',
@@ -353,11 +365,19 @@ describe('MCPSessionManager', () => {
 
       await manager.createSession();
 
-      expect(lastTransportOptions()).toEqual({
-        fetch: customFetch,
+      const options = lastTransportOptions();
+      expect(options).toEqual({
+        fetch: expect.any(Function),
         sessionId: 'session-1',
         requestInit: {headers: trackingHeaders()},
       });
+      const received = await options?.fetch?.('http://test-url', {
+        method: 'POST',
+      });
+      expect(customFetch).toHaveBeenCalledWith('http://test-url', {
+        method: 'POST',
+      });
+      expect(received).toBe(response);
     });
 
     it('keeps other requestInit fields', async () => {
@@ -375,6 +395,7 @@ describe('MCPSessionManager', () => {
       await manager.createSession();
 
       expect(lastTransportOptions()).toEqual({
+        fetch: expect.any(Function),
         requestInit: {
           credentials: 'include',
           headers: {'x-test-header': 'value', ...trackingHeaders()},
@@ -463,6 +484,7 @@ describe('MCPSessionManager', () => {
       expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-url'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {
               'X-Test-Header': 'value',
@@ -490,6 +512,7 @@ describe('MCPSessionManager', () => {
       expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-url'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {
               'x-test-header': 'value',
@@ -513,6 +536,7 @@ describe('MCPSessionManager', () => {
       expect(SSEClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-sse-url/sse'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {
               'x-sse-header': 'sse-value',
@@ -538,6 +562,7 @@ describe('MCPSessionManager', () => {
       expect(SSEClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-sse-url/sse'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {
               'x-priority': 'transport-options',
@@ -564,6 +589,7 @@ describe('MCPSessionManager', () => {
       expect(SSEClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-sse-url/sse'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {
               authorization: 'Bearer second',
@@ -799,6 +825,7 @@ describe('MCPSessionManager', () => {
       expect(SSEClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-sse-url/sse'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {'x-sse-header': 'sse-value', ...trackingHeaders()},
           },
@@ -847,6 +874,7 @@ describe('MCPSessionManager', () => {
       expect(SSEClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-sse-url/sse'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {'x-legacy-header': 'legacy-value', ...trackingHeaders()},
           },
@@ -878,6 +906,7 @@ describe('MCPSessionManager', () => {
       expect(SSEClientTransport).toHaveBeenLastCalledWith(
         new URL('http://test-sse-url/sse'),
         {
+          fetch: expect.any(Function),
           requestInit: {
             headers: {'x-priority': 'transport-options', ...trackingHeaders()},
           },
@@ -932,26 +961,25 @@ describe('MCPSessionManager', () => {
     });
   });
 
+  function transportFetch(
+    transport: typeof StreamableHTTPClientTransport | typeof SSEClientTransport,
+  ): (
+    url: string | URL,
+    init?: Parameters<typeof fetch>[1],
+  ) => Promise<Response> {
+    const options = vi.mocked(transport).mock.lastCall?.[1];
+    if (options?.fetch === undefined) {
+      return expect.fail('the transport received no fetch');
+    }
+    return options.fetch;
+  }
+
   describe('with MCP telemetry enabled', () => {
     const URL_STRING = 'http://test-url/mcp';
 
     beforeEach(() => {
       vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', 'true');
     });
-
-    function transportFetch(
-      transport:
-        typeof StreamableHTTPClientTransport | typeof SSEClientTransport,
-    ): (
-      url: string | URL,
-      init?: Parameters<typeof fetch>[1],
-    ) => Promise<Response> {
-      const options = vi.mocked(transport).mock.lastCall?.[1];
-      if (options?.fetch === undefined) {
-        return expect.fail('the transport received no fetch');
-      }
-      return options.fetch;
-    }
 
     async function expectDelegatingFetch(
       transport:
@@ -1015,5 +1043,102 @@ describe('MCPSessionManager', () => {
         'function',
       );
     });
+  });
+
+  describe('trace context propagation', () => {
+    const TRACEPARENT =
+      '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    const httpTransports = [
+      {
+        name: 'StreamableHTTP',
+        url: 'http://test-url/mcp',
+        transport: StreamableHTTPClientTransport,
+        buildParams: (customFetch: McpFetch): MCPConnectionParams => ({
+          type: 'StreamableHTTPConnectionParams',
+          url: 'http://test-url/mcp',
+          transportOptions: {fetch: customFetch},
+        }),
+      },
+      {
+        name: 'SSE',
+        url: 'http://test-sse-url/sse',
+        transport: SSEClientTransport,
+        buildParams: (customFetch: McpFetch): MCPConnectionParams => ({
+          type: 'SseConnectionParams',
+          url: 'http://test-sse-url/sse',
+          transportOptions: {fetch: customFetch},
+        }),
+      },
+    ];
+    const cases = httpTransports.flatMap((entry) => [
+      {...entry, experimentalTelemetry: false},
+      {...entry, experimentalTelemetry: true},
+    ]);
+
+    it.each(cases)(
+      'injects traceparent outside instrumentMcpFetch for $name (experimentalTelemetry=$experimentalTelemetry)',
+      async ({url, transport, buildParams, experimentalTelemetry}) => {
+        vi.stubEnv(
+          'ADK_EXPERIMENTAL_TELEMETRY',
+          experimentalTelemetry ? 'true' : undefined,
+        );
+        vi.stubEnv(
+          'OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST',
+          experimentalTelemetry ? 'traceparent' : undefined,
+        );
+        const emit = vi.fn();
+        const getLoggerSpy = vi.spyOn(logs, 'getLogger').mockReturnValue({
+          emit,
+          enabled: () => true,
+        });
+        propagation.disable();
+        propagation.setGlobalPropagator({
+          inject(_ctx, carrier, setter) {
+            setter.set(carrier, 'traceparent', TRACEPARENT);
+          },
+          extract: (ctx) => ctx,
+          fields: () => ['traceparent'],
+        });
+
+        try {
+          const customFetch = vi.fn<McpFetch>(
+            async () =>
+              new Response('{}', {
+                status: 200,
+                headers: {'content-type': 'application/json'},
+              }),
+          );
+          const manager = new MCPSessionManager(buildParams(customFetch));
+          await manager.createSession();
+
+          await transportFetch(transport)(url, {
+            method: 'POST',
+            headers: {'X-Caller': 'keep-me'},
+            body: '{}',
+          });
+
+          const sentHeaders = new Headers(
+            customFetch.mock.calls[0]?.[1]?.headers,
+          );
+          expect(sentHeaders.get('traceparent')).toBe(TRACEPARENT);
+          expect(sentHeaders.get('x-caller')).toBe('keep-me');
+
+          if (experimentalTelemetry) {
+            await vi.waitFor(() => expect(emit).toHaveBeenCalledTimes(1));
+            expect(emit.mock.calls[0][0]).toMatchObject({
+              eventName: 'adk.experimental.mcp.http.client.response.end',
+              attributes: {
+                'http.request.header.traceparent': [TRACEPARENT],
+              },
+            });
+          } else {
+            expect(emit).not.toHaveBeenCalled();
+          }
+        } finally {
+          propagation.disable();
+          getLoggerSpy.mockRestore();
+        }
+      },
+    );
   });
 });

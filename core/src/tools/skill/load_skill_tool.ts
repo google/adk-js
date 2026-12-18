@@ -103,4 +103,9 @@ export class LoadSkillTool extends BaseTool {
       ...(resources.length > 0 ? {resources} : {}),
     };
   }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR');
+  }
 }

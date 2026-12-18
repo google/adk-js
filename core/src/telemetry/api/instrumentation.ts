@@ -52,8 +52,8 @@ import {
   type TelemetryConfig,
 } from './internal/common/config.js';
 import {
-  getToolResponseErrorType,
   resolveErrorType,
+  resolveToolResponseErrorType,
 } from './internal/common/error.js';
 import {isReportedFinishReason} from './internal/common/finish_reason.js';
 import {
@@ -574,7 +574,11 @@ export async function recordToolExecution<T>(
             outcome = {
               kind: 'response',
               functionResponseEvent,
-              errorType: getToolResponseErrorType(rawResult),
+              errorType: resolveToolResponseErrorType({
+                tool,
+                rawResult,
+                actions: functionResponseEvent?.actions,
+              }),
             };
           },
         });
@@ -1036,10 +1040,33 @@ export function instrumentMcpFetch(
 }
 
 /** A `fetch`-compatible function. */
-export type FetchFunction = (
-  input: Parameters<typeof globalThis.fetch>[0],
+export type FetchFunction<
+  TInput extends Parameters<typeof globalThis.fetch>[0] = Parameters<
+    typeof globalThis.fetch
+  >[0],
+> = (
+  input: TInput,
   init?: Parameters<typeof globalThis.fetch>[1],
 ) => Promise<Response>;
+
+/**
+ * Injects the active trace context into a new carrier object using the
+ * globally registered OpenTelemetry propagator.
+ *
+ * Returns the populated carrier when at least one entry is written, or
+ * `undefined` when no trace context is active or injection fails. A propagator
+ * error is logged, never thrown.
+ */
+export function injectTraceContext(): Record<string, string> | undefined {
+  const carrier: Record<string, string> = {};
+  try {
+    propagation.inject(context.active(), carrier);
+  } catch (error: unknown) {
+    logger.warn(`Failed to inject trace context: ${resolveErrorType(error)}`);
+    return undefined;
+  }
+  return Object.keys(carrier).length > 0 ? carrier : undefined;
+}
 
 /**
  * Returns a `fetch` that sends the active trace context with each request.
@@ -1053,21 +1080,15 @@ export type FetchFunction = (
  * @param fetchImpl The `fetch` that sends the request. Defaults to the global
  *     `fetch`, read at each call.
  */
-export function propagateTraceContext(
-  fetchImpl?: FetchFunction,
-): FetchFunction {
+export function propagateTraceContext<
+  TInput extends Parameters<typeof globalThis.fetch>[0] = Parameters<
+    typeof globalThis.fetch
+  >[0],
+>(fetchImpl?: FetchFunction<TInput>): FetchFunction<TInput> {
   return (input, init) => {
-    const send = fetchImpl ?? globalThis.fetch;
-    const injected: Record<string, string> = {};
-    try {
-      propagation.inject(context.active(), injected);
-    } catch (error: unknown) {
-      logger.warn(
-        `Failed to inject trace context into a request: ${resolveErrorType(error)}`,
-      );
-      return send(input, init);
-    }
-    if (Object.keys(injected).length === 0) {
+    const send: FetchFunction<TInput> = fetchImpl ?? globalThis.fetch;
+    const injected = injectTraceContext();
+    if (!injected) {
       return send(input, init);
     }
     return send(input, {
