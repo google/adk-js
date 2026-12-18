@@ -221,6 +221,7 @@
           {
             "name": "execute_tool run_skill_script registry-skill scripts/ec_1.py",
             "attributes": {
+              "error.type": "SKILL_SCRIPT_EXECUTION_ERROR",
               "gcp.vertex.agent.event_id": "PRESENT",
               "gen_ai.agent.name": "some_root_agent",
               "gen_ai.operation.name": "execute_tool",
@@ -232,7 +233,7 @@
               "gen_ai.tool.name": "run_skill_script",
               "gen_ai.tool.type": "RunSkillScriptTool"
             },
-            "status": "UNSET",
+            "status": "ERROR",
             "children": [],
             "logs": []
           },
@@ -737,6 +738,15 @@
       {
         "attributes": {
           "error.type": "SCRIPT_NOT_FOUND",
+          "gen_ai.agent.name": "some_root_agent",
+          "gen_ai.tool.name": "run_skill_script",
+          "gen_ai.tool.type": "RunSkillScriptTool"
+        },
+        "value": "PRESENT"
+      },
+      {
+        "attributes": {
+          "error.type": "SKILL_SCRIPT_EXECUTION_ERROR",
           "gen_ai.agent.name": "some_root_agent",
           "gen_ai.tool.name": "run_skill_script",
           "gen_ai.tool.type": "RunSkillScriptTool"

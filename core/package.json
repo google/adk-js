@@ -1,6 +1,6 @@
 {
   "name": "@google/adk",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "Google ADK JS",
   "author": "Google",
   "license": "Apache-2.0",
@@ -111,8 +111,6 @@
     "@google-cloud/vertexai": "^1.12.0",
     "@google/genai": "^2.29.1",
     "@mikro-orm/core": "^7.2.5",
-    "@opentelemetry/api": "^1.9.1",
-    "@opentelemetry/api-logs": "^0.223.0",
     "@opentelemetry/exporter-logs-otlp-http": "^0.223.0",
     "@opentelemetry/exporter-metrics-otlp-http": "^0.223.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.223.0",
@@ -141,6 +139,8 @@
     "@kubernetes/client-node": "^1.4.0",
     "@mikro-orm/sqlite": "^7.2.5",
     "@modelcontextprotocol/sdk": "^1.26.0",
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/api-logs": "^0.223.0",
     "@opentelemetry/context-async-hooks": "^2.12.0",
     "@opentelemetry/core": "^2.12.0",
     "@types/adm-zip": "^0.5.8",
@@ -160,6 +160,8 @@
     "@mikro-orm/postgresql": "^7.2.5",
     "@mikro-orm/sqlite": "^7.2.5",
     "@modelcontextprotocol/sdk": "^1.26.0",
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/api-logs": ">=0.200.0 <1.0.0",
     "express": "^4.22.1 || ^5.1.0"
   },
   "peerDependenciesMeta": {

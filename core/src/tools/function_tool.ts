@@ -395,6 +395,11 @@ export class FunctionTool<
     return this.requireConfirmation(this.validateArgs(args), toolContext);
   }
 
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR');
+  }
+
   /** Parses `args` against the parameter schema, when one is declared. */
   private validateArgs(
     args: Record<string, unknown>,

@@ -105,11 +105,13 @@ function isContentCapturingMode(value: string): value is ContentCapturingMode {
   return CONTENT_CAPTURING_MODES.has(value);
 }
 
-function isSpanBearingMode(mode: ContentCapturingMode): boolean {
+/** Whether a content capturing mode records message content on spans (`SPAN_ONLY` or `SPAN_AND_EVENT`). */
+export function isSpanBearingMode(mode: ContentCapturingMode): boolean {
   return mode === 'SPAN_ONLY' || mode === 'SPAN_AND_EVENT';
 }
 
-function readContentCapturingMode(): ContentCapturingMode {
+/** Reads `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` from the environment. */
+export function readContentCapturingMode(): ContentCapturingMode {
   const value = (getEnvVar(CAPTURE_MESSAGE_CONTENT_ENV) ?? '').trim();
   // The variable used to be a boolean; a truthy value keeps meaning "content
   // on the log record".

@@ -6,6 +6,7 @@
  */
 
 import {
+  allowFileUriPrefixes,
   BaseArtifactService,
   BaseMemoryService,
   BaseSessionService,
@@ -16,6 +17,7 @@ import {
   EvalSet,
   EvalSetsManager,
   EvalStatus,
+  type FileUriPolicy,
   getEvaluationCriteriaOrDefault,
   getSessionServiceFromUri,
   InputValidationError,
@@ -50,7 +52,10 @@ import {
   runConformanceTest,
 } from '../conformance/cli_test.js';
 import {runIntegrationTests} from '../integration/run_integration_tests.js';
-import {AdkApiServer} from '../server/adk_api_server.js';
+import {
+  AdkApiServer,
+  parseAllowedFileUriPrefixes,
+} from '../server/adk_api_server.js';
 import {AgentFile, FileModuleType} from '../utils/agent_loader.js';
 import {getErrnoCode, getErrorMessage} from '../utils/error_utils.js';
 import {getAbsolutePath} from '../utils/file_utils.js';
@@ -460,6 +465,7 @@ interface ServerCommandOptions {
   host?: string;
   port?: string;
   allow_origins?: string;
+  allowed_file_uri_prefixes?: string;
   allowed_hosts?: string;
   verbose?: boolean | string;
   log_level?: string;
@@ -527,6 +533,17 @@ function getAllowedHosts(option?: string): string[] | undefined {
     .map((host) => host.trim())
     .filter(Boolean);
   return hosts.length > 0 ? hosts : undefined;
+}
+
+function getFileUriPolicyFromOption(
+  option?: string,
+): FileUriPolicy | undefined {
+  if (option === undefined) {
+    return undefined;
+  }
+  return allowFileUriPrefixes(
+    parseAllowedFileUriPrefixes(option, '--allowed_file_uri_prefixes'),
+  );
 }
 
 function parseNonNegativeInteger(value: string): number {
@@ -624,6 +641,13 @@ const ORIGINS_OPTION = new Option(
     "requests to the server. Each origin's host is also accepted by the " +
     'DNS-rebinding guard.',
 ).default('');
+const ALLOWED_FILE_URI_PREFIXES_OPTION = new Option(
+  '--allowed-file-uri-prefixes, --allowed_file_uri_prefixes <prefixes>',
+  'Optional. Comma-separated list of allowed caller-supplied ' +
+    'fileData.fileUri prefixes (for example "gs://my-bucket/public/"). ' +
+    'Overrides ADK_ALLOWED_FILE_URI_PREFIXES. When omitted, falls back to ' +
+    'ADK_ALLOWED_FILE_URI_PREFIXES or denies all caller-supplied file URIs.',
+);
 const ALLOWED_HOSTS_OPTION = new Option(
   '--allowed-hosts, --allowed_hosts <string>',
   'Optional. Comma-separated list of additional Host header values the ' +
@@ -853,6 +877,7 @@ export function createProgram(): Command {
     .addOption(HOST_OPTION)
     .addOption(PORT_OPTION)
     .addOption(ORIGINS_OPTION)
+    .addOption(ALLOWED_FILE_URI_PREFIXES_OPTION)
     .addOption(ALLOWED_HOSTS_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
@@ -881,6 +906,9 @@ export function createProgram(): Command {
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
           loadDotenvFromDirectory(absAgentsDir);
+          const fileUriPolicy = getFileUriPolicyFromOption(
+            options.allowed_file_uri_prefixes,
+          );
 
           const server = new AdkApiServer({
             logLevel,
@@ -890,6 +918,7 @@ export function createProgram(): Command {
             serveDebugUI: true,
             allowOrigins: options.allow_origins,
             allowedHosts: getAllowedHosts(options.allowed_hosts),
+            ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
@@ -939,6 +968,7 @@ export function createProgram(): Command {
     .addOption(HOST_OPTION)
     .addOption(PORT_OPTION)
     .addOption(ORIGINS_OPTION)
+    .addOption(ALLOWED_FILE_URI_PREFIXES_OPTION)
     .addOption(ALLOWED_HOSTS_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
@@ -967,6 +997,9 @@ export function createProgram(): Command {
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
           loadDotenvFromDirectory(absAgentsDir);
+          const fileUriPolicy = getFileUriPolicyFromOption(
+            options.allowed_file_uri_prefixes,
+          );
 
           const server = new AdkApiServer({
             logLevel,
@@ -976,6 +1009,7 @@ export function createProgram(): Command {
             serveDebugUI: false,
             allowOrigins: options.allow_origins,
             allowedHosts: getAllowedHosts(options.allowed_hosts),
+            ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options.session_service_uri},
               absAgentsDir,

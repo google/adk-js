@@ -7,12 +7,16 @@
 import {
   AgentTransferLlmRequestProcessor,
   BaseAgent,
+  type BaseTool,
   Context,
   createSession,
+  EnterpriseWebSearchTool,
+  GoogleSearchTool,
   InvocationContext,
   LlmAgent,
   LlmRequest,
   PluginManager,
+  VertexAiSearchTool,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {
@@ -629,5 +633,230 @@ If neither you nor the other agents are best for the question, transfer to your 
     await expect(missingContextCall).rejects.toThrow(
       'toolContext is required.',
     );
+  });
+
+  describe('built-in search tool compatibility', () => {
+    function createLlmRequest(
+      model?: string,
+      systemInstruction?: string,
+    ): LlmRequest {
+      return {
+        model,
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        ...(systemInstruction !== undefined
+          ? {config: {systemInstruction}}
+          : {}),
+      };
+    }
+
+    async function runTransfer(
+      agent: BaseAgent,
+      llmRequest: LlmRequest,
+    ): Promise<LlmRequest> {
+      for await (const _ of AGENT_TRANSFER_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        llmRequest,
+      )) {
+        // Do nothing
+      }
+      return llmRequest;
+    }
+
+    function runTransferWithTools({
+      model,
+      tools,
+      llmRequest = createLlmRequest(model),
+    }: {
+      model?: string;
+      tools: BaseTool[];
+      llmRequest?: LlmRequest;
+    }): Promise<LlmRequest> {
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model,
+        tools,
+        subAgents: [
+          new LlmAgent({
+            name: 'subAgent',
+            description: 'Sub agent',
+            model,
+          }),
+        ],
+      });
+      return runTransfer(rootAgent, llmRequest);
+    }
+
+    it.each([
+      {
+        model: 'gemini-2.5-flash',
+        toolName: 'GoogleSearchTool',
+        createTool: () => new GoogleSearchTool(),
+        guidance: 'bypassMultiToolsLimit: true',
+      },
+      {
+        model: 'gemini-pro',
+        toolName: 'VertexAiSearchTool',
+        createTool: () =>
+          new VertexAiSearchTool({dataStoreId: 'test-datastore'}),
+        guidance: 'bypassMultiToolsLimit: true',
+      },
+      {
+        model: 'gemini-2.5-flash',
+        toolName: 'EnterpriseWebSearchTool',
+        createTool: () => new EnterpriseWebSearchTool(),
+        guidance: 'move EnterpriseWebSearchTool into a sub-agent',
+      },
+      {
+        model: undefined,
+        toolName: 'GoogleSearchTool',
+        createTool: () => new GoogleSearchTool(),
+        guidance: 'bypassMultiToolsLimit: true',
+      },
+    ])(
+      'throws for $model with $toolName when sub-agents are present',
+      async ({model, toolName, createTool, guidance}) => {
+        const llmRequest = createLlmRequest(model);
+
+        await expect(
+          runTransferWithTools({model, tools: [createTool()], llmRequest}),
+        ).rejects.toThrow(
+          new RegExp(
+            `Agent 'rootAgent'.*${toolName}.*Gemini 3\\+.*${guidance}`,
+          ),
+        );
+        expect(llmRequest.toolsDict['transfer_to_agent']).toBeUndefined();
+        expect(llmRequest.config?.systemInstruction).toBeUndefined();
+      },
+    );
+
+    it.each([
+      {
+        model: 'gemini-2.5-flash',
+        toolName: 'bypassed GoogleSearchTool',
+        createTool: () => new GoogleSearchTool({bypassMultiToolsLimit: true}),
+      },
+      {
+        model: 'gemini-pro',
+        toolName: 'bypassed VertexAiSearchTool',
+        createTool: () =>
+          new VertexAiSearchTool({
+            dataStoreId: 'test-datastore',
+            bypassMultiToolsLimit: true,
+          }),
+      },
+      {
+        model: 'gemini-3-flash-preview',
+        toolName: 'GoogleSearchTool',
+        createTool: () => new GoogleSearchTool(),
+      },
+      {
+        model: 'gemini-4-flash',
+        toolName: 'VertexAiSearchTool',
+        createTool: () =>
+          new VertexAiSearchTool({dataStoreId: 'test-datastore'}),
+      },
+      {
+        model: 'gemini-flash-latest',
+        toolName: 'EnterpriseWebSearchTool',
+        createTool: () => new EnterpriseWebSearchTool(),
+      },
+    ])(
+      'allows sub-agent transfer on $model with $toolName',
+      async ({model, createTool}) => {
+        const llmRequest = await runTransferWithTools({
+          model,
+          tools: [createTool()],
+        });
+
+        expect(llmRequest.toolsDict['transfer_to_agent']).toBeDefined();
+        expect(llmRequest.config?.systemInstruction).toContain(
+          'Agent name: subAgent',
+        );
+      },
+    );
+
+    it.each([
+      {
+        toolName: 'GoogleSearchTool',
+        createTool: () => new GoogleSearchTool(),
+      },
+      {
+        toolName: 'VertexAiSearchTool',
+        createTool: () =>
+          new VertexAiSearchTool({dataStoreId: 'test-datastore'}),
+      },
+      {
+        toolName: 'EnterpriseWebSearchTool',
+        createTool: () => new EnterpriseWebSearchTool(),
+      },
+    ])(
+      'skips transfer_to_agent silently on gemini-2.5-flash for a leaf sub-agent using $toolName',
+      async ({createTool}) => {
+        const searchSubAgent = new LlmAgent({
+          name: 'searchSubAgent',
+          model: 'gemini-2.5-flash',
+          tools: [createTool()],
+        });
+        new LlmAgent({
+          name: 'parentAgent',
+          model: 'gemini-2.5-flash',
+          subAgents: [
+            searchSubAgent,
+            new LlmAgent({name: 'peerAgent', model: 'gemini-2.5-flash'}),
+          ],
+        });
+
+        expect(getTransferTargets(searchSubAgent)).toHaveLength(2);
+
+        const llmRequest = await runTransfer(
+          searchSubAgent,
+          createLlmRequest('gemini-2.5-flash', 'Stay focused.'),
+        );
+
+        expect(llmRequest.toolsDict['transfer_to_agent']).toBeUndefined();
+        expect(llmRequest.config?.tools).toBeUndefined();
+        expect(llmRequest.config?.systemInstruction).toBe('Stay focused.');
+      },
+    );
+
+    it('throws for a middle-tier agent on gemini-2.5-flash with both a parent and a direct sub-agent', async () => {
+      const middleAgent = new LlmAgent({
+        name: 'middleAgent',
+        model: 'gemini-2.5-flash',
+        tools: [new GoogleSearchTool()],
+        subAgents: [
+          new LlmAgent({name: 'subAgent', model: 'gemini-2.5-flash'}),
+        ],
+      });
+      new LlmAgent({
+        name: 'parentAgent',
+        model: 'gemini-2.5-flash',
+        subAgents: [middleAgent],
+      });
+      const llmRequest = createLlmRequest('gemini-2.5-flash');
+
+      await expect(runTransfer(middleAgent, llmRequest)).rejects.toThrow(
+        /Agent 'middleAgent'.*GoogleSearchTool/,
+      );
+      expect(llmRequest.toolsDict['transfer_to_agent']).toBeUndefined();
+    });
+
+    it('throws when a bypassed search tool is paired with EnterpriseWebSearchTool on gemini-2.5-flash', async () => {
+      const llmRequest = createLlmRequest('gemini-2.5-flash');
+
+      await expect(
+        runTransferWithTools({
+          model: 'gemini-2.5-flash',
+          tools: [
+            new GoogleSearchTool({bypassMultiToolsLimit: true}),
+            new EnterpriseWebSearchTool(),
+          ],
+          llmRequest,
+        }),
+      ).rejects.toThrow(/Agent 'rootAgent'.*EnterpriseWebSearchTool/);
+      expect(llmRequest.toolsDict['transfer_to_agent']).toBeUndefined();
+    });
   });
 });

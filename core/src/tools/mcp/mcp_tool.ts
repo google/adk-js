@@ -16,6 +16,12 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
+import {
+  FeatureName,
+  isFeatureEnabled,
+} from '../../features/feature_registry.js';
+import {injectTraceContext} from '../../telemetry/api/instrumentation.js';
+import {isPlainObject} from '../../utils/content_utils.js';
 import {base64Encode} from '../../utils/env_aware_utils.js';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {
@@ -95,6 +101,56 @@ export interface McpToolOptions {
    * precedence over conflicting provider headers (matched case-insensitively).
    */
   headerProvider?: McpHeaderProvider;
+  /**
+   * Controls whether the MCP tool's `outputSchema` is sent as
+   * `responseJsonSchema` when `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL` is
+   * enabled: `true` always sends non-empty schemas, `false` never sends them,
+   * and `undefined` (default) drops schemas whose compact serialized length
+   * exceeds 16,384 UTF-16 code units.
+   */
+  includeOutputSchema?: boolean;
+}
+
+/**
+ * Maximum compact serialized length (in UTF-16 code units) for an MCP
+ * `outputSchema` sent as `responseJsonSchema` when `includeOutputSchema` is
+ * unset. Oversized schemas can push model requests past input token limits.
+ */
+const MAX_RESPONSE_JSON_SCHEMA_LENGTH = 16 * 1024;
+
+const MAX_WARNED_OUTPUT_SCHEMA_DROPS = 1024;
+const warnedOutputSchemaDrops = new Set<string>();
+
+function logOutputSchemaDrop(
+  toolName: string,
+  warnKey: string,
+  serializedLength: number,
+): void {
+  let alreadyWarned = false;
+  if (warnedOutputSchemaDrops.has(warnKey)) {
+    warnedOutputSchemaDrops.delete(warnKey);
+    warnedOutputSchemaDrops.add(warnKey);
+    alreadyWarned = true;
+  } else {
+    warnedOutputSchemaDrops.add(warnKey);
+    if (warnedOutputSchemaDrops.size > MAX_WARNED_OUTPUT_SCHEMA_DROPS) {
+      const oldestKey = warnedOutputSchemaDrops.values().next().value;
+      if (oldestKey !== undefined) {
+        warnedOutputSchemaDrops.delete(oldestKey);
+      }
+    }
+  }
+  const message =
+    `Dropping outputSchema for MCP tool '${toolName}': serialized length ` +
+    `${serializedLength} exceeds ${MAX_RESPONSE_JSON_SCHEMA_LENGTH} ` +
+    'characters; sending it as responseJsonSchema can push the request past ' +
+    'the model input token limit. Pass includeOutputSchema: true to always ' +
+    'send it, or false to never send it.';
+  if (alreadyWarned) {
+    logger.debug(message);
+  } else {
+    logger.warn(message);
+  }
 }
 
 /**
@@ -216,6 +272,7 @@ export class McpTool extends BaseAuthenticatedTool {
   private readonly originalName: string;
   private readonly requireConfirmation: McpRequireConfirmation;
   private readonly headerProvider?: McpHeaderProvider;
+  private readonly includeOutputSchema?: boolean;
 
   /**
    * @param options The tool definition, session manager, and optional
@@ -253,6 +310,7 @@ export class McpTool extends BaseAuthenticatedTool {
     this.originalName = options.originalName || options.mcpTool.name;
     this.requireConfirmation = options.requireConfirmation ?? false;
     this.headerProvider = options.headerProvider;
+    this.includeOutputSchema = options.includeOutputSchema;
   }
 
   /**
@@ -263,10 +321,40 @@ export class McpTool extends BaseAuthenticatedTool {
     return this.mcpTool;
   }
 
+  private resolveResponseJsonSchema(): unknown {
+    if (this.includeOutputSchema === false) {
+      return undefined;
+    }
+    const outputSchema = this.mcpTool.outputSchema;
+    if (!outputSchema || Object.keys(outputSchema).length === 0) {
+      return undefined;
+    }
+    if (this.includeOutputSchema === undefined) {
+      // String length counts UTF-16 code units, so supplementary-plane
+      // characters count as two units against the 16,384 limit.
+      const serialized = JSON.stringify(outputSchema);
+      if (serialized.length > MAX_RESPONSE_JSON_SCHEMA_LENGTH) {
+        logOutputSchemaDrop(this.name, this.originalName, serialized.length);
+        return undefined;
+      }
+    }
+    return outputSchema;
+  }
+
   override _getDeclaration(): FunctionDeclaration {
+    if (isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL)) {
+      const responseJsonSchema = this.resolveResponseJsonSchema();
+      return {
+        name: this.name,
+        description: this.description,
+        parametersJsonSchema: this.mcpTool.inputSchema,
+        ...(responseJsonSchema !== undefined ? {responseJsonSchema} : {}),
+      };
+    }
+
     return {
-      name: this.mcpTool.name,
-      description: this.mcpTool.description,
+      name: this.name,
+      description: this.description,
       parameters: toGeminiSchema(this.mcpTool.inputSchema),
       // TODO: need revisit, refer to this
       // https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-result
@@ -323,10 +411,14 @@ export class McpTool extends BaseAuthenticatedTool {
     const session = await this.mcpSessionManager.createSession(headers);
 
     try {
-      const callRequest: CallToolRequest = {} as CallToolRequest;
-      callRequest.params = {name: this.originalName, arguments: args};
+      const traceContext = injectTraceContext();
+      const callParams: CallToolRequest['params'] = {
+        name: this.originalName,
+        arguments: args,
+        ...(traceContext ? {_meta: traceContext} : {}),
+      };
       const result = await session.callTool(
-        callRequest.params,
+        callParams,
         undefined,
         this.mcpSessionManager.getRequestOptions(toolContext.abortSignal),
       );
@@ -334,6 +426,15 @@ export class McpTool extends BaseAuthenticatedTool {
     } finally {
       await this.mcpSessionManager.closeSession(session);
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return isPlainObject(response) &&
+      Object.hasOwn(response, 'isError') &&
+      response['isError'] === true
+      ? 'MCP_TOOL_ERROR'
+      : undefined;
   }
 }
 

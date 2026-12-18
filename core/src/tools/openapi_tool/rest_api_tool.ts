@@ -343,6 +343,11 @@ export class RestApiTool extends BaseTool {
       return {text};
     }
   }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'HTTP_ERROR');
+  }
 }
 
 export interface PreparedParams {

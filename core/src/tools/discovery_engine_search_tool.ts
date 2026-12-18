@@ -9,6 +9,7 @@ import {z as z4} from 'zod/v4';
 
 import {Context} from '../agents/context.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
+import {isPlainObject} from '../utils/content_utils.js';
 import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {validateGcpResourcePath} from '../utils/resource_name_validation.js';
 import {FunctionTool} from './function_tool.js';
@@ -396,6 +397,15 @@ export class DiscoveryEngineSearchTool extends FunctionTool<
       }
       return {status: 'error', error_message: formatError(error)};
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return isPlainObject(response) &&
+      Object.hasOwn(response, 'status') &&
+      response['status'] === 'error'
+      ? 'TOOL_ERROR'
+      : undefined;
   }
 }
 

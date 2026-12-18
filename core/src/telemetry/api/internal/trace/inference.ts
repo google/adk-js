@@ -22,6 +22,7 @@ import {
 } from '../common/genai_messages.js';
 import {safeJsonSerialize} from '../common/serialization.js';
 import {TokenUsage} from '../common/token_usage.js';
+import {nowHrTime} from './clock.js';
 import {getTracer} from './tracer.js';
 
 /** Parameters for {@link startInferenceSpan}. */
@@ -40,6 +41,7 @@ export function startInferenceSpan({
   return getTracer().startSpan(
     `generate_content ${llmRequest.model ?? ''}`.trim(),
     {
+      startTime: nowHrTime(),
       attributes: {
         [GenAiAttr.OPERATION_NAME]: 'generate_content',
         [GenAiAttr.REQUEST_MODEL]: llmRequest.model ?? '',

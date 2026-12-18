@@ -90,11 +90,13 @@ export type {
   InstructionProviderObject,
   LlmAgentConfig,
   LlmAgentSchema,
+  OnModelErrorCallback,
   OnToolErrorCallback,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
+  SingleOnModelErrorCallback,
   SingleOnToolErrorCallback,
   ToolUnion,
 } from './agents/llm_agent.js';
@@ -411,8 +413,16 @@ export type {
 export {GlobalInstructionPlugin} from './plugins/global_instruction_plugin.js';
 export {LoggingPlugin} from './plugins/logging_plugin.js';
 export type {LoggingPluginOptions} from './plugins/logging_plugin.js';
+export {MultimodalToolResultsPlugin} from './plugins/multimodal_tool_results_plugin.js';
+export type {
+  MultimodalToolResultsPluginOptions,
+  MultimodalToolResultsRetention,
+} from './plugins/multimodal_tool_results_plugin.js';
 export {PluginManager} from './plugins/plugin_manager.js';
-export type {PluginCallbackName} from './plugins/plugin_manager.js';
+export type {
+  PluginCallbackName,
+  PluginManagerOptions,
+} from './plugins/plugin_manager.js';
 export {
   ADK_HANDLE_MODEL_ERROR_TOOL_NAME,
   RESERVED_TOOL_CALL_ERROR_TYPE,

@@ -7,6 +7,7 @@
 import {
   ComputerUseTool,
   Context,
+  type ContextCacheConfig,
   createCacheMetadata,
   createContextCacheConfig,
   createSession,
@@ -32,6 +33,7 @@ import {
   Environment,
   FinishReason,
   FunctionCallingConfigMode,
+  type GenerateContentConfig,
   GenerateContentResponse,
   GoogleGenAI,
   HttpOptions,
@@ -40,6 +42,8 @@ import {
   Part,
   type SpeechConfig,
   type Tool,
+  type ToolConfig,
+  type ToolUnion,
   Type,
 } from '@google/genai';
 import {context, trace} from '@opentelemetry/api';
@@ -1513,6 +1517,252 @@ describe('GoogleLlm', () => {
           status: 429,
           cause: rateLimitError,
         });
+      });
+    });
+
+    describe('server-side tool invocations', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      const functionTool: Tool = {
+        functionDeclarations: [{name: 'getWeather'}],
+      };
+      const googleSearchTool: Tool = {googleSearch: {}};
+      const fileSearchTool: Tool = {
+        fileSearch: {fileSearchStoreNames: ['fileSearchStores/test']},
+      };
+      const singleMixedTool: Tool = {
+        googleSearch: {},
+        functionDeclarations: [{name: 'getWeather'}],
+      };
+      const mixedTools: ToolUnion[] = [googleSearchTool, functionTool];
+      const callableTool: CallableTool = {
+        tool: async () => ({
+          functionDeclarations: [{name: 'fromCallable'}],
+        }),
+        callTool: async () => [],
+      };
+
+      interface SendToolConfigRequestOptions {
+        model?: string;
+        requestModel?: string;
+        tools?: ToolUnion[];
+        toolConfig?: ToolConfig;
+        cacheConfig?: ContextCacheConfig;
+        vertexai?: boolean;
+        stream?: boolean;
+      }
+
+      async function sendToolConfigRequest(
+        options: SendToolConfigRequestOptions = {},
+      ): Promise<{
+        sentConfig: GenerateContentConfig | undefined;
+        cachedConfig: GenerateContentConfig | undefined;
+        llmRequest: LlmRequest;
+      }> {
+        const model = options.model ?? 'gemini-3-flash-preview';
+        const requestModel =
+          'requestModel' in options ? options.requestModel : model;
+        const llm = options.vertexai
+          ? new Gemini({
+              model,
+              vertexai: true,
+              project: 'test-project',
+              location: 'us-central1',
+            })
+          : new Gemini({model, apiKey: 'test-key'});
+
+        let cachedConfig: GenerateContentConfig | undefined;
+        const cacheSpy = options.cacheConfig
+          ? vi
+              .spyOn(
+                GeminiContextCacheManager.prototype,
+                'handleContextCaching',
+              )
+              .mockImplementation(async (req) => {
+                cachedConfig = req.config;
+                return undefined;
+              })
+          : undefined;
+
+        let sentConfig: GenerateContentConfig | undefined;
+        const spy = options.stream
+          ? vi
+              .spyOn(llm.apiClient.models, 'generateContentStream')
+              .mockImplementation(async (params) => {
+                sentConfig = params.config;
+                return (async function* () {
+                  yield new GenerateContentResponse();
+                })();
+              })
+          : vi
+              .spyOn(llm.apiClient.models, 'generateContent')
+              .mockImplementation(async (params) => {
+                sentConfig = params.config;
+                return new GenerateContentResponse();
+              });
+
+        const llmRequest: LlmRequest = {
+          model: requestModel,
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {
+            tools: options.tools ?? mixedTools,
+            ...(options.toolConfig ? {toolConfig: options.toolConfig} : {}),
+          },
+          cacheConfig: options.cacheConfig,
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        for await (const _ of llm.generateContentAsync(
+          llmRequest,
+          options.stream ?? false,
+        )) {
+          // Consume responses to complete the request.
+        }
+
+        if (cacheSpy) {
+          expect(cacheSpy).toHaveBeenCalledTimes(1);
+        }
+        expect(spy).toHaveBeenCalledTimes(1);
+        return {sentConfig, cachedConfig, llmRequest};
+      }
+
+      it.each<[string, SendToolConfigRequestOptions]>([
+        ['googleSearch', {tools: mixedTools}],
+        ['googleMaps', {tools: [{googleMaps: {}}, functionTool]}],
+        ['urlContext', {tools: [{urlContext: {}}, functionTool]}],
+        ['fileSearch', {tools: [fileSearchTool, functionTool]}],
+        ['codeExecution', {tools: [{codeExecution: {}}, functionTool]}],
+        ['single Tool with both kinds', {tools: [singleMixedTool]}],
+        ['non-Gemini model', {model: 'gemma-4-31b-it'}],
+        ['streaming request', {stream: true}],
+        ['omitted llmRequest.model on Gemini 3', {requestModel: undefined}],
+      ])(
+        'enables includeServerSideToolInvocations on Gemini API for %s',
+        async (_label, options) => {
+          const {sentConfig, llmRequest} = await sendToolConfigRequest(options);
+
+          expect(sentConfig?.toolConfig).toEqual({
+            includeServerSideToolInvocations: true,
+          });
+          expect(llmRequest.config?.toolConfig).toBeUndefined();
+        },
+      );
+
+      it.each<[string, SendToolConfigRequestOptions]>([
+        [
+          'omitted llmRequest.model on Gemini 2.5',
+          {model: 'gemini-2.5-flash', requestModel: undefined},
+        ],
+        ['pre-Gemini-3 prerelease model', {model: 'gemini-2.0rc1-flash'}],
+        ['built-in tool only', {tools: [googleSearchTool]}],
+        ['function declarations only', {tools: [functionTool]}],
+        [
+          'empty functionDeclarations',
+          {tools: [googleSearchTool, {functionDeclarations: []}]},
+        ],
+        [
+          'built-in tool with CallableTool',
+          {tools: [googleSearchTool, callableTool]},
+        ],
+        ['Vertex AI backend', {vertexai: true}],
+      ])('leaves toolConfig undefined for %s', async (_label, options) => {
+        const {sentConfig} = await sendToolConfigRequest(options);
+
+        expect(sentConfig?.toolConfig).toBeUndefined();
+      });
+
+      it.each([false, true])(
+        'preserves explicit includeServerSideToolInvocations=%s without copying toolConfig',
+        async (explicitValue) => {
+          const originalToolConfig: ToolConfig = {
+            includeServerSideToolInvocations: explicitValue,
+          };
+
+          const {sentConfig, llmRequest} = await sendToolConfigRequest({
+            toolConfig: originalToolConfig,
+          });
+
+          expect(sentConfig?.toolConfig).toBe(originalToolConfig);
+          expect(sentConfig?.toolConfig?.includeServerSideToolInvocations).toBe(
+            explicitValue,
+          );
+          expect(llmRequest.config?.toolConfig).toBe(originalToolConfig);
+        },
+      );
+
+      it('preserves sibling toolConfig fields on a shallow copy without mutating caller input', async () => {
+        const originalToolConfig: ToolConfig = {
+          functionCallingConfig: {
+            mode: FunctionCallingConfigMode.VALIDATED,
+          },
+        };
+
+        const {sentConfig, llmRequest} = await sendToolConfigRequest({
+          toolConfig: originalToolConfig,
+        });
+
+        expect(sentConfig?.toolConfig).toEqual({
+          functionCallingConfig: {
+            mode: FunctionCallingConfigMode.VALIDATED,
+          },
+          includeServerSideToolInvocations: true,
+        });
+        expect(sentConfig?.toolConfig).not.toBe(originalToolConfig);
+        expect(llmRequest.config?.toolConfig).toBe(originalToolConfig);
+        expect('includeServerSideToolInvocations' in originalToolConfig).toBe(
+          false,
+        );
+      });
+
+      it('preserves includeServerSideToolInvocations into context caching without mutating caller input', async () => {
+        const {cachedConfig, sentConfig, llmRequest} =
+          await sendToolConfigRequest({
+            cacheConfig: createContextCacheConfig(),
+          });
+
+        expect(cachedConfig?.toolConfig).toEqual({
+          includeServerSideToolInvocations: true,
+        });
+        expect(sentConfig?.toolConfig).toEqual({
+          includeServerSideToolInvocations: true,
+        });
+        expect(llmRequest.config?.toolConfig).toBeUndefined();
+      });
+
+      it('leaves toolConfig unchanged when useInteractionsApi is true', async () => {
+        const llm = new Gemini({
+          model: 'gemini-3-flash-preview',
+          apiKey: 'test-key',
+          useInteractionsApi: true,
+        });
+        const interactionsSpy = vi
+          .spyOn(llm.apiClient.interactions, 'create')
+          .mockResolvedValue({
+            id: 'inter-1',
+            status: 'completed',
+            steps: [
+              {type: 'model_output', content: [{type: 'text', text: 'ok'}]},
+            ],
+          });
+        const generateSpy = vi.spyOn(llm.apiClient.models, 'generateContent');
+        const llmRequest: LlmRequest = {
+          model: 'gemini-3-flash-preview',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {tools: mixedTools},
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        for await (const _ of llm.generateContentAsync(llmRequest, false)) {
+          // Consume responses to complete the request.
+        }
+
+        expect(interactionsSpy).toHaveBeenCalledTimes(1);
+        expect(generateSpy).not.toHaveBeenCalled();
+        expect(llmRequest.config?.toolConfig).toBeUndefined();
       });
     });
   });

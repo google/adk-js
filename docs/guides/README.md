@@ -18,7 +18,7 @@ Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRe
 
 Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), validation helpers (`validateAgentName`, `validateGenerateContentConfig`), invocation contexts, and `RunConfig`.
 
-- [Agents](agents/index.md) - `BaseAgent`, `BaseAgentState`, `createBaseAgentState`, `validateAgentName`, `LlmAgent`, `InstructionProviderObject`, `isInstructionProviderObject`, `McpInstructionProvider`, `isMcpInstructionProvider`, `OnToolErrorCallback`, `SingleOnToolErrorCallback`, `validateGenerateContentConfig`, `SequentialAgent`, `SequentialAgentState`, `createSequentialAgentState`, `ParallelAgent`, `LoopAgent`, `LoopAgentState`, `createLoopAgentState`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `ContextCacheConfig`, `RunConfig` (with `customMetadata`), and `LlmCallsLimitExceededError`.
+- [Agents](agents/index.md) - `BaseAgent`, `BaseAgentState`, `createBaseAgentState`, `validateAgentName`, `LlmAgent`, `InstructionProviderObject`, `isInstructionProviderObject`, `McpInstructionProvider`, `isMcpInstructionProvider`, `OnModelErrorCallback`, `SingleOnModelErrorCallback`, `OnToolErrorCallback`, `SingleOnToolErrorCallback`, `validateGenerateContentConfig`, `SequentialAgent`, `SequentialAgentState`, `createSequentialAgentState`, `ParallelAgent`, `LoopAgent`, `LoopAgentState`, `createLoopAgentState`, `LangGraphAgent`, `InvocationContext` (with `canonicalToolsCache`), `ReadonlyContext` (with `runConfig`), `Context` (`getArtifactVersion`, aliased as `CallbackContext`), `ContextCacheConfig`, `RunConfig` (with `customMetadata`), and `LlmCallsLimitExceededError`.
 
 ### Apps
 
@@ -102,7 +102,7 @@ Planning for an `LlmAgent` through its `planner` option: the model's built-in th
 
 Runner-wide callbacks: a plugin observes or changes the user message, the run, each agent, each model request, each tool call and each event of a runner.
 
-- [Plugins](plugins/index.md) - `BasePlugin`, `PluginManager`, `PluginCallbackName`, `ContextFilterPlugin`, `ContextFilterPluginOptions`, `GlobalInstructionPlugin`, `ReflectAndRetryToolPlugin`, `ReflectAndRetryToolPluginOptions`, `TrackingScope`, `ToolReflectionContext`, `ToolReflectionGuidanceProvider`, `PerToolFailuresCounter`, `SaveFilesAsArtifactsPlugin`, `SaveFilesAsArtifactsPluginOptions`, `LoggingPlugin`, `LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`, registration through `Runner`, `InMemoryRunner` and `App`, and the order, early exit and error handling of plugin callbacks.
+- [Plugins](plugins/index.md) - `BasePlugin` (including `close`), `PluginManager`, `PluginManagerOptions`, `PluginCallbackName`, `ContextFilterPlugin`, `ContextFilterPluginOptions`, `GlobalInstructionPlugin`, `MultimodalToolResultsPlugin`, `MultimodalToolResultsPluginOptions`, `MultimodalToolResultsRetention`, `ReflectAndRetryToolPlugin`, `ReflectAndRetryToolPluginOptions`, `TrackingScope`, `ToolReflectionContext`, `ToolReflectionGuidanceProvider`, `PerToolFailuresCounter`, `SaveFilesAsArtifactsPlugin`, `SaveFilesAsArtifactsPluginOptions`, `LoggingPlugin`, `LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`, registration through `Runner`, `InMemoryRunner` and `App`, and the order, early exit, error handling, and shutdown of plugin callbacks.
 
 ### Runners
 
@@ -146,7 +146,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix`, `prefix`, `headerProvider`, and `requireConfirmation`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix`, `prefix`, `headerProvider`, `requireConfirmation`, and `includeOutputSchema`) over stdio, Streamable HTTP, or SSE (with `timeout` applied to `client.connect()` and failed-session cleanup), emitting JSON Schema declarations via `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL`, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 

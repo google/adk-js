@@ -264,6 +264,11 @@ describe('BasePlugin', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('provides a default no-op close hook', async () => {
+    const plugin = new TestablePlugin();
+    await expect(plugin.close()).resolves.toBeUndefined();
+  });
+
   it('all callbacks can be overridden', async () => {
     const plugin = new FullOverridePlugin();
 
@@ -481,6 +486,7 @@ describe('isBasePlugin', () => {
         return undefined;
       }
       async afterRunCallback() {}
+      async close() {}
       async onAgentErrorCallback() {}
       async onRunErrorCallback() {}
       async beforeAgentCallback() {

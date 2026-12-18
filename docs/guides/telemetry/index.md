@@ -321,6 +321,19 @@ without a code change.
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | A metric reader.                   |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`    | A log record exporter.             |
 
+`@google/adk` declares `@opentelemetry/api` and `@opentelemetry/api-logs` as
+peer dependencies, and `@google/adk-integrations` declares `@opentelemetry/api`
+as a peer dependency, so the application and ADK share one global OpenTelemetry
+API registry. npm 7+ installs these peer dependencies automatically; package
+managers that do not auto-install peers require installing them directly.
+
+When `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+span content capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` set
+to `SPAN_ONLY` or `SPAN_AND_EVENT`) is configured with no active
+`TracerProvider` registered, ADK logs a one-time warning suggesting
+`maybeSetOtelProviders()` or checking that only one copy of
+`@opentelemetry/api` is installed.
+
 ### Sending log records
 
 ADK writes its log records through the global `LoggerProvider` of the

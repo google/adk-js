@@ -10,6 +10,7 @@ import {
   type LlmRequest,
   registerToolDeclaration,
 } from '../models/llm_request.js';
+import {isPlainObject} from '../utils/content_utils.js';
 import {getGoogleLlmVariant} from '../utils/variant_utils.js';
 
 import {Context} from '../agents/context.js';
@@ -171,6 +172,33 @@ export abstract class BaseTool {
       tool: this,
       declaration: functionDeclaration,
     });
+  }
+
+  /**
+   * Returns `errorType` when `response` is a plain object carrying a truthy own
+   * `'error'` property, or `undefined` otherwise.
+   *
+   * @internal
+   */
+  protected static detectTruthyErrorField(
+    response: unknown,
+    errorType: string,
+  ): string | undefined {
+    return isPlainObject(response) &&
+      Object.hasOwn(response, 'error') &&
+      response['error']
+      ? errorType
+      : undefined;
+  }
+
+  /**
+   * Telemetry hook that returns an error classification when a tool response
+   * indicates failure without throwing.
+   *
+   * @internal
+   */
+  detectErrorInResponse(_response: unknown): string | undefined {
+    return undefined;
   }
 
   /**

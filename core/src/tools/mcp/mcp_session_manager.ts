@@ -10,7 +10,10 @@ import type {StdioServerParameters} from '@modelcontextprotocol/sdk/client/stdio
 import type {StreamableHTTPClientTransportOptions} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type {RequestOptions} from '@modelcontextprotocol/sdk/shared/protocol.js';
 
-import {instrumentMcpFetch} from '../../telemetry/api/instrumentation.js';
+import {
+  instrumentMcpFetch,
+  propagateTraceContext,
+} from '../../telemetry/api/instrumentation.js';
 import {
   headerEntries,
   HeadersInput,
@@ -73,6 +76,10 @@ export interface StreamableHTTPConnectionParams {
    * This field will be ignored if transportOptions is provided even if no headers are specified in transportOptions.
    */
   header?: Record<string, unknown>;
+  /**
+   * Connection timeout in seconds applied to `client.connect()`. When unset,
+   * the MCP SDK applies its own default timeout.
+   */
   timeout?: number;
   sseReadTimeout?: number;
   terminateOnClose?: boolean;
@@ -103,8 +110,22 @@ export interface SseConnectionParams {
    * `transportOptions.requestInit` is not provided.
    */
   headers?: Record<string, unknown>;
+  /**
+   * Connection timeout in seconds applied to `client.connect()`. When unset,
+   * the MCP SDK applies its own default timeout.
+   */
   timeout?: number;
   sseReadTimeout?: number;
+  /**
+   * Transport options passed to `SSEClientTransport`.
+   *
+   * Prefer `transportOptions.fetch` over `eventSourceInit.fetch` for custom
+   * fetch hooks: `SSEClientTransport` prefers `eventSourceInit.fetch` for the
+   * initial SSE `GET` request, and `eventSourceInit.fetch` uses
+   * `eventsource`'s narrower `FetchLike` signature rather than standard
+   * `Response`, bypassing ADK's `fetch` trace context propagation and MCP HTTP
+   * telemetry wrapper.
+   */
   transportOptions?: SSEClientTransportOptions;
 }
 
@@ -172,13 +193,16 @@ function buildTransportOptions(
         overlayHeaders(callerHeaders, extraHeaders),
       ),
     },
-    fetch: instrumentMcpFetch(transportOptions?.fetch),
+    fetch: propagateTraceContext(instrumentMcpFetch(transportOptions?.fetch)),
   };
 }
 
 /**
  * Builds the options for an SSE transport, with `extraHeaders` and the ADK
  * tracking headers merged into `requestInit.headers`.
+ *
+ * Wraps `transportOptions.fetch` with trace context propagation outside
+ * `instrumentMcpFetch`.
  */
 function buildSseTransportOptions(
   params: SseConnectionParams,
@@ -197,7 +221,7 @@ function buildSseTransportOptions(
         overlayHeaders(callerHeaders, extraHeaders),
       ),
     },
-    fetch: instrumentMcpFetch(transportOptions?.fetch),
+    fetch: propagateTraceContext(instrumentMcpFetch(transportOptions?.fetch)),
   };
 }
 
@@ -261,6 +285,10 @@ export class MCPSessionManager {
       () => import('@modelcontextprotocol/sdk/client/index.js'),
     );
     const client = new Client({name: 'MCPClient', version: '1.0.0'});
+    const connectOptions: RequestOptions =
+      this.connectionParams.timeout !== undefined
+        ? {timeout: this.connectionParams.timeout * 1000}
+        : {};
 
     try {
       switch (this.connectionParams.type) {
@@ -273,7 +301,7 @@ export class MCPSessionManager {
             this.connectionParams.serverParams,
           );
           transport.onerror = logTransportError;
-          await client.connect(transport, this.getRequestOptions());
+          await client.connect(transport, connectOptions);
           break;
         }
         case 'StreamableHTTPConnectionParams': {
@@ -286,7 +314,7 @@ export class MCPSessionManager {
             buildTransportOptions(this.connectionParams, headers),
           );
           transport.onerror = logTransportError;
-          await client.connect(transport);
+          await client.connect(transport, connectOptions);
           break;
         }
         case 'SseConnectionParams': {
@@ -299,7 +327,7 @@ export class MCPSessionManager {
             buildSseTransportOptions(this.connectionParams, headers),
           );
           transport.onerror = logTransportError;
-          await client.connect(transport);
+          await client.connect(transport, connectOptions);
           break;
         }
         default: {
@@ -309,6 +337,13 @@ export class MCPSessionManager {
         }
       }
     } catch (err) {
+      try {
+        await client.close();
+      } catch (closeErr) {
+        logger.warn(
+          'Error during MCP session creation cleanup: ' + formatError(closeErr),
+        );
+      }
       throw new Error('Failed to create MCP session: ' + formatError(err), {
         cause: err,
       });
