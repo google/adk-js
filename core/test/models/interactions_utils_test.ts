@@ -2352,4 +2352,214 @@ describe('interactions_utils', () => {
       expect(responses[0].interactionId).toBe('int-camel-case');
     });
   });
+
+  describe('generateContentViaInteractions response_format forwarding', () => {
+    it('forwards converted responseSchema on non-streaming calls without mutating the caller schema', async () => {
+      const responseSchema: Schema = {
+        type: Type.OBJECT,
+        properties: {
+          city: {type: Type.STRING, nullable: false},
+          nickname: {type: Type.STRING, nullable: true},
+          tags: {
+            type: Type.ARRAY,
+            maxItems: '3',
+            items: {type: Type.STRING},
+          },
+        },
+        required: ['city'],
+      };
+      const originalSnapshot = structuredClone(responseSchema);
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue({
+            id: 'int-schema-unary',
+            status: 'completed',
+            steps: [
+              {
+                type: 'model_output',
+                content: [{type: 'text', text: '{"city":"Paris"}'}],
+              },
+            ],
+          }),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockApiClient as any,
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Pick a city'}]}],
+          config: {
+            responseSchema,
+            responseMimeType: 'application/json',
+          },
+        } as any,
+        false,
+      )) {
+        // drain
+      }
+
+      expect(responseSchema).toEqual(originalSnapshot);
+      expect(mockApiClient.interactions.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                city: {type: 'string'},
+                nickname: {type: ['string', 'null']},
+                tags: {
+                  type: 'array',
+                  maxItems: 3,
+                  items: {type: 'string'},
+                },
+              },
+              required: ['city'],
+            },
+          },
+        }),
+      );
+      const sentRequest = mockApiClient.interactions.create.mock.calls[0][0];
+      expect(Object.hasOwn(sentRequest, 'response_mime_type')).toBe(false);
+    });
+
+    it('forwards converted responseSchema on streaming calls', async () => {
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield {
+            event_type: 'interaction.created',
+            interaction: {id: 'int-schema-stream'},
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {type: 'text', text: '{"city":"Tokyo"}'},
+          };
+          yield {event_type: 'interaction.completed'};
+        },
+      };
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue(mockStream),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockApiClient as any,
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Pick a city'}]}],
+          config: {
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {city: {type: Type.STRING}},
+              required: ['city'],
+            },
+            responseMimeType: 'application/json',
+          },
+        } as any,
+        true,
+      )) {
+        // drain
+      }
+
+      expect(mockApiClient.interactions.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: true,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {city: {type: 'string'}},
+              required: ['city'],
+            },
+          },
+        }),
+      );
+    });
+
+    it('passes responseJsonSchema through as-is and prefers it over responseSchema', async () => {
+      const rawJsonSchema = {
+        type: 'object',
+        $defs: {
+          City: {
+            type: 'object',
+            properties: {name: {type: 'string'}},
+            required: ['name'],
+          },
+        },
+        properties: {
+          city: {$ref: '#/$defs/City'},
+        },
+        required: ['city'],
+      };
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue({
+            id: 'int-json-schema',
+            status: 'completed',
+            steps: [],
+          }),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockApiClient as any,
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Pick a city'}]}],
+          config: {
+            responseJsonSchema: rawJsonSchema,
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {ignored: {type: Type.BOOLEAN}},
+            },
+          },
+        } as any,
+        false,
+      )) {
+        // drain
+      }
+
+      expect(mockApiClient.interactions.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: rawJsonSchema,
+          },
+        }),
+      );
+    });
+
+    it('omits response_format when no response schema is configured', async () => {
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue({
+            id: 'int-no-schema',
+            status: 'completed',
+            steps: [],
+          }),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockApiClient as any,
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {temperature: 0.2},
+        } as any,
+        false,
+      )) {
+        // drain
+      }
+
+      const sentRequest = mockApiClient.interactions.create.mock.calls[0][0];
+      expect(Object.hasOwn(sentRequest, 'response_format')).toBe(false);
+    });
+  });
 });
