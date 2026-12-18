@@ -11,11 +11,61 @@ import {
   SpanStatusCode,
   trace,
   type Tracer,
+  type TracerProvider,
 } from '@opentelemetry/api';
 
+import {getEnvVar} from '../../../../utils/env_aware_utils.js';
+import {logger} from '../../../../utils/logger.js';
 import {version} from '../../../../version.js';
+import {isTracerProviderRegistered} from '../../../tracer_provider.js';
 import {GEN_AI_SYSTEM_VALUE, SCHEMA_URL} from '../common/attributes.js';
+import {isSpanBearingMode, readContentCapturingMode} from '../common/config.js';
 import {resolveErrorType} from '../common/error.js';
+
+const OTEL_TRACE_ENDPOINT_ENV_VARS: readonly string[] = Object.freeze([
+  'OTEL_EXPORTER_OTLP_ENDPOINT',
+  'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+]);
+
+const MISSING_TRACER_PROVIDER_WARNING =
+  'OpenTelemetry environment variables are set, but no active TracerProvider is registered; ADK spans will not be exported. Register a TracerProvider (for example, via maybeSetOtelProviders()) or verify that only one copy of @opentelemetry/api is installed.';
+
+let warnedMissingTracerProvider = false;
+let verifiedActiveProvider: TracerProvider | undefined;
+
+/**
+ * Resets the one-time missing-TracerProvider warning state.
+ *
+ * @internal
+ */
+export function resetMissingTracerProviderWarning(): void {
+  warnedMissingTracerProvider = false;
+  verifiedActiveProvider = undefined;
+}
+
+function hasTraceTelemetryEnvConfig(): boolean {
+  const hasTraceEndpoint = OTEL_TRACE_ENDPOINT_ENV_VARS.some((name) => {
+    const value = getEnvVar(name);
+    return value !== undefined && value.trim().length > 0;
+  });
+  return hasTraceEndpoint || isSpanBearingMode(readContentCapturingMode());
+}
+
+function maybeWarnMissingTracerProvider(provider: TracerProvider): void {
+  if (warnedMissingTracerProvider || provider === verifiedActiveProvider) {
+    return;
+  }
+  if (isTracerProviderRegistered(provider)) {
+    verifiedActiveProvider = provider;
+    return;
+  }
+  verifiedActiveProvider = undefined;
+  if (!hasTraceTelemetryEnvConfig()) {
+    return;
+  }
+  warnedMissingTracerProvider = true;
+  logger.warn(MISSING_TRACER_PROVIDER_WARNING);
+}
 
 /**
  * Returns the ADK tracer from the global `TracerProvider`.
@@ -25,9 +75,11 @@ import {resolveErrorType} from '../common/error.js';
  * and whenever it registers it.
  */
 export function getTracer(): Tracer {
-  return trace
-    .getTracerProvider()
-    .getTracer(GEN_AI_SYSTEM_VALUE, version, {schemaUrl: SCHEMA_URL});
+  const provider = trace.getTracerProvider();
+  maybeWarnMissingTracerProvider(provider);
+  return provider.getTracer(GEN_AI_SYSTEM_VALUE, version, {
+    schemaUrl: SCHEMA_URL,
+  });
 }
 
 /**
