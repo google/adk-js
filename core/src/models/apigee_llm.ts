@@ -5,8 +5,22 @@
  */
 import {HttpOptions} from '@google/genai';
 
-import {isBrowser} from '../utils/env_aware_utils.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
+import {getEnvVar, isBrowser} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
+import {
+  assertSafeUrlSegment,
+  hasAuthorityBackslash,
+  hasControlChar,
+  isCloudMetadataHostname,
+  stripTrailingDots,
+} from '../utils/resource_name_validation.js';
+import {
+  isHttpUrl,
+  isIpAddress,
+  isLinkLocalAddress,
+  normalizeHost,
+} from '../utils/ssrf_guard.js';
 
 import {BaseLlmConnection} from './base_llm_connection.js';
 import {Gemini, geminiInitParams, GeminiParams} from './google_llm.js';
@@ -14,6 +28,7 @@ import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
 
 const APIGEE_PROXY_URL_ENV_VARIABLE_NAME = 'APIGEE_PROXY_URL';
+const VALID_APIGEE_PROVIDERS = new Set(['vertex_ai', 'gemini']);
 
 export interface ApigeeLlmParams extends GeminiParams {
   /**
@@ -21,9 +36,13 @@ export interface ApigeeLlmParams extends GeminiParams {
    * (e.g., Vertex AI, Gemini), API version, and the model ID. Supported format:
    *     `apigee/[<provider>/][<version>/]<model_id>`
    *     Components:
-   *       `provider` (optional): `vertex_ai` or `gemini`.
-   *       `version` (optional): The API version (e.g., `v1`, `v1beta`). If not
-   *         provided, a default version will selected based on the provider.
+   *       `provider` (optional): `vertex_ai` or `gemini`. If omitted, `vertexai`
+   *         or `GOOGLE_GENAI_USE_ENTERPRISE` (and the deprecated
+   *         `GOOGLE_GENAI_USE_VERTEXAI`) determines the backend, defaulting to
+   *         `gemini`. An explicit `provider` takes precedence over `vertexai`
+   *         and environment variables.
+   *       `version` (optional): The API version (e.g., `v1`, `v1beta`). If
+   *         omitted, the default version for the provider is used.
    *       `model_id` (required): The model identifier (e.g.,
    *         `gemini-2.5-flash`).
    *     Examples:
@@ -50,6 +69,7 @@ export interface ApigeeLlmParams extends GeminiParams {
 
 export class ApigeeLlm extends Gemini {
   private readonly proxyUrl: string;
+  private readonly apiVersion?: string;
 
   /**
    * A list of model name patterns that are supported by this LLM.
@@ -68,6 +88,8 @@ export class ApigeeLlm extends Gemini {
     location,
     project,
     headers,
+    retryOptions,
+    speechConfig,
   }: ApigeeLlmParams) {
     if (!validateModel(model)) {
       throw new Error(
@@ -80,11 +102,14 @@ export class ApigeeLlm extends Gemini {
     super({
       ...apigeeToGeminiInitParams({model, vertexai, project, location, apiKey}),
       headers,
+      retryOptions,
+      speechConfig,
     });
 
+    this.apiVersion = identifyApiVersion(model);
     this.proxyUrl = proxyUrl ?? '';
     if (!isBrowser() && !this.proxyUrl) {
-      this.proxyUrl = process.env[APIGEE_PROXY_URL_ENV_VARIABLE_NAME] ?? '';
+      this.proxyUrl = getEnvVar(APIGEE_PROXY_URL_ENV_VARIABLE_NAME) ?? '';
     }
     if (!this.proxyUrl) {
       throw new Error(
@@ -93,11 +118,15 @@ export class ApigeeLlm extends Gemini {
         } environment variable.`,
       );
     }
+    validateProxyUrl(this.proxyUrl);
   }
 
   protected override getHttpOptions(): HttpOptions {
     const opts = super.getHttpOptions();
     opts.baseUrl = this.proxyUrl;
+    if (this.apiVersion) {
+      opts.apiVersion = this.apiVersion;
+    }
     return opts;
   }
 
@@ -107,36 +136,8 @@ export class ApigeeLlm extends Gemini {
     return opts;
   }
 
-  private identifyApiVersion(): string {
-    const modelTrimmed = this.model.startsWith('apigee/')
-      ? this.model.substring('apigee/'.length)
-      : this.model;
-    const components = modelTrimmed.split('/');
-    if (components.length === 3) {
-      // Format: <provider>/<version>/<model_id>
-      return components[1];
-    }
-    if (components.length === 2) {
-      // Format: <version>/<model_id> but not <provider>/<model_id>
-      if (
-        components[0] != 'vertex_ai' &&
-        components[0] != 'gemini' &&
-        components[0].startsWith('v')
-      ) {
-        return components[0];
-      }
-    }
-    // Default to v1beta1 for vertex AI and v1alpha for Gemini.
-    return this.vertexai ? 'v1beta1' : 'v1alpha';
-  }
-
-  private _apigeeLiveApiVersion?: string;
-
   override get liveApiVersion(): string {
-    if (!this._apigeeLiveApiVersion) {
-      this._apigeeLiveApiVersion = this.identifyApiVersion();
-    }
-    return this._apigeeLiveApiVersion;
+    return this.apiVersion ?? (this.vertexai ? 'v1beta1' : 'v1alpha');
   }
 
   override async *generateContentAsync(
@@ -156,6 +157,26 @@ export class ApigeeLlm extends Gemini {
   }
 }
 
+function identifyApiVersion(model: string): string | undefined {
+  const modelTrimmed = model.startsWith('apigee/')
+    ? model.substring('apigee/'.length)
+    : model;
+  const components = modelTrimmed.split('/');
+  if (components.length === 3) {
+    // Format: <provider>/<version>/<model_id>
+    return components[1];
+  }
+  if (
+    components.length === 2 &&
+    !VALID_APIGEE_PROVIDERS.has(components[0]) &&
+    components[0].startsWith('v')
+  ) {
+    // Format: <version>/<model_id>, excluding <provider>/<model_id>
+    return components[0];
+  }
+  return undefined;
+}
+
 function apigeeToGeminiInitParams({
   model,
   vertexai,
@@ -163,9 +184,18 @@ function apigeeToGeminiInitParams({
   location,
   apiKey,
 }: GeminiParams) {
-  const params = geminiInitParams({model, vertexai, project, location, apiKey});
-  params.vertexai =
-    params.vertexai || params.model?.startsWith('apigee/vertex_ai/');
+  const resolvedVertexai = model?.startsWith('apigee/gemini/')
+    ? false
+    : model?.startsWith('apigee/vertex_ai/')
+      ? true
+      : vertexai;
+  const params = geminiInitParams({
+    model,
+    vertexai: resolvedVertexai,
+    project,
+    location,
+    apiKey,
+  });
   if (params.vertexai) {
     return params;
   }
@@ -196,6 +226,68 @@ function getModelId(model: string): string {
   return components[components.length - 1];
 }
 
+function validateProxyUrl(rawUrl: string): void {
+  if (hasControlChar(rawUrl)) {
+    throw new InputValidationError(
+      'Apigee proxy URL must not contain control characters.',
+    );
+  }
+  const trimmed = rawUrl.trim();
+  if (hasAuthorityBackslash(trimmed)) {
+    throw new InputValidationError(
+      'Apigee proxy URL authority must not contain backslashes.',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new InputValidationError('Invalid Apigee proxy URL.');
+  }
+  if (!isHttpUrl(parsed) || parsed.hostname.length === 0) {
+    throw new InputValidationError(
+      'Apigee proxy URL must use the http: or https: protocol and include a hostname.',
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new InputValidationError(
+      'Apigee proxy URL must not contain embedded credentials.',
+    );
+  }
+  if (
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    throw new InputValidationError(
+      'Apigee proxy URL must not contain a query string or fragment.',
+    );
+  }
+  const host = stripTrailingDots(normalizeHost(parsed.hostname).toLowerCase());
+  if (
+    !host ||
+    isCloudMetadataHostname(host) ||
+    (isIpAddress(host) && isLinkLocalAddress(host))
+  ) {
+    throw new InputValidationError(
+      'Apigee proxy URL must not target a cloud metadata or link-local host.',
+    );
+  }
+}
+
+function isSafeApigeeSegment(segment: string, fieldName: string): boolean {
+  if (segment.includes('..')) {
+    return false;
+  }
+  try {
+    assertSafeUrlSegment(segment, fieldName);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validates the Apigee model string format.
  *
@@ -203,7 +295,6 @@ function getModelId(model: string): string {
  * @returns True if the model string is valid, false otherwise.
  */
 function validateModel(model: string): boolean {
-  const validProviders = ['vertex_ai', 'gemini'];
   if (!model.startsWith('apigee/')) {
     return false;
   }
@@ -212,31 +303,38 @@ function validateModel(model: string): boolean {
     return false;
   }
   const components = modelPart.split('/');
-  if (components[components.length - 1].length === 0) {
+  const modelId = components[components.length - 1];
+  if (!isSafeApigeeSegment(modelId, 'model_id')) {
     return false;
   }
   // If the model string has exactly 1 component, it means only the model_id
   // is present. This is a valid format (e.g. "apigee/my-model").
-  if (components.length == 1) {
+  if (components.length === 1) {
     return true;
   }
-  if (components.length == 2) {
+  if (components.length === 2) {
     // allowed format: apigee/<provider>/<model_id>
     // (e.g. apigee/vertex_ai/my-model)
-    if (validProviders.includes(components[0])) {
+    if (VALID_APIGEE_PROVIDERS.has(components[0])) {
       return true;
     }
     // allowed format: apigee/<version>/<model_id>
-    // (e.g.apigee/v1beta1/my-model)
-    return components[0].startsWith('v');
+    // (e.g. apigee/v1beta1/my-model)
+    return (
+      components[0].startsWith('v') &&
+      isSafeApigeeSegment(components[0], 'version')
+    );
   }
-  if (components.length == 3) {
+  if (components.length === 3) {
     // allowed format: apigee/<provider>/<version>/<model_id>
     // (e.g. apigee/vertex_ai/v1beta1/my-model)
-    if (!validProviders.includes(components[0])) {
+    if (!VALID_APIGEE_PROVIDERS.has(components[0])) {
       return false;
     }
-    return components[1].startsWith('v');
+    return (
+      components[1].startsWith('v') &&
+      isSafeApigeeSegment(components[1], 'version')
+    );
   }
   return false;
 }

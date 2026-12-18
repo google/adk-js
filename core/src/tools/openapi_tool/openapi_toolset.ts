@@ -15,6 +15,15 @@ import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 import {OpenApiSpecParser} from './openapi_spec_parser/openapi_spec_parser.js';
 import {createRestApiTool, RestApiTool} from './rest_api_tool.js';
 
+/**
+ * Toolset that parses an OpenAPI specification into {@link RestApiTool}
+ * instances.
+ *
+ * By default (`allowPrivateNetworkAccess: false`), generated tools validate
+ * outbound URLs before auth to block private, loopback, link-local, cloud
+ * metadata, and internal hosts. All requests pass `redirect: 'error'` so HTTP
+ * redirects fail instead of being followed.
+ */
 @experimental
 export class OpenAPIToolset extends BaseToolset {
   private tools: RestApiTool[] = [];
@@ -31,6 +40,18 @@ export class OpenAPIToolset extends BaseToolset {
       authCredential?: AuthCredential;
       credentialKey?: string;
       headerProvider?: (context: ReadonlyContext) => Record<string, string>;
+      /**
+       * Whether to allow requests to loopback, private, link-local (including
+       * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+       * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+       * local APIs. HTTP redirects are not followed regardless of this setting.
+       */
+      allowPrivateNetworkAccess?: boolean;
+      /**
+       * @deprecated Emits a whole-body parameter for unconstrained object schemas.
+       * Will be removed in a future release.
+       */
+      unconstrainedObjectBodyAsParameter?: boolean;
     } = {},
   ) {
     super(options.toolFilter || [], options.prefix);
@@ -55,6 +76,8 @@ export class OpenAPIToolset extends BaseToolset {
 
     const parser = new OpenApiSpecParser({
       preservePropertyNames: options.preservePropertyNames,
+      unconstrainedObjectBodyAsParameter:
+        options.unconstrainedObjectBodyAsParameter,
     });
     const parsedOperations = parser.parse(spec);
 
@@ -78,6 +101,9 @@ export class OpenAPIToolset extends BaseToolset {
           preservePropertyNames: options.preservePropertyNames,
           headerProvider: options.headerProvider,
           credentialKey: options.credentialKey,
+          allowPrivateNetworkAccess: options.allowPrivateNetworkAccess ?? false,
+          unconstrainedObjectBodyAsParameter:
+            options.unconstrainedObjectBodyAsParameter,
         },
       );
 
@@ -97,15 +123,7 @@ export class OpenAPIToolset extends BaseToolset {
 
   @experimental
   override async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    return this.tools.filter((tool) => {
-      if (Array.isArray(this.toolFilter) && this.toolFilter.length > 0) {
-        return (this.toolFilter as string[]).includes(tool.name);
-      }
-      if (context) {
-        return this.isToolSelected(tool, context);
-      }
-      return true;
-    });
+    return this.tools.filter((tool) => this.isToolSelected(tool, context));
   }
 
   /**

@@ -37,7 +37,7 @@ export type {
 } from './nodes/function_node.js';
 export {JoinNode} from './nodes/join_node.js';
 export {NodeTool} from './nodes/node_tool.js';
-export {ParallelWorker} from './nodes/parallel_worker.js';
+export {ParallelWorker, isParallelWorker} from './nodes/parallel_worker.js';
 export type {ParallelWorkerConfig} from './nodes/parallel_worker.js';
 export {ToolNode} from './nodes/tool_node.js';
 export type {ToolNodeConfig} from './nodes/tool_node.js';
@@ -88,9 +88,11 @@ export {
   NodeReportedError,
   NodeSchemaValidationError,
   NodeTimeoutError,
+  WorkflowDataError,
   isNodeReportedError,
   isNodeSchemaValidationError,
   isNodeTimeoutError,
+  isWorkflowDataError,
 } from './errors.js';
 export {createNodeErrorEvent, isNodeErrorEvent} from './node_error_event.js';
 export type {

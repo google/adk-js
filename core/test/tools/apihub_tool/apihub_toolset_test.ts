@@ -12,11 +12,29 @@ import {
   InvocationContext,
   LlmAgent,
   logger,
+  OpenAPIToolset,
   PluginManager,
   tokenToSchemeCredential,
 } from '@google/adk';
 import {YAMLException} from 'js-yaml';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 const MOCK_SPEC = `
 openapi: 3.0.0
@@ -65,6 +83,27 @@ paths:
           description: Successful response
 `;
 
+const TWO_TOOLS_SPEC = `
+openapi: 3.0.0
+info:
+  version: 1.0.0
+  title: Two Tools API
+paths:
+  /items:
+    get:
+      summary: List items
+      operationId: listItems
+      responses:
+        '200':
+          description: Successful response
+    post:
+      summary: Create item
+      operationId: createItem
+      responses:
+        '200':
+          description: Successful response
+`;
+
 function mockClient(spec: string) {
   const getSpecContent = vi.fn(async (_path: string) => spec);
   const client: BaseAPIHubClient = {getSpecContent};
@@ -83,8 +122,13 @@ function createToolContext(): Context {
 }
 
 describe('APIHubToolset experimental warning', () => {
+  beforeEach(() => {
+    vi.stubEnv('ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', undefined);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('logs an experimental warning once when constructed', () => {
@@ -129,21 +173,19 @@ describe('APIHubToolset', () => {
     expect(getSpecContent).toHaveBeenCalledWith('test_resource');
     expect(toolset.name).toBe('mock_api');
     expect(toolset.description).toBe('Mock API Description');
-    expect(toolset.apihubResourceName).toBe('test_resource');
-    expect(toolset.lazyLoadSpec).toBe(false);
     expect(tools).toHaveLength(1);
     expect(tools[0].name).toBe('test_get');
-    expect(await toolset.getTool('test_get')).toBeDefined();
   });
 
-  it('returns undefined for a tool the spec does not define', async () => {
+  it('returns an empty array when toolFilter matches no tools', async () => {
     const {client} = mockClient(MOCK_SPEC);
     const toolset = new APIHubToolset({
       apihubResourceName: 'test_resource',
       apihubClient: client,
+      toolFilter: ['missing_tool'],
     });
 
-    expect(await toolset.getTool('missing_tool')).toBeUndefined();
+    expect(await toolset.getTools()).toEqual([]);
   });
 
   it('fetches the spec only on first use when loading lazily', async () => {
@@ -154,14 +196,14 @@ describe('APIHubToolset', () => {
       lazyLoadSpec: true,
     });
 
-    expect(toolset.lazyLoadSpec).toBe(true);
     expect(getSpecContent).not.toHaveBeenCalled();
 
     const tools = await toolset.getTools();
 
     expect(getSpecContent).toHaveBeenCalledTimes(1);
     expect(tools).toHaveLength(1);
-    expect(await toolset.getTool('test_get')).toBe(tools[0]);
+    const cachedTools = await toolset.getTools();
+    expect(cachedTools).toEqual(tools);
     expect(getSpecContent).toHaveBeenCalledTimes(1);
   });
 
@@ -228,10 +270,8 @@ describe('APIHubToolset', () => {
     });
     globalThis.fetch = fetchMock;
 
-    const tools = await toolset.getTools();
-    expect(tools).toHaveLength(1);
-    const tool = await toolset.getTool('test_get');
-    await tool!.runAsync({args: {}, toolContext: createToolContext()});
+    const [tool] = await toolset.getTools();
+    await tool.runAsync({args: {}, toolContext: createToolContext()});
 
     expect(fetchMock).toHaveBeenCalledWith(
       'https://api.example.com/test',
@@ -250,7 +290,6 @@ describe('APIHubToolset', () => {
     });
 
     expect(await toolset.getTools()).toEqual([]);
-    expect(await toolset.getTool('test_get')).toBeUndefined();
   });
 
   it('rejects with a YAMLException for invalid YAML', async () => {
@@ -273,7 +312,7 @@ describe('APIHubToolset', () => {
     expect(getSpecContent).toHaveBeenCalledTimes(1);
 
     await toolset.getTools();
-    await toolset.getTool('test_get');
+    await toolset.getTools();
 
     expect(getSpecContent).toHaveBeenCalledTimes(1);
   });
@@ -296,7 +335,6 @@ describe('APIHubToolset', () => {
 
       expect(unhandled).not.toHaveBeenCalled();
       await expect(toolset.getTools()).rejects.toBe(failure);
-      await expect(toolset.getTool('test_get')).rejects.toBe(failure);
       expect(client.getSpecContent).toHaveBeenCalledTimes(1);
     } finally {
       process.off('unhandledRejection', unhandled);
@@ -329,5 +367,118 @@ describe('APIHubToolset', () => {
     });
 
     await expect(toolset.close()).resolves.toBeUndefined();
+  });
+
+  it('filters tools with a string[] toolFilter', async () => {
+    const {client} = mockClient(TWO_TOOLS_SPEC);
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: client,
+      toolFilter: ['list_items'],
+    });
+
+    const tools = await toolset.getTools();
+
+    expect(tools.map((tool) => tool.name)).toEqual(['list_items']);
+  });
+
+  it('filters tools with a ToolPredicate when called without a ReadonlyContext', async () => {
+    const {client} = mockClient(TWO_TOOLS_SPEC);
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: client,
+      toolFilter: (tool) => tool.name === 'create_item',
+    });
+
+    const tools = await toolset.getTools();
+
+    expect(tools.map((tool) => tool.name)).toEqual(['create_item']);
+  });
+
+  it('filters tools with a ToolPredicate when called with a ReadonlyContext', async () => {
+    const {client} = mockClient(TWO_TOOLS_SPEC);
+    const context = createToolContext();
+    const predicate = vi.fn(
+      (tool, ctx) => ctx === context && tool.name === 'list_items',
+    );
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: client,
+      toolFilter: predicate,
+    });
+
+    const tools = await toolset.getTools(context);
+
+    expect(tools.map((tool) => tool.name)).toEqual(['list_items']);
+    expect(predicate).toHaveBeenCalledTimes(2);
+  });
+
+  it('delegates close() to the underlying OpenAPIToolset when loaded', async () => {
+    const closeSpy = vi.spyOn(OpenAPIToolset.prototype, 'close');
+    const {client} = mockClient(MOCK_SPEC);
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: client,
+    });
+
+    await toolset.getTools();
+    await toolset.close();
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes without error when an eager spec fetch rejects', async () => {
+    const client: BaseAPIHubClient = {
+      getSpecContent: vi
+        .fn()
+        .mockRejectedValue(new Error('API Hub is unavailable')),
+    };
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: client,
+    });
+
+    await expect(toolset.close()).resolves.toBeUndefined();
+  });
+
+  it('defaults allowPrivateNetworkAccess to false and forwards true to OpenAPIToolset', async () => {
+    const localSpec = MOCK_SPEC.replace(
+      'https://api.example.com',
+      'http://127.0.0.1:8080',
+    );
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ok: true}), {status: 200}),
+      );
+
+    const [blockedTool] = await new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: mockClient(localSpec).client,
+    }).getTools();
+    const blocked = await blockedTool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(blocked).toEqual({
+      error:
+        'Tool test_get execution failed. Outbound URL failed safety ' +
+        'validation. Do not retry this request.',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const [allowedTool] = await new APIHubToolset({
+      apihubResourceName: 'test_resource',
+      apihubClient: mockClient(localSpec).client,
+      allowPrivateNetworkAccess: true,
+    }).getTools();
+    const allowed = await allowedTool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(allowed).toEqual({ok: true});
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

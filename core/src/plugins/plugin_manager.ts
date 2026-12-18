@@ -9,15 +9,45 @@ import {Content} from '@google/genai';
 import {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {LlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
+import {type BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BaseTool} from '../tools/base_tool.js';
+import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import type {BaseNode} from '../workflow/base_node.js';
 import type {NodeContext} from '../workflow/node_context.js';
 
 import {BasePlugin, ContextCompactionTrigger} from './base_plugin.js';
+
+/**
+ * The name of a {@link BasePlugin} callback method that {@link PluginManager}
+ * dispatches to each registered plugin.
+ */
+export type PluginCallbackName =
+  | 'onUserMessageCallback'
+  | 'beforeRunCallback'
+  | 'afterRunCallback'
+  | 'onEventCallback'
+  | 'beforeAgentCallback'
+  | 'afterAgentCallback'
+  | 'beforeToolCallback'
+  | 'afterToolCallback'
+  | 'beforeModelCallback'
+  | 'resolveModelOverride'
+  | 'beforeModelCall'
+  | 'afterModelCallback'
+  | 'onToolErrorCallback'
+  | 'onModelErrorCallback'
+  | 'onAgentErrorCallback'
+  | 'onRunErrorCallback'
+  | 'beforeNodeCallback'
+  | 'afterNodeCallback'
+  | 'beforeToolSelection'
+  | 'beforeContextCompaction'
+  | 'afterContextCompaction';
 
 /**
  * Manages the registration and execution of plugins.
@@ -88,6 +118,13 @@ export class PluginManager {
   }
 
   /**
+   * Returns a shallow copy of all registered plugins in registration order.
+   */
+  getPlugins(): readonly BasePlugin[] {
+    return Array.from(this.plugins);
+  }
+
+  /**
    * Runs the same callback for all plugins. This is a utility method to reduce
    * duplication below.
    *
@@ -102,7 +139,7 @@ export class PluginManager {
   private async runCallbacks(
     plugins: Set<BasePlugin>,
     callback: (plugin: BasePlugin) => Promise<unknown>,
-    callbackName: string,
+    callbackName: PluginCallbackName,
   ): Promise<unknown> {
     for (const plugin of plugins) {
       try {
@@ -120,6 +157,46 @@ export class PluginManager {
       }
     }
     return undefined;
+  }
+
+  /** Notifies every plugin without allowing one failure to hide another. */
+  private async runNotificationCallbacks(
+    callback: (plugin: BasePlugin) => Promise<void>,
+    callbackName: PluginCallbackName,
+  ): Promise<void> {
+    for (const plugin of this.plugins) {
+      try {
+        await callback(plugin);
+      } catch (error) {
+        logger.error(
+          `Error in plugin '${plugin.name}' during '${callbackName}' callback:`,
+          error,
+        );
+      }
+    }
+  }
+
+  /** Runs the notification-only agent error callback for every plugin. */
+  async runOnAgentErrorCallback(params: {
+    agent: BaseAgent;
+    callbackContext: Context;
+    error: Error;
+  }): Promise<void> {
+    await this.runNotificationCallbacks(
+      (plugin) => plugin.onAgentErrorCallback(params),
+      'onAgentErrorCallback',
+    );
+  }
+
+  /** Runs the notification-only run error callback for every plugin. */
+  async runOnRunErrorCallback(params: {
+    invocationContext: InvocationContext;
+    error: Error;
+  }): Promise<void> {
+    await this.runNotificationCallbacks(
+      (plugin) => plugin.onRunErrorCallback(params),
+      'onRunErrorCallback',
+    );
   }
 
   /**
@@ -378,6 +455,75 @@ export class PluginManager {
         plugin.onModelErrorCallback({callbackContext, llmRequest, error}),
       'onModelErrorCallback',
     )) as LlmResponse | undefined;
+  }
+
+  /**
+   * Runs `resolveModelOverride` across plugins in registration order and
+   * returns the first non-`undefined` replacement `BaseLlm`.
+   *
+   * @internal
+   */
+  async runResolveModelOverride({
+    invocationContext,
+    agent,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    for (const plugin of this.plugins) {
+      const hook = plugin.resolveModelOverride;
+      if (!hook) {
+        continue;
+      }
+      let result: BaseLlm | undefined;
+      try {
+        result = await hook.call(plugin, {invocationContext, agent});
+      } catch (e: unknown) {
+        const errorMessage = `Error in plugin '${plugin.name}' during 'resolveModelOverride' callback: ${formatError(e)}`;
+        logger.error(errorMessage);
+        throw new Error(errorMessage, {cause: e});
+      }
+      if (result !== undefined) {
+        if (!isBaseLlm(result)) {
+          throw new TypeError(
+            `Plugin '${plugin.name}' returned a non-BaseLlm value from 'resolveModelOverride'.`,
+          );
+        }
+        logger.debug(
+          `Plugin '${plugin.name}' returned a value for callback 'resolveModelOverride', exiting early.`,
+        );
+        return result;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Runs `beforeModelCall` across all registered plugins immediately before
+   * `BaseLlm.generateContentAsync`.
+   *
+   * @internal
+   */
+  async runBeforeModelCall({
+    invocationContext,
+    agent,
+    llmRequest,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    await this.runCallbacks(
+      this.plugins,
+      async (plugin: BasePlugin) => {
+        if (invocationContext.abortSignal?.aborted || !plugin.beforeModelCall) {
+          return undefined;
+        }
+        await plugin.beforeModelCall({invocationContext, agent, llmRequest});
+        return undefined;
+      },
+      'beforeModelCall',
+    );
   }
 
   /**

@@ -6,8 +6,10 @@
 
 import {DataPart, Task, TextPart} from '@a2a-js/sdk';
 import {
+  type A2APartToGenAIPartConverter,
   Event as AdkEvent,
   ExecutorContext,
+  type GenAIPartToA2APartConverter,
   createEvent,
   createEventActions,
 } from '@google/adk';
@@ -84,6 +86,21 @@ describe('event_processor_utils', () => {
       expect(result.status?.state).toBe('failed');
       const parts = result.status?.message?.parts;
       expect((parts?.[0] as TextPart)?.text).toContain('Just a message');
+    });
+
+    it('returns TaskFailedEvent falling back to errorCode when errorMessage is undefined', () => {
+      const events: AdkEvent[] = [
+        createEvent({
+          errorCode: 'ERROR_001',
+          errorMessage: undefined,
+        }),
+      ];
+      const result = getFinalTaskStatusUpdate(events, mockContext);
+
+      expect(result.kind).toBe('status-update');
+      expect(result.status?.state).toBe('failed');
+      const parts = result.status?.message?.parts;
+      expect((parts?.[0] as TextPart)?.text).toBe('ERROR_001');
     });
 
     it('merges escalate and transferToAgent from actions and returns TaskCompletedEvent', () => {
@@ -177,6 +194,106 @@ describe('event_processor_utils', () => {
       expect(parts?.length).toBe(1);
       expect((parts?.[0] as DataPart)?.data?.id).toBe('call_1');
     });
+
+    const credentialRequestEvent = (): AdkEvent =>
+      createEvent({
+        longRunningToolIds: ['credential-call'],
+        content: {
+          parts: [
+            {
+              functionCall: {
+                id: 'credential-call',
+                name: 'adk_request_credential',
+                args: {},
+              },
+            },
+          ],
+        },
+      });
+    const approvalRequestEvent = (): AdkEvent =>
+      createEvent({
+        longRunningToolIds: ['approval-call'],
+        content: {
+          parts: [
+            {functionCall: {id: 'approval-call', name: 'askForApproval'}},
+          ],
+        },
+      });
+
+    it('returns an auth-required event when a credential request is pending', () => {
+      const result = getFinalTaskStatusUpdate(
+        [credentialRequestEvent()],
+        mockContext,
+      );
+
+      expect(result.status.state).toBe('auth-required');
+      expect(result.final).toBe(true);
+      expect(
+        result.status.message?.parts.map((part) => (part as DataPart).data.id),
+      ).toEqual(['credential-call']);
+    });
+
+    it.each([
+      {
+        order: 'before',
+        events: () => [credentialRequestEvent(), approvalRequestEvent()],
+      },
+      {
+        order: 'after',
+        events: () => [approvalRequestEvent(), credentialRequestEvent()],
+      },
+    ])(
+      'prefers auth-required when a credential request comes $order another pending call',
+      ({events}) => {
+        const result = getFinalTaskStatusUpdate(events(), mockContext);
+
+        expect(result.status.state).toBe('auth-required');
+        expect(result.status.message?.parts).toHaveLength(2);
+      },
+    );
+
+    it('returns a failed event when an error follows a pending credential request', () => {
+      const result = getFinalTaskStatusUpdate(
+        [credentialRequestEvent(), createEvent({errorCode: 'ERR_CODE'})],
+        mockContext,
+      );
+
+      expect(result.status.state).toBe('failed');
+    });
+
+    it('forwards options.partConverter when building paused status update parts', () => {
+      const partConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {
+          id: part.functionCall?.id,
+          name: part.functionCall?.name,
+          custom: true,
+        },
+        metadata: {adk_type: 'function_call'},
+      }));
+      const events: AdkEvent[] = [
+        createEvent({
+          longRunningToolIds: ['call-1'],
+          content: {
+            parts: [{functionCall: {id: 'call-1', name: 'askUser', args: {}}}],
+          },
+        }),
+      ];
+
+      const result = getFinalTaskStatusUpdate(events, mockContext, {
+        partConverter,
+      });
+
+      expect(partConverter).toHaveBeenCalledTimes(1);
+      expect(result.status.state).toBe('input-required');
+      expect(result.status.message?.parts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'call-1', name: 'askUser', custom: true},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
+    });
   });
 
   describe('getUnansweredRequestEvent', () => {
@@ -205,6 +322,42 @@ describe('event_processor_utils', () => {
         status: {state: 'working'},
       } as Task;
       expect(check(task, {} as GenAIContent)).toBeUndefined();
+    });
+
+    it('holds the pause of an auth-required task whose request is unanswered', () => {
+      const task = {
+        id: 'task1',
+        contextId: 'ctx1',
+        kind: 'task',
+        status: {
+          state: 'auth-required',
+          message: {
+            kind: 'message',
+            messageId: 'msg1',
+            role: 'agent',
+            parts: toA2AParts(
+              [
+                {
+                  functionCall: {
+                    id: 'credential-call',
+                    name: 'adk_request_credential',
+                    args: {},
+                  },
+                },
+              ],
+              ['credential-call'],
+            ),
+          },
+        },
+      } as Task;
+
+      const result = check(task, {
+        parts: [{text: 'any news?'}],
+      } as GenAIContent);
+
+      expect(
+        (result?.status.message?.parts.at(-1) as TextPart | undefined)?.text,
+      ).toBe('No input provided for function call id credential-call');
     });
 
     it('returns undefined if task does not have a status message', () => {
@@ -440,6 +593,56 @@ describe('event_processor_utils', () => {
           contentless,
         ]),
       ).toBeUndefined();
+    });
+
+    it('forwards a2aPartConverter and genAIPartConverter when validating unanswered requests', () => {
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>(() => ({
+        functionCall: {id: 'custom-call', name: 'askUser', args: {}},
+      }));
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {id: part.functionCall?.id, customOutgoing: true},
+        metadata: {adk_type: 'function_call'},
+      }));
+      const task = {
+        id: 'task-1',
+        contextId: 'ctx-1',
+        kind: 'task',
+        status: {
+          state: 'input-required',
+          message: {
+            kind: 'message',
+            messageId: 'msg-1',
+            role: 'agent',
+            parts: [{kind: 'text', text: 'custom-encoded-request'}],
+          },
+        },
+      } as Task;
+
+      const result = getUnansweredRequestEvent({
+        taskId: 'task-1',
+        contextId: 'ctx-1',
+        task,
+        sessionEvents: [],
+        genAIContent: {parts: [{text: 'unrelated'}]} as GenAIContent,
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      expect(a2aPartConverter).toHaveBeenCalledTimes(1);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(1);
+      expect(result?.status.message?.parts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'custom-call', customOutgoing: true},
+          metadata: {adk_type: 'function_call'},
+        },
+        {
+          kind: 'text',
+          text: 'No input provided for function call id custom-call',
+          metadata: {validation_error: true},
+        },
+      ]);
     });
   });
 });

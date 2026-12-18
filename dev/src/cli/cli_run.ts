@@ -7,17 +7,20 @@
 import {
   App,
   BaseArtifactService,
+  BaseCredentialService,
   BaseMemoryService,
   BaseSessionService,
+  createEventActions,
   Event,
+  type EventActions,
   getPendingUserInputRequests,
   getUserInputRequests,
   InMemoryArtifactService,
+  InMemoryCredentialService,
   InMemoryMemoryService,
   InMemorySessionService,
   isApp,
   loadDotenvForAgent,
-  logToTmpFolder,
   markRestored,
   publicSession,
   requiresUserInput,
@@ -26,7 +29,9 @@ import {
   Session,
   UserInputKind,
   UserInputRequest,
+  validatePathSegment,
 } from '@google/adk';
+import {Aclosing, isCallerAllowedStateKey} from '@google/adk/internal';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
@@ -37,6 +42,7 @@ import {
   loadFileData,
   saveToFile,
 } from '../utils/file_utils.js';
+import {setupTelemetry} from '../utils/telemetry_utils.js';
 
 const HOW_TO_ANSWER: Record<UserInputKind, string> = {
   input: 'Type your reply at the next prompt to continue.',
@@ -217,15 +223,147 @@ async function getUserInput(prompt: string): Promise<string> {
   return answer;
 }
 
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isRestoredCallerStateKey(key: string): boolean {
+  return isCallerAllowedStateKey(key, {allowAppState: true});
+}
+
+function isNonPrototypeKey(key: string): boolean {
+  return !PROTOTYPE_KEYS.has(key);
+}
+
+/**
+ * Removes own `'__proto__'` properties from JSON-parsed arrays and objects so
+ * restored session payloads cannot re-parent prototypes when copied.
+ */
+function stripProtoKeys(root: unknown): void {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current !== 'object' || current === null) {
+      continue;
+    }
+    if (Object.hasOwn(current, '__proto__')) {
+      Reflect.deleteProperty(current, '__proto__');
+    }
+    for (const value of Object.values(current)) {
+      if (typeof value === 'object' && value !== null) {
+        stack.push(value);
+      }
+    }
+  }
+}
+
+function filterRestoredRecord<V>(
+  record: Record<string, V> | undefined,
+  allowKey: (key: string) => boolean,
+): Record<string, V> {
+  const filtered: Record<string, V> = {};
+  if (!isRecord(record)) {
+    return filtered;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (allowKey(key)) {
+      Object.defineProperty(filtered, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Sanitizes a restored saved-session event while preserving legitimate
+ * metadata and event actions, stripping ADK-internal state keys and
+ * prototype-polluting keys.
+ */
+function sanitizeRestoredEvent(event: Event): Event {
+  const actions = isRecord(event.actions) ? event.actions : undefined;
+  const sanitizedActions: Partial<EventActions> = {
+    ...actions,
+    stateDelta: filterRestoredRecord(
+      actions?.stateDelta,
+      isRestoredCallerStateKey,
+    ),
+    artifactDelta: filterRestoredRecord(
+      actions?.artifactDelta,
+      isNonPrototypeKey,
+    ),
+    requestedAuthConfigs: filterRestoredRecord(
+      actions?.requestedAuthConfigs,
+      isNonPrototypeKey,
+    ),
+    requestedToolConfirmations: filterRestoredRecord(
+      actions?.requestedToolConfirmations,
+      isNonPrototypeKey,
+    ),
+  };
+  if (actions?.agentState !== undefined) {
+    sanitizedActions.agentState = filterRestoredRecord(
+      actions.agentState,
+      isNonPrototypeKey,
+    );
+  }
+
+  return {
+    ...event,
+    ...(event.customMetadata !== undefined
+      ? {
+          customMetadata: filterRestoredRecord(
+            event.customMetadata,
+            isNonPrototypeKey,
+          ),
+        }
+      : {}),
+    actions: createEventActions(sanitizedActions),
+  };
+}
+
+interface CreateCliRunnerOptions {
+  app?: App;
+  appName?: string;
+  agent?: RunnableRoot;
+  artifactService: BaseArtifactService;
+  sessionService: BaseSessionService;
+  memoryService?: BaseMemoryService;
+  credentialService?: BaseCredentialService;
+}
+
+function createCliRunner(options: CreateCliRunnerOptions): Runner {
+  const agent = options.app?.rootAgent ?? options.agent;
+  if (!agent) {
+    throw new Error('cli_run requires a rootAgent or an app.');
+  }
+  return new Runner({
+    app: options.app,
+    appName: options.appName ?? options.app?.name ?? agent.name,
+    agent,
+    artifactService: options.artifactService,
+    sessionService: options.sessionService,
+    memoryService: options.memoryService,
+    credentialService: options.credentialService,
+  });
+}
+
 interface RunFromInputFileOptions {
   appName: string;
   userId: string;
   agent: RunnableRoot;
+  app?: App;
   artifactService: BaseArtifactService;
   sessionService: BaseSessionService;
   memoryService?: BaseMemoryService;
+  credentialService?: BaseCredentialService;
   fileContent: InputFile | undefined;
 }
+/**
+ * Executes scripted queries from a trusted developer `--replay` JSON fixture,
+ * seeding `fileContent.state` directly into `createSession`.
+ */
 async function runFromInputFile(
   options: RunFromInputFileOptions,
 ): Promise<Session | undefined> {
@@ -242,38 +380,50 @@ async function runFromInputFile(
     state: fileContent.state,
   });
 
-  const runner = new Runner(options);
+  const runner = createCliRunner({
+    app: options.app,
+    appName: options.appName,
+    agent: options.agent,
+    artifactService: options.artifactService,
+    sessionService: options.sessionService,
+    memoryService: options.memoryService,
+    credentialService: options.credentialService,
+  });
   let waitingOnUser = false;
 
-  for (const query of fileContent.queries) {
-    console.log(`[user]: ${query}`);
+  try {
+    for (const query of fileContent.queries) {
+      console.log(`[user]: ${query}`);
 
-    const runOptions = {
-      userId: session.userId,
-      sessionId: session.id,
-      newMessage: {role: 'user', parts: [{text: query}]},
-      // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
-      // confirmation (opt-in; off by default on non-interactive surfaces).
-      runConfig: {plainTextToolConfirmation: true},
-    };
+      const runOptions = {
+        userId: session.userId,
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: query}]},
+        // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
+        // confirmation (opt-in; off by default on non-interactive surfaces).
+        runConfig: {plainTextToolConfirmation: true},
+      };
 
-    waitingOnUser = false;
-    for await (const event of runner.runAsync(runOptions)) {
-      printEvent(event);
-      // A scripted run has no prompt to answer at: whatever the pause asked
-      // for has to be the next query in the file.
-      waitingOnUser = requiresUserInput(event) || waitingOnUser;
+      waitingOnUser = false;
+      for await (const event of new Aclosing(runner.runAsync(runOptions))) {
+        printEvent(event);
+        // A scripted run has no prompt to answer at: whatever the pause asked
+        // for has to be the next query in the file.
+        waitingOnUser = requiresUserInput(event) || waitingOnUser;
+      }
     }
-  }
 
-  if (waitingOnUser) {
-    console.error(
-      'The run ended while still waiting for user input. ' +
-        'Add the answer as the next query in the input file.',
-    );
-  }
+    if (waitingOnUser) {
+      console.error(
+        'The run ended while still waiting for user input. ' +
+          'Add the answer as the next query in the input file.',
+      );
+    }
 
-  return session;
+    return session;
+  } finally {
+    await runner.close();
+  }
 }
 
 interface RunInteractivelyOptions {
@@ -283,67 +433,97 @@ interface RunInteractivelyOptions {
   artifactService: BaseArtifactService;
   sessionService: BaseSessionService;
   memoryService?: BaseMemoryService;
-  onAgentFileReloaded?: (subscribe: (newAgent: RunnableRoot) => void) => void;
+  credentialService?: BaseCredentialService;
+  onAgentFileReloaded?: (
+    subscribe: (reloaded: RunnableRoot | App) => void,
+  ) => void;
 }
 async function runInteractively(
   options: RunInteractivelyOptions,
 ): Promise<void> {
-  const currentRoot = options.rootAgent ?? options.app?.rootAgent;
-  if (!currentRoot) {
-    throw new Error('cli_run requires a rootAgent or an app.');
-  }
-  let currentAgent: RunnableRoot = currentRoot;
-  let runner = new Runner({
+  let runner = createCliRunner({
     app: options.app,
-    appName: options.app?.name ?? currentAgent.name,
-    agent: options.app?.rootAgent ?? currentAgent,
+    appName: options.session.appName,
+    agent: options.rootAgent,
     artifactService: options.artifactService,
     sessionService: options.sessionService,
     memoryService: options.memoryService,
+    credentialService: options.credentialService,
   });
+  let turnInFlight = false;
+  const retiredRunners: Runner[] = [];
 
-  options.onAgentFileReloaded?.((newAgent: RunnableRoot) => {
-    currentAgent = newAgent;
-    runner = new Runner({
-      appName: newAgent.name,
-      agent: newAgent,
+  const closeRunnerSafely = async (target: Runner): Promise<void> => {
+    try {
+      await target.close();
+    } catch (e: unknown) {
+      console.warn('Failed to close previous runner:', e);
+    }
+  };
+
+  options.onAgentFileReloaded?.((reloaded: RunnableRoot | App) => {
+    const previousRunner = runner;
+    const reloadedApp = isApp(reloaded) ? reloaded : undefined;
+    const reloadedAgent = isApp(reloaded) ? reloaded.rootAgent : reloaded;
+    runner = createCliRunner({
+      app: reloadedApp,
+      appName: options.session.appName,
+      agent: reloadedAgent,
       artifactService: options.artifactService,
       sessionService: options.sessionService,
       memoryService: options.memoryService,
+      credentialService: options.credentialService,
     });
+    if (turnInFlight) {
+      retiredRunners.push(previousRunner);
+    } else {
+      void closeRunnerSafely(previousRunner);
+    }
     console.log(`Agent reloaded. New runner created with existing session.`);
   });
 
-  while (true) {
-    const query = await getUserInput('[user]: ');
-    const trimmed = query.trim();
+  try {
+    while (true) {
+      const query = await getUserInput('[user]: ');
+      const trimmed = query.trim();
 
-    if (!trimmed) {
-      continue;
-    }
-
-    if (trimmed === 'exit') {
-      break;
-    }
-
-    try {
-      for await (const event of runner.runAsync({
-        userId: options.session.userId,
-        sessionId: options.session.id,
-        newMessage: {role: 'user', parts: [{text: query}]},
-        // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
-        // confirmation (opt-in; off by default on non-interactive surfaces).
-        runConfig: {plainTextToolConfirmation: true},
-      })) {
-        printEvent(event);
+      if (!trimmed) {
+        continue;
       }
-    } catch (error) {
-      console.error(
-        `[ADK CLI] Turn failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+
+      if (trimmed === 'exit') {
+        break;
+      }
+
+      turnInFlight = true;
+      try {
+        for await (const event of new Aclosing(
+          runner.runAsync({
+            userId: options.session.userId,
+            sessionId: options.session.id,
+            newMessage: {role: 'user', parts: [{text: query}]},
+            // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
+            // confirmation (opt-in; off by default on non-interactive surfaces).
+            runConfig: {plainTextToolConfirmation: true},
+          }),
+        )) {
+          printEvent(event);
+        }
+      } catch (error) {
+        console.error(
+          `[ADK CLI] Turn failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      } finally {
+        turnInFlight = false;
+        const toClose = retiredRunners.splice(0, retiredRunners.length);
+        await Promise.all(toClose.map(closeRunnerSafely));
+      }
     }
+  } finally {
+    const toClose = retiredRunners.splice(0, retiredRunners.length);
+    await Promise.all([...toClose.map(closeRunnerSafely), runner.close()]);
   }
 }
 
@@ -352,6 +532,10 @@ async function runInteractively(
  */
 export interface RunAgentOptions {
   agentPath: string;
+  /**
+   * Path to a trusted developer `--replay` JSON file whose `state` seeds
+   * `createSession` directly and whose `queries` run sequentially.
+   */
   inputFile?: string;
   savedSessionFile?: string;
   saveSession?: boolean;
@@ -359,28 +543,35 @@ export interface RunAgentOptions {
   artifactService?: BaseArtifactService;
   sessionService?: BaseSessionService;
   memoryService?: BaseMemoryService;
+  credentialService?: BaseCredentialService;
   otelToCloud?: boolean;
   agentFileLoadOptions?: AgentFileOptions;
   reloadAgents?: boolean;
-  logToTmp?: boolean;
 }
 export async function runAgent(options: RunAgentOptions): Promise<void> {
-  if (options.logToTmp) {
-    logToTmpFolder();
-  }
   const userId = 'test_user';
   const artifactService =
     options.artifactService || new InMemoryArtifactService();
   const sessionService = options.sessionService || new InMemorySessionService();
   const memoryService = options.memoryService || new InMemoryMemoryService();
+  const credentialService =
+    options.credentialService ?? new InMemoryCredentialService();
 
   // The whole run is wrapped so a failure loading, building or running the
   // agent is reported (with a readable stack) on stderr and marks the process
   // as failed, rather than being swallowed or printed to stdout with exit 0.
   let watcher: fs.FSWatcher | undefined;
   try {
+    if (options.saveSession && options.sessionId !== undefined) {
+      validatePathSegment(options.sessionId, 'sessionId');
+    }
     const absAgentPath = getAbsolutePath(options.agentPath);
     loadDotenvForAgent(path.basename(absAgentPath), path.dirname(absAgentPath));
+
+    // Telemetry reads credentials and project settings from the agent's .env.
+    if (options.otelToCloud) {
+      await setupTelemetry(true);
+    }
 
     const inputFileContent = options.inputFile
       ? await loadInputFile(options.inputFile)
@@ -394,12 +585,8 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
     const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
     const app = isApp(loaded) ? loaded : undefined;
 
-    let session = await sessionService.createSession({
-      appName: app?.name ?? rootAgent.name,
-      userId,
-    });
-
-    const reloadSubscribers: Array<(agent: RunnableRoot) => void> = [];
+    const appName = app?.name ?? rootAgent.name;
+    const reloadSubscribers: Array<(reloaded: RunnableRoot | App) => void> = [];
 
     if (options.reloadAgents) {
       const agentFilePath = getAbsolutePath(options.agentPath);
@@ -410,9 +597,8 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
             options.agentFileLoadOptions,
           );
           const reloaded = await reloadedFile.load();
-          const newAgent = isApp(reloaded) ? reloaded.rootAgent : reloaded;
           for (const subscriber of reloadSubscribers) {
-            subscriber(newAgent);
+            subscriber(reloaded);
           }
         } catch (err) {
           console.warn('Failed to reload agent:', (err as Error).message);
@@ -420,39 +606,58 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
       });
     }
 
-    const onAgentFileReloaded = (subscribe: (agent: RunnableRoot) => void) => {
+    const onAgentFileReloaded = (
+      subscribe: (reloaded: RunnableRoot | App) => void,
+    ) => {
       reloadSubscribers.push(subscribe);
     };
 
+    let session: Session;
     if (options.inputFile) {
       session =
         (await runFromInputFile({
-          appName: app?.name ?? rootAgent.name,
+          appName,
           userId,
           agent: rootAgent,
+          app,
           artifactService,
           sessionService,
           memoryService,
+          credentialService,
           fileContent: inputFileContent,
-        })) || session;
+        })) ??
+        (await sessionService.createSession({
+          appName,
+          userId,
+        }));
     } else if (options.savedSessionFile) {
       const loadedSession = await loadFileData<Session>(
         options.savedSessionFile,
       );
+      stripProtoKeys(loadedSession);
+      const restoredState = isRecord(loadedSession?.state)
+        ? filterRestoredRecord(loadedSession.state, isRestoredCallerStateKey)
+        : undefined;
+      session = await sessionService.createSession({
+        appName,
+        userId,
+        ...(restoredState !== undefined ? {state: restoredState} : {}),
+      });
       if (loadedSession) {
-        for (const event of loadedSession.events) {
+        const sanitizedEvents: Event[] = [];
+        for (const event of loadedSession.events ?? []) {
+          const sanitized = sanitizeRestoredEvent(event);
+          sanitizedEvents.push(sanitized);
           await sessionService.appendEvent({
             session,
-            event: markRestored(event),
+            event: markRestored(sanitized),
           });
-          printEvent(event, {announcePauses: false});
+          printEvent(sanitized, {announcePauses: false});
         }
 
         // Only the pauses the transcript never answered are still live, and
         // they are what the prompt below is waiting on.
-        for (const request of getPendingUserInputRequests(
-          loadedSession.events,
-        )) {
+        for (const request of getPendingUserInputRequests(sanitizedEvents)) {
           console.log(renderUserInputRequest(request));
         }
       }
@@ -463,12 +668,17 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
         artifactService,
         sessionService,
         memoryService,
+        credentialService,
         session,
         onAgentFileReloaded: options.reloadAgents
           ? onAgentFileReloaded
           : undefined,
       });
     } else {
+      session = await sessionService.createSession({
+        appName,
+        userId,
+      });
       console.log(
         `Running ${app ? `app ${app.name}` : `agent ${rootAgent.name}`}, type exit to exit.`,
       );
@@ -478,6 +688,7 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
         artifactService,
         sessionService,
         memoryService,
+        credentialService,
         session,
         onAgentFileReloaded: options.reloadAgents
           ? onAgentFileReloaded
@@ -487,7 +698,8 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
 
     if (options.saveSession) {
       const sessionId =
-        options.sessionId || (await getUserInput('Session ID to save: '));
+        options.sessionId ?? (await getUserInput('Session ID to save: '));
+      validatePathSegment(sessionId, 'sessionId');
       // Sibling of the agent file, not inside it: joining onto the agent path
       // itself yields `<cwd>/agent.ts/<id>.session.json`, and saveToFile does
       // no mkdir, so the write failed with ENOTDIR.

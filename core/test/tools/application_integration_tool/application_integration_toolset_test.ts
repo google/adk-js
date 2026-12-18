@@ -8,7 +8,9 @@ import {
   actionRequest,
   ApplicationIntegrationToolset,
   ApplicationIntegrationToolsetOptions,
+  AuthCredential,
   AuthCredentialTypes,
+  AuthScheme,
   ConnectionsClient,
   CONNECTOR_BASE_SPEC,
   ConnectorSpec,
@@ -21,10 +23,43 @@ import {
   listOperation,
   listOperationRequest,
   LlmAgent,
+  logger,
+  OpenAPIToolset,
   PluginManager,
   RestApiTool,
+  ToolAuthHandler,
 } from '@google/adk';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
+
+const TEST_AUTH_SCHEME: AuthScheme = {
+  type: 'http',
+  scheme: 'bearer',
+};
+
+const TEST_AUTH_CREDENTIAL: AuthCredential = {
+  authType: AuthCredentialTypes.HTTP,
+  http: {
+    scheme: 'bearer',
+    credentials: {token: 'dynamic_user_token'},
+  },
+};
 
 vi.mock('google-auth-library', () => ({
   GoogleAuth: vi.fn(function () {
@@ -42,7 +77,7 @@ const LOCATION = 'us-central1';
 const CONNECTION = 'test-connection';
 const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const VALIDATION_MESSAGE =
-  'Either (integration and trigger) or (connection and (entityOperations or actions)) should be provided.';
+  'Either integration or (connection and (entityOperations or actions)) should be provided.';
 
 const INTEGRATION_SPEC = {
   openapi: '3.0.0',
@@ -89,7 +124,7 @@ function integrationToolset(
 ): ApplicationIntegrationToolset {
   return toolset({
     integration: 'test-integration',
-    trigger: 'test-trigger',
+    triggers: ['test-trigger'],
     ...options,
   });
 }
@@ -142,6 +177,146 @@ describe('ApplicationIntegrationToolset', () => {
       expect(detailsSpy).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['a single trigger in triggers', ['test-trigger']],
+      ['multiple triggers in triggers', ['test-trigger', 'test-trigger2']],
+      ['an empty triggers array', []],
+    ])('builds tools when configured with %s', async (_, triggers) => {
+      const integrationSpy = vi
+        .spyOn(IntegrationClient.prototype, 'getOpenApiSpecForIntegration')
+        .mockResolvedValue(INTEGRATION_SPEC);
+
+      const tools = await toolset({
+        integration: 'test-integration',
+        triggers,
+      }).getTools();
+
+      expect(tools.map((tool) => tool.name)).toEqual(['get_things']);
+      expect(integrationSpy).toHaveBeenCalledOnce();
+    });
+
+    it('initialization with integration and trigger', async () => {
+      const integrationSpy = vi
+        .spyOn(IntegrationClient.prototype, 'getOpenApiSpecForIntegration')
+        .mockResolvedValue(INTEGRATION_SPEC);
+
+      const tools = await toolset({
+        integration: 'test-integration',
+        triggers: ['test-trigger'],
+      }).getTools();
+
+      expect(tools.map((tool) => tool.name)).toEqual(['get_things']);
+      expect(integrationSpy).toHaveBeenCalledOnce();
+    });
+
+    it('initialization with integration and list of triggers', async () => {
+      const integrationSpy = vi
+        .spyOn(IntegrationClient.prototype, 'getOpenApiSpecForIntegration')
+        .mockResolvedValue({
+          ...INTEGRATION_SPEC,
+          paths: {
+            '/things': {get: {operationId: 'getThings', summary: 'Get things'}},
+            '/other': {get: {operationId: 'getOther', summary: 'Get other'}},
+          },
+        });
+
+      const tools = await toolset({
+        integration: 'test-integration',
+        triggers: ['test-trigger1', 'test-trigger2'],
+      }).getTools();
+
+      expect(tools.map((tool) => tool.name)).toEqual([
+        'get_things',
+        'get_other',
+      ]);
+      expect(integrationSpy).toHaveBeenCalledOnce();
+    });
+
+    it('initialization with integration and empty trigger list', async () => {
+      const integrationSpy = vi
+        .spyOn(IntegrationClient.prototype, 'getOpenApiSpecForIntegration')
+        .mockResolvedValue(INTEGRATION_SPEC);
+
+      const tools = await toolset({
+        integration: 'test-integration',
+      }).getTools();
+
+      expect(tools.map((tool) => tool.name)).toEqual(['get_things']);
+      expect(integrationSpy).toHaveBeenCalledOnce();
+    });
+
+    it('filters tools in integration mode using a predicate or string array', async () => {
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForIntegration',
+      ).mockResolvedValue({
+        ...INTEGRATION_SPEC,
+        paths: {
+          '/things': {get: {operationId: 'getThings', summary: 'Get things'}},
+          '/other': {get: {operationId: 'getOther', summary: 'Get other'}},
+        },
+      });
+
+      const filteredByPredicate = await integrationToolset({
+        toolFilter: (tool) => tool.name === 'get_things',
+      }).getTools();
+      const filteredByArray = await integrationToolset({
+        toolFilter: ['get_other'],
+      }).getTools();
+
+      expect(filteredByPredicate.map((tool) => tool.name)).toEqual([
+        'get_things',
+      ]);
+      expect(filteredByArray.map((tool) => tool.name)).toEqual(['get_other']);
+    });
+
+    it('evaluates a context-dependent toolFilter predicate per getTools call without caching filtered results', async () => {
+      const integrationSpy = vi
+        .spyOn(IntegrationClient.prototype, 'getOpenApiSpecForIntegration')
+        .mockResolvedValue({
+          ...INTEGRATION_SPEC,
+          paths: {
+            '/things': {get: {operationId: 'getThings', summary: 'Get things'}},
+            '/other': {get: {operationId: 'getOther', summary: 'Get other'}},
+          },
+        });
+      const sharedToolset = integrationToolset({
+        toolFilter: (tool, context) =>
+          tool.name === context?.state.get('allowedTool'),
+      });
+      const firstContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'invocation-1',
+          agent: new LlmAgent({name: 'test_agent'}),
+          session: createSession({
+            id: 'session-1',
+            appName: 'test_app',
+            state: {allowedTool: 'get_things'},
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      const secondContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'invocation-2',
+          agent: new LlmAgent({name: 'test_agent'}),
+          session: createSession({
+            id: 'session-2',
+            appName: 'test_app',
+            state: {allowedTool: 'get_other'},
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      });
+
+      const firstTools = await sharedToolset.getTools(firstContext);
+      const secondTools = await sharedToolset.getTools(secondContext);
+
+      expect(firstTools.map((tool) => tool.name)).toEqual(['get_things']);
+      expect(secondTools.map((tool) => tool.name)).toEqual(['get_other']);
+      expect(integrationSpy).toHaveBeenCalledOnce();
+    });
+
     it('fetches nothing until getTools is called', () => {
       const integrationSpy = vi.spyOn(
         IntegrationClient.prototype,
@@ -156,7 +331,7 @@ describe('ApplicationIntegrationToolset', () => {
   });
 
   describe('connection mode', () => {
-    it('passes toolName and toolInstructions and wraps entity tools in IntegrationConnectorTool', async () => {
+    it('passes toolNamePrefix and toolInstructions and wraps entity tools in IntegrationConnectorTool', async () => {
       vi.spyOn(
         ConnectionsClient.prototype,
         'getConnectionDetails',
@@ -177,7 +352,7 @@ describe('ApplicationIntegrationToolset', () => {
       const tools = await toolset({
         connection: CONNECTION,
         entityOperations: {Issues: ['LIST', 'GET']},
-        toolName: 'My Connection Tool',
+        toolNamePrefix: 'My Connection Tool',
         toolInstructions: 'Use this tool to manage entities.',
       }).getTools();
 
@@ -197,7 +372,7 @@ describe('ApplicationIntegrationToolset', () => {
       );
     });
 
-    it('passes toolName and toolInstructions and wraps action tools in IntegrationConnectorTool', async () => {
+    it('passes toolNamePrefix and toolInstructions and wraps action tools in IntegrationConnectorTool', async () => {
       vi.spyOn(
         ConnectionsClient.prototype,
         'getConnectionDetails',
@@ -214,7 +389,7 @@ describe('ApplicationIntegrationToolset', () => {
       const tools = await toolset({
         connection: CONNECTION,
         actions: ['ExecuteCustomQuery'],
-        toolName: 'My Actions Tool',
+        toolNamePrefix: 'My Actions Tool',
         toolInstructions: 'Use this tool.',
       }).getTools();
 
@@ -251,13 +426,118 @@ describe('ApplicationIntegrationToolset', () => {
 
       expect(connectionSpy).toHaveBeenCalledExactlyOnceWith('', '');
     });
+
+    it('passes authScheme and authCredential to IntegrationConnectorTool when authOverrideEnabled is true', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: 'test.host',
+        authOverrideEnabled: true,
+      });
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(connectionSpec());
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      const tools = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        authScheme: TEST_AUTH_SCHEME,
+        authCredential: TEST_AUTH_CREDENTIAL,
+      }).getTools();
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(tools).toHaveLength(1);
+      const connectorTool = tools[0] as IntegrationConnectorTool;
+      expect(connectorTool.authScheme).toEqual(TEST_AUTH_SCHEME);
+      expect(connectorTool.authCredential).toEqual(TEST_AUTH_CREDENTIAL);
+    });
+
+    it('warns and omits authScheme and authCredential when authOverrideEnabled is false', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: 'test.host',
+        authOverrideEnabled: false,
+      });
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(connectionSpec());
+      const warnSpy = vi.spyOn(logger, 'warn');
+
+      const tools = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        authScheme: TEST_AUTH_SCHEME,
+        authCredential: TEST_AUTH_CREDENTIAL,
+      }).getTools();
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Authentication schema and credentials are not used because authOverrideEnabled is not enabled in the connection.',
+      );
+      expect(tools).toHaveLength(1);
+      const connectorTool = tools[0] as IntegrationConnectorTool;
+      expect(connectorTool.authScheme).toBeUndefined();
+      expect(connectorTool.authCredential).toBeUndefined();
+    });
+
+    it('filters tools in connection mode using a predicate or string array', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: 'test.host',
+        authOverrideEnabled: false,
+      });
+      const spec = connectionSpec();
+      spec.paths['/v2/execute#ExecuteCustomQuery'] = getActionOperation({
+        action: 'ExecuteCustomQuery',
+        operation: 'EXECUTE_ACTION',
+        actionDisplayName: 'ExecuteCustomQuery',
+      });
+      spec.components.schemas['ExecuteCustomQuery_Request'] =
+        actionRequest('ExecuteCustomQuery');
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+
+      const filteredByPredicate = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        actions: ['ExecuteCustomQuery'],
+        toolFilter: (tool) => tool.name === 'list_issues',
+      }).getTools();
+      const filteredByArray = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        actions: ['ExecuteCustomQuery'],
+        toolFilter: ['execute_custom_query'],
+      }).getTools();
+
+      expect(filteredByPredicate.map((tool) => tool.name)).toEqual([
+        'list_issues',
+      ]);
+      expect(filteredByArray.map((tool) => tool.name)).toEqual([
+        'execute_custom_query',
+      ]);
+    });
   });
 
   describe('validation', () => {
     it.each<[string, Partial<ApplicationIntegrationToolsetOptions>]>([
       ['nothing', {}],
-      ['an integration without a trigger', {integration: 'test'}],
-      ['a trigger without an integration', {trigger: 'test'}],
+      ['triggers without an integration', {triggers: ['test']}],
       ['a connection alone', {connection: 'test'}],
       [
         'a connection with empty entity operations',
@@ -267,6 +547,10 @@ describe('ApplicationIntegrationToolset', () => {
     ])('rejects %s', (_, options) => {
       expect(() => toolset(options)).toThrow(VALIDATION_MESSAGE);
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('accepts an integration without triggers', () => {
+      expect(() => toolset({integration: 'test-integration'})).not.toThrow();
     });
   });
 
@@ -415,6 +699,22 @@ describe('ApplicationIntegrationToolset', () => {
     it('closes without error', async () => {
       await expect(integrationToolset().close()).resolves.toBeUndefined();
     });
+
+    it('delegates close to created OpenAPIToolsets', async () => {
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForIntegration',
+      ).mockResolvedValue(INTEGRATION_SPEC);
+      const closeSpy = vi.spyOn(OpenAPIToolset.prototype, 'close');
+      const applicationToolset = integrationToolset();
+
+      await expect(applicationToolset.close()).resolves.toBeUndefined();
+      expect(closeSpy).not.toHaveBeenCalled();
+
+      await applicationToolset.getTools();
+      await expect(applicationToolset.close()).resolves.toBeUndefined();
+      expect(closeSpy).toHaveBeenCalledOnce();
+    });
   });
 
   describe('with real clients', () => {
@@ -460,7 +760,7 @@ describe('ApplicationIntegrationToolset', () => {
         connection: CONNECTION,
         entityOperations: {Issues: ['LIST']},
         actions: ['ExecuteCustomQuery'],
-        toolName: 'tracker',
+        toolNamePrefix: 'tracker',
         toolInstructions: 'Custom instruction.',
       }).getTools();
 
@@ -477,7 +777,7 @@ describe('ApplicationIntegrationToolset', () => {
 
       expect(
         Object.keys(tools[0]._getDeclaration()?.parameters?.properties ?? {}),
-      ).toEqual(['filter_clause', 'page_size', 'page_token']);
+      ).toEqual(['filterClause', 'pageSize', 'pageToken', 'sortByColumns']);
       fetchMock.mockReset();
       fetchMock.mockResolvedValue(jsonResponse({connectorOutputPayload: []}));
       await tools[0].runAsync({
@@ -508,7 +808,7 @@ describe('ApplicationIntegrationToolset', () => {
       });
     });
 
-    it('includes filter_clause in update and delete tool declarations and request bodies', async () => {
+    it('includes filterClause in update and delete tool declarations and request bodies', async () => {
       const connectionUrl = `https://connectors.googleapis.com/v1/projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`;
       const routes: Record<string, unknown> = {
         [`${connectionUrl}?view=BASIC`]: {
@@ -539,7 +839,7 @@ describe('ApplicationIntegrationToolset', () => {
       const tools = await toolset({
         connection: CONNECTION,
         entityOperations: {Issues: ['UPDATE', 'DELETE']},
-        toolName: 'tracker',
+        toolNamePrefix: 'tracker',
       }).getTools();
 
       expect(tools.map((tool) => tool.name)).toEqual([
@@ -548,15 +848,15 @@ describe('ApplicationIntegrationToolset', () => {
       ]);
       expect(
         Object.keys(tools[0]._getDeclaration()?.parameters?.properties ?? {}),
-      ).toEqual(['connector_input_payload', 'entity_id', 'filter_clause']);
+      ).toEqual(['connectorInputPayload', 'entityId', 'filterClause']);
       expect(
         Object.keys(tools[1]._getDeclaration()?.parameters?.properties ?? {}),
-      ).toEqual(['entity_id', 'filter_clause']);
+      ).toEqual(['entityId', 'filterClause']);
 
       fetchMock.mockReset();
       fetchMock.mockResolvedValue(jsonResponse({connectorOutputPayload: {}}));
       await tools[1].runAsync({
-        args: {entity_id: 'issue-1', filter_clause: "status='closed'"},
+        args: {entityId: 'issue-1', filterClause: "status='closed'"},
         toolContext: toolContext(),
       });
 
@@ -571,6 +871,242 @@ describe('ApplicationIntegrationToolset', () => {
         serviceName: 'test-service',
         host: '',
       });
+    });
+
+    it('serializes dynamicAuthConfig in the connector request body when authOverrideEnabled is true', async () => {
+      const connectionUrl = `https://connectors.googleapis.com/v1/projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`;
+      const routes: Record<string, unknown> = {
+        [`${connectionUrl}?view=BASIC`]: {
+          name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+          serviceDirectory: 'test-service',
+          authOverrideEnabled: true,
+        },
+        [`${connectionUrl}/connectionSchemaMetadata:getEntityType?entityId=Issues`]:
+          {name: 'operations/entity'},
+        'https://connectors.googleapis.com/v1/operations/entity': {
+          done: true,
+          response: {
+            jsonSchema: {
+              type: 'object',
+              properties: {summary: {type: 'string'}},
+            },
+            operations: ['LIST'],
+          },
+        },
+        [`${connectionUrl}/connectionSchemaMetadata:getAction?actionId=ExecuteCustomQuery`]:
+          {name: 'operations/action'},
+        'https://connectors.googleapis.com/v1/operations/action': {
+          done: true,
+          response: {
+            inputJsonSchema: {type: 'object'},
+            outputJsonSchema: {type: 'object'},
+            displayName: 'ExecuteCustomQuery',
+          },
+        },
+      };
+      fetchMock.mockImplementation(async (input) => {
+        const url = String(input);
+        if (!(url in routes)) {
+          throw new Error(`No route for ${url}`);
+        }
+        return jsonResponse(routes[url]);
+      });
+      vi.spyOn(
+        ToolAuthHandler.prototype,
+        'prepareAuthCredentials',
+      ).mockResolvedValue({
+        state: 'done',
+        authCredential: TEST_AUTH_CREDENTIAL,
+      });
+
+      const tools = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        actions: ['ExecuteCustomQuery'],
+        toolNamePrefix: 'tracker',
+        authScheme: TEST_AUTH_SCHEME,
+        authCredential: TEST_AUTH_CREDENTIAL,
+      }).getTools();
+
+      expect(
+        Object.keys(tools[0]._getDeclaration()?.parameters?.properties ?? {}),
+      ).toEqual(['filterClause', 'pageSize', 'pageToken', 'sortByColumns']);
+      expect(
+        Object.keys(tools[1]._getDeclaration()?.parameters?.properties ?? {}),
+      ).toEqual(['query', 'timeout', 'pageSize']);
+
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(jsonResponse({connectorOutputPayload: []}));
+      await tools[0].runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const [, init] = fetchMock.mock.calls[0];
+      expect(JSON.parse(String(init?.body))).toEqual({
+        operation: 'LIST_ENTITIES',
+        entity: 'Issues',
+        connectionName: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        dynamicAuthConfig: {
+          'oauth2_auth_code_flow.access_token': 'dynamic_user_token',
+        },
+      });
+
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(jsonResponse({connectorOutputPayload: []}));
+      await tools[1].runAsync({
+        args: {query: 'SELECT 1', timeout: 120, pageSize: 50},
+        toolContext: toolContext(),
+      });
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const [, queryInit] = fetchMock.mock.calls[0];
+      expect(JSON.parse(String(queryInit?.body))).toEqual({
+        operation: 'EXECUTE_QUERY',
+        action: 'ExecuteCustomQuery',
+        query: 'SELECT 1',
+        timeout: 120,
+        pageSize: 50,
+        connectionName: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        dynamicAuthConfig: {
+          'oauth2_auth_code_flow.access_token': 'dynamic_user_token',
+        },
+      });
+    });
+  });
+
+  describe('allowPrivateNetworkAccess forwarding', () => {
+    it('defaults allowPrivateNetworkAccess to false and forwards true in integration mode', async () => {
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForIntegration',
+      ).mockResolvedValue({
+        ...INTEGRATION_SPEC,
+        servers: [{url: 'http://127.0.0.1:8080'}],
+      });
+      fetchMock.mockResolvedValueOnce(jsonResponse({ok: true}));
+
+      const [blockedTool] = await integrationToolset().getTools();
+      const blocked = await blockedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(blocked).toEqual({
+        error:
+          'Tool get_things execution failed. Outbound URL failed safety ' +
+          'validation. Do not retry this request.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const [allowedTool] = await integrationToolset({
+        allowPrivateNetworkAccess: true,
+      }).getTools();
+      const allowed = await allowedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(allowed).toEqual({ok: true});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('defaults allowPrivateNetworkAccess to false and forwards true in connection mode', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        authOverrideEnabled: false,
+      });
+      const spec = connectionSpec();
+      spec.servers = [{url: 'http://127.0.0.1:8080'}];
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({connectorOutputPayload: []}),
+      );
+
+      const [blockedTool] = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+      }).getTools();
+      const blocked = await blockedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(blocked).toEqual({
+        error:
+          'Tool list_issues execution failed. Outbound URL failed safety ' +
+          'validation. Do not retry this request.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const [allowedTool] = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        allowPrivateNetworkAccess: true,
+      }).getTools();
+      const allowed = await allowedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(allowed).toEqual({connectorOutputPayload: []});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs wrapper auth once in connection mode with authOverrideEnabled, then blocks before RestApiTool auth and fetch', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        authOverrideEnabled: true,
+      });
+      const spec = connectionSpec();
+      spec.servers = [{url: 'http://127.0.0.1:8080'}];
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+      const prepareAuthSpy = vi
+        .spyOn(ToolAuthHandler.prototype, 'prepareAuthCredentials')
+        .mockResolvedValue({
+          state: 'done',
+          authCredential: TEST_AUTH_CREDENTIAL,
+        });
+
+      const [blockedTool] = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        authScheme: TEST_AUTH_SCHEME,
+        authCredential: TEST_AUTH_CREDENTIAL,
+      }).getTools();
+      const blocked = await blockedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(blocked).toEqual({
+        error:
+          'Tool list_issues execution failed. Outbound URL failed safety ' +
+          'validation. Do not retry this request.',
+      });
+      expect(prepareAuthSpy).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 });

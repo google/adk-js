@@ -8,20 +8,21 @@
  * Sessions (`Session`, `State`, and `InMemorySessionService`)
  * ../../docs/guides/sessions/index.md
  *
- * A deterministic `BaseAgent` that reads `ctx.session.state` and emits one
- * event whose `EventActions.stateDelta` writes four kinds of key: a session
- * key (`turnCount`), a `user:` key (`user:visits`), an `app:` key
- * (`app:totalTurns`) and a `temp:` key (`temp:lastMessage`). The session
- * service stores each scope separately: `user:` and `app:` keys carry over to
- * a new session, the session key starts again, and the `temp:` key is never
- * stored.
+ * A deterministic `BaseAgent` that wraps `ctx.session.state` in a `State` and
+ * emits one event whose `EventActions.stateDelta` writes four kinds of key: a
+ * session key (`turnCount`), `user:` keys (`user:visits` and `user:locale`),
+ * an `app:` key (`app:totalTurns`) and a `temp:` key (`temp:lastMessage`). The
+ * session service stores each scope separately: `user:` and `app:` keys carry
+ * over to a new session, the session key starts again, and the `temp:` key is
+ * never stored. `State.setDefault` initializes `user:locale` on the first turn
+ * of a user and leaves it alone afterwards.
  *
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver (`main()`) because the CLI only
  * prints conversational text. Running the file directly creates a session
- * with a padded id to show that the id is trimmed, runs turns in two sessions
- * for one user, and prints the state that `getSession` returns after each
- * turn.
+ * with a padded id to show that the id is trimmed, runs turns across two
+ * users, and lists all sessions in the application by calling `listSessions`
+ * without `userId`.
  *
  * Run (offline, no API key):
  *   npx tsx samples/sessions/agent.ts
@@ -42,11 +43,13 @@ import {fileURLToPath} from 'node:url';
 
 const TURN_COUNT = 'turnCount';
 const USER_VISITS = `${State.USER_PREFIX}visits`;
+const USER_LOCALE = `${State.USER_PREFIX}locale`;
+const DEFAULT_LOCALE = 'en-US';
 const APP_TOTAL_TURNS = `${State.APP_PREFIX}totalTurns`;
 const TEMP_LAST_MESSAGE = `${State.TEMP_PREFIX}lastMessage`;
 
-function readCount(state: Record<string, unknown>, key: string): number {
-  const value = state[key];
+function readCount(state: State, key: string): number {
+  const value = state.get<unknown>(key);
   return typeof value === 'number' ? value : 0;
 }
 
@@ -62,12 +65,21 @@ class SessionStateAgent extends BaseAgent {
   protected override async *runAsyncImpl(
     ctx: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    const state = ctx.session.state;
+    const stateDelta: Record<string, unknown> = {};
+    const state = new State(ctx.session.state, stateDelta);
+    // Adds `user:locale` to `stateDelta` only while the user has no locale.
+    const locale = state.setDefault(USER_LOCALE, DEFAULT_LOCALE);
     const turnCount = readCount(state, TURN_COUNT) + 1;
     const userVisits = readCount(state, USER_VISITS) + 1;
     const appTotalTurns = readCount(state, APP_TOTAL_TURNS) + 1;
     const message =
       ctx.userContent?.parts?.map((part) => part.text ?? '').join('') ?? '';
+    state.update({
+      [TURN_COUNT]: turnCount,
+      [USER_VISITS]: userVisits,
+      [APP_TOTAL_TURNS]: appTotalTurns,
+      [TEMP_LAST_MESSAGE]: message,
+    });
 
     yield createEvent({
       invocationId: ctx.invocationId,
@@ -79,19 +91,13 @@ class SessionStateAgent extends BaseAgent {
           {
             text:
               `Session ${ctx.session.id}: turn ${turnCount} of this session, ` +
-              `visit ${userVisits} for user ${ctx.session.userId}, ` +
+              `visit ${userVisits} for user ${ctx.session.userId} ` +
+              `(locale ${locale}), ` +
               `turn ${appTotalTurns} for app ${ctx.appName}.`,
           },
         ],
       },
-      actions: createEventActions({
-        stateDelta: {
-          [TURN_COUNT]: turnCount,
-          [USER_VISITS]: userVisits,
-          [APP_TOTAL_TURNS]: appTotalTurns,
-          [TEMP_LAST_MESSAGE]: message,
-        },
-      }),
+      actions: createEventActions({stateDelta}),
     });
   }
 
@@ -144,6 +150,28 @@ async function main() {
   const second = await runner.sessionService.createSession({appName, userId});
   process.stdout.write(`Created session id: ${JSON.stringify(second.id)}\n`);
   await runTurn(runner, userId, second.id, 'Hello from a new session');
+
+  const otherUserSession = await runner.sessionService.createSession({
+    appName,
+    userId: 'user-2',
+  });
+  process.stdout.write(
+    `Created session id: ${JSON.stringify(otherUserSession.id)}\n`,
+  );
+  await runTurn(
+    runner,
+    otherUserSession.userId,
+    otherUserSession.id,
+    'Hello from another user',
+  );
+
+  const allSessions = await runner.sessionService.listSessions({appName});
+  process.stdout.write(`Listed ${allSessions.sessions.length} app sessions:\n`);
+  for (const session of allSessions.sessions) {
+    process.stdout.write(
+      `  ${session.userId}/${session.id}: ${JSON.stringify(session.state)}\n`,
+    );
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

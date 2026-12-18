@@ -25,6 +25,51 @@ export interface ApiParameter {
   required: boolean;
 }
 
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isParameterObject(
+  param: OpenAPIV3.ReferenceObject | OpenAPIV3.ParameterObject,
+): param is OpenAPIV3.ParameterObject {
+  return isObject(param) && Object.hasOwn(param, 'name');
+}
+
+function isReferenceObject(value: object): value is OpenAPIV3.ReferenceObject {
+  return Object.hasOwn(value, '$ref');
+}
+
+function isSchemaObject(
+  value: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject | undefined,
+): value is OpenAPIV3.SchemaObject {
+  return isObject(value) && !isReferenceObject(value);
+}
+
+/**
+ * Returns the scheme name a security list requires, or `''` if it requires none.
+ *
+ * An empty requirement object is the OpenAPI idiom for optional authentication.
+ * A tool that carries an auth scheme stops and asks the caller for a credential
+ * instead of sending the request, so an optional requirement resolves to no
+ * scheme; a caller that does want to authenticate passes `authScheme` and
+ * `authCredential` to the toolset.
+ */
+export function requiredSchemeName(
+  security?: OpenAPIV3.SecurityRequirementObject[],
+): string {
+  if (!security || security.length === 0) {
+    return '';
+  }
+  if (
+    security.some(
+      (requirement) => !requirement || Object.keys(requirement).length === 0,
+    )
+  ) {
+    return '';
+  }
+  return Object.keys(security[0])[0] ?? '';
+}
+
 /**
  * Parses an OpenAPI OperationObject and extracts its parameters, request body, and return value.
  *
@@ -36,6 +81,7 @@ export class OperationParser {
   private params: ApiParameter[] = [];
   private returnValue?: ApiParameter;
   private preservePropertyNames: boolean;
+  private unconstrainedObjectBodyAsParameter: boolean;
   private readonly operation: OpenAPIV3.OperationObject;
 
   /**
@@ -45,10 +91,20 @@ export class OperationParser {
    *     function names instead of converting them to snake_case.
    * @param options.shouldParse Whether to parse the operation during
    *     construction. Defaults to `true`.
+   * @param options.unconstrainedObjectBodyAsParameter Emits a whole-body
+   *     parameter named `body` when an object request body schema has no
+   *     properties. Defaults to `false`.
+   *     @deprecated Retained for backwards compatibility; empty object schemas
+   *     produce no parameters by default. This option will be removed in a
+   *     future release.
    */
   constructor(
     operation: OpenAPIV3.OperationObject | Record<string, unknown> | string,
-    options: {preservePropertyNames?: boolean; shouldParse?: boolean} = {},
+    options: {
+      preservePropertyNames?: boolean;
+      shouldParse?: boolean;
+      unconstrainedObjectBodyAsParameter?: boolean;
+    } = {},
   ) {
     // adk-js has no runtime schema validation for an OperationObject, so an
     // untyped input is narrowed here rather than validated.
@@ -56,6 +112,8 @@ export class OperationParser {
       typeof operation === 'string' ? JSON.parse(operation) : operation
     ) as OpenAPIV3.OperationObject;
     this.preservePropertyNames = options.preservePropertyNames ?? false;
+    this.unconstrainedObjectBodyAsParameter =
+      options.unconstrainedObjectBodyAsParameter ?? false;
     if (options.shouldParse ?? true) {
       this.processOperationParameters();
       this.processRequestBody();
@@ -104,7 +162,7 @@ export class OperationParser {
     const parameters = this.operation.parameters || [];
     for (const param of parameters) {
       // Assume resolved references for now
-      if ('name' in param) {
+      if (isParameterObject(param)) {
         const originalName = param.name;
         const description = param.description || '';
         const location = param.in || '';
@@ -118,7 +176,7 @@ export class OperationParser {
             description: schema.description || description || undefined,
           },
           description,
-          required: param.required ?? false,
+          required: location === 'path' || (param.required ?? false),
           name: this.getParamName(originalName),
         });
       }
@@ -127,11 +185,16 @@ export class OperationParser {
 
   private processRequestBody() {
     const requestBody = this.operation.requestBody;
-    if (!requestBody || '$ref' in requestBody) {
+    if (
+      !isObject(requestBody) ||
+      isReferenceObject(requestBody) ||
+      !Object.hasOwn(requestBody, 'content') ||
+      !isObject(requestBody.content)
+    ) {
       return;
     }
 
-    const content = requestBody.content || {};
+    const content = requestBody.content;
     // Process the first mime type only.
     const firstMimeType = Object.keys(content)[0];
     if (!firstMimeType) {
@@ -139,6 +202,9 @@ export class OperationParser {
     }
 
     const mediaTypeObject = content[firstMimeType];
+    if (!isObject(mediaTypeObject)) {
+      return;
+    }
     // A media type may omit `schema`, which describes an unconstrained payload
     // rather than the absence of one. adk-python reads it as an empty schema
     // and still advertises a `body` argument for it.
@@ -146,12 +212,12 @@ export class OperationParser {
       mediaTypeObject.schema ?? {};
     const description = requestBody.description || '';
 
-    if (!('$ref' in schema)) {
+    if (isSchemaObject(schema)) {
       if (schema.type === 'object') {
-        const properties = schema.properties || {};
+        const properties = isObject(schema.properties) ? schema.properties : {};
         if (Object.keys(properties).length > 0) {
           for (const [propName, propDetails] of Object.entries(properties)) {
-            if (!('$ref' in propDetails)) {
+            if (isSchemaObject(propDetails)) {
               this.params.push({
                 originalName: propName,
                 paramLocation: 'body',
@@ -162,7 +228,7 @@ export class OperationParser {
               });
             }
           }
-        } else {
+        } else if (this.unconstrainedObjectBodyAsParameter) {
           this.params.push({
             originalName: '',
             paramLocation: 'body',
@@ -183,7 +249,7 @@ export class OperationParser {
         });
       } else {
         this.params.push({
-          originalName: 'body',
+          originalName: '',
           paramLocation: 'body',
           paramSchema: schema,
           description,
@@ -204,11 +270,16 @@ export class OperationParser {
 
     if (min20x) {
       const response = responses[min20x];
-      if (!('$ref' in response) && response.content) {
+      if (
+        isObject(response) &&
+        !isReferenceObject(response) &&
+        Object.hasOwn(response, 'content') &&
+        isObject(response.content)
+      ) {
         // Some media types omit a schema; keep scanning until one declares it.
         for (const mediaType of Object.values(response.content)) {
-          const schema = mediaType.schema;
-          if (schema && !('$ref' in schema)) {
+          const schema = isObject(mediaType) ? mediaType.schema : undefined;
+          if (isSchemaObject(schema)) {
             returnSchema = schema;
             break;
           }
@@ -258,7 +329,12 @@ export class OperationParser {
     const required: string[] = [];
 
     for (const param of this.params) {
-      properties[param.name] = param.paramSchema;
+      Object.defineProperty(properties, param.name, {
+        value: param.paramSchema,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
       if (param.required) {
         required.push(param.name);
       }
@@ -305,12 +381,11 @@ export class OperationParser {
    * `OpenApiSpecParser` instead.
    *
    * @returns The first declared scheme name, or `''` when the operation
-   *     declares none.
+   *     declares none or allows anonymous access.
    */
   @experimental
   public getAuthSchemeName(): string {
-    const security = this.operation.security ?? [];
-    return security.length > 0 ? (Object.keys(security[0])[0] ?? '') : '';
+    return requiredSchemeName(this.operation.security);
   }
 
   /**
@@ -327,6 +402,9 @@ export class OperationParser {
   /**
    * Gets the Python-style type hint of the return value.
    *
+   * @deprecated Legacy Python type-hint helper retained for compatibility. In
+   *     `adk-js`, tool declarations pass the JSON schema from
+   *     {@link OperationParser.getJsonSchema} directly to the model.
    * @returns A type name such as `str`, or `Any` when the operation declares
    *     no typed 2xx response.
    */
@@ -339,9 +417,10 @@ export class OperationParser {
    * Generates a Python-style docstring describing the operation, every
    * parameter and the return value.
    *
-   * The type names inside it are Python's, because the artifact is a docstring
-   * in adk-python's format and the same text reaches the model in both SDKs.
-   *
+   * @deprecated Legacy Python docstring helper retained for compatibility. In
+   *     `adk-js`, tool declarations use {@link OperationParser.getDescription}
+   *     and {@link OperationParser.getJsonSchema} rather than sending a Python
+   *     docstring to the model.
    * @returns The generated docstring.
    */
   @experimental

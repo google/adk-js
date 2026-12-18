@@ -36,7 +36,7 @@ export interface WebMCPToolsetOptions {
  * page through the handlers it published instead of scraping the DOM. Each
  * tool's own `execute` runs in the page, so its UI updates as a side effect.
  *
- * Unlike {@link MCPToolset}, nothing is transported anywhere: discovery and
+ * Unlike {@link McpToolset}, nothing is transported anywhere: discovery and
  * execution are same-document browser calls.
  *
  * Outside a browser, or in a browser without WebMCP, `getTools()` returns an
@@ -94,20 +94,7 @@ export class WebMCPToolset extends BaseToolset {
         }),
     );
 
-    const filter = this.toolFilter;
-    if (!filter || (Array.isArray(filter) && filter.length === 0)) {
-      return tools;
-    }
-    if (Array.isArray(filter)) {
-      return tools.filter((tool) => filter.includes(tool.name));
-    }
-    if (context) {
-      return tools.filter((tool) => filter(tool, context));
-    }
-    logger.warn(
-      'WebMCPToolset: a ToolPredicate toolFilter was provided but getTools() was called without a ReadonlyContext. The filter will not be applied.',
-    );
-    return tools;
+    return tools.filter((tool) => this.isToolSelected(tool, context));
   }
 
   /**

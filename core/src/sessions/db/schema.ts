@@ -21,12 +21,14 @@ export const SCHEMA_VERSION_1_JSON = '1';
 export const STORAGE_KEY_COLUMN_LENGTH = 191;
 
 /**
- * Fractional-second digits requested for the stored event timestamp.
+ * Fractional-second digits requested for stored session, state, and event
+ * timestamp columns.
  *
  * MySQL and MariaDB round a `datetime` column to whole seconds unless a
  * precision is given. That collapses events written in the same second onto one
- * value and leaves their order undefined. Other backends are unaffected:
- * PostgreSQL already defaults to six digits and SQLite ignores the precision.
+ * value and rounds session `update_time` up across a second boundary. Other
+ * backends are unaffected: PostgreSQL already defaults to six digits and SQLite
+ * ignores the precision.
  */
 export const EVENT_TIMESTAMP_PRECISION = 6;
 
@@ -104,6 +106,7 @@ export const storageAppStateSchema = new EntitySchema<StorageAppState>({
     state: {type: 'json'},
     updateTime: {
       type: 'datetime',
+      length: EVENT_TIMESTAMP_PRECISION,
       fieldName: 'update_time',
       onCreate: () => new Date(),
       onUpdate: () => new Date(),
@@ -129,6 +132,7 @@ export const storageUserStateSchema = new EntitySchema<StorageUserState>({
     state: {type: 'json'},
     updateTime: {
       type: 'datetime',
+      length: EVENT_TIMESTAMP_PRECISION,
       fieldName: 'update_time',
       onCreate: () => new Date(),
       onUpdate: () => new Date(),
@@ -157,11 +161,13 @@ export const storageSessionSchema = new EntitySchema<StorageSession>({
     state: {type: 'json'},
     createTime: {
       type: 'datetime',
+      length: EVENT_TIMESTAMP_PRECISION,
       fieldName: 'create_time',
       onCreate: () => new Date(),
     },
     updateTime: {
       type: 'datetime',
+      length: EVENT_TIMESTAMP_PRECISION,
       fieldName: 'update_time',
       onCreate: () => new Date(),
     },
@@ -170,14 +176,15 @@ export const storageSessionSchema = new EntitySchema<StorageSession>({
 
 export class StorageEvent {
   id!: string;
-  appName!: string;
-  userId!: string;
-  sessionId!: string;
+  appName!: Opt<string>;
+  userId!: Opt<string>;
+  sessionId!: Opt<string>;
   invocationId!: string;
   timestamp!: Date;
   eventData!: Event;
+  session!: StorageSession;
 
-  [PrimaryKeyProp]?: ['id', 'appName', 'userId', 'sessionId'];
+  [PrimaryKeyProp]?: ['id', 'session'];
 }
 
 export const storageEventSchema = new EntitySchema<StorageEvent>({
@@ -185,12 +192,35 @@ export const storageEventSchema = new EntitySchema<StorageEvent>({
   tableName: 'events',
   properties: {
     id: KEY_COLUMN,
-    appName: {...KEY_COLUMN, fieldName: 'app_name'},
-    userId: {...KEY_COLUMN, fieldName: 'user_id'},
-    sessionId: {...KEY_COLUMN, fieldName: 'session_id'},
+    appName: {
+      type: 'string',
+      length: STORAGE_KEY_COLUMN_LENGTH,
+      fieldName: 'app_name',
+      persist: false,
+    },
+    userId: {
+      type: 'string',
+      length: STORAGE_KEY_COLUMN_LENGTH,
+      fieldName: 'user_id',
+      persist: false,
+    },
+    sessionId: {
+      type: 'string',
+      length: STORAGE_KEY_COLUMN_LENGTH,
+      fieldName: 'session_id',
+      persist: false,
+    },
     invocationId: {type: 'string', fieldName: 'invocation_id'},
     timestamp: {type: 'datetime', length: EVENT_TIMESTAMP_PRECISION},
     eventData: {type: CamelCaseToSnakeCaseJsonType, fieldName: 'event_data'},
+    session: {
+      kind: 'm:1',
+      entity: () => StorageSession,
+      joinColumns: ['session_id', 'app_name', 'user_id'],
+      referencedColumnNames: ['id', 'app_name', 'user_id'],
+      primary: true,
+      deleteRule: 'cascade',
+    },
   },
 });
 

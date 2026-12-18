@@ -5,6 +5,9 @@
  */
 
 import {
+  AuthCredential,
+  AuthCredentialTypes,
+  AuthScheme,
   Context,
   createSession,
   IntegrationConnectorTool,
@@ -13,10 +16,24 @@ import {
   LlmAgent,
   PluginManager,
   RestApiTool,
+  ToolAuthHandler,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {OpenAPIV3} from 'openapi-types';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+
+const TEST_AUTH_SCHEME: AuthScheme = {
+  type: 'http',
+  scheme: 'bearer',
+};
+
+const TEST_AUTH_CREDENTIAL: AuthCredential = {
+  authType: AuthCredentialTypes.HTTP,
+  http: {
+    scheme: 'bearer',
+    credentials: {token: 'test_token'},
+  },
+};
 
 function createRestTool(): RestApiTool {
   const operation: OpenAPIV3.OperationObject = {
@@ -28,23 +45,27 @@ function createRestTool(): RestApiTool {
           schema: {
             type: 'object',
             properties: {
-              user_id: {type: 'string', description: 'User ID'},
-              connection_name: {type: 'string'},
+              userId: {type: 'string', description: 'User ID'},
+              connectionName: {type: 'string'},
               host: {type: 'string'},
-              service_name: {type: 'string'},
+              serviceName: {type: 'string'},
               entity: {type: 'string'},
               operation: {type: 'string'},
               action: {type: 'string'},
-              page_size: {type: 'integer'},
-              page_token: {type: 'string'},
-              filter: {type: 'string'},
+              dynamicAuthConfig: {type: 'object'},
+              pageSize: {type: 'integer'},
+              pageToken: {type: 'string'},
+              filterClause: {type: 'string'},
+              sortByColumns: {type: 'array', items: {type: 'string'}},
             },
             required: [
-              'user_id',
-              'page_size',
-              'page_token',
-              'filter',
-              'connection_name',
+              'userId',
+              'pageSize',
+              'pageToken',
+              'filterClause',
+              'sortByColumns',
+              'connectionName',
+              'dynamicAuthConfig',
             ],
           },
         },
@@ -57,6 +78,9 @@ function createRestTool(): RestApiTool {
     'Mock REST tool description.',
     {baseUrl: 'https://example.com', path: '/v1/test', method: 'post'},
     operation,
+    undefined,
+    undefined,
+    {preservePropertyNames: true},
   );
 }
 
@@ -95,9 +119,7 @@ describe('IntegrationConnectorTool', () => {
 
   it('exposes frozen EXCLUDE_FIELDS and OPTIONAL_FIELDS on IntegrationConnectorTool', () => {
     expect(IntegrationConnectorTool.EXCLUDE_FIELDS).toEqual([
-      'connection_name',
       'connectionName',
-      'service_name',
       'serviceName',
       'host',
       'entity',
@@ -105,13 +127,10 @@ describe('IntegrationConnectorTool', () => {
       'action',
     ]);
     expect(IntegrationConnectorTool.OPTIONAL_FIELDS).toEqual([
-      'page_size',
       'pageSize',
-      'page_token',
       'pageToken',
-      'filter',
-      'filter_clause',
       'filterClause',
+      'sortByColumns',
     ]);
     expect(Object.isFrozen(IntegrationConnectorTool.EXCLUDE_FIELDS)).toBe(true);
     expect(Object.isFrozen(IntegrationConnectorTool.OPTIONAL_FIELDS)).toBe(
@@ -119,7 +138,7 @@ describe('IntegrationConnectorTool', () => {
     );
   });
 
-  it('test_get_declaration', () => {
+  it('hides routing and dynamic auth fields from the declaration', () => {
     const restApiTool = createRestTool();
     const integrationTool = createIntegrationTool({restApiTool});
 
@@ -131,26 +150,25 @@ describe('IntegrationConnectorTool', () => {
     const params = declaration.parameters;
     expect(params?.type).toBe(Type.OBJECT);
     expect(params?.properties).toBeDefined();
-    expect('user_id' in (params?.properties ?? {})).toBe(true);
-    expect('connection_name' in (params?.properties ?? {})).toBe(false);
-    expect('host' in (params?.properties ?? {})).toBe(false);
-    expect('service_name' in (params?.properties ?? {})).toBe(false);
-    expect('entity' in (params?.properties ?? {})).toBe(false);
-    expect('operation' in (params?.properties ?? {})).toBe(false);
-    expect('action' in (params?.properties ?? {})).toBe(false);
-    expect('page_size' in (params?.properties ?? {})).toBe(true);
-    expect('page_token' in (params?.properties ?? {})).toBe(true);
-    expect('filter' in (params?.properties ?? {})).toBe(true);
-
-    expect(params?.required).toEqual(['user_id']);
+    expect(Object.keys(params?.properties ?? {})).toEqual([
+      'userId',
+      'pageSize',
+      'pageToken',
+      'filterClause',
+      'sortByColumns',
+    ]);
+    expect(params?.required).toEqual(['userId']);
 
     // Verify the underlying RestApiTool declaration is not mutated.
     const underlyingParams = restApiTool._getDeclaration().parameters;
-    expect('connection_name' in (underlyingParams?.properties ?? {})).toBe(
+    expect('connectionName' in (underlyingParams?.properties ?? {})).toBe(true);
+    expect('dynamicAuthConfig' in (underlyingParams?.properties ?? {})).toBe(
       true,
     );
-    expect(underlyingParams?.required).toContain('connection_name');
-    expect(underlyingParams?.required).toContain('page_size');
+    expect(underlyingParams?.required).toContain('connectionName');
+    expect(underlyingParams?.required).toContain('dynamicAuthConfig');
+    expect(underlyingParams?.required).toContain('pageSize');
+    expect(underlyingParams?.required).toContain('sortByColumns');
   });
 
   it('excludes camelCase routing fields and optional fields when preservePropertyNames is enabled', () => {
@@ -170,19 +188,21 @@ describe('IntegrationConnectorTool', () => {
                 entity: {type: 'string'},
                 operation: {type: 'string'},
                 action: {type: 'string'},
+                dynamicAuthConfig: {type: 'object'},
                 pageSize: {type: 'integer'},
                 pageToken: {type: 'string'},
                 filterClause: {type: 'string'},
-                filter_clause: {type: 'string'},
+                sortByColumns: {type: 'array', items: {type: 'string'}},
               },
               required: [
                 'userId',
                 'connectionName',
                 'serviceName',
+                'dynamicAuthConfig',
                 'pageSize',
                 'pageToken',
                 'filterClause',
-                'filter_clause',
+                'sortByColumns',
               ],
             },
           },
@@ -208,18 +228,18 @@ describe('IntegrationConnectorTool', () => {
       'pageSize',
       'pageToken',
       'filterClause',
-      'filter_clause',
+      'sortByColumns',
     ]);
     expect(params?.required).toEqual(['userId']);
   });
 
-  it('test_run_async', async () => {
+  it('injects the connection details and delegates to the wrapped tool', async () => {
     const restApiTool = createRestTool();
     const runAsyncSpy = vi
       .spyOn(restApiTool, 'runAsync')
       .mockResolvedValue({status: 'success', data: 'mock_data'});
     const integrationTool = createIntegrationTool({restApiTool});
-    const inputArgs = {user_id: 'user123', page_size: 10};
+    const inputArgs = {userId: 'user123', pageSize: 10};
     const toolContext = createToolContext();
 
     const result = await integrationTool.runAsync({
@@ -229,12 +249,10 @@ describe('IntegrationConnectorTool', () => {
 
     expect(runAsyncSpy).toHaveBeenCalledExactlyOnceWith({
       args: {
-        user_id: 'user123',
-        page_size: 10,
-        connection_name: 'test-conn',
+        userId: 'user123',
+        pageSize: 10,
         connectionName: 'test-conn',
         host: 'test.example.com',
-        service_name: 'test-service',
         serviceName: 'test-service',
         entity: 'TestEntity',
         operation: 'LIST',
@@ -243,7 +261,122 @@ describe('IntegrationConnectorTool', () => {
       toolContext,
     });
     expect(result).toEqual({status: 'success', data: 'mock_data'});
-    expect(inputArgs).toEqual({user_id: 'user123', page_size: 10});
+    expect(inputArgs).toEqual({userId: 'user123', pageSize: 10});
+  });
+
+  it('injects dynamicAuthConfig when the credential has a token', async () => {
+    const restApiTool = createRestTool();
+    const runAsyncSpy = vi
+      .spyOn(restApiTool, 'runAsync')
+      .mockResolvedValue({status: 'success', data: 'mock_data'});
+    vi.spyOn(
+      ToolAuthHandler.prototype,
+      'prepareAuthCredentials',
+    ).mockResolvedValue({
+      state: 'done',
+      authCredential: TEST_AUTH_CREDENTIAL,
+    });
+    const integrationTool = createIntegrationTool({
+      restApiTool,
+      authScheme: TEST_AUTH_SCHEME,
+      authCredential: TEST_AUTH_CREDENTIAL,
+    });
+    const toolContext = createToolContext();
+
+    const result = await integrationTool.runAsync({
+      args: {userId: 'user123', pageSize: 10, sortByColumns: ['a', 'b']},
+      toolContext,
+    });
+
+    expect(runAsyncSpy).toHaveBeenCalledExactlyOnceWith({
+      args: {
+        userId: 'user123',
+        pageSize: 10,
+        sortByColumns: ['a', 'b'],
+        connectionName: 'test-conn',
+        host: 'test.example.com',
+        serviceName: 'test-service',
+        entity: 'TestEntity',
+        operation: 'LIST',
+        action: 'TestAction',
+        dynamicAuthConfig: {
+          'oauth2_auth_code_flow.access_token': 'test_token',
+        },
+      },
+      toolContext,
+    });
+    expect(result).toEqual({status: 'success', data: 'mock_data'});
+  });
+
+  it.each([
+    ['has no token', {}],
+    ['has an empty token', {token: ''}],
+  ])(
+    'returns an error without calling restApiTool when the credential %s',
+    async (_, credentials) => {
+      const restApiTool = createRestTool();
+      const runAsyncSpy = vi
+        .spyOn(restApiTool, 'runAsync')
+        .mockResolvedValue({status: 'success', data: 'mock_data'});
+      const credentialWithoutToken: AuthCredential = {
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'bearer',
+          credentials,
+        },
+      };
+      vi.spyOn(
+        ToolAuthHandler.prototype,
+        'prepareAuthCredentials',
+      ).mockResolvedValue({
+        state: 'done',
+        authCredential: credentialWithoutToken,
+      });
+      const integrationTool = createIntegrationTool({
+        restApiTool,
+        authScheme: TEST_AUTH_SCHEME,
+        authCredential: credentialWithoutToken,
+      });
+      const toolContext = createToolContext();
+
+      const result = await integrationTool.runAsync({
+        args: {userId: 'user123', pageSize: 10},
+        toolContext,
+      });
+
+      expect(runAsyncSpy).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        error: 'The resolved end-user credential has no access token.',
+      });
+    },
+  );
+
+  it('returns a pending authorization response without calling restApiTool when auth state is pending', async () => {
+    const restApiTool = createRestTool();
+    const runAsyncSpy = vi.spyOn(restApiTool, 'runAsync');
+    vi.spyOn(
+      ToolAuthHandler.prototype,
+      'prepareAuthCredentials',
+    ).mockResolvedValue({
+      state: 'pending',
+    });
+    const integrationTool = createIntegrationTool({
+      restApiTool,
+      authScheme: TEST_AUTH_SCHEME,
+      authCredential: TEST_AUTH_CREDENTIAL,
+    });
+    const toolContext = createToolContext();
+
+    const result = await integrationTool.runAsync({
+      args: {userId: 'user123', pageSize: 10},
+      toolContext,
+    });
+
+    expect(runAsyncSpy).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      pending: true,
+      message: 'Needs your authorization to access your data.',
+    });
   });
 
   it('omits entity, operation, and action when empty or unset', async () => {
@@ -260,17 +393,15 @@ describe('IntegrationConnectorTool', () => {
     const toolContext = createToolContext();
 
     await integrationTool.runAsync({
-      args: {user_id: 'user123'},
+      args: {userId: 'user123'},
       toolContext,
     });
 
     expect(runAsyncSpy).toHaveBeenCalledExactlyOnceWith({
       args: {
-        user_id: 'user123',
-        connection_name: 'test-conn',
+        userId: 'user123',
         connectionName: 'test-conn',
         host: 'test.example.com',
-        service_name: 'test-service',
         serviceName: 'test-service',
       },
       toolContext,

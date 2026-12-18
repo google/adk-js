@@ -9,6 +9,7 @@ import {logger} from '../utils/logger.js';
 import {ApigeeLlm} from './apigee_llm.js';
 import {BaseLlm} from './base_llm.js';
 import {ChromeBuiltInLlm} from './chrome_prompt_llm.js';
+import {Gemma} from './gemma_llm.js';
 import {Gemini} from './google_llm.js';
 
 /**
@@ -43,6 +44,10 @@ class LRUCache<K, V> {
     return item;
   }
 
+  clear(): void {
+    this.cache.clear();
+  }
+
   set(key: K, value: V): void {
     if (this.cache.size >= this.maxSize && !this.cache.has(key)) {
       const lruKey = this.cache.keys().next().value;
@@ -54,15 +59,37 @@ class LRUCache<K, V> {
   }
 }
 
+interface RegistryEntry {
+  readonly pattern: string | RegExp;
+  readonly llmCls: BaseLlmType;
+}
+
+function normalizeRegistryKey(pattern: string | RegExp): string {
+  if (pattern instanceof RegExp) {
+    return `regexp:${pattern.source}/${pattern.flags}`;
+  }
+  try {
+    const compiled = new RegExp(pattern);
+    return `regexp:${compiled.source}/${compiled.flags}`;
+  } catch (error: unknown) {
+    if (error instanceof SyntaxError) {
+      return `string:${pattern}`;
+    }
+    throw error;
+  }
+}
+
 /**
  * Registry for LLMs.
  */
 export class LLMRegistry {
   /**
-   * Key is the regex that matches the model name.
-   * Value is the class that implements the model.
+   * Key is the normalized regex pattern string (`regexp:<source>/<flags>` for
+   * `RegExp` instances and valid regex strings, or `string:<pattern>` if a
+   * string fails regex compilation). Value stores the original pattern and
+   * model class.
    */
-  private static llmRegistryDict: Map<string | RegExp, BaseLlmType> = new Map();
+  private static llmRegistryDict: Map<string, RegistryEntry> = new Map();
   private static resolveCache = new LRUCache<string, BaseLlmType>(32);
 
   /**
@@ -78,12 +105,18 @@ export class LLMRegistry {
     modelNameRegex: string | RegExp,
     llmCls: BaseLlmType,
   ) {
-    if (LLMRegistry.llmRegistryDict.has(modelNameRegex)) {
+    const registryKey = normalizeRegistryKey(modelNameRegex);
+    const existing = LLMRegistry.llmRegistryDict.get(registryKey);
+    if (existing) {
       logger.info(
-        `Updating LLM class for ${modelNameRegex} from ${LLMRegistry.llmRegistryDict.get(modelNameRegex)} to ${llmCls}`,
+        `Updating LLM class for ${modelNameRegex} from ${existing.llmCls.name || '<anonymous>'} to ${llmCls.name || '<anonymous>'}`,
       );
     }
-    LLMRegistry.llmRegistryDict.set(modelNameRegex, llmCls);
+    LLMRegistry.llmRegistryDict.set(registryKey, {
+      pattern: modelNameRegex,
+      llmCls,
+    });
+    LLMRegistry.resolveCache.clear();
   }
 
   /**
@@ -112,7 +145,10 @@ export class LLMRegistry {
       return cachedLlm;
     }
 
-    for (const [regex, llmClass] of LLMRegistry.llmRegistryDict.entries()) {
+    for (const {
+      pattern: regex,
+      llmCls,
+    } of LLMRegistry.llmRegistryDict.values()) {
       // A registered pattern must match the whole model name, so anchor it
       // with ^...$; `RegExp.test` would otherwise match anywhere in the string.
       // TODO - b/425992518: validate it works well.
@@ -121,8 +157,8 @@ export class LLMRegistry {
         regex instanceof RegExp ? regex.flags : undefined,
       );
       if (pattern.test(model)) {
-        LLMRegistry.resolveCache.set(model, llmClass);
-        return llmClass;
+        LLMRegistry.resolveCache.set(model, llmCls);
+        return llmCls;
       }
     }
 
@@ -132,5 +168,6 @@ export class LLMRegistry {
 
 /** Registers default LLM factories, e.g. for Gemini models. */
 LLMRegistry.register(Gemini);
+LLMRegistry.register(Gemma);
 LLMRegistry.register(ApigeeLlm);
 LLMRegistry.register(ChromeBuiltInLlm);

@@ -232,4 +232,197 @@ describe('objectSchemaFields', () => {
     expect(fieldsOf(z4.string())).toBeUndefined();
     expect(fieldsOf(z3.string())).toBeUndefined();
   });
+
+  it('degrades prototype-chain $ref pointers to undefined while keeping sibling validators', () => {
+    const schema: Schema = JSON.parse(
+      JSON.stringify({
+        type: 'OBJECT',
+        properties: {
+          protoRef: {$ref: '#/__proto__'},
+          ctorRef: {$ref: '#/constructor'},
+          toStringRef: {$ref: '#/toString'},
+          propProtoRef: {$ref: '#/properties/__proto__'},
+          propCtorRef: {$ref: '#/properties/constructor'},
+          plain: {type: 'STRING'},
+        },
+      }),
+    );
+
+    const fields = fieldsOf(schema);
+    if (!fields) {
+      throw new Error('Expected fields map for object schema');
+    }
+
+    for (const key of [
+      'protoRef',
+      'ctorRef',
+      'toStringRef',
+      'propProtoRef',
+      'propCtorRef',
+    ]) {
+      expect(fields.has(key)).toBe(true);
+      expect(fields.get(key)).toBeUndefined();
+    }
+
+    const plainValidator = fields.get('plain');
+    if (!plainValidator) {
+      throw new Error('Expected sibling validator for plain');
+    }
+    expect(plainValidator.safeParse('ok').success).toBe(true);
+    expect(plainValidator.safeParse(123).success).toBe(false);
+  });
+
+  it('resolves a $ref to an own __proto__ property declared on the schema', () => {
+    const schema: Schema = JSON.parse(
+      '{"type": "OBJECT", "properties": {"__proto__": {"type": "OBJECT", "properties": {"polluted": {"type": "BOOLEAN"}}, "required": ["polluted"]}, "copy": {"$ref": "#/properties/__proto__"}}}',
+    );
+
+    const fields = fieldsOf(schema);
+    if (!fields) {
+      throw new Error('Expected fields map for object schema');
+    }
+
+    const copyValidator = fields.get('copy');
+    if (!copyValidator) {
+      throw new Error('Expected validator for copy referencing own __proto__');
+    }
+    expect(copyValidator.safeParse({polluted: true}).success).toBe(true);
+    expect(copyValidator.safeParse({polluted: 'nope'}).success).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+
+  it('still resolves own array index pointers such as #/anyOf/0', () => {
+    const schema: Schema = JSON.parse(
+      JSON.stringify({
+        type: 'OBJECT',
+        anyOf: [{type: 'INTEGER'}],
+        properties: {
+          count: {$ref: '#/anyOf/0'},
+        },
+      }),
+    );
+
+    const fields = fieldsOf(schema);
+    if (!fields) {
+      throw new Error('Expected fields map for object schema');
+    }
+
+    const countValidator = fields.get('count');
+    if (!countValidator) {
+      throw new Error('Expected validator for count referencing #/anyOf/0');
+    }
+    expect(countValidator.safeParse(42).success).toBe(true);
+    expect(countValidator.safeParse('not-an-int').success).toBe(false);
+  });
+
+  it('degrades array length, non-canonical array index, non-object, and malformed $ref targets to undefined', () => {
+    const schema: Schema = JSON.parse(
+      JSON.stringify({
+        type: 'OBJECT',
+        anyOf: [{type: 'INTEGER'}],
+        required: ['plain'],
+        $defs: {item: {type: 'STRING'}},
+        properties: {
+          anyOfLengthRef: {$ref: '#/anyOf/length'},
+          requiredLengthRef: {$ref: '#/required/length'},
+          leadingZeroIndexRef: {$ref: '#/anyOf/01'},
+          outOfBoundsIndexRef: {$ref: '#/anyOf/1'},
+          primitiveTargetRef: {$ref: '#/type'},
+          arrayTargetRef: {$ref: '#/anyOf'},
+          trailingEmptySegmentRef: {$ref: '#/$defs/'},
+          missingLeadingSlashRef: {$ref: '#properties/plain'},
+          plain: {type: 'STRING'},
+        },
+      }),
+    );
+
+    const fields = fieldsOf(schema);
+    if (!fields) {
+      throw new Error('Expected fields map for object schema');
+    }
+
+    for (const key of [
+      'anyOfLengthRef',
+      'requiredLengthRef',
+      'leadingZeroIndexRef',
+      'outOfBoundsIndexRef',
+      'primitiveTargetRef',
+      'arrayTargetRef',
+      'trailingEmptySegmentRef',
+      'missingLeadingSlashRef',
+    ]) {
+      expect(fields.has(key)).toBe(true);
+      expect(fields.get(key)).toBeUndefined();
+    }
+
+    const plainValidator = fields.get('plain');
+    if (!plainValidator) {
+      throw new Error('Expected sibling validator for plain');
+    }
+    expect(plainValidator.safeParse('ok').success).toBe(true);
+    expect(plainValidator.safeParse(123).success).toBe(false);
+  });
+
+  it('inlines nested $ref values inside sibling keywords of a $ref node', () => {
+    const schema: Schema = JSON.parse(
+      JSON.stringify({
+        type: 'OBJECT',
+        $defs: {
+          baseArray: {type: 'array'},
+          itemInt: {type: 'integer'},
+          baseObj: {type: 'object'},
+          cyclicNode: {
+            $ref: '#/$defs/baseArray',
+            items: {$ref: '#/$defs/cyclicNode'},
+          },
+        },
+        properties: {
+          list: {
+            $ref: '#/$defs/baseArray',
+            items: {$ref: '#/$defs/itemInt'},
+          },
+          nested: {
+            $ref: '#/$defs/baseObj',
+            properties: {
+              child: {$ref: '#/$defs/baseObj'},
+              count: {$ref: '#/$defs/itemInt'},
+            },
+            required: ['child', 'count'],
+          },
+          badSiblingRef: {
+            $ref: '#/$defs/baseArray',
+            items: {$ref: '#/__proto__'},
+          },
+          cyclicSibling: {$ref: '#/$defs/cyclicNode'},
+        },
+      }),
+    );
+
+    const fields = fieldsOf(schema);
+    if (!fields) {
+      throw new Error('Expected fields map for object schema');
+    }
+
+    const listValidator = fields.get('list');
+    if (!listValidator) {
+      throw new Error('Expected validator for list with sibling $ref');
+    }
+    expect(listValidator.safeParse([1, 2]).success).toBe(true);
+    expect(listValidator.safeParse(['bad']).success).toBe(false);
+    expect(listValidator.safeParse('not-an-array').success).toBe(false);
+
+    const nestedValidator = fields.get('nested');
+    if (!nestedValidator) {
+      throw new Error('Expected validator for nested with reused sibling $ref');
+    }
+    expect(nestedValidator.safeParse({child: {}, count: 3}).success).toBe(true);
+    expect(nestedValidator.safeParse({child: {}, count: 'bad'}).success).toBe(
+      false,
+    );
+
+    expect(fields.has('badSiblingRef')).toBe(true);
+    expect(fields.get('badSiblingRef')).toBeUndefined();
+    expect(fields.has('cyclicSibling')).toBe(true);
+    expect(fields.get('cyclicSibling')).toBeUndefined();
+  });
 });

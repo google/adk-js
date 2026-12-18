@@ -6,20 +6,33 @@
 
 import {
   BaseAgent,
+  BaseLlm,
+  BaseNode,
   BasePlugin,
   BaseTool,
   Context,
   Event,
   InvocationContext,
+  LlmAgent,
   LlmRequest,
   LlmResponse,
+  NodeContext,
   PluginManager,
+  type BaseLlmConnection,
+  type PluginCallbackName,
 } from '@google/adk';
 import {Content} from '@google/genai';
-import {beforeEach, describe, expect, it} from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  vi,
+} from 'vitest';
 import {ContextCompactionTrigger} from '../../src/plugins/base_plugin.js';
-
-type PluginCallbackName = keyof BasePlugin;
+import {logger} from '../../src/utils/logger.js';
 
 class TestPlugin extends BasePlugin {
   callLog: PluginCallbackName[] = [];
@@ -138,6 +151,45 @@ class TestPlugin extends BasePlugin {
       LlmResponse | undefined;
   }
 
+  override async onAgentErrorCallback(_params: {
+    agent: BaseAgent;
+    callbackContext: Context;
+    error: Error;
+  }): Promise<void> {
+    await this.handleCallback('onAgentErrorCallback');
+  }
+
+  override async onRunErrorCallback(_params: {
+    invocationContext: InvocationContext;
+    error: Error;
+  }): Promise<void> {
+    await this.handleCallback('onRunErrorCallback');
+  }
+
+  override async beforeNodeCallback(_params: {
+    node: BaseNode;
+    nodeContext: NodeContext;
+    input: unknown;
+  }): Promise<unknown> {
+    return this.handleCallback('beforeNodeCallback');
+  }
+
+  override async afterNodeCallback(_params: {
+    node: BaseNode;
+    nodeContext: NodeContext;
+    output: unknown;
+  }): Promise<unknown> {
+    return this.handleCallback('afterNodeCallback');
+  }
+
+  override async beforeToolSelection(_params: {
+    callbackContext: Context;
+    tools: Readonly<Record<string, BaseTool>>;
+  }): Promise<Readonly<Record<string, BaseTool>> | undefined> {
+    return (await this.handleCallback('beforeToolSelection')) as
+      Readonly<Record<string, BaseTool>> | undefined;
+  }
+
   override async beforeContextCompaction(_params: {
     invocationContext: InvocationContext;
     trigger: ContextCompactionTrigger;
@@ -150,6 +202,38 @@ class TestPlugin extends BasePlugin {
     trigger: ContextCompactionTrigger;
   }): Promise<void> {
     await this.handleCallback('afterContextCompaction');
+  }
+
+  override async resolveModelOverride(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    return (await this.handleCallback('resolveModelOverride')) as
+      BaseLlm | undefined;
+  }
+
+  override async beforeModelCall(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    await this.handleCallback('beforeModelCall');
+  }
+}
+
+class StubOverrideLlm extends BaseLlm {
+  constructor(model = 'stub-override-llm') {
+    super({model});
+  }
+
+  override async *generateContentAsync(): AsyncGenerator<
+    LlmResponse,
+    void,
+    void
+  > {}
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connect is not used in StubOverrideLlm.');
   }
 }
 
@@ -166,6 +250,8 @@ describe('PluginManager', () => {
   const mockLlmRequest = {} as LlmRequest;
   const mockLlmResponse = {} as LlmResponse;
   const mockEvent = {} as Event;
+  const mockNode = {} as BaseNode;
+  const mockNodeContext = {} as NodeContext;
   const mockError = new Error('mock error');
 
   beforeEach(() => {
@@ -174,9 +260,28 @@ describe('PluginManager', () => {
     plugin2 = new TestPlugin('plugin2');
   });
 
+  afterEach(() => vi.restoreAllMocks());
+
   it('should register and get a plugin', () => {
     service.registerPlugin(plugin1);
     expect(service.getPlugin('plugin1')).toBe(plugin1);
+  });
+
+  it('returns registered plugins in registration order without exposing internal storage', () => {
+    expect(service.getPlugins()).toEqual([]);
+
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    const firstSnapshot = service.getPlugins();
+    const secondSnapshot = service.getPlugins();
+    expect(firstSnapshot).toEqual([plugin1, plugin2]);
+    expect(firstSnapshot).not.toBe(secondSnapshot);
+
+    const plugin3 = new TestPlugin('plugin3');
+    service.registerPlugin(plugin3);
+    expect(firstSnapshot).toEqual([plugin1, plugin2]);
+    expect(service.getPlugins()).toEqual([plugin1, plugin2, plugin3]);
   });
 
   it('should throw an error when registering a duplicate plugin object', () => {
@@ -255,8 +360,50 @@ describe('PluginManager', () => {
     expect(error?.cause).toBe(originalException);
   });
 
+  it.each([
+    ['onAgentErrorCallback', 'runOnAgentErrorCallback'],
+    ['onRunErrorCallback', 'runOnRunErrorCallback'],
+  ] as const)(
+    '%s notifies every plugin in order despite exceptions or return values',
+    async (callback, dispatch) => {
+      const log = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const order: string[] = [];
+      const plugin3 = new TestPlugin('plugin3');
+      for (const plugin of [plugin1, plugin2, plugin3]) {
+        service.registerPlugin(plugin);
+      }
+      // Deliberately return a runtime value despite the notification-only API.
+      vi.spyOn(plugin1, callback).mockImplementation(async () => {
+        order.push('first');
+        return 'ignored' as never;
+      });
+      vi.spyOn(plugin2, callback).mockImplementation(async () => {
+        order.push('second');
+        throw undefined;
+      });
+      const last = vi.spyOn(plugin3, callback).mockImplementation(async () => {
+        order.push('third');
+      });
+      const params = {
+        agent: mockAgent,
+        callbackContext: mockCallbackContext,
+        invocationContext: mockInvocationContext,
+        error: mockError,
+      };
+      await expect(service[dispatch](params)).resolves.toBeUndefined();
+      expect(order).toEqual(['first', 'second', 'third']);
+      expect(last).toHaveBeenCalledExactlyOnceWith(params);
+      expect(log).toHaveBeenCalledOnce();
+    },
+  );
+
   it('should support all callbacks', async () => {
     service.registerPlugin(plugin1);
+
+    const realAgent = new LlmAgent({
+      name: 'testLlmAgent',
+      model: 'gemini-flash-latest',
+    });
 
     await service.runOnUserMessageCallback({
       userMessage: mockUserMessage,
@@ -301,6 +448,15 @@ describe('PluginManager', () => {
       callbackContext: mockCallbackContext,
       llmRequest: mockLlmRequest,
     });
+    await service.runResolveModelOverride({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+    });
+    await service.runBeforeModelCall({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
     await service.runAfterModelCallback({
       callbackContext: mockCallbackContext,
       llmResponse: mockLlmResponse,
@@ -309,6 +465,29 @@ describe('PluginManager', () => {
       callbackContext: mockCallbackContext,
       llmRequest: mockLlmRequest,
       error: mockError,
+    });
+    await service.runOnAgentErrorCallback({
+      agent: mockAgent,
+      callbackContext: mockCallbackContext,
+      error: mockError,
+    });
+    await service.runOnRunErrorCallback({
+      invocationContext: mockInvocationContext,
+      error: mockError,
+    });
+    await service.runBeforeNodeCallback({
+      node: mockNode,
+      nodeContext: mockNodeContext,
+      input: {},
+    });
+    await service.runAfterNodeCallback({
+      node: mockNode,
+      nodeContext: mockNodeContext,
+      output: {},
+    });
+    await service.runBeforeToolSelection({
+      callbackContext: mockCallbackContext,
+      tools: {},
     });
     await service.runBeforeContextCompaction({
       invocationContext: mockInvocationContext,
@@ -330,11 +509,112 @@ describe('PluginManager', () => {
       'afterToolCallback',
       'onToolErrorCallback',
       'beforeModelCallback',
+      'resolveModelOverride',
+      'beforeModelCall',
       'afterModelCallback',
       'onModelErrorCallback',
+      'onAgentErrorCallback',
+      'onRunErrorCallback',
+      'beforeNodeCallback',
+      'afterNodeCallback',
+      'beforeToolSelection',
       'beforeContextCompaction',
       'afterContextCompaction',
     ];
     expect(plugin1.callLog.sort()).toEqual(expectedCallbacks.sort());
+  });
+
+  it('names only BasePlugin callback methods', () => {
+    expectTypeOf<PluginCallbackName>().toEqualTypeOf<
+      Exclude<keyof BasePlugin, 'name'>
+    >();
+  });
+
+  it('runs resolveModelOverride in registration order, skips unimplemented hooks, validates BaseLlm, and wraps errors with cause', async () => {
+    class MinimalPlugin extends BasePlugin {}
+    const minimal = new MinimalPlugin('minimal');
+    const overrideLlm = new StubOverrideLlm();
+    const realAgent = new LlmAgent({
+      name: 'overrideAgent',
+      model: 'gemini-flash-latest',
+    });
+
+    plugin1.returnValues['resolveModelOverride'] = overrideLlm;
+    service.registerPlugin(minimal);
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    const resolved = await service.runResolveModelOverride({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+    });
+    expect(resolved).toBe(overrideLlm);
+    expect(plugin1.callLog).toEqual(['resolveModelOverride']);
+    expect(plugin2.callLog).toEqual([]);
+
+    const badService = new PluginManager();
+    const badPlugin = new TestPlugin('badOverridePlugin');
+    badPlugin.returnValues['resolveModelOverride'] = {notALlm: true};
+    badService.registerPlugin(badPlugin);
+    await expect(
+      badService.runResolveModelOverride({
+        invocationContext: mockInvocationContext,
+        agent: realAgent,
+      }),
+    ).rejects.toThrow(TypeError);
+
+    const failingService = new PluginManager();
+    const failingPlugin = new TestPlugin('failingOverridePlugin');
+    const cause = new Error('override failure');
+    failingPlugin.exceptionsToRaise['resolveModelOverride'] = cause;
+    failingService.registerPlugin(failingPlugin);
+    const caught = await failingService
+      .runResolveModelOverride({
+        invocationContext: mockInvocationContext,
+        agent: realAgent,
+      })
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    if (caught instanceof Error) {
+      expect(caught.message).toContain(
+        "Error in plugin 'failingOverridePlugin' during 'resolveModelOverride' callback",
+      );
+      expect(caught.cause).toBe(cause);
+    }
+  });
+
+  it('runs beforeModelCall for every plugin in order and short-circuits on abortSignal', async () => {
+    class MinimalPlugin extends BasePlugin {}
+    const minimal = new MinimalPlugin('minimal');
+    const realAgent = new LlmAgent({
+      name: 'beforeCallAgent',
+      model: 'gemini-flash-latest',
+    });
+    service.registerPlugin(minimal);
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    await service.runBeforeModelCall({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
+    expect(plugin1.callLog).toEqual(['beforeModelCall']);
+    expect(plugin2.callLog).toEqual(['beforeModelCall']);
+
+    const abortController = new AbortController();
+    abortController.abort();
+    await service.runBeforeModelCall({
+      invocationContext: {
+        abortSignal: abortController.signal,
+      } as InvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
+    expect(plugin1.callLog).toEqual(['beforeModelCall']);
+    expect(plugin2.callLog).toEqual(['beforeModelCall']);
   });
 });

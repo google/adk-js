@@ -8,11 +8,25 @@ import * as fs from 'node:fs';
 import {OpenAPIV3} from 'openapi-types';
 import {experimental} from '../../utils/experimental.js';
 import {logger} from '../../utils/logger.js';
+import {assertSafeUrlSegment} from '../../utils/resource_name_validation.js';
 
 const GOOGLE_DISCOVERY_BASE_URL =
   'https://www.googleapis.com/discovery/v1/apis';
 const GOOGLE_OAUTH2_AUTH_URL = 'https://accounts.google.com/o/oauth2/auth';
 const GOOGLE_OAUTH2_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+
+function setOwnProperty<T>(
+  target: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 /**
  * Scope metadata in a Google API Discovery document.
@@ -26,6 +40,7 @@ export interface GoogleApiOAuth2Scope {
  */
 export interface GoogleApiParameter {
   type?: string;
+  repeated?: boolean;
   description?: string;
   required?: boolean;
   location?: string;
@@ -183,7 +198,7 @@ export function convertSecuritySchemes(
   if (hasOauth2) {
     const scopes = oauth2.scopes ?? {};
     for (const [scope, scopeInfo] of Object.entries(scopes)) {
-      formattedScopes[scope] = scopeInfo.description ?? '';
+      setOwnProperty(formattedScopes, scope, scopeInfo.description ?? '');
     }
 
     openapiSpec.components.securitySchemes['oauth2'] = {
@@ -231,7 +246,7 @@ export function convertSchemaObject(
         for (const [propName, propDef] of Object.entries(
           schemaDef.properties,
         )) {
-          properties[propName] = convertSchemaObject(propDef);
+          setOwnProperty(properties, propName, convertSchemaObject(propDef));
         }
         result['properties'] = properties;
       }
@@ -306,7 +321,11 @@ export function convertSchemas(
 
   const schemas = googleApiSpec.schemas ?? {};
   for (const [schemaName, schemaDef] of Object.entries(schemas)) {
-    openapiSpec.components.schemas[schemaName] = convertSchemaObject(schemaDef);
+    setOwnProperty(
+      openapiSpec.components.schemas,
+      schemaName,
+      convertSchemaObject(schemaDef),
+    );
   }
 }
 
@@ -349,7 +368,9 @@ export function convertParameterSchema(
     schema['pattern'] = paramData.pattern;
   }
 
-  return schema as unknown as OpenAPIV3.SchemaObject;
+  return (paramData.repeated
+    ? {type: 'array', items: schema}
+    : schema) as unknown as OpenAPIV3.SchemaObject;
 }
 
 /**
@@ -362,11 +383,18 @@ export function convertOperation(
   const parameters: OpenAPIV3.ParameterObject[] = [];
 
   for (const paramName of pathParams) {
+    const paramData =
+      methodData.parameters && Object.hasOwn(methodData.parameters, paramName)
+        ? methodData.parameters[paramName]
+        : undefined;
     parameters.push({
       name: paramName,
       in: 'path',
+      ...(paramData?.description !== undefined
+        ? {description: paramData.description}
+        : {}),
       required: true,
-      schema: {type: 'string'},
+      schema: paramData ? convertParameterSchema(paramData) : {type: 'string'},
     });
   }
 
@@ -457,15 +485,19 @@ export function convertMethods(
     }
 
     const pathParams = extractPathParameters(restPath);
-    if (!openapiSpec.paths[restPath]) {
-      openapiSpec.paths[restPath] = {};
+    if (!Object.hasOwn(openapiSpec.paths, restPath)) {
+      setOwnProperty(openapiSpec.paths, restPath, {});
     }
 
     const pathItem = openapiSpec.paths[restPath] as Record<
       string,
       OpenAPIV3.OperationObject
     >;
-    pathItem[httpMethod] = convertOperation(methodData, pathParams);
+    setOwnProperty(
+      pathItem,
+      httpMethod,
+      convertOperation(methodData, pathParams),
+    );
   }
 }
 
@@ -496,14 +528,14 @@ export function convertResources(
  */
 @experimental
 export class GoogleApiToOpenApiConverter {
-  readonly apiName: string;
-  readonly apiVersion: string;
-  googleApiSpec: GoogleApiSpec | null = null;
-  openapiSpec: OpenAPIV3.Document;
+  private readonly apiName: string;
+  private readonly apiVersion: string;
+  private googleApiSpec: GoogleApiSpec | null = null;
+  private openapiSpec: OpenAPIV3.Document;
 
   constructor(apiName: string, apiVersion: string) {
-    this.apiName = apiName;
-    this.apiVersion = apiVersion;
+    this.apiName = assertSafeUrlSegment(apiName, 'apiName');
+    this.apiVersion = assertSafeUrlSegment(apiVersion, 'apiVersion');
     this.openapiSpec = {
       openapi: '3.0.0',
       info: {} as OpenAPIV3.InfoObject,
@@ -518,11 +550,13 @@ export class GoogleApiToOpenApiConverter {
    */
   @experimental
   async fetchGoogleApiSpec(): Promise<void> {
+    const safeApiName = assertSafeUrlSegment(this.apiName, 'apiName');
+    const safeApiVersion = assertSafeUrlSegment(this.apiVersion, 'apiVersion');
     try {
       logger.debug(
-        `Fetching Google API spec for ${this.apiName} ${this.apiVersion}`,
+        `Fetching Google API spec for ${safeApiName} ${safeApiVersion}`,
       );
-      const url = `${GOOGLE_DISCOVERY_BASE_URL}/${encodeURIComponent(this.apiName)}/${encodeURIComponent(this.apiVersion)}/rest`;
+      const url = `${GOOGLE_DISCOVERY_BASE_URL}/${encodeURIComponent(safeApiName)}/${encodeURIComponent(safeApiVersion)}/rest`;
       const response = await globalThis.fetch(url);
       if (response.status >= 400) {
         throw new Error(

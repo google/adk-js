@@ -1,6 +1,6 @@
 {
   "name": "adk",
-  "version": "2.3.0",
+  "version": "2.6.0",
   "description": "Google ADK JS",
   "author": "Google",
   "license": "Apache-2.0",
@@ -26,13 +26,13 @@
     "docs:generate": "typedoc",
     "docs:serve": "http-server api-reference/typescript",
     "docs:check": "typedoc --emit none --treatWarningsAsErrors",
-    "test": "vitest --project unit:core --project unit:dev --project integration --project e2e",
-    "test:unit": "vitest --project unit:core --project unit:dev",
+    "test": "vitest --project unit:core --project unit:dev --project unit:integrations --project integration --project e2e",
+    "test:unit": "vitest --project unit:core --project unit:dev --project unit:integrations",
     "test:integration": "vitest --project integration",
     "record:samples": "RECORD_MODEL_RESPONSES=1 vitest run --project integration tests/integration/workflows/*/*_test.ts",
     "test:e2e": "vitest --project e2e",
     "test:cross-language": "vitest --project cross-language",
-    "test:coverage": "vitest run --project unit:core --project unit:dev --project integration --project e2e --coverage",
+    "test:coverage": "vitest run --project unit:core --project unit:dev --project unit:integrations --project integration --project e2e --coverage",
     "prepare": "husky"
   },
   "workspaces": [
@@ -50,6 +50,7 @@
     "concurrently": "^10.0.6",
     "esbuild": "^0.28.1",
     "eslint": "^9.37.0",
+    "fast-check": "^4.10.2",
     "globals": "^17.13.0",
     "gts": "^7.0.0",
     "http-server": "^14.1.1",

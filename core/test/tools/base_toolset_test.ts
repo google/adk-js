@@ -8,12 +8,18 @@ import {
   BaseTool,
   BaseToolset,
   Context,
+  createSession,
+  FunctionTool,
+  InMemorySessionService,
   InvocationContext,
+  LlmAgent,
   LlmRequest,
+  PluginManager,
   ReadonlyContext,
   ToolPredicate,
 } from '@google/adk';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, expectTypeOf, it} from 'vitest';
+import {z} from 'zod/v4';
 
 class DummyTool extends BaseTool {
   constructor(name: string) {
@@ -46,15 +52,12 @@ class DummyToolset extends BaseToolset {
 }
 
 class FilteringToolset extends BaseToolset {
-  constructor(toolFilter: ToolPredicate | string[]) {
+  constructor(toolFilter?: ToolPredicate | string[]) {
     super(toolFilter);
   }
 
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
     const rawTools = [new DummyTool('tool1'), new DummyTool('tool2')];
-    if (!context) {
-      return rawTools;
-    }
     return rawTools.filter((tool) => this.isToolSelected(tool, context));
   }
 
@@ -63,6 +66,13 @@ class FilteringToolset extends BaseToolset {
 
 describe('BaseToolset.isToolSelected', () => {
   const context = {} as unknown as ReadonlyContext;
+
+  it('selects all tools when super() is called with no arguments', async () => {
+    const toolset = new FilteringToolset();
+    expect(toolset.toolFilter).toEqual([]);
+    const tools = await toolset.getTools(context);
+    expect(tools.map((tool) => tool.name)).toEqual(['tool1', 'tool2']);
+  });
 
   it('selects all tools when the toolFilter is an empty array', async () => {
     const toolset = new FilteringToolset([]);
@@ -80,6 +90,49 @@ describe('BaseToolset.isToolSelected', () => {
     const toolset = new FilteringToolset((tool) => tool.name === 'tool1');
     const tools = await toolset.getTools(context);
     expect(tools.map((tool) => tool.name)).toEqual(['tool1']);
+  });
+
+  it('applies a ToolPredicate filter when called without context', async () => {
+    const toolset = new FilteringToolset((tool) => tool.name === 'tool1');
+    const tools = await toolset.getTools();
+    expect(tools.map((tool) => tool.name)).toEqual(['tool1']);
+  });
+});
+
+describe('ToolPredicate type compatibility', () => {
+  it('accepts one-parameter and two-parameter predicates and callable with or without context', () => {
+    const dummy = new DummyTool('tool1');
+    const context = {} as unknown as ReadonlyContext;
+
+    const pOne: ToolPredicate = (tool: BaseTool) => tool.name === 'tool1';
+    const pTwo: ToolPredicate = (
+      tool: BaseTool,
+      readonlyContext: ReadonlyContext,
+    ) => tool.name === 'tool1' && readonlyContext !== undefined;
+    const pOpt: ToolPredicate = (
+      tool: BaseTool,
+      readonlyContext?: ReadonlyContext,
+    ) => tool.name === 'tool1' && readonlyContext !== undefined;
+
+    expect(pOne(dummy)).toBe(true);
+    expect(pTwo(dummy, context)).toBe(true);
+    expect(pOpt(dummy, context)).toBe(true);
+
+    expect(pOne(dummy)).toBe(true);
+    expect(pTwo(dummy)).toBe(false);
+    expect(pOpt(dummy)).toBe(false);
+
+    expect(pOne(dummy, undefined)).toBe(true);
+    expect(pTwo(dummy, undefined)).toBe(false);
+    expect(pOpt(dummy, undefined)).toBe(false);
+
+    expectTypeOf(pOne).toBeCallableWith(dummy);
+    expectTypeOf(pTwo).toBeCallableWith(dummy);
+    expectTypeOf(pTwo).toBeCallableWith(dummy, context);
+    expectTypeOf(pTwo).toBeCallableWith(dummy, undefined);
+    expectTypeOf(pOpt).toBeCallableWith(dummy);
+    expectTypeOf(pOpt).toBeCallableWith(dummy, context);
+    expectTypeOf(pOpt).toBeCallableWith(dummy, undefined);
   });
 });
 
@@ -159,5 +212,211 @@ describe('BaseToolset integration with LLM Request', () => {
     expect(toolKeys).toContain('prefixA_tool2');
     expect(toolKeys).toContain('prefixB_tool1');
     expect(toolKeys).toContain('prefixB_tool2');
+  });
+
+  it('leaves llmRequest unchanged in the default processLlmRequest implementation', async () => {
+    const toolset = new DummyToolset();
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'test-invocation',
+        agent: new LlmAgent({name: 'testAgent'}),
+        session: createSession({
+          id: 'test-session',
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        pluginManager: new PluginManager([]),
+        sessionService: new InMemorySessionService(),
+      }),
+    });
+
+    await toolset.processLlmRequest(context, llmRequest);
+
+    expect(llmRequest).toEqual({
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    });
+  });
+
+  it('allows subclasses to override processLlmRequest and mutate llmRequest', async () => {
+    class CustomToolset extends DummyToolset {
+      override async processLlmRequest(
+        _toolContext: Context,
+        llmRequest: LlmRequest,
+      ): Promise<void> {
+        llmRequest.contents.push({
+          role: 'user',
+          parts: [{text: 'Custom processing applied'}],
+        });
+      }
+    }
+
+    const toolset = new CustomToolset();
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'test-invocation',
+        agent: new LlmAgent({name: 'testAgent'}),
+        session: createSession({
+          id: 'test-session',
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        pluginManager: new PluginManager([]),
+        sessionService: new InMemorySessionService(),
+      }),
+    });
+
+    await toolset.processLlmRequest(context, llmRequest);
+
+    expect(llmRequest.contents).toEqual([
+      {
+        role: 'user',
+        parts: [{text: 'Custom processing applied'}],
+      },
+    ]);
+  });
+
+  it('supports options constructor and default no-op close', async () => {
+    class MinimalToolset extends BaseToolset {
+      override async getTools(): Promise<BaseTool[]> {
+        return [];
+      }
+    }
+
+    const filter = ['toolA'];
+    const toolset = new MinimalToolset({
+      toolFilter: filter,
+      prefix: 'legacy',
+      toolNamePrefix: 'svc',
+    });
+    filter.push('mutatedAfterConstruction');
+
+    expect(toolset.toolFilter).toEqual(['toolA']);
+    expect(toolset.prefix).toBe('legacy');
+    expect(toolset.toolNamePrefix).toBe('svc');
+    await expect(toolset.close()).resolves.toBeUndefined();
+  });
+
+  it('applies toolNamePrefix via non-mutating proxies', async () => {
+    const sharedFunctionTool = new FunctionTool({
+      name: 'lookup',
+      description: 'Looks up an item.',
+      parameters: z.object({id: z.string()}),
+      execute: async ({id}) => {
+        if (id === 'bad') {
+          throw new Error('lookup failed');
+        }
+        return {id};
+      },
+    });
+    class PrefixedStreamingTool extends BaseTool {
+      constructor() {
+        super({name: 'streamTool', description: 'Streams values'});
+      }
+      override _getDeclaration() {
+        return {name: this.name, description: this.description};
+      }
+      override async runAsync(): Promise<unknown> {
+        return 'ok';
+      }
+      async *_callLive(): AsyncGenerator<unknown, void, void> {
+        yield `chunk:${this.name}`;
+      }
+    }
+    const streamingTool = new PrefixedStreamingTool();
+
+    class PrefixToolset extends BaseToolset {
+      override async getTools(): Promise<BaseTool[]> {
+        return [sharedFunctionTool, streamingTool];
+      }
+    }
+
+    const prefixedToolset = new PrefixToolset({
+      prefix: 'legacyPrefixIgnored',
+      toolNamePrefix: 'orders',
+    });
+    const unprefixedTools = await prefixedToolset.getTools();
+    expect(unprefixedTools.map((tool) => tool.name)).toEqual([
+      'lookup',
+      'streamTool',
+    ]);
+
+    const prefixedTools = await prefixedToolset.getToolsWithPrefix();
+    const secondPrefixedTools = await prefixedToolset.getToolsWithPrefix();
+    const [prefixedLookup, prefixedStream] = prefixedTools;
+
+    expect(prefixedLookup.name).toBe('orders_lookup');
+    expect(prefixedLookup._getDeclaration()?.name).toBe('orders_lookup');
+    expect(secondPrefixedTools[0].name).toBe('orders_lookup');
+    expect(secondPrefixedTools[0]).not.toBe(prefixedLookup);
+    expect(sharedFunctionTool.name).toBe('lookup');
+    expect(sharedFunctionTool._getDeclaration().name).toBe('lookup');
+
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: Object.create(null),
+      liveConnectConfig: {},
+    };
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-prefix',
+        agent: new LlmAgent({name: 'prefixAgent'}),
+        session: createSession({id: 'sess-prefix', appName: 'test-app'}),
+        pluginManager: new PluginManager([]),
+        sessionService: new InMemorySessionService(),
+      }),
+    });
+
+    await prefixedLookup.processLlmRequest({toolContext: context, llmRequest});
+    expect(llmRequest.toolsDict['orders_lookup']).toBe(prefixedLookup);
+    const {runAsync: unboundRunAsync, _getDeclaration: unboundGetDeclaration} =
+      prefixedLookup;
+    expect(unboundGetDeclaration()?.name).toBe('orders_lookup');
+    await expect(
+      unboundRunAsync({args: {id: 'ok'}, toolContext: context}),
+    ).resolves.toEqual({id: 'ok'});
+    await expect(
+      prefixedLookup.runAsync({args: {id: 'bad'}, toolContext: context}),
+    ).rejects.toThrow("Error in tool 'orders_lookup': lookup failed");
+
+    const {_callLive: unboundCallLive} =
+      prefixedStream as PrefixedStreamingTool;
+    expect(Object.prototype.toString.call(unboundCallLive)).toBe(
+      '[object AsyncGeneratorFunction]',
+    );
+    const streamedChunks: unknown[] = [];
+    for await (const chunk of (
+      prefixedStream as PrefixedStreamingTool
+    )._callLive()) {
+      streamedChunks.push(chunk);
+    }
+    expect(streamedChunks).toEqual(['chunk:orders_streamTool']);
+
+    const unboundChunks: unknown[] = [];
+    for await (const chunk of unboundCallLive()) {
+      unboundChunks.push(chunk);
+    }
+    expect(unboundChunks).toEqual(['chunk:orders_streamTool']);
+
+    const emptyPrefixToolset = new PrefixToolset({toolNamePrefix: ''});
+    const emptyPrefixTools = await emptyPrefixToolset.getToolsWithPrefix();
+    expect(emptyPrefixTools[0]).toBe(sharedFunctionTool);
+    expect(emptyPrefixTools[0].name).toBe('lookup');
+
+    const legacyOnlyToolset = new PrefixToolset([], 'legacyPrefix');
+    const legacyTools = await legacyOnlyToolset.getToolsWithPrefix();
+    expect(legacyTools[0]).toBe(sharedFunctionTool);
+    expect(legacyTools[0].name).toBe('lookup');
   });
 });

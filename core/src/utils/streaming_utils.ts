@@ -11,26 +11,26 @@ import {
   GenerateContentResponse,
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
+  LogprobsResult,
   Part,
   PartialArg,
 } from '@google/genai';
-import {JSONPath} from 'jsonpath-plus';
 import {generateClientFunctionCallId} from '../events/event.js';
 import {FeatureName, isFeatureEnabled} from '../features/feature_registry.js';
 import {createLlmResponse, LlmResponse} from '../models/llm_response.js';
+import {
+  getValueByJsonPath,
+  parseJsonPath,
+  setValueByJsonPath,
+  UNSAFE_PROPERTY_KEYS,
+} from './json_path_tracker.js';
 
 interface StreamingStrategy {
   processResponse(
     llmResponse: LlmResponse,
   ): AsyncGenerator<LlmResponse, void, void>;
-  close(): Part[] | undefined;
+  close(finishReason?: FinishReason): Part[] | undefined;
 }
-
-/**
- * Property keys that must never be written through a model-controlled JSON
- * path, to prevent prototype pollution of `Object.prototype`.
- */
-const UNSAFE_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Progressive strategy for SSE streaming mode: flushes parts as they arrive.
@@ -39,6 +39,7 @@ class ProgressiveStrategy implements StreamingStrategy {
   private partsSequence: Part[] = [];
   private currentTextBuffer = '';
   private currentTextIsThought?: boolean;
+  private currentTextThoughtSignature?: string;
 
   // For streaming function call arguments
   private currentFcName?: string;
@@ -51,19 +52,16 @@ class ProgressiveStrategy implements StreamingStrategy {
       return;
     }
 
-    if (this.currentTextIsThought) {
-      this.partsSequence.push({
-        text: this.currentTextBuffer,
-        thought: true,
-      });
-    } else {
-      this.partsSequence.push({
-        text: this.currentTextBuffer,
-      });
-    }
+    this.partsSequence.push(
+      buildMergedTextPart(this.currentTextBuffer, {
+        thought: this.currentTextIsThought,
+        thoughtSignature: this.currentTextThoughtSignature,
+      }),
+    );
 
     this.currentTextBuffer = '';
     this.currentTextIsThought = undefined;
+    this.currentTextThoughtSignature = undefined;
   }
 
   private getValueFromPartialArg(
@@ -82,25 +80,13 @@ class ProgressiveStrategy implements StreamingStrategy {
       const stringChunk = stringValue;
       hasValue = true;
 
-      const pathParts = JSONPath.toPathArray(jsonPath).filter(
-        (p) => p !== '$' && p !== '$[',
+      const pathParts = parseJsonPath(jsonPath);
+      const [existingValue, found] = getValueByJsonPath(
+        this.currentFcArgs,
+        pathParts,
       );
 
-      let existingValue: unknown = this.currentFcArgs;
-      for (const part of pathParts) {
-        if (
-          existingValue &&
-          typeof existingValue === 'object' &&
-          part in existingValue
-        ) {
-          existingValue = (existingValue as Record<string, unknown>)[part];
-        } else {
-          existingValue = undefined;
-          break;
-        }
-      }
-
-      if (typeof existingValue === 'string') {
+      if (found && typeof existingValue === 'string') {
         value = existingValue + stringChunk;
       } else {
         value = stringChunk;
@@ -120,29 +106,20 @@ class ProgressiveStrategy implements StreamingStrategy {
   }
 
   private setValueByJsonPath(jsonPath: string, value: unknown): void {
-    const pathParts = JSONPath.toPathArray(jsonPath).filter(
-      (p) => p !== '$' && p !== '$[',
-    );
+    const pathParts = parseJsonPath(jsonPath);
 
     // Reject model-controlled paths that target prototype-chain properties,
     // which would otherwise pollute `Object.prototype` (e.g.
     // `$.__proto__.polluted`).
-    if (pathParts.some((part) => UNSAFE_PROPERTY_KEYS.has(String(part)))) {
+    if (
+      pathParts.some(
+        (part) => typeof part === 'string' && UNSAFE_PROPERTY_KEYS.has(part),
+      )
+    ) {
       return;
     }
 
-    let current = this.currentFcArgs;
-    for (let i = 0; i < pathParts.length - 1; i++) {
-      const part = pathParts[i];
-      if (!Object.prototype.hasOwnProperty.call(current, part)) {
-        current[part] = {};
-      }
-      current = current[part] as Record<string, unknown>;
-    }
-
-    if (pathParts.length > 0) {
-      current[pathParts[pathParts.length - 1]] = value;
-    }
+    setValueByJsonPath(this.currentFcArgs, pathParts, value);
   }
 
   private flushFunctionCallToSequence(): void {
@@ -227,28 +204,33 @@ class ProgressiveStrategy implements StreamingStrategy {
   async *processResponse(
     llmResponse: LlmResponse,
   ): AsyncGenerator<LlmResponse, void, void> {
-    if (llmResponse.content && llmResponse.content.parts) {
-      for (const part of llmResponse.content.parts) {
-        if (part.text) {
-          const isThought = part.thought ?? false;
-          if (
-            this.currentTextBuffer &&
-            isThought !== this.currentTextIsThought
-          ) {
-            this.flushTextBufferToSequence();
-          }
-
-          if (!this.currentTextBuffer) {
-            this.currentTextIsThought = isThought;
-          }
-          this.currentTextBuffer += part.text;
-        } else if (part.functionCall) {
-          this.processFunctionCallPart(part);
-        } else {
+    const parts = llmResponse.content?.parts ?? [];
+    for (const part of parts) {
+      if (part.text) {
+        const isThought = part.thought ?? false;
+        if (this.currentTextBuffer && isThought !== this.currentTextIsThought) {
           this.flushTextBufferToSequence();
-          this.partsSequence.push(part);
         }
+
+        if (!this.currentTextBuffer) {
+          this.currentTextIsThought = isThought;
+        }
+        this.currentTextBuffer += part.text;
+        if (part.thoughtSignature && !this.currentTextThoughtSignature) {
+          this.currentTextThoughtSignature = part.thoughtSignature;
+        }
+      } else if (part.functionCall) {
+        this.processFunctionCallPart(part);
+      } else {
+        // Keep non-text and empty-text signature parts as separate entries so
+        // progressive mode preserves exact part boundaries.
+        this.flushTextBufferToSequence();
+        this.partsSequence.push(part);
       }
+    }
+
+    if (shouldSuppressChunk(llmResponse, (part) => !hasContentPayload(part))) {
+      return;
     }
 
     llmResponse.partial = true;
@@ -273,86 +255,252 @@ class ProgressiveStrategy implements StreamingStrategy {
 class NonProgressiveStrategy implements StreamingStrategy {
   private text = '';
   private thoughtText = '';
+  private textThoughtSignature?: string;
+  private thoughtTextSignature?: string;
+  private bufferedParts: Part[] = [];
+  // Gemini streams parallel function calls one per chunk and signs only the
+  // first. They are held and emitted as one event so the session history keeps
+  // them in a single model content, which is what the signature contract
+  // expects. Emitting them one by one leaves later calls as unsigned turns.
+  private functionCallParts: Part[] = [];
+  // Drop a trailing signature-only STOP buffer after tool/code yields so
+  // LlmAgent does not treat it as a final answer and stop the tool loop.
+  private yieldedLoopContinuingResponse = false;
+
+  private flushTextToBuffer(): void {
+    if (this.thoughtText) {
+      this.bufferedParts.push(
+        buildMergedTextPart(this.thoughtText, {
+          thought: true,
+          thoughtSignature: this.thoughtTextSignature,
+        }),
+      );
+    }
+    if (this.text) {
+      this.bufferedParts.push(
+        buildMergedTextPart(this.text, {
+          thoughtSignature: this.textThoughtSignature,
+        }),
+      );
+    }
+    this.thoughtText = '';
+    this.text = '';
+    this.thoughtTextSignature = undefined;
+    this.textThoughtSignature = undefined;
+  }
+
+  private *flushFunctionCalls(
+    llmResponse: LlmResponse,
+  ): Generator<LlmResponse> {
+    const parts = this.functionCallParts.splice(0);
+    if (parts.length > 0) {
+      this.yieldedLoopContinuingResponse = true;
+      yield {
+        content: {role: 'model', parts},
+        usageMetadata: llmResponse.usageMetadata,
+        modelVersion: llmResponse.modelVersion,
+        partial: false,
+      };
+    }
+  }
+
+  private *flushOtherParts(
+    llmResponse: LlmResponse,
+    otherParts: Part[],
+    startsWithInlineData: boolean,
+  ): Generator<LlmResponse> {
+    const nonTextParts = otherParts.splice(0);
+    if (nonTextParts.length === 0) {
+      return;
+    }
+
+    yield* this.flushFunctionCalls(llmResponse);
+    // Audio interleaved with text keeps the text buffered, so the text is
+    // delivered once in the final aggregate instead of being split around
+    // each audio chunk.
+    let outputParts = nonTextParts;
+    const keepTextBuffered =
+      startsWithInlineData &&
+      Boolean(nonTextParts[0]?.inlineData) &&
+      (Boolean(this.thoughtText || this.text) ||
+        this.bufferedParts.some((part) => !isSignatureOnlyPart(part)));
+    if (!keepTextBuffered) {
+      this.flushTextToBuffer();
+      const parts = this.bufferedParts.splice(0);
+      if (parts.length > 0 && parts.every(isSignatureOnlyPart)) {
+        outputParts = [...parts, ...nonTextParts];
+      } else if (parts.length > 0) {
+        yield {
+          content: {role: 'model', parts},
+          usageMetadata: llmResponse.usageMetadata,
+          modelVersion: llmResponse.modelVersion,
+          partial: false,
+        };
+      }
+    }
+    this.yieldedLoopContinuingResponse =
+      nonTextParts.some(isLoopContinuingPart);
+    yield {
+      ...llmResponse,
+      content: {role: llmResponse.content!.role, parts: outputParts},
+      partial: false,
+    };
+  }
 
   async *processResponse(
     llmResponse: LlmResponse,
   ): AsyncGenerator<LlmResponse, void, void> {
-    if (llmResponse.content?.parts) {
-      const nonTextParts: Part[] = [];
-      let sawTextPart = false;
+    const parts = llmResponse.content?.parts;
+    if (!parts?.length) {
+      yield llmResponse;
+      return;
+    }
 
-      for (const part of llmResponse.content.parts) {
-        if (typeof part.text === 'string') {
-          sawTextPart = true;
-          if (part.thought) {
-            this.thoughtText += part.text;
-          } else {
-            this.text += part.text;
-          }
-          continue;
+    const startsWithInlineData = Boolean(parts[0]?.inlineData);
+    const otherParts: Part[] = [];
+    let pendingTextParts: Part[] = [];
+    let sawFunctionCallInChunk = false;
+
+    for (const part of parts) {
+      if (isSignatureOnlyPart(part)) {
+        if (otherParts.length > 0) {
+          otherParts.push(part);
+        } else if (
+          sawFunctionCallInChunk &&
+          this.functionCallParts.length > 0
+        ) {
+          this.functionCallParts.push(part);
+        } else {
+          this.flushTextToBuffer();
+          this.bufferedParts.push(part);
+          pendingTextParts.push(part);
         }
+        continue;
+      }
 
-        if (part.functionCall && !part.functionCall.id) {
+      if (typeof part.text === 'string') {
+        // Text after the calls ends the run of parallel calls. Empty text
+        // does not.
+        if (part.text) {
+          yield* this.flushFunctionCalls(llmResponse);
+        }
+        if (part.thought) {
+          this.thoughtText += part.text;
+          if (part.thoughtSignature && !this.thoughtTextSignature) {
+            this.thoughtTextSignature = part.thoughtSignature;
+          }
+        } else {
+          this.text += part.text;
+          if (part.thoughtSignature && !this.textThoughtSignature) {
+            this.textThoughtSignature = part.thoughtSignature;
+          }
+        }
+        pendingTextParts.push(part);
+        continue;
+      }
+
+      if (part.functionCall) {
+        if (!part.functionCall.id) {
           part.functionCall.id = generateClientFunctionCallId();
         }
-        nonTextParts.push(part);
-      }
-
-      if (nonTextParts.length > 0) {
-        // Audio interleaved with text keeps the text buffered, so the text is
-        // delivered once in the final aggregate instead of being split around
-        // each audio chunk.
-        const startsWithInlineData = !!llmResponse.content.parts[0]?.inlineData;
-        if (!startsWithInlineData && (this.thoughtText || this.text)) {
-          const parts: Part[] = [];
-          if (this.thoughtText) {
-            parts.push({text: this.thoughtText, thought: true});
-          }
-          if (this.text) {
-            parts.push({text: this.text});
-          }
+        // Flush any preceding non-text parts in this chunk first so they are
+        // never emitted after the function call.
+        yield* this.flushOtherParts(
+          llmResponse,
+          otherParts,
+          startsWithInlineData,
+        );
+        this.flushTextToBuffer();
+        const buffered = this.bufferedParts.splice(0);
+        if (buffered.length > 0 && buffered.every(isSignatureOnlyPart)) {
+          this.functionCallParts.push(...buffered);
+        } else if (buffered.length > 0) {
           yield {
-            content: {
-              role: 'model',
-              parts: parts,
-            },
+            content: {role: 'model', parts: buffered},
             usageMetadata: llmResponse.usageMetadata,
+            modelVersion: llmResponse.modelVersion,
             partial: false,
           };
-          this.thoughtText = '';
-          this.text = '';
         }
-        yield {
-          ...llmResponse,
-          content: {
-            role: llmResponse.content.role,
-            parts: nonTextParts,
-          },
-          partial: false,
-        };
-        return;
+        pendingTextParts = [];
+        this.functionCallParts.push(part);
+        sawFunctionCallInChunk = true;
+        continue;
       }
 
-      if (sawTextPart) {
-        llmResponse.partial = true;
-      }
+      otherParts.push(part);
     }
-    yield llmResponse;
+
+    if (otherParts.length > 0) {
+      yield* this.flushOtherParts(
+        llmResponse,
+        otherParts,
+        startsWithInlineData,
+      );
+      return;
+    }
+
+    if (
+      pendingTextParts.length === 0 ||
+      (!isErrorFinishReason(llmResponse.finishReason) &&
+        pendingTextParts.every((p) => !hasContentPayload(p)))
+    ) {
+      return;
+    }
+
+    if (pendingTextParts.length === parts.length) {
+      llmResponse.partial = true;
+      yield llmResponse;
+    } else {
+      // Function calls are never yielded as partial events, since the agent
+      // would execute them.
+      yield {
+        ...llmResponse,
+        content: {
+          role: llmResponse.content!.role,
+          parts: pendingTextParts,
+        },
+        partial: true,
+      };
+    }
   }
 
-  close(): Part[] | undefined {
-    if (this.text || this.thoughtText) {
-      const parts: Part[] = [];
-      if (this.thoughtText) {
-        parts.push({text: this.thoughtText, thought: true});
-      }
-      if (this.text) {
-        parts.push({text: this.text});
-      }
-      return parts;
-    }
-    return undefined;
+  close(finishReason?: FinishReason): Part[] | undefined {
+    this.flushTextToBuffer();
+    const calls = this.functionCallParts.splice(0);
+    const trailing = this.bufferedParts.splice(0);
+    const hasLoopContinuing =
+      this.yieldedLoopContinuingResponse || calls.some(isLoopContinuingPart);
+    const dropTrailingSignatures =
+      hasLoopContinuing &&
+      !isErrorFinishReason(finishReason) &&
+      trailing.length > 0 &&
+      trailing.every(isSignatureOnlyPart);
+    const parts = dropTrailingSignatures ? calls : [...calls, ...trailing];
+    return parts.length > 0 ? parts : undefined;
   }
+}
+
+function mergeLogprobsResult(
+  existing: LogprobsResult | undefined,
+  incoming: LogprobsResult,
+): LogprobsResult {
+  const merged: LogprobsResult = existing ? {...existing} : {};
+  if (incoming.chosenCandidates !== undefined) {
+    merged.chosenCandidates = existing?.chosenCandidates
+      ? [...existing.chosenCandidates, ...incoming.chosenCandidates]
+      : [...incoming.chosenCandidates];
+  }
+  if (incoming.topCandidates !== undefined) {
+    merged.topCandidates = existing?.topCandidates
+      ? [...existing.topCandidates, ...incoming.topCandidates]
+      : [...incoming.topCandidates];
+  }
+  if (incoming.logProbabilitySum !== undefined) {
+    merged.logProbabilitySum =
+      (existing?.logProbabilitySum ?? 0) + incoming.logProbabilitySum;
+  }
+  return merged;
 }
 
 /** Options for {@link GeminiStreamingResponseAggregator}. */
@@ -374,10 +522,15 @@ export class GeminiStreamingResponseAggregator {
   private usageMetadata?: GenerateContentResponseUsageMetadata;
   private groundingMetadata?: GroundingMetadata;
   private citationMetadata?: CitationMetadata;
+  private lastAvgLogprobs?: number;
+  private avgLogprobsWeightedSum = 0;
+  private avgLogprobsTokenCount = 0;
+  private hasUnweightedAvgLogprobs = false;
+  private logprobsResult?: LogprobsResult;
+  private modelVersion?: string;
   private response?: GenerateContentResponse;
   private finishReason?: FinishReason;
 
-  private lastThoughtSignature: {value?: string | Uint8Array} = {};
   private readonly strategy: StreamingStrategy;
 
   constructor({
@@ -388,21 +541,36 @@ export class GeminiStreamingResponseAggregator {
       : new NonProgressiveStrategy();
   }
 
+  private recordLogprobs(llmResponse: LlmResponse): void {
+    if (llmResponse.avgLogprobs !== undefined) {
+      this.lastAvgLogprobs = llmResponse.avgLogprobs;
+      const tokenCount =
+        llmResponse.logprobsResult?.chosenCandidates?.length ?? 0;
+      if (tokenCount > 0) {
+        this.avgLogprobsWeightedSum += llmResponse.avgLogprobs * tokenCount;
+        this.avgLogprobsTokenCount += tokenCount;
+      } else {
+        this.hasUnweightedAvgLogprobs = true;
+      }
+    }
+    if (llmResponse.logprobsResult !== undefined) {
+      this.logprobsResult = mergeLogprobsResult(
+        this.logprobsResult,
+        llmResponse.logprobsResult,
+      );
+    }
+  }
+
   async *processResponse(
     response: GenerateContentResponse,
   ): AsyncGenerator<LlmResponse, void, void> {
     const llmResponse = createLlmResponse(response);
-    const parts = llmResponse.content?.parts ?? [];
 
     // Suppress empty chunks that carry no meaningful content (e.g. trailing empty
     // STOP chunks or intermediate empty chunks) to avoid yielding empty events
     // that cause empty bubbles in UI, and to prevent premature agent termination
     // after tool calls. We only do this if it's not an error finish reason.
-    if (
-      parts.every(isEmptyContentPart) &&
-      (llmResponse.finishReason === undefined ||
-        llmResponse.finishReason === FinishReason.STOP)
-    ) {
+    if (shouldSuppressChunk(llmResponse, isEmptyContentPart)) {
       if (llmResponse.usageMetadata) {
         this.usageMetadata = llmResponse.usageMetadata;
       }
@@ -412,6 +580,10 @@ export class GeminiStreamingResponseAggregator {
       if (llmResponse.citationMetadata) {
         this.citationMetadata = llmResponse.citationMetadata;
       }
+      if (llmResponse.modelVersion) {
+        this.modelVersion = llmResponse.modelVersion;
+      }
+      this.recordLogprobs(llmResponse);
       if (llmResponse.finishReason) {
         this.finishReason = llmResponse.finishReason;
       }
@@ -419,46 +591,49 @@ export class GeminiStreamingResponseAggregator {
     }
 
     this.response = response;
-    this.usageMetadata = llmResponse.usageMetadata;
+    if (llmResponse.usageMetadata) {
+      this.usageMetadata = llmResponse.usageMetadata;
+    }
     if (llmResponse.groundingMetadata) {
       this.groundingMetadata = llmResponse.groundingMetadata;
     }
     if (llmResponse.citationMetadata) {
       this.citationMetadata = llmResponse.citationMetadata;
     }
+    if (llmResponse.modelVersion) {
+      this.modelVersion = llmResponse.modelVersion;
+    }
+    this.recordLogprobs(llmResponse);
 
     if (llmResponse.finishReason) {
       this.finishReason = llmResponse.finishReason;
-    }
-    if (llmResponse.content && llmResponse.content.parts) {
-      for (const part of llmResponse.content.parts) {
-        if (part.thoughtSignature) {
-          this.lastThoughtSignature.value = part.thoughtSignature;
-        } else if (part.functionCall && this.lastThoughtSignature.value) {
-          part.thoughtSignature = this.lastThoughtSignature.value.toString();
-        }
-      }
     }
 
     yield* this.strategy.processResponse(llmResponse);
   }
 
   close(): LlmResponse | undefined {
-    const finalParts = this.strategy.close();
-    const hasMetadata =
-      this.usageMetadata !== undefined ||
-      this.groundingMetadata !== undefined ||
-      this.citationMetadata !== undefined;
-
-    if (!finalParts && !hasMetadata) {
-      return undefined;
-    }
-
     // Use the candidate from the last response that carried one. Gemini may
     // send a trailing empty chunk (no candidates) to signal stream end; we
     // must not discard accumulated parts in that case.
     const candidate = this.response?.candidates?.[0];
     const finishReason = this.finishReason ?? candidate?.finishReason;
+    const finalParts = this.strategy.close(finishReason);
+    const hasMetadata =
+      this.usageMetadata !== undefined ||
+      this.groundingMetadata !== undefined ||
+      this.citationMetadata !== undefined ||
+      this.lastAvgLogprobs !== undefined ||
+      this.logprobsResult !== undefined;
+
+    if (!finalParts && !hasMetadata) {
+      return undefined;
+    }
+
+    const avgLogprobs =
+      !this.hasUnweightedAvgLogprobs && this.avgLogprobsTokenCount > 0
+        ? this.avgLogprobsWeightedSum / this.avgLogprobsTokenCount
+        : this.lastAvgLogprobs;
 
     return {
       // Only attach a model `content` when there are actual parts to emit. When
@@ -473,6 +648,8 @@ export class GeminiStreamingResponseAggregator {
       content: finalParts ? {role: 'model', parts: finalParts} : undefined,
       groundingMetadata: this.groundingMetadata,
       citationMetadata: this.citationMetadata,
+      avgLogprobs,
+      logprobsResult: this.logprobsResult,
       errorCode: finishReason === FinishReason.STOP ? undefined : finishReason,
       errorMessage:
         finishReason === FinishReason.STOP
@@ -480,22 +657,66 @@ export class GeminiStreamingResponseAggregator {
           : candidate?.finishMessage,
       usageMetadata: this.usageMetadata,
       finishReason: finishReason,
+      modelVersion: this.modelVersion,
       partial: false,
     };
   }
 }
 
+function buildMergedTextPart(
+  text: string,
+  {thought, thoughtSignature}: {thought?: boolean; thoughtSignature?: string},
+): Part {
+  const part: Part = thought ? {text, thought: true} : {text};
+  if (thoughtSignature) {
+    part.thoughtSignature = thoughtSignature;
+  }
+  return part;
+}
+
+function isLoopContinuingPart(part: Part): boolean {
+  return Boolean(
+    part.functionCall ||
+    part.functionResponse ||
+    part.executableCode ||
+    part.codeExecutionResult,
+  );
+}
+
+function isErrorFinishReason(finishReason: FinishReason | undefined): boolean {
+  return finishReason !== undefined && finishReason !== FinishReason.STOP;
+}
+
+function hasContentPayload(part: Part): boolean {
+  return Boolean(
+    part.functionCall ||
+    part.functionResponse ||
+    part.fileData ||
+    part.inlineData ||
+    part.executableCode ||
+    part.codeExecutionResult ||
+    part.text,
+  );
+}
+
+function isSignatureOnlyPart(part: Part): boolean {
+  return !hasContentPayload(part) && Boolean(part.thoughtSignature);
+}
+
+function shouldSuppressChunk(
+  llmResponse: LlmResponse,
+  isEmptyPart: (part: Part) => boolean,
+): boolean {
+  if (isErrorFinishReason(llmResponse.finishReason)) {
+    return false;
+  }
+  return (llmResponse.content?.parts ?? []).every(isEmptyPart);
+}
+
 /**
- * Checks if a response part has no meaningful content (empty text, no tool calls, etc.)
+ * Checks if a response part has no meaningful content (empty text, no tool
+ * calls, no thought signature, etc.).
  */
 export function isEmptyContentPart(part: Part): boolean {
-  return (
-    !part.functionCall &&
-    !part.functionResponse &&
-    !part.fileData &&
-    !part.inlineData &&
-    !part.executableCode &&
-    !part.codeExecutionResult &&
-    (!part.text || part.text === '')
-  );
+  return !hasContentPayload(part) && !part.thoughtSignature;
 }

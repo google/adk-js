@@ -2,20 +2,19 @@
 
 ## Overview
 
-`GoogleApiToOpenApiConverter` converts a Google Discovery REST specification into an OpenAPI v3.0.0 document, and `GoogleApiToolSet` wraps the resulting operations in `GoogleApiTool` instances configured with Google OpenID Connect authentication. This sample runs the conversion, OpenID Connect toolset construction, tool filtering, and credential configuration offline through a deterministic `BaseAgent` subclass.
+`CalendarToolset` wraps Google Calendar API operations in `GoogleApiTool` instances configured with Google OpenID Connect or service account authentication. This sample demonstrates toolset construction, tool filtering, tool name prefixing with `toolNamePrefix`, and credential configuration (including `configureSaAuth`) offline through a deterministic `BaseAgent` subclass.
 
 ## Sample Inputs
 
 - `Show me the Google API toolset`
 
-  _Any message works. The agent converts `calendar_discovery_spec.json`, inspects the resulting `GoogleApiToolSet`, and replies with a report._
+  _Any message works. The agent inspects `CalendarToolset` and replies with a report._
 
 ## Graph
 
 ```mermaid
 graph TD
-    Agent[google_api_showcase_agent] -->|converts Discovery spec| Converter(GoogleApiToOpenApiConverter)
-    Converter -->|OpenAPIV3.Document| Toolset(GoogleApiToolSet)
+    Agent[google_api_showcase_agent] --> Toolset(CalendarToolset)
     Toolset --> GetCalendar(calendar_calendars_get)
     Toolset --> ClearCalendar(calendar_calendars_clear)
 ```
@@ -37,47 +36,51 @@ npm run ts:check:samples
 
 ## How To
 
-**Convert a Google Discovery specification into an OpenAPI v3 document.** `GoogleApiToOpenApiConverter` fetches the Discovery specification by API name and version or converts an already-loaded `googleApiSpec` object read from `calendar_discovery_spec.json`:
+**Construct a prebuilt toolset with authentication and tool filtering.** Passing `clientId`, `clientSecret`, and `toolFilter` to `new CalendarToolset({clientId, clientSecret, toolFilter})` configures credentials and narrows what `getTools()` exposes to an agent:
 
 ```ts
-const CALENDAR_DISCOVERY_SPEC = JSON.parse(
-  readFileSync(
-    join(
-      dirname(fileURLToPath(import.meta.url)),
-      'calendar_discovery_spec.json',
-    ),
-    'utf8',
-  ),
-) as GoogleApiSpec;
-
-const converter = new GoogleApiToOpenApiConverter('calendar', 'v3');
-converter.googleApiSpec = CALENDAR_DISCOVERY_SPEC;
-const openApiSpec = await converter.convert();
-```
-
-**Build an OpenID Connect toolset and wrap its tools.** `GoogleApiToolSet.loadToolSetWithOidcAuth` attaches Google's OpenID Connect endpoints and scopes to an `OpenAPIToolset`, and `GoogleApiToolSet` wraps the `RestApiTool` instances in `GoogleApiTool`:
-
-```ts
-const oidcToolset = GoogleApiToolSet.loadToolSetWithOidcAuth({
-  specDict: openApiSpec,
-  scopes: scope ? [scope] : [],
-});
-const restTools = ['calendar_calendars_get', 'calendar_calendars_clear']
-  .map((name) => oidcToolset.getTool(name))
-  .filter((tool): tool is RestApiTool => tool !== undefined);
-const toolSet = new GoogleApiToolSet(restTools);
-```
-
-**Filter exposed tools and configure OAuth 2.0 client credentials.** Passing `toolFilter` to `new GoogleApiToolSet(tools, {toolFilter})` narrows what `getTools()` exposes to an agent, while `getTool(name)` still resolves any operation in the toolset by its `snake_case` name. `configureAuth` applies the client ID and client secret to every `GoogleApiTool` in the set:
-
-```ts
-const toolSet = new GoogleApiToolSet(restTools, {
+const toolset = new CalendarToolset({
+  clientId: PLACEHOLDER_CLIENT_ID,
+  clientSecret: PLACEHOLDER_CLIENT_SECRET,
   toolFilter: ['calendar_calendars_get'],
 });
-toolSet.configureAuth(PLACEHOLDER_CLIENT_ID, PLACEHOLDER_CLIENT_SECRET);
+const tools = await toolset.getTools();
+```
+
+**Configure Google service account credentials.** Pass `serviceAccount` in the constructor options or call `configureSaAuth(serviceAccount)`:
+
+```ts
+const saToolset = new CalendarToolset({
+  toolFilter: ['calendar_calendars_get'],
+});
+saToolset.configureSaAuth({
+  useDefaultCredential: true,
+  scopes: ['https://www.googleapis.com/auth/calendar.readonly'],
+});
+const saTools = await saToolset.getTools();
+```
+
+**Prefix tool names.** Pass `toolNamePrefix` to give the tools of one toolset a distinct name. `getTools()` and `toolFilter` keep the unprefixed names, and `getToolsWithPrefix()`, which `LlmAgent` calls, returns the prefixed names:
+
+```ts
+const prefixedToolset = new CalendarToolset({
+  toolFilter: ['calendar_calendars_get'],
+  toolNamePrefix: 'work',
+});
+const prefixedTools = await prefixedToolset.getToolsWithPrefix();
+prefixedTools.map((tool) => tool.name); // ['work_calendar_calendars_get']
+```
+
+**Attach additional HTTP headers.** Pass `additionalHeaders` to inject default headers into every tool request without overwriting operation or auth headers:
+
+```ts
+const headersToolset = new CalendarToolset({
+  toolFilter: ['calendar_calendars_get'],
+  additionalHeaders: {'X-Goog-User-Project': 'example-quota-project'},
+});
 ```
 
 ## Related Guides
 
-- [Google API tool](../../../docs/guides/tools/google_api_tool/index.md) - Converting Google Discovery specifications into `GoogleApiToolSet` instances and configuring OpenID Connect credentials.
+- [Google API tool](../../../docs/guides/tools/google_api_tool/index.md) - Converting Google Discovery specifications into `GoogleApiToolset` instances and configuring OpenID Connect or service account credentials.
 - [OpenAPI tool](../../../docs/guides/tools/openapi_tool/index.md) - Turning an OpenAPI v3 document into `RestApiTool` instances with `OpenAPIToolset`.

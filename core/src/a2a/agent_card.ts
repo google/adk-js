@@ -4,22 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {AgentCard, AgentInterface, AgentSkill} from '@a2a-js/sdk';
+import {
+  AgentCapabilities,
+  AgentCard,
+  AgentInterface,
+  AgentProvider,
+  AgentSkill,
+  SecurityScheme,
+} from '@a2a-js/sdk';
 import {DefaultAgentCardResolver} from '@a2a-js/sdk/client';
 import * as fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {BaseAgent} from '../agents/base_agent.js';
-import {
-  InvocationContext,
-  InvocationContextParams,
-} from '../agents/invocation_context.js';
+import {BaseAgent, isBaseAgent} from '../agents/base_agent.js';
 import {isLlmAgent, LlmAgent} from '../agents/llm_agent.js';
 import {isLoopAgent, LoopAgent} from '../agents/loop_agent.js';
 import {isParallelAgent} from '../agents/parallel_agent.js';
-import {ReadonlyContext} from '../agents/readonly_context.js';
 import {isSequentialAgent} from '../agents/sequential_agent.js';
-import {BaseTool, isBaseTool} from '../tools/base_tool.js';
-import {isBaseToolset} from '../tools/base_toolset.js';
+import {isBaseExampleProvider} from '../examples/base_example_provider.js';
+import {Example} from '../examples/example.js';
+import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
+import {isBaseTool} from '../tools/base_tool.js';
+import {ExampleTool, isExampleTool} from '../tools/example_tool.js';
+import {describeValueType, getErrorMessage} from '../utils/error_utils.js';
+import {fetchWithTimeout} from '../utils/fetch_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   isLinkLocalAddress,
@@ -27,8 +34,12 @@ import {
   normalizeHost,
   resolveHostAddresses,
 } from '../utils/ssrf_guard.js';
-import {RunnableRoot} from '../workflow/run_node_as_invocation.js';
-import {isWorkflow} from '../workflow/workflow.js';
+import {BaseNode, START} from '../workflow/base_node.js';
+import {
+  isRunnableRoot,
+  RunnableRoot,
+} from '../workflow/run_node_as_invocation.js';
+import {isWorkflow, Workflow} from '../workflow/workflow.js';
 
 /**
  * Options controlling how a fetched agent card's RPC URL(s) are validated
@@ -75,6 +86,52 @@ export interface ResolveAgentCardOptions {
 }
 
 /**
+ * Parameters of {@link resolveAgentCard}: the validation options, plus the
+ * request timeout of the caller that fetches the card.
+ */
+export interface ResolveAgentCardParams extends ResolveAgentCardOptions {
+  /**
+   * Maximum time to wait for the response headers of the card fetch, in
+   * milliseconds. Unset means the fetch has no timeout.
+   */
+  timeoutMs?: number;
+}
+
+const AGENT_CARD_RESOLUTION_ERROR_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.agentCardResolutionError',
+);
+
+/**
+ * Error thrown when an agent card cannot be resolved from a URL or a file.
+ */
+export class AgentCardResolutionError extends Error {
+  readonly [AGENT_CARD_RESOLUTION_ERROR_SIGNATURE_SYMBOL] = true;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'AgentCardResolutionError';
+    Object.setPrototypeOf(this, AgentCardResolutionError.prototype);
+  }
+}
+
+/**
+ * Type guard for {@link AgentCardResolutionError}.
+ *
+ * @param obj The value to check.
+ * @returns True if obj is an {@link AgentCardResolutionError}.
+ */
+export function isAgentCardResolutionError(
+  obj: unknown,
+): obj is AgentCardResolutionError {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    (AGENT_CARD_RESOLUTION_ERROR_SIGNATURE_SYMBOL in obj ||
+      (obj instanceof Error && obj.name === 'AgentCardResolutionError'))
+  );
+}
+
+/**
  * Resolves the AgentCard from the provided source.
  *
  * A source is either an {@link AgentCard}, an `http(s)://` URL to fetch it
@@ -85,33 +142,94 @@ export interface ResolveAgentCardOptions {
  * redirect from the card endpoint is refused rather than followed. Loopback and
  * private addresses stay allowed: they are where a locally served or
  * VPC-internal peer agent lives.
+ *
+ * @throws {@link AgentCardResolutionError} when a URL or file source cannot be
+ *     resolved. Its `cause` is the original error.
  */
 export async function resolveAgentCard(
   agentCard: AgentCard | string,
-  options: ResolveAgentCardOptions = {},
+  options: ResolveAgentCardParams = {},
 ): Promise<AgentCard> {
-  if (typeof agentCard === 'object') {
+  try {
+    if (typeof agentCard === 'string') {
+      const source = agentCard.trim();
+      if (!source) {
+        throw new Error('Agent card source string cannot be empty.');
+      }
+      return await resolveAgentCardSource(source, options);
+    }
+    validateResolvedAgentCard(agentCard);
     return agentCard;
+  } catch (e: unknown) {
+    throw new AgentCardResolutionError(getErrorMessage(e), {cause: e});
   }
+}
 
-  const source = agentCard as string;
+/** Fetches or reads the card that the URL or filesystem path `source` names. */
+async function resolveAgentCardSource(
+  source: string,
+  options: ResolveAgentCardParams,
+): Promise<AgentCard> {
   if (source.startsWith('http://') || source.startsWith('https://')) {
     await refuseLinkLocalHost(source);
     const resolver = new DefaultAgentCardResolver({
-      fetchImpl: refuseRedirectFetch,
+      fetchImpl:
+        options.timeoutMs === undefined
+          ? tracePropagatingRefuseRedirectFetch
+          : propagateTraceContext(
+              fetchWithTimeout({
+                timeoutMs: options.timeoutMs,
+                fetchImpl: refuseRedirectFetch,
+              }),
+            ),
     });
     const card = await resolver.resolve(source);
+    validateResolvedAgentCard(card);
     validateCardRpcTargets(card, source, options);
     return card;
   }
   const url = parseCardUrl(source);
   if (url && url.protocol !== 'file:') {
     throw new Error(
-      `Unsupported agent card URL scheme "${url.protocol}": ${agentCard}. ` +
+      `Unsupported agent card URL scheme "${url.protocol}": ${source}. ` +
         'Use http://, https:// or file://, or pass a filesystem path with no scheme.',
     );
   }
-  return readAgentCardFile(agentCard, url);
+  const card = await readAgentCardFile(source, url);
+  validateResolvedAgentCard(card);
+  return card;
+}
+
+/**
+ * Checks that a resolved card is a plain object whose `url` parses with a
+ * scheme and a host.
+ */
+function validateResolvedAgentCard(card: unknown): asserts card is AgentCard {
+  if (
+    typeof card !== 'object' ||
+    card === null ||
+    Array.isArray(card) ||
+    Object.prototype.toString.call(card) !== '[object Object]'
+  ) {
+    throw new Error('Agent card must be a non-null object.');
+  }
+  if (!('url' in card) || typeof card.url !== 'string' || !card.url.trim()) {
+    throw new Error(
+      'Invalid RPC URL in agent card: Agent card must have a valid URL.',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(card.url);
+  } catch (err: unknown) {
+    throw new Error(
+      `Invalid RPC URL in agent card: ${card.url}: ${getErrorMessage(err)}`,
+      {cause: err},
+    );
+  }
+  if (!parsed.protocol || !parsed.host) {
+    throw new Error(`Invalid RPC URL in agent card: ${card.url}`);
+  }
 }
 
 /**
@@ -179,6 +297,13 @@ async function refuseRedirectFetch(
 }
 
 /**
+ * {@link refuseRedirectFetch} that also sends the active trace context, so the
+ * card fetch joins the caller's trace.
+ */
+const tracePropagatingRefuseRedirectFetch =
+  propagateTraceContext(refuseRedirectFetch);
+
+/**
  * Parses an absolute URL out of a card source, or returns `null` when the
  * source names a filesystem path.
  */
@@ -203,7 +328,8 @@ async function readAgentCardFile(
     return JSON.parse(content) as AgentCard;
   } catch (err: unknown) {
     throw new Error(
-      `Failed to read agent card from file ${source}: ${(err as Error).message}`,
+      `Failed to read agent card from file ${source}: ${getErrorMessage(err)}`,
+      {cause: err},
     );
   }
 }
@@ -362,182 +488,595 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 /**
+ * Skill-level security requirements as defined by the A2A specification.
+ *
+ * Each record maps a security scheme name to an array of required scopes.
+ * The array represents a logical OR of requirement objects.
+ */
+export type SkillSecurity = Array<Record<string, string[]>>;
+
+const SKILL_SECURITY_METADATA_KEY = 'security';
+
+const AGENT_CARD_BUILDER_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.agentCardBuilder',
+);
+
+/**
+ * Options for {@link AgentCardBuilder}.
+ */
+export interface AgentCardBuilderOptions {
+  /** The ADK `BaseAgent` or `Workflow` to build an `AgentCard` for. */
+  agent: RunnableRoot;
+  /**
+   * The absolute RPC URL advertised on the card when no `transports` are given
+   * (default: `'http://localhost:80/a2a'`). Trailing slashes are stripped.
+   */
+  rpcUrl?: string;
+  /** Optional A2A capabilities advertised on the card (default: `{streaming: true}`). */
+  capabilities?: AgentCapabilities;
+  /** Optional documentation URL (`documentationUrl` on the resulting `AgentCard`). */
+  docUrl?: string;
+  /** Optional service provider metadata. */
+  provider?: AgentProvider;
+  /** Optional version string for the agent (default: `'0.0.1'`). */
+  agentVersion?: string;
+  /** Optional security scheme declarations included on the card. */
+  securitySchemes?: Record<string, SecurityScheme>;
+  /**
+   * Optional default security requirements applied to all generated skills
+   * unless overridden per tool via `BaseTool.customMetadata['security']`.
+   */
+  defaultSkillSecurity?: SkillSecurity;
+  /**
+   * Optional list of transport interfaces advertised on the card. When
+   * non-empty, the first one sets the card's `url` and `preferredTransport`,
+   * and `rpcUrl` is unused.
+   */
+  transports?: AgentInterface[];
+}
+
+/**
+ * Options forwarded to {@link AgentCardBuilder} by {@link getA2AAgentCard}.
+ * The card's URL and interfaces come from the `transports` argument instead.
+ */
+export type GetA2AAgentCardOptions = Omit<
+  AgentCardBuilderOptions,
+  'agent' | 'rpcUrl' | 'transports'
+>;
+
+/**
+ * Type guard for {@link AgentCardBuilder}.
+ *
+ * @param obj The value to check.
+ * @returns True if obj is an {@link AgentCardBuilder}.
+ */
+export function isAgentCardBuilder(obj: unknown): obj is AgentCardBuilder {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    AGENT_CARD_BUILDER_SIGNATURE_SYMBOL in obj &&
+    obj[AGENT_CARD_BUILDER_SIGNATURE_SYMBOL] === true
+  );
+}
+
+/**
+ * Builder class for creating A2A `AgentCard` objects from ADK agents and workflows.
+ *
+ * Skill-level security requirements can be set across all generated skills via
+ * {@link AgentCardBuilderOptions.defaultSkillSecurity}, while individual tools
+ * can override requirements via `BaseTool.customMetadata['security']`. Security
+ * schemes and skill security populate card metadata only and are not enforced
+ * at runtime.
+ */
+export class AgentCardBuilder {
+  /** A unique symbol to identify ADK AgentCardBuilder class. */
+  readonly [AGENT_CARD_BUILDER_SIGNATURE_SYMBOL] = true;
+
+  private readonly agent: RunnableRoot;
+  private readonly url: string;
+  private readonly preferredTransport: string;
+  private readonly capabilities: AgentCapabilities;
+  private readonly docUrl?: string;
+  private readonly provider?: AgentProvider;
+  private readonly securitySchemes?: Record<string, SecurityScheme>;
+  private readonly defaultSkillSecurity?: SkillSecurity;
+  private readonly agentVersion: string;
+  private readonly transports?: AgentInterface[];
+
+  /**
+   * @throws TypeError when `agent` is not a `BaseAgent` or `Workflow`,
+   *     `defaultSkillSecurity` is malformed, or the RPC URL is not absolute.
+   */
+  constructor(options: AgentCardBuilderOptions) {
+    if (!isRunnableRoot(options?.agent)) {
+      throw new TypeError(
+        `AgentCardBuilder requires a BaseAgent or Workflow, got ${describeValueType(options?.agent)}.`,
+      );
+    }
+    if (
+      options.defaultSkillSecurity !== undefined &&
+      !isSkillSecurity(options.defaultSkillSecurity)
+    ) {
+      throw new TypeError(
+        'defaultSkillSecurity must be an Array<Record<string, string[]>>.',
+      );
+    }
+
+    const primaryTransport = options.transports?.[0];
+    if (primaryTransport) {
+      this.url = primaryTransport.url;
+      this.preferredTransport = primaryTransport.transport;
+      this.transports = options.transports;
+    } else {
+      this.url = normalizeRpcUrl(options.rpcUrl || 'http://localhost:80/a2a');
+      this.preferredTransport = 'JSONRPC';
+    }
+
+    this.agent = options.agent;
+    this.capabilities = options.capabilities ?? {streaming: true};
+    this.docUrl = options.docUrl;
+    this.provider = options.provider;
+    this.securitySchemes = options.securitySchemes;
+    this.defaultSkillSecurity = options.defaultSkillSecurity;
+    this.agentVersion = options.agentVersion || '0.0.1';
+  }
+
+  /**
+   * Builds and returns the complete A2A `AgentCard`.
+   */
+  async build(): Promise<AgentCard> {
+    try {
+      const skills = await buildAgentSkills(
+        this.agent,
+        this.defaultSkillSecurity,
+      );
+      validateSkillSecurityReferences(skills, this.securitySchemes ?? {});
+
+      const card: AgentCard = {
+        name: this.agent.name,
+        description: this.agent.description || 'An ADK Agent',
+        url: this.url,
+        version: this.agentVersion,
+        protocolVersion: '0.3.0',
+        preferredTransport: this.preferredTransport,
+        capabilities: this.capabilities,
+        skills,
+        defaultInputModes: ['text/plain'],
+        defaultOutputModes: ['text/plain'],
+        supportsAuthenticatedExtendedCard: false,
+      };
+      if (this.docUrl !== undefined) {
+        card.documentationUrl = this.docUrl;
+      }
+      if (this.provider !== undefined) {
+        card.provider = this.provider;
+      }
+      if (this.securitySchemes !== undefined) {
+        card.securitySchemes = this.securitySchemes;
+      }
+      if (this.transports !== undefined) {
+        card.additionalInterfaces = this.transports;
+      }
+      return card;
+    } catch (e: unknown) {
+      throw new Error(
+        `Failed to build agent card for ${this.agent.name}: ${getErrorMessage(e)}`,
+        {cause: e},
+      );
+    }
+  }
+}
+
+/**
+ * Strips trailing slashes from `rpcUrl` and checks that what remains is an
+ * absolute URL.
+ */
+function normalizeRpcUrl(rpcUrl: string): string {
+  const url = rpcUrl.replace(/\/+$/, '');
+  try {
+    new URL(url);
+  } catch {
+    throw new TypeError(`rpcUrl must be an absolute URL, got "${rpcUrl}".`);
+  }
+  return url;
+}
+
+/**
  * Converts an ADK agent to an A2A AgentCard.
+ *
+ * This is {@link AgentCardBuilder} with the card's URL and interfaces taken from
+ * `transports`, so both produce the same card for the same inputs.
  */
 export async function getA2AAgentCard(
   agent: RunnableRoot,
   transports: AgentInterface[],
+  options?: GetA2AAgentCardOptions,
 ): Promise<AgentCard> {
-  return {
-    name: agent.name,
-    description: agent.description || '',
-    protocolVersion: '0.3.0',
-    version: '1.0.0',
-    skills: await buildAgentSkills(agent),
-    url: transports[0].url,
-    preferredTransport: transports[0].transport,
-    capabilities: {
-      extensions: [],
-      stateTransitionHistory: false,
-      pushNotifications: false,
-      streaming: true,
-    },
-    defaultInputModes: ['text'],
-    defaultOutputModes: ['text'],
-    additionalInterfaces: transports,
-  };
+  return new AgentCardBuilder({...options, agent, transports}).build();
 }
 
 /**
  * Builds a list of AgentSkills based on agent descriptions and types.
  * This information can be used in AgentCard to help clients understand agent capabilities.
  *
+ * The result is the primary skills of `agent` followed by the skills of each of
+ * its immediate child nodes: sub-agents for an agent, graph nodes for a
+ * `Workflow`.
+ *
  * @param agent The agent to build skills for.
+ * @param defaultSkillSecurity Optional default security requirements for generated skills.
  * @returns A promise resolving to a list of AgentSkills.
  */
 export async function buildAgentSkills(
   agent: RunnableRoot,
+  defaultSkillSecurity?: SkillSecurity,
 ): Promise<AgentSkill[]> {
   const [primarySkills, subAgentSkills] = await Promise.all([
-    buildPrimarySkills(agent),
-    buildSubAgentSkills(agent),
+    buildPrimarySkills(agent, defaultSkillSecurity),
+    buildSubAgentSkills(agent, defaultSkillSecurity),
   ]);
 
   return [...primarySkills, ...subAgentSkills];
 }
 
-async function buildPrimarySkills(agent: RunnableRoot): Promise<AgentSkill[]> {
-  if (isWorkflow(agent)) {
-    // A workflow advertises itself as one skill. It has no sub-agents to
-    // enumerate, and its internals are a graph rather than a roster.
-    return [
-      {
-        id: agent.name,
-        name: 'workflow',
-        description: agent.description || `Workflow ${agent.name}`,
-        tags: ['workflow'],
-      },
-    ];
+function buildSkillObject(params: {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  examples?: string[];
+  inputModes?: string[];
+  outputModes?: string[];
+  security?: SkillSecurity;
+}): AgentSkill {
+  const skill: AgentSkill = {
+    id: params.id,
+    name: params.name,
+    description: params.description,
+    tags: params.tags,
+  };
+  if (params.examples !== undefined) {
+    skill.examples = params.examples;
   }
-  if (isLlmAgent(agent)) {
-    return buildLLMAgentSkills(agent);
+  if (params.inputModes !== undefined) {
+    skill.inputModes = params.inputModes;
   }
-
-  return buildNonLLMAgentSkills(agent);
+  if (params.outputModes !== undefined) {
+    skill.outputModes = params.outputModes;
+  }
+  if (params.security !== undefined) {
+    skill.security = params.security;
+  }
+  return skill;
 }
 
-async function buildSubAgentSkills(agent: RunnableRoot): Promise<AgentSkill[]> {
-  // A workflow has nodes, not sub-agents: its shape is described by the single
-  // `workflow` skill rather than one skill per child.
-  const subAgents = isWorkflow(agent) ? [] : agent.subAgents;
+/**
+ * Returns the immediate child nodes of an agent (its sub-agents) or a workflow
+ * (its graph nodes, without `START`).
+ */
+export function getChildNodes(agent: BaseNode): readonly BaseNode[] {
+  if (isBaseAgent(agent)) {
+    return agent.subAgents;
+  }
+  if (isWorkflow(agent) && agent.graph) {
+    return agent.graph.nodes.filter((n) => n.name !== START.name);
+  }
+  return [];
+}
+
+/**
+ * Builds primary skills for any node type.
+ */
+export async function buildPrimarySkills(
+  agent: BaseNode,
+  defaultSkillSecurity?: SkillSecurity,
+): Promise<AgentSkill[]> {
+  if (isLlmAgent(agent)) {
+    return buildLlmAgentSkills(agent, defaultSkillSecurity);
+  }
+  return buildNonLlmAgentSkills(agent, defaultSkillSecurity);
+}
+
+/**
+ * Builds skills for all immediate child nodes (sub-agents or workflow nodes).
+ */
+export async function buildSubAgentSkills(
+  agent: BaseNode,
+  defaultSkillSecurity?: SkillSecurity,
+): Promise<AgentSkill[]> {
   const result: AgentSkill[] = [];
 
-  for (const sub of subAgents) {
-    const skills = await buildPrimarySkills(sub);
-    for (const subSkill of skills) {
-      const skill: AgentSkill = {
-        id: `${sub.name}_${subSkill.id}`,
-        name: `${sub.name}: ${subSkill.name}`,
-        description: subSkill.description,
-        tags: [`sub_agent:${sub.name}`, ...subSkill.tags],
-      };
-      result.push(skill);
+  for (const sub of getChildNodes(agent)) {
+    try {
+      const skills = await buildPrimarySkills(sub, defaultSkillSecurity);
+      for (const subSkill of skills) {
+        result.push(
+          buildSkillObject({
+            id: `${sub.name}_${subSkill.id}`,
+            name: `${sub.name}: ${subSkill.name}`,
+            description: subSkill.description,
+            examples: subSkill.examples,
+            inputModes: subSkill.inputModes,
+            outputModes: subSkill.outputModes,
+            tags: [`sub_agent:${sub.name}`, ...(subSkill.tags ?? [])],
+            security: subSkill.security,
+          }),
+        );
+      }
+    } catch (e: unknown) {
+      logger.warn(
+        `Failed to build skills for sub-agent ${sub.name}: ${getErrorMessage(e)}`,
+      );
+      continue;
     }
   }
 
   return result;
 }
 
-async function buildLLMAgentSkills(agent: LlmAgent): Promise<AgentSkill[]> {
+/**
+ * Builds skills for an `LlmAgent`.
+ */
+export async function buildLlmAgentSkills(
+  agent: LlmAgent,
+  defaultSkillSecurity?: SkillSecurity,
+): Promise<AgentSkill[]> {
+  // The card is a discovery document served without authentication (even when
+  // the A2A RPC endpoints require authentication), so the skill description
+  // comes from the agent's own public description and never from its
+  // instructions.
+  const agentDescription = buildAgentDescription(agent);
+  const agentExamples = await extractExamplesFromAgent(agent);
+  const extractedInputs =
+    agentExamples !== undefined
+      ? extractInputsFromExamples(agentExamples)
+      : undefined;
+
   const skills: AgentSkill[] = [
-    {
+    buildSkillObject({
       id: agent.name,
       name: 'model',
-      description: await buildDescriptionFromInstructions(agent),
+      description: agentDescription,
+      examples: extractedInputs,
+      outputModes: getOutputModes(agent),
       tags: ['llm'],
-    },
+      security: defaultSkillSecurity,
+    }),
   ];
 
   if (agent.tools && agent.tools.length > 0) {
-    for (const toolUnion of agent.tools) {
-      if (isBaseTool(toolUnion)) {
-        skills.push(toolToSkill(agent.name, toolUnion));
-      } else if (isBaseToolset(toolUnion)) {
-        const tools = await toolUnion.getTools();
+    const toolSkills = await buildToolSkills(agent, defaultSkillSecurity);
+    skills.push(...toolSkills);
+  }
 
-        for (const tool of tools) {
-          skills.push(toolToSkill(agent.name, tool));
+  if (agent.planner) {
+    skills.push(buildPlannerSkill(agent, defaultSkillSecurity));
+  }
+
+  if (agent.codeExecutor) {
+    skills.push(buildCodeExecutorSkill(agent, defaultSkillSecurity));
+  }
+
+  return skills;
+}
+
+/**
+ * Builds skills for an `LlmAgent`'s canonical tools, skipping `ExampleTool`.
+ */
+export async function buildToolSkills(
+  agent: LlmAgent,
+  defaultSkillSecurity?: SkillSecurity,
+): Promise<AgentSkill[]> {
+  const toolSkills: AgentSkill[] = [];
+  const canonicalTools = await agent.canonicalTools();
+
+  for (const tool of canonicalTools) {
+    if (isExampleTool(tool)) {
+      continue;
+    }
+
+    const toolName = tool.name || describeValueType(tool);
+    const toolSecurity = getToolSecurity(tool, defaultSkillSecurity);
+
+    toolSkills.push(
+      buildSkillObject({
+        id: `${agent.name}-${toolName}`,
+        name: toolName,
+        description: tool.description || `Tool: ${toolName}`,
+        tags: ['llm', 'tools'],
+        security: toolSecurity,
+      }),
+    );
+  }
+
+  return toolSkills;
+}
+
+/**
+ * Builds the planner skill for an `LlmAgent`.
+ */
+export function buildPlannerSkill(
+  agent: LlmAgent,
+  defaultSkillSecurity?: SkillSecurity,
+): AgentSkill {
+  return buildSkillObject({
+    id: `${agent.name}-planner`,
+    name: 'planning',
+    description: 'Can think about the tasks to do and make plans',
+    tags: ['llm', 'planning'],
+    security: defaultSkillSecurity,
+  });
+}
+
+/**
+ * Builds the code executor skill for an `LlmAgent`.
+ */
+export function buildCodeExecutorSkill(
+  agent: LlmAgent,
+  defaultSkillSecurity?: SkillSecurity,
+): AgentSkill {
+  return buildSkillObject({
+    id: `${agent.name}-code-executor`,
+    name: 'code-execution',
+    description: 'Can execute code',
+    tags: ['llm', 'code_execution'],
+    security: defaultSkillSecurity,
+  });
+}
+
+/**
+ * Builds skills for non-LLM agents and workflow nodes.
+ */
+export async function buildNonLlmAgentSkills(
+  agent: BaseNode,
+  defaultSkillSecurity?: SkillSecurity,
+): Promise<AgentSkill[]> {
+  const agentDescription = buildAgentDescription(agent);
+  const agentExamples = await extractExamplesFromAgent(agent);
+  const extractedInputs =
+    agentExamples !== undefined
+      ? extractInputsFromExamples(agentExamples)
+      : undefined;
+  const agentType = getAgentTypeTag(agent);
+  const agentName = getAgentSkillName(agent);
+
+  const skills: AgentSkill[] = [
+    buildSkillObject({
+      id: agent.name,
+      name: agentName,
+      description: agentDescription,
+      examples: extractedInputs,
+      outputModes: getOutputModes(agent),
+      tags: [agentType],
+      security: defaultSkillSecurity,
+    }),
+  ];
+
+  if (getChildNodes(agent).length > 0) {
+    const orchestrationSkill = buildOrchestrationSkill(
+      agent,
+      agentType,
+      defaultSkillSecurity,
+    );
+    if (orchestrationSkill) {
+      skills.push(orchestrationSkill);
+    }
+  }
+
+  return skills;
+}
+
+/**
+ * Builds the orchestration skill for agents or workflows with child nodes.
+ */
+export function buildOrchestrationSkill(
+  agent: BaseNode,
+  agentType: string,
+  defaultSkillSecurity?: SkillSecurity,
+): AgentSkill | undefined {
+  const childNodes = getChildNodes(agent);
+  if (childNodes.length === 0) {
+    return undefined;
+  }
+
+  const subAgentDescriptions = childNodes.map(
+    (sub) => `${sub.name}: ${sub.description || 'No description'}`,
+  );
+
+  return buildSkillObject({
+    id: `${agent.name}-sub-agents`,
+    name: 'sub-agents',
+    description: `Orchestrates: ${subAgentDescriptions.join('; ')}`,
+    tags: [agentType, 'orchestration'],
+    security: defaultSkillSecurity,
+  });
+}
+
+/**
+ * Returns whether `value` matches `Array<Record<string, string[]>>`.
+ */
+export function isSkillSecurity(value: unknown): value is SkillSecurity {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (req) =>
+        typeof req === 'object' &&
+        req !== null &&
+        !Array.isArray(req) &&
+        Object.entries(req).every(
+          ([scheme, scopes]) =>
+            typeof scheme === 'string' &&
+            Array.isArray(scopes) &&
+            scopes.every((scope) => typeof scope === 'string'),
+        ),
+    )
+  );
+}
+
+/**
+ * Gets security requirements for a tool from `customMetadata['security']`,
+ * falling back to `defaultSkillSecurity`.
+ */
+export function getToolSecurity(
+  tool: unknown,
+  defaultSkillSecurity?: SkillSecurity,
+): SkillSecurity | undefined {
+  if (
+    isBaseTool(tool) &&
+    tool.customMetadata &&
+    SKILL_SECURITY_METADATA_KEY in tool.customMetadata
+  ) {
+    const security = tool.customMetadata[SKILL_SECURITY_METADATA_KEY];
+    if (isSkillSecurity(security)) {
+      return security;
+    }
+    const toolName = tool.name || describeValueType(tool);
+    logger.warn(
+      `Tool "${toolName}" customMetadata['security'] does not match Array<Record<string, string[]>>; ignoring and falling back to defaultSkillSecurity.`,
+    );
+  }
+  return defaultSkillSecurity;
+}
+
+/**
+ * Validates that skill security references match declared security schemes on
+ * the agent card, logging a warning for any undeclared scheme reference.
+ */
+export function validateSkillSecurityReferences(
+  skills: AgentSkill[],
+  securitySchemes: Record<string, SecurityScheme>,
+): void {
+  const schemeNames = new Set(Object.keys(securitySchemes));
+  for (const skill of skills) {
+    if (!skill.security) {
+      continue;
+    }
+    for (const requirement of skill.security) {
+      for (const refName of Object.keys(requirement)) {
+        if (!schemeNames.has(refName)) {
+          logger.warn(
+            `Skill "${skill.id}" references security scheme "${refName}" which is not declared in securitySchemes. Declared schemes: ${JSON.stringify([...schemeNames].sort())}`,
+          );
         }
       }
     }
   }
-
-  if (agent.codeExecutor) {
-    skills.push({
-      id: `${agent.name}-code-executor`,
-      name: 'code-execution',
-      description: 'Can execute code',
-      tags: ['llm', 'code_execution'],
-    });
-  }
-
-  return skills;
 }
 
-function toolToSkill(prefix: string, tool: BaseTool): AgentSkill {
-  let description = tool.description;
-  if (!description) {
-    description = `Tool: ${tool.name}`;
-  }
-
-  return {
-    id: `${prefix}-${tool.name}`,
-    name: tool.name,
-    description: description,
-    tags: ['llm', 'tools'],
-  };
-}
-
-function buildNonLLMAgentSkills(agent: BaseAgent): AgentSkill[] {
-  const skills: AgentSkill[] = [
-    {
-      id: agent.name,
-      name: getAgentSkillName(agent),
-      description: buildAgentDescription(agent),
-      tags: [getAgentTypeTag(agent)],
-    },
-  ];
-
-  const subAgents = agent.subAgents;
-  if (subAgents.length > 0) {
-    const descriptions = subAgents.map(
-      (sub) => sub.description || 'No description',
-    );
-    skills.push({
-      id: `${agent.name}-sub-agents`,
-      name: 'sub-agents',
-      description: `Orchestrates: ${descriptions.join('; ')}`,
-      tags: [getAgentTypeTag(agent), 'orchestration'],
-    });
-  }
-
-  return skills;
-}
-
-function buildAgentDescription(agent: BaseAgent): string {
+/**
+ * Builds the description for an agent or workflow node.
+ */
+export function buildAgentDescription(agent: BaseNode): string {
   const descriptionParts: string[] = [];
 
   if (agent.description) {
     descriptionParts.push(agent.description);
   }
 
-  if (agent.subAgents.length > 0) {
-    if (isLoopAgent(agent)) {
-      descriptionParts.push(buildLoopAgentDescription(agent));
-    } else if (isParallelAgent(agent)) {
-      descriptionParts.push(buildParallelAgentDescription(agent));
-    } else if (isSequentialAgent(agent)) {
-      descriptionParts.push(buildSequentialAgentDescription(agent));
+  if (!isLlmAgent(agent)) {
+    const workflowDescription = getWorkflowDescription(agent);
+    if (workflowDescription) {
+      descriptionParts.push(workflowDescription);
     }
   }
 
@@ -548,7 +1087,31 @@ function buildAgentDescription(agent: BaseAgent): string {
   }
 }
 
-function buildSequentialAgentDescription(agent: BaseAgent): string {
+/**
+ * Returns the workflow-specific description for non-LLM agents and workflows.
+ */
+export function getWorkflowDescription(agent: BaseNode): string | undefined {
+  if (getChildNodes(agent).length === 0) {
+    return undefined;
+  }
+
+  if (isSequentialAgent(agent)) {
+    return buildSequentialAgentDescription(agent);
+  } else if (isParallelAgent(agent)) {
+    return buildParallelAgentDescription(agent);
+  } else if (isLoopAgent(agent)) {
+    return buildLoopAgentDescription(agent);
+  } else if (isWorkflow(agent)) {
+    return buildGraphWorkflowDescription(agent);
+  }
+
+  return undefined;
+}
+
+/**
+ * Builds the description for a sequential workflow agent.
+ */
+export function buildSequentialAgentDescription(agent: BaseAgent): string {
   const subAgents = agent.subAgents;
   const descriptions: string[] = [];
 
@@ -570,7 +1133,10 @@ function buildSequentialAgentDescription(agent: BaseAgent): string {
   return descriptions.join(' ');
 }
 
-function buildParallelAgentDescription(agent: BaseAgent): string {
+/**
+ * Builds the description for a parallel workflow agent.
+ */
+export function buildParallelAgentDescription(agent: BaseAgent): string {
   const subAgents = agent.subAgents;
   const descriptions: string[] = [];
 
@@ -592,7 +1158,10 @@ function buildParallelAgentDescription(agent: BaseAgent): string {
   return `${descriptions.join(' ')} simultaneously.`;
 }
 
-function buildLoopAgentDescription(agent: LoopAgent): string {
+/**
+ * Builds the description for a loop workflow agent.
+ */
+export function buildLoopAgentDescription(agent: LoopAgent): string {
   const maxIterationsVal = agent.maxIterations;
   let maxIterations = 'unlimited';
   if (
@@ -623,94 +1192,24 @@ function buildLoopAgentDescription(agent: LoopAgent): string {
   return `${descriptions.join(' ')} in a loop (max ${maxIterations} iterations).`;
 }
 
-async function buildDescriptionFromInstructions(
-  agent: LlmAgent,
-): Promise<string> {
-  const descriptionParts: string[] = [];
-  if (agent.description) {
-    descriptionParts.push(agent.description);
-  }
-
-  if (agent.instruction) {
-    let instructionStr: string;
-    if (typeof agent.instruction === 'function') {
-      const dummyContext = new ReadonlyContext(
-        new InvocationContext({
-          agent: agent,
-        } as unknown as InvocationContextParams),
-      );
-      try {
-        instructionStr = await agent.instruction(dummyContext);
-      } catch (e) {
-        logger.warn('Failed to resolve dynamic instruction for AgentCard', e);
-        instructionStr = '';
-      }
-    } else {
-      instructionStr = agent.instruction;
-    }
-
-    if (instructionStr) {
-      descriptionParts.push(replacePronouns(instructionStr));
-    }
-  }
-
-  const root = agent.rootAgent;
-  if (isLlmAgent(root) && root.globalInstruction) {
-    let globalInstructionStr: string;
-    if (typeof root.globalInstruction === 'function') {
-      const dummyContext = new ReadonlyContext(
-        new InvocationContext({
-          agent: agent,
-        } as unknown as InvocationContextParams),
-      );
-      try {
-        globalInstructionStr = await root.globalInstruction(dummyContext);
-      } catch (e) {
-        logger.warn(
-          'Failed to resolve dynamic global instruction for AgentCard',
-          e,
-        );
-        globalInstructionStr = '';
-      }
-    } else {
-      globalInstructionStr = root.globalInstruction;
-    }
-
-    if (globalInstructionStr) {
-      descriptionParts.push(replacePronouns(globalInstructionStr));
-    }
-  }
-
-  if (descriptionParts.length > 0) {
-    return descriptionParts.join(' ');
-  } else {
-    return getDefaultAgentDescription(agent);
-  }
+/**
+ * Builds the description for a graph-based `Workflow`.
+ */
+export function buildGraphWorkflowDescription(workflow: Workflow): string {
+  const childNodes = getChildNodes(workflow);
+  const descriptions = childNodes.map((childNode) => {
+    const trimmedDescription = childNode.description.trim().replace(/\.+$/, '');
+    const nodeDescription =
+      trimmedDescription || `execute the ${childNode.name} node`;
+    return `${childNode.name}: ${nodeDescription}`;
+  });
+  return `This workflow orchestrates the following nodes: ${descriptions.join('; ')}.`;
 }
 
-// Replaces pronouns and conjugate common verbs for agent description.
-// Examples: "You are" -> "I am", "your" -> "my"
-function replacePronouns(instruction: string): string {
-  const substitutions = [
-    {original: 'you were', target: 'I was'},
-    {original: 'you are', target: 'I am'},
-    {original: "you're", target: 'I am'},
-    {original: "you've", target: 'I have'},
-    {original: 'yours', target: 'mine'},
-    {original: 'your', target: 'my'},
-    {original: 'you', target: 'I'},
-  ];
-
-  let result = instruction;
-  for (const sub of substitutions) {
-    // Only replace whole words, case insensitive
-    const pattern = new RegExp(`\\b${sub.original}\\b`, 'gi');
-    result = result.replace(pattern, sub.target);
-  }
-  return result;
-}
-
-function getDefaultAgentDescription(agent: BaseAgent): string {
+/**
+ * Returns the default description based on agent type.
+ */
+export function getDefaultAgentDescription(agent: BaseNode): string {
   if (isLoopAgent(agent)) {
     return 'A loop workflow agent';
   } else if (isSequentialAgent(agent)) {
@@ -719,12 +1218,21 @@ function getDefaultAgentDescription(agent: BaseAgent): string {
     return 'A parallel workflow agent';
   } else if (isLlmAgent(agent)) {
     return 'An LLM-based agent';
+  } else if (isWorkflow(agent)) {
+    return 'A graph-based workflow agent';
   } else {
     return 'A custom agent';
   }
 }
 
-function getAgentTypeTag(agent: BaseAgent): string {
+/**
+ * Returns the agent type tag for skill tagging.
+ *
+ * Skill tags are published on the card and match the ones adk-python emits
+ * (`loop_workflow`, `code_execution`, ...), so clients can filter skills the
+ * same way regardless of which SDK served the card.
+ */
+export function getAgentTypeTag(agent: BaseNode): string {
   if (isLoopAgent(agent)) {
     return 'loop_workflow';
   } else if (isSequentialAgent(agent)) {
@@ -732,13 +1240,18 @@ function getAgentTypeTag(agent: BaseAgent): string {
   } else if (isParallelAgent(agent)) {
     return 'parallel_workflow';
   } else if (isLlmAgent(agent)) {
-    return 'llm_agent';
+    return 'llm';
+  } else if (isWorkflow(agent)) {
+    return 'graph_workflow';
   } else {
     return 'custom_agent';
   }
 }
 
-function getAgentSkillName(agent: BaseAgent): string {
+/**
+ * Returns the skill name based on agent type.
+ */
+export function getAgentSkillName(agent: BaseNode): string {
   if (isLlmAgent(agent)) {
     return 'model';
   }
@@ -748,8 +1261,90 @@ function getAgentSkillName(agent: BaseAgent): string {
   return 'custom';
 }
 
-function isCompositeShellAgent(agent: BaseAgent): boolean {
+function isCompositeShellAgent(agent: BaseNode): boolean {
   return (
     isLoopAgent(agent) || isSequentialAgent(agent) || isParallelAgent(agent)
   );
+}
+
+/**
+ * Extracts the text of each example's input so it can be added to an
+ * `AgentSkill`. The text parts of one input are joined with newlines; an input
+ * with no text parts is skipped.
+ */
+export function extractInputsFromExamples(examples?: Example[]): string[] {
+  if (!examples) {
+    return [];
+  }
+
+  const extractedInputs: string[] = [];
+  for (const example of examples) {
+    const partTexts = (example.input.parts ?? [])
+      .map((part) => part.text)
+      .filter((text): text is string => typeof text === 'string');
+    if (partTexts.length > 0) {
+      extractedInputs.push(partTexts.join('\n'));
+    }
+  }
+
+  return extractedInputs;
+}
+
+/**
+ * Extracts examples from an agent's configured `ExampleTool`, if any.
+ */
+export async function extractExamplesFromAgent(
+  agent: BaseNode,
+): Promise<Example[] | undefined> {
+  if (!isLlmAgent(agent)) {
+    return undefined;
+  }
+
+  try {
+    const canonicalTools = await agent.canonicalTools();
+    for (const tool of canonicalTools) {
+      if (isExampleTool(tool)) {
+        const examples = convertExampleToolExamples(tool);
+        if (examples !== undefined) {
+          return examples;
+        }
+      }
+    }
+  } catch (e: unknown) {
+    logger.warn(`Failed to extract examples from tools: ${getErrorMessage(e)}`);
+  }
+
+  // Examples come only from a declared ExampleTool, never mined out of the
+  // instruction, which is not publishable content.
+  return undefined;
+}
+
+/**
+ * Returns a copy of the static examples of an `ExampleTool`, or `undefined`
+ * when it uses a dynamic `BaseExampleProvider`.
+ */
+export function convertExampleToolExamples(
+  tool: ExampleTool,
+): Example[] | undefined {
+  if (isBaseExampleProvider(tool.examples) || !Array.isArray(tool.examples)) {
+    logger.debug(
+      'Skipping dynamic ExampleTool provider when building an agent card',
+    );
+    return undefined;
+  }
+
+  return tool.examples.map((example) => ({
+    input: example.input,
+    output: [...example.output],
+  }));
+}
+
+/**
+ * Returns output modes from `LlmAgent.generateContentConfig.responseModalities`.
+ */
+export function getOutputModes(agent: BaseNode): string[] | undefined {
+  if (!isLlmAgent(agent)) {
+    return undefined;
+  }
+  return agent.generateContentConfig?.responseModalities;
 }

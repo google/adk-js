@@ -19,12 +19,25 @@ import {
 import {
   Event as AdkEvent,
   createEvent,
+  InMemoryRunner,
   InvocationContext,
   RemoteA2AAgent,
   RemoteA2AAgentConfig,
+  Runner,
   Session,
 } from '@google/adk';
-import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  MockInstance,
+  vi,
+} from 'vitest';
+import {AdkMetadataKeys} from '../../src/a2a/metadata_converter_utils.js';
+import {toA2AParts} from '../../src/a2a/part_converter_utils.js';
+import {logger} from '../../src/utils/logger.js';
 
 type A2AStreamEventData =
   Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent;
@@ -251,6 +264,365 @@ describe('A2ARemoteAgent', () => {
     expect(events[0].content?.parts![0].text).toBe('static response');
   });
 
+  describe('debug logs', () => {
+    const debugLogs = (debug: {mock: {calls: unknown[][]}}): string[] =>
+      debug.mock.calls
+        .map(([message]) => message)
+        .filter((message): message is string => typeof message === 'string');
+
+    let debug: MockInstance<typeof logger.debug>;
+
+    beforeEach(() => {
+      debug = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      debug.mockRestore();
+    });
+
+    it('logs the request and each stream chunk', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'test-agent',
+        client: mockClient,
+      });
+      vi.mocked(mockClient.sendMessageStream).mockReturnValue(
+        (async function* () {
+          yield {
+            kind: 'artifact-update',
+            taskId: 'task-1',
+            contextId: 'context-1',
+            artifact: {
+              artifactId: 'artifact-1',
+              parts: [{kind: 'text', text: 'first'}],
+            },
+          } as A2AStreamEventData;
+          yield {
+            kind: 'status-update',
+            taskId: 'task-1',
+            contextId: 'context-1',
+            final: true,
+            status: {state: 'completed'},
+          } as A2AStreamEventData;
+        })(),
+      );
+
+      for await (const _event of agent.runAsync(createMockContext())) {
+        // Drain the run.
+      }
+      const logs = debugLogs(debug);
+
+      expect(logs).toHaveLength(3);
+      expect(logs[0]).toContain('A2A Send Message Request:');
+      expect(logs[0]).toContain('Part 0: TextPart: hello');
+      expect(logs[1]).toContain('Artifact ID: artifact-1');
+      expect(logs[2]).toContain('Status State: completed');
+    });
+
+    it('logs the request after the before-request callbacks and the non-streaming response', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'test-agent',
+        agentCard: {
+          name: 'Remote',
+          description: 'test',
+          protocolVersion: '1.0',
+          defaultInputModes: [],
+          defaultOutputModes: [],
+          capabilities: {streaming: false},
+          skills: [],
+          url: 'https://example.com',
+          version: '1.0',
+        },
+        clientFactory: mockClientFactory,
+        beforeRequestCallbacks: [
+          (_context, params) => {
+            params.metadata = {tenant: 'tenant-1'};
+          },
+        ],
+      });
+      vi.mocked(mockClient.sendMessage).mockResolvedValue({
+        kind: 'message',
+        messageId: 'response-message-id',
+        role: 'agent',
+        parts: [{kind: 'text', text: 'static response'}],
+      });
+
+      for await (const _event of agent.runAsync(createMockContext())) {
+        // Drain the run.
+      }
+      const logs = debugLogs(debug);
+
+      expect(logs).toHaveLength(2);
+      expect(logs[0]).toContain('A2A Send Message Request:');
+      expect(logs[0]).toContain('"tenant": "tenant-1"');
+      expect(logs[1]).toContain('ID: response-message-id');
+      expect(logs[1]).toContain('Part 0: TextPart: static response');
+    });
+
+    it('yields the converted events for stream chunks whose metadata is null', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'test-agent',
+        client: mockClient,
+      });
+      vi.mocked(mockClient.sendMessageStream).mockReturnValue(
+        (async function* () {
+          yield {
+            kind: 'message',
+            messageId: 'response-message-id',
+            role: 'agent',
+            parts: [{kind: 'text', text: 'streamed response', metadata: null}],
+            metadata: null,
+          } as unknown as A2AStreamEventData;
+        })(),
+      );
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].errorCode).toBeUndefined();
+      expect(events[0].errorMessage).toBeUndefined();
+      expect(events[0].content?.parts?.[0].text).toBe('streamed response');
+      expect(debugLogs(debug)[1]).toContain(
+        'Part 0: TextPart: streamed response',
+      );
+    });
+
+    it('yields the converted event for a non-streaming result whose metadata is null', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'test-agent',
+        agentCard: {
+          name: 'Remote',
+          description: 'test',
+          protocolVersion: '1.0',
+          defaultInputModes: [],
+          defaultOutputModes: [],
+          capabilities: {streaming: false},
+          skills: [],
+          url: 'https://example.com',
+          version: '1.0',
+        },
+        clientFactory: mockClientFactory,
+      });
+      vi.mocked(mockClient.sendMessage).mockResolvedValue({
+        kind: 'message',
+        messageId: 'response-message-id',
+        role: 'agent',
+        parts: [{kind: 'text', text: 'static response', metadata: null}],
+        metadata: null,
+      } as unknown as Message);
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].errorCode).toBeUndefined();
+      expect(events[0].errorMessage).toBeUndefined();
+      expect(events[0].content?.parts?.[0].text).toBe('static response');
+      expect(debugLogs(debug)[1]).toContain(
+        'Part 0: TextPart: static response',
+      );
+    });
+
+    it('yields the converted event when a before-request callback leaves the request unformattable', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'test-agent',
+        client: mockClient,
+        beforeRequestCallbacks: [
+          (_context, params) => {
+            Object.assign(params.message, {parts: null, metadata: null});
+            Object.assign(params, {metadata: null});
+          },
+        ],
+      });
+      vi.mocked(mockClient.sendMessageStream).mockReturnValue(
+        (async function* () {
+          yield {
+            kind: 'message',
+            messageId: 'response-message-id',
+            role: 'agent',
+            parts: [{kind: 'text', text: 'streamed response'}],
+          } as A2AStreamEventData;
+        })(),
+      );
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].errorCode).toBeUndefined();
+      expect(events[0].content?.parts?.[0].text).toBe('streamed response');
+    });
+  });
+
+  it.each(['local', 'other-peer'])(
+    'resumes its pending task when a %s tool response comes first',
+    async (firstResponseAuthor) => {
+      const card: AgentCard = {
+        name: 'Remote',
+        description: 'test',
+        protocolVersion: '1.0',
+        defaultInputModes: [],
+        defaultOutputModes: [],
+        capabilities: {streaming: false},
+        skills: [],
+        url: 'https://example.com',
+        version: '1.0',
+      };
+      const makeTask = (
+        id: string,
+        contextId: string,
+        callId: string,
+      ): Task => ({
+        kind: 'task',
+        id,
+        contextId,
+        status: {
+          state: 'input-required',
+          message: {
+            kind: 'message',
+            messageId: `${id}-message`,
+            role: 'agent',
+            parts: toA2AParts(
+              [
+                {
+                  functionCall: {
+                    id: callId,
+                    name: 'request_approval',
+                    args: {},
+                  },
+                },
+              ],
+              [callId],
+            ),
+          },
+        },
+      });
+      const agent = new RemoteA2AAgent({
+        name: 'test-agent',
+        agentCard: card,
+        clientFactory: mockClientFactory,
+      });
+      const runner = new InMemoryRunner({agent, appName: 'caller'});
+      const session = await runner.sessionService.createSession({
+        appName: 'caller',
+        userId: 'user',
+      });
+      vi.mocked(mockClient.sendMessage).mockResolvedValueOnce(
+        makeTask('own-task', 'own-context', 'own-call'),
+      );
+      const events: AdkEvent[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'Start the task'}]},
+      })) {
+        events.push(event);
+      }
+      const pending = events.find((event) =>
+        event.longRunningToolIds?.includes('own-call'),
+      );
+      expect(pending?.customMetadata?.[AdkMetadataKeys.TASK_ID]).toBe(
+        'own-task',
+      );
+      expect(pending?.customMetadata?.[AdkMetadataKeys.CONTEXT_ID]).toBe(
+        'own-context',
+      );
+
+      if (firstResponseAuthor === 'other-peer') {
+        const otherRunner = new Runner({
+          agent: new RemoteA2AAgent({
+            name: 'other-peer',
+            agentCard: card,
+            clientFactory: mockClientFactory,
+          }),
+          appName: 'caller',
+          sessionService: runner.sessionService,
+        });
+        vi.mocked(mockClient.sendMessage).mockResolvedValueOnce(
+          makeTask('other-task', 'other-context', 'other-call'),
+        );
+        for await (const _ of otherRunner.runAsync({
+          userId: 'user',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'Start another task'}]},
+        })) {
+          // The second peer's task metadata is stored through its runner too.
+        }
+      } else {
+        const storedSession = await runner.sessionService.getSession({
+          appName: 'caller',
+          userId: 'user',
+          sessionId: session.id,
+        });
+        await runner.sessionService.appendEvent({
+          session: storedSession!,
+          event: createEvent({
+            author: 'local-agent',
+            content: {
+              role: 'model',
+              parts: [{functionCall: {id: 'other-call', name: 'local_tool'}}],
+            },
+          }),
+        });
+      }
+
+      const reply = {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'other-call',
+              name:
+                firstResponseAuthor === 'local'
+                  ? 'local_tool'
+                  : 'request_approval',
+              response: {result: 'other result'},
+            },
+          },
+          {text: 'Approved'},
+          {
+            functionResponse: {
+              id: 'own-call',
+              name: 'request_approval',
+              response: {status: 'approved'},
+            },
+          },
+        ],
+      };
+      const originalReply = structuredClone(reply);
+      vi.mocked(mockClient.sendMessage).mockResolvedValueOnce({
+        kind: 'message',
+        messageId: 'completed-message',
+        role: 'agent',
+        parts: [{kind: 'text', text: 'Task complete'}],
+      });
+      for await (const _ of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: reply,
+      })) {
+        // Inspect the request emitted by the real remote agent below.
+      }
+
+      expect(mockClient.sendMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          message: expect.objectContaining({
+            taskId: 'own-task',
+            contextId: 'own-context',
+            parts: toA2AParts(reply.parts),
+          }),
+        }),
+      );
+      expect(reply).toEqual(originalReply);
+    },
+  );
+
   it('sets branch from the local invocation context, ignoring a peer-forged adk_branch (streaming)', async () => {
     const card: AgentCard = {
       name: 'Remote',
@@ -460,7 +832,8 @@ describe('A2ARemoteAgent', () => {
       // empty
     }
 
-    const dumped = JSON.stringify(capturedParts);
+    expect(mockClient.sendMessageStream).not.toHaveBeenCalled();
+    const dumped = JSON.stringify(capturedParts ?? []);
     expect(dumped).not.toContain('SUPER_SECRET_TOKEN');
   });
 
@@ -655,7 +1028,8 @@ describe('A2ARemoteAgent', () => {
       // empty
     }
 
-    const dumped = JSON.stringify(capturedParts);
+    expect(mockClient.sendMessageStream).not.toHaveBeenCalled();
+    const dumped = JSON.stringify(capturedParts ?? []);
     expect(dumped).not.toContain('SUPER_SECRET_DO_NOT_LEAK');
   });
 
@@ -770,5 +1144,303 @@ describe('A2ARemoteAgent', () => {
 
     const dumped = JSON.stringify(capturedParts);
     expect(dumped).not.toContain('SUPER_SECRET_DO_NOT_LEAK');
+  });
+
+  describe('stream closing and missing client handling', () => {
+    const createClosableStream = ({
+      kind,
+      rejectOnNext,
+    }: {
+      kind: 'asyncGenerator' | 'closableAsyncIterable';
+      rejectOnNext: boolean;
+    }): {
+      stream: ReturnType<Client['sendMessageStream']>;
+      returnSpy: ReturnType<typeof vi.fn>;
+    } => {
+      let emitted = false;
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<A2AStreamEventData, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const next = async (): Promise<
+        IteratorResult<A2AStreamEventData, void>
+      > => {
+        if (rejectOnNext) {
+          throw new Error('stream next boom');
+        }
+        if (!emitted) {
+          emitted = true;
+          return {
+            value: {
+              kind: 'message',
+              messageId: 'msg-stream-1',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'chunk 1'}],
+            },
+            done: false,
+          };
+        }
+        return {value: undefined, done: true};
+      };
+
+      if (kind === 'asyncGenerator') {
+        const generator: AsyncGenerator<A2AStreamEventData, void, undefined> = {
+          next,
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        return {stream: generator, returnSpy};
+      }
+
+      const closableIterable: AsyncIterable<A2AStreamEventData> = {
+        [Symbol.asyncIterator]() {
+          return {
+            next,
+            return: returnSpy,
+          };
+        },
+      };
+      // @a2a-js/sdk types sendMessageStream as AsyncGenerator, while custom
+      // transports may return a plain closable AsyncIterable without throw().
+      return {
+        stream: closableIterable as unknown as ReturnType<
+          Client['sendMessageStream']
+        >,
+        returnSpy,
+      };
+    };
+
+    it.each(['asyncGenerator', 'closableAsyncIterable'] as const)(
+      'calls return(undefined) on %s when sendMessageStream next() rejects',
+      async (kind) => {
+        const {stream, returnSpy} = createClosableStream({
+          kind,
+          rejectOnNext: true,
+        });
+        vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(stream);
+
+        const agent = new RemoteA2AAgent({
+          name: 'testAgent',
+          client: mockClient,
+        });
+
+        const events: AdkEvent[] = [];
+        for await (const event of agent.runAsync(createMockContext())) {
+          events.push(event);
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(events).toHaveLength(1);
+        expect(events[0].errorMessage).toContain('stream next boom');
+      },
+    );
+
+    it.each(['asyncGenerator', 'closableAsyncIterable'] as const)(
+      'calls return(undefined) on %s when afterRequestCallbacks throws',
+      async (kind) => {
+        const {stream, returnSpy} = createClosableStream({
+          kind,
+          rejectOnNext: false,
+        });
+        vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(stream);
+
+        const agent = new RemoteA2AAgent({
+          name: 'testAgent',
+          client: mockClient,
+          afterRequestCallbacks: [
+            async () => {
+              throw new Error('afterRequestCallback boom');
+            },
+          ],
+        });
+
+        const events: AdkEvent[] = [];
+        for await (const event of agent.runAsync(createMockContext())) {
+          events.push(event);
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(events).toHaveLength(1);
+        expect(events[0].errorMessage).toContain('afterRequestCallback boom');
+      },
+    );
+
+    it.each(['asyncGenerator', 'closableAsyncIterable'] as const)(
+      'calls return(undefined) on %s on early consumer break',
+      async (kind) => {
+        const {stream, returnSpy} = createClosableStream({
+          kind,
+          rejectOnNext: false,
+        });
+        vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(stream);
+
+        const agent = new RemoteA2AAgent({
+          name: 'testAgent',
+          client: mockClient,
+        });
+
+        const events: AdkEvent[] = [];
+        for await (const event of agent.runAsync(createMockContext())) {
+          events.push(event);
+          break;
+        }
+
+        expect(events).toHaveLength(1);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      },
+    );
+
+    it('yields an error event when clientFactory.createFromAgentCard resolves undefined', async () => {
+      const card: AgentCard = {
+        name: 'Remote',
+        description: 'test',
+        protocolVersion: '1.0',
+        defaultInputModes: [],
+        defaultOutputModes: [],
+        capabilities: {streaming: true},
+        skills: [],
+        url: 'https://example.com',
+        version: '1.0',
+      };
+      // Simulate an external factory resolving undefined despite the SDK
+      // Promise<Client> return signature.
+      vi.mocked(mockClientFactory.createFromAgentCard).mockResolvedValueOnce(
+        undefined as unknown as Client,
+      );
+
+      const agent = new RemoteA2AAgent({
+        name: 'missingClientAgent',
+        agentCard: card,
+        clientFactory: mockClientFactory,
+      });
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].errorMessage).toContain(
+        'A2A client is not initialized for agent missingClientAgent.',
+      );
+      expect(events[0].turnComplete).toBe(true);
+    });
+
+    it('skips message-less status updates, emits status messages and combined artifacts without duplicating chunks, and attaches task and context metadata', async () => {
+      const agent = new RemoteA2AAgent({
+        name: 'streamingRemoteAgent',
+        client: mockClient,
+      });
+      const streamEvents: A2AStreamEventData[] = [
+        {
+          kind: 'status-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          final: false,
+          status: {state: 'working'},
+        },
+        {
+          kind: 'status-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          final: false,
+          status: {
+            state: 'working',
+            message: {
+              kind: 'message',
+              messageId: 'status-msg-1',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'working status message'}],
+            },
+          },
+        },
+        {
+          kind: 'artifact-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          append: true,
+          lastChunk: false,
+          artifact: {
+            artifactId: 'artifact-stream-1',
+            parts: [{kind: 'text', text: 'Hello '}],
+          },
+        },
+        {
+          kind: 'artifact-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          append: true,
+          lastChunk: true,
+          artifact: {
+            artifactId: 'artifact-stream-1',
+            parts: [{kind: 'text', text: 'world'}],
+          },
+        },
+        {
+          kind: 'status-update',
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+          final: true,
+          status: {state: 'completed'},
+        },
+      ];
+      vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(
+        (async function* () {
+          for (const chunk of streamEvents) {
+            yield chunk;
+          }
+        })(),
+      );
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(4);
+      expect(
+        events.map((event) => ({
+          text: event.content?.parts?.[0]?.text,
+          partial: event.partial,
+          taskId: event.customMetadata?.[AdkMetadataKeys.TASK_ID],
+          contextId: event.customMetadata?.[AdkMetadataKeys.CONTEXT_ID],
+        })),
+      ).toEqual([
+        {
+          text: 'working status message',
+          partial: true,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+        {
+          text: 'Hello ',
+          partial: true,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+        {
+          text: 'world',
+          partial: true,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+        {
+          text: 'Hello world',
+          partial: false,
+          taskId: 'task-stream-1',
+          contextId: 'ctx-stream-1',
+        },
+      ]);
+    });
   });
 });

@@ -9,7 +9,9 @@ import {Content} from '@google/genai';
 import {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {LlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
+import type {BaseLlm} from '../models/base_llm.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BaseTool} from '../tools/base_tool.js';
@@ -24,6 +26,27 @@ export enum ContextCompactionTrigger {
   Manual = 'Manual',
   Auto = 'Auto',
   AgentControlled = 'AgentControlled',
+}
+
+/**
+ * A unique symbol to identify ADK plugin classes across bundle copies.
+ */
+const BASE_PLUGIN_SIGNATURE_SYMBOL = Symbol.for('google.adk.basePlugin');
+
+/**
+ * Type guard to check if an object is a {@link BasePlugin} instance (or a
+ * `BasePlugin` subclass prototype).
+ *
+ * @param obj The object to check.
+ * @returns True if the object carries the `BasePlugin` signature symbol.
+ */
+export function isBasePlugin(obj: unknown): obj is BasePlugin {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    BASE_PLUGIN_SIGNATURE_SYMBOL in obj &&
+    obj[BASE_PLUGIN_SIGNATURE_SYMBOL] === true
+  );
 }
 
 /**
@@ -151,9 +174,9 @@ export abstract class BasePlugin {
    *
    * @param _params.invocationContext The context for the entire invocation, containing
    *     session information, the root agent, etc.
-   * @returns An optional `Event` to be returned to the ADK. Returning a value
-   *     to halt execution of the runner and ends the runner with that event.
-   *     Return `undefined` to proceed normally.
+   * @returns An optional `Content` to be returned to the ADK. Returning a value
+   *     halts execution of the runner and ends the run with an event containing
+   *     that content. Return `undefined` to proceed normally.
    */
   async beforeRunCallback(_params: {
     invocationContext: InvocationContext;
@@ -183,10 +206,12 @@ export abstract class BasePlugin {
   }
 
   /**
-   * Callback executed after an ADK runner run has completed.
+   * Callback executed after successful completion, abort, or early iterator close.
    *
    * This is the final callback in the ADK lifecycle, suitable for cleanup,
-   * final logging, or reporting tasks.
+   * final logging, or reporting tasks. It is skipped when execution fails;
+   * {@link onRunErrorCallback} is called instead. Receiving this callback does
+   * not imply success: recognized cancellation still propagates to the caller.
    *
    * @param _params.invocationContext The context for the entire invocation.
    * @returns undefined
@@ -196,6 +221,30 @@ export abstract class BasePlugin {
   }): Promise<void> {
     return;
   }
+
+  /**
+   * Observes an error escaping an agent's execution or lifecycle callbacks.
+   *
+   * Notification-only: return values are ignored and callback failures are
+   * logged. The original execution error always propagates.
+   */
+  async onAgentErrorCallback(_params: {
+    agent: BaseAgent;
+    callbackContext: Context;
+    error: Error;
+  }): Promise<void> {}
+
+  /**
+   * Observes an error in the run lifecycle, including before/after-run callbacks.
+   *
+   * Notification-only: return values are ignored and callback failures are
+   * logged. The original execution error always propagates. A completion-hook
+   * failure during early iterator close is reported but does not prevent closing.
+   */
+  async onRunErrorCallback(_params: {
+    invocationContext: InvocationContext;
+    error: Error;
+  }): Promise<void> {}
 
   /**
    * Callback executed before an agent's primary logic is invoked.
@@ -219,14 +268,14 @@ export abstract class BasePlugin {
   /**
    * Callback executed after an agent's primary logic has completed.
    *
-   * This callback can be used to inspect, log, or modify the agent's final
-   * result before it is returned.
+   * This callback can be used to inspect, log, or append an additional event
+   * after the agent's execution completes.
    *
    * @param _params.agent The agent that has just run.
    * @param _params.callbackContext The context for the agent invocation.
-   * @returns An optional `Content` object. If a value is returned, it will
-   *     replace the agent's original result. Returning `undefined` uses the
-   *     original, unmodified result.
+   * @returns An optional `Content` object. If a value is returned, it will be
+   *     emitted as an additional event appended after the agent's execution.
+   *     Returning `undefined` emits no additional content event.
    */
   async afterAgentCallback(_params: {
     agent: BaseAgent;
@@ -285,8 +334,8 @@ export abstract class BasePlugin {
    *
    * @param _params.callbackContext The context for the current agent call.
    * @param _params.llmRequest The prepared request object to be sent to the model.
-   * @returns An optional value. The interpretation of a non-`undefined`
-   *     trigger an early exit and returns the response immediately. Returning
+   * @returns An optional `LlmResponse`. Returning a non-`undefined` value
+   *     triggers an early exit and returns that response immediately. Returning
    *     `undefined` allows the LLM request to proceed normally.
    */
   async beforeModelCallback(_params: {
@@ -295,6 +344,37 @@ export abstract class BasePlugin {
   }): Promise<LlmResponse | undefined> {
     return;
   }
+
+  /**
+   * Resolves a replacement {@link BaseLlm} instance for an LLM invocation
+   * before `LLMRegistry.newLlm` constructs a live model.
+   *
+   * Must be idempotent: callers invoke this during request preprocessing as
+   * well as model execution, so implementations must not advance per-call
+   * state on resolution. When `agent.model` is already a concrete `BaseLlm`
+   * instance, request processors still inspect that configured instance for
+   * model capabilities (such as `useInteractionsApi` and Vertex output-schema
+   * support) while using the override's `model` name and `generateContentAsync`.
+   *
+   * @internal
+   */
+  resolveModelOverride?(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): BaseLlm | undefined | Promise<BaseLlm | undefined>;
+
+  /**
+   * Notifies plugins immediately before `BaseLlm.generateContentAsync` is
+   * called, after all plugin and agent `beforeModelCallback` handlers complete
+   * without short-circuiting.
+   *
+   * @internal
+   */
+  beforeModelCall?(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): void | Promise<void>;
 
   /**
    * Callback executed after a response is received from the model.
@@ -316,7 +396,7 @@ export abstract class BasePlugin {
   }
 
   /**
-   * Callback executed when a model call encounters an error.
+   * Callback executed when a model call encounters an `Error`.
    *
    * This callback provides an opportunity to handle model errors gracefully,
    * potentially providing alternative responses or recovery mechanisms.
@@ -324,10 +404,11 @@ export abstract class BasePlugin {
    * @param _params.callbackContext The context for the current agent call.
    * @param _params.llmRequest The request that was sent to the model when the error
    *     occurred.
-   * @param _params.error The exception that was raised during model execution.
-   * @returns An optional LlmResponse. If an LlmResponse is returned, it will be
-   *     used instead of propagating the error. Returning `undefined` allows
-   *     the original error to be raised.
+   * @param _params.error The `Error` instance thrown during model execution.
+   * @returns An optional `LlmResponse`. If an `LlmResponse` is returned, it
+   *     will be used instead of the default error response. Returning
+   *     `undefined` causes an error response/event with `errorCode` and
+   *     `errorMessage` derived from `error` to be yielded.
    */
   async onModelErrorCallback(_params: {
     callbackContext: Context;
@@ -398,10 +479,10 @@ export abstract class BasePlugin {
    * modifying the arguments before they are passed to the tool.
    *
    * @param _params.tool The tool instance that is about to be executed.
-   * @param _params.toolArgs The dictionary of arguments to be used for invoking the
+   * @param _params.toolArgs The record of arguments to be used for invoking the
    *     tool.
    * @param _params.toolContext The context specific to the tool execution.
-   * @returns An optional dictionary. If a dictionary is returned, it will stop
+   * @returns An optional record. If a record is returned, it will stop
    *     the tool execution and return this response immediately. Returning
    *     `undefined` uses the original, unmodified arguments.
    */
@@ -422,8 +503,8 @@ export abstract class BasePlugin {
    * @param _params.tool The tool instance that has just been executed.
    * @param _params.toolArgs The original arguments that were passed to the tool.
    * @param _params.toolContext The context specific to the tool execution.
-   * @param _params.result The dictionary returned by the tool invocation.
-   * @returns An optional dictionary. If a dictionary is returned, it will
+   * @param _params.result The record returned by the tool invocation.
+   * @returns An optional record. If a record is returned, it will
    *     **replace** the original result from the tool. This allows for
    *     post-processing or altering tool outputs. Returning `undefined` uses
    *     the original, unmodified result.
@@ -438,17 +519,8 @@ export abstract class BasePlugin {
   }
 
   /**
-   * Callback executed when a tool call encounters an error.
-    tool: BaseTool;
-    toolArgs: Record<string, unknown>;
-    toolContext: Context;
-    result: Record<string, unknown>;
-  }): Promise<Record<string, unknown> | undefined> {
-    return;
-  }
-
-  /**
-   * Callback executed when a tool call encounters an error.
+   * Callback executed when a tool call encounters an `Error` or cannot be
+   * resolved.
    *
    * This callback provides an opportunity to handle tool errors gracefully,
    * potentially providing alternative responses or recovery mechanisms.
@@ -456,10 +528,13 @@ export abstract class BasePlugin {
    * @param _params.tool The tool instance that encountered an error.
    * @param _params.toolArgs The arguments that were passed to the tool.
    * @param _params.toolContext The context specific to the tool execution.
-   * @param _params.error The exception that was raised during tool execution.
+   * @param _params.error The `Error` that was raised during tool resolution or
+   *     execution.
    * @returns An optional dictionary. If a dictionary is returned, it will be
-   *     used as the tool response instead of propagating the error. Returning
-   *     `undefined` allows the original error to be raised.
+   *     used as the tool response instead of the default error response.
+   *     Returning `undefined` causes `{error: error.message}` to be returned as
+   *     the tool response (unlike adk-python, which re-raises). Non-`Error`
+   *     throwables bypass this callback and become `{error: thrownValue}`.
    */
   async onToolErrorCallback(_params: {
     tool: BaseTool;
@@ -470,3 +545,14 @@ export abstract class BasePlugin {
     return;
   }
 }
+
+// Attach the signature as a non-enumerable getter on the prototype instead of
+// declaring a private or unique-symbol member on the class so structural
+// `implements BasePlugin` classes and cross-copy types remain assignable.
+Object.defineProperty(BasePlugin.prototype, BASE_PLUGIN_SIGNATURE_SYMBOL, {
+  get(): true {
+    return true;
+  },
+  enumerable: false,
+  configurable: true,
+});

@@ -6,6 +6,8 @@
 
 import {OpenAPIV3} from 'openapi-types';
 
+import {isJsonObject} from '../utils/json_utils.js';
+
 type Oauth2Flow = OpenAPIV3.OAuth2SecurityScheme['flows'];
 
 /**
@@ -24,11 +26,19 @@ export interface OpenIdConnectWithConfig
 }
 
 /**
- * AuthSchemes contains SecuritySchemes from OpenAPI 3.0 and an extra flattened
- * OpenIdConnectWithConfig.
+ * OAuth2 scheme that incorporates auto-discovery for endpoints.
+ */
+export interface ExtendedOAuth2 extends OpenAPIV3.OAuth2SecurityScheme {
+  /** Issuer URL used for OAuth2 metadata auto-discovery. */
+  issuerUrl?: string;
+}
+
+/**
+ * AuthSchemes contains SecuritySchemes from OpenAPI 3.0, an extra flattened
+ * {@link OpenIdConnectWithConfig}, and {@link ExtendedOAuth2}.
  */
 export type AuthScheme =
-  OpenAPIV3.SecuritySchemeObject | OpenIdConnectWithConfig;
+  OpenAPIV3.SecuritySchemeObject | OpenIdConnectWithConfig | ExtendedOAuth2;
 
 /**
  * The OpenAPI security scheme types an {@link AuthScheme} can declare.
@@ -42,6 +52,23 @@ export enum AuthSchemeType {
   HTTP = 'http',
   OAUTH2 = 'oauth2',
   OPEN_ID_CONNECT = 'openIdConnect',
+}
+
+/**
+ * Type guard to check if a value is an {@link OpenIdConnectWithConfig}.
+ */
+export function isOpenIdConnectWithConfig(
+  authScheme: unknown,
+): authScheme is OpenIdConnectWithConfig {
+  return (
+    isJsonObject(authScheme) &&
+    Object.hasOwn(authScheme, 'type') &&
+    authScheme['type'] === AuthSchemeType.OPEN_ID_CONNECT &&
+    Object.hasOwn(authScheme, 'authorizationEndpoint') &&
+    typeof authScheme['authorizationEndpoint'] === 'string' &&
+    Object.hasOwn(authScheme, 'tokenEndpoint') &&
+    typeof authScheme['tokenEndpoint'] === 'string'
+  );
 }
 
 /**

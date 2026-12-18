@@ -5,10 +5,16 @@
  */
 
 import {FunctionDeclaration, Schema} from '@google/genai';
+import {AuthCredential} from '../../auth/auth_credential.js';
+import {AuthScheme} from '../../auth/auth_schemes.js';
 import {experimental} from '../../utils/experimental.js';
 import {logger} from '../../utils/logger.js';
 import {BaseTool, BaseToolParams, RunAsyncToolRequest} from '../base_tool.js';
+import {ToolAuthHandler} from '../openapi_tool/openapi_spec_parser/tool_auth_handler.js';
 import {RestApiTool} from '../openapi_tool/rest_api_tool.js';
+
+/** The request field that carries the end-user credential. */
+const DYNAMIC_AUTH_CONFIG_FIELD = 'dynamicAuthConfig';
 
 /** Options for {@link IntegrationConnectorTool}. */
 export interface IntegrationConnectorToolOptions extends BaseToolParams {
@@ -26,6 +32,10 @@ export interface IntegrationConnectorToolOptions extends BaseToolParams {
   action?: string;
   /** The underlying {@link RestApiTool} that executes the HTTP request. */
   restApiTool: RestApiTool;
+  /** The authentication scheme for dynamic end-user credentials, if any. */
+  authScheme?: AuthScheme;
+  /** The authentication credential for dynamic end-user credentials, if any. */
+  authCredential?: AuthCredential;
 }
 
 /**
@@ -40,9 +50,7 @@ export class IntegrationConnectorTool extends BaseTool {
    * excludes from the function declaration shown to the model.
    */
   static readonly EXCLUDE_FIELDS: readonly string[] = Object.freeze([
-    'connection_name',
     'connectionName',
-    'service_name',
     'serviceName',
     'host',
     'entity',
@@ -55,13 +63,10 @@ export class IntegrationConnectorTool extends BaseTool {
    * `required` list in the function declaration shown to the model.
    */
   static readonly OPTIONAL_FIELDS: readonly string[] = Object.freeze([
-    'page_size',
     'pageSize',
-    'page_token',
     'pageToken',
-    'filter',
-    'filter_clause',
     'filterClause',
+    'sortByColumns',
   ]);
 
   readonly connectionName: string;
@@ -71,6 +76,8 @@ export class IntegrationConnectorTool extends BaseTool {
   readonly operation: string;
   readonly action: string;
   readonly restApiTool: RestApiTool;
+  readonly authScheme?: AuthScheme;
+  readonly authCredential?: AuthCredential;
 
   constructor(options: IntegrationConnectorToolOptions) {
     super(options);
@@ -81,6 +88,8 @@ export class IntegrationConnectorTool extends BaseTool {
     this.operation = options.operation ?? '';
     this.action = options.action ?? '';
     this.restApiTool = options.restApiTool;
+    this.authScheme = options.authScheme;
+    this.authCredential = options.authCredential;
   }
 
   /**
@@ -100,12 +109,14 @@ export class IntegrationConnectorTool extends BaseTool {
         for (const field of IntegrationConnectorTool.EXCLUDE_FIELDS) {
           delete properties[field];
         }
+        delete properties[DYNAMIC_AUTH_CONFIG_FIELD];
         parameters.properties = properties;
       }
       if (rawParameters.required) {
         parameters.required = rawParameters.required.filter(
           (field) =>
             !IntegrationConnectorTool.EXCLUDE_FIELDS.includes(field) &&
+            field !== DYNAMIC_AUTH_CONFIG_FIELD &&
             !IntegrationConnectorTool.OPTIONAL_FIELDS.includes(field),
         );
       }
@@ -123,12 +134,23 @@ export class IntegrationConnectorTool extends BaseTool {
    * {@link RestApiTool}.
    */
   @experimental
-  override runAsync(request: RunAsyncToolRequest): Promise<unknown> {
+  override async runAsync(request: RunAsyncToolRequest): Promise<unknown> {
+    const toolAuthHandler = ToolAuthHandler.fromToolContext(
+      request.toolContext,
+      this.authScheme,
+      this.authCredential,
+    );
+    const authResult = await toolAuthHandler.prepareAuthCredentials();
+    if (authResult.state === 'pending') {
+      return {
+        pending: true,
+        message: 'Needs your authorization to access your data.',
+      };
+    }
+
     const updatedArgs: Record<string, unknown> = {
       ...request.args,
-      connection_name: this.connectionName,
       connectionName: this.connectionName,
-      service_name: this.connectionServiceName,
       serviceName: this.connectionServiceName,
       host: this.connectionHost,
     };
@@ -141,10 +163,26 @@ export class IntegrationConnectorTool extends BaseTool {
     if (this.action) {
       updatedArgs['action'] = this.action;
     }
+    if (authResult.authCredential) {
+      const token = prepareDynamicEuc(authResult.authCredential);
+      if (!token) {
+        return {
+          error: 'The resolved end-user credential has no access token.',
+        };
+      }
+      updatedArgs[DYNAMIC_AUTH_CONFIG_FIELD] = {
+        'oauth2_auth_code_flow.access_token': token,
+      };
+    }
     logger.debug(`Running tool: ${this.name}`);
     return this.restApiTool.runAsync({
       args: updatedArgs,
       toolContext: request.toolContext,
     });
   }
+}
+
+/** Returns the end-user access token from an HTTP credential, if it has one. */
+function prepareDynamicEuc(authCredential: AuthCredential): string | undefined {
+  return authCredential.http?.credentials?.token;
 }

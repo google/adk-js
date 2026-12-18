@@ -4,26 +4,34 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {loadDotenvForAgent, walkToRootUntilFound} from '@google/adk';
+import {
+  InputValidationError,
+  loadDotenvForAgent,
+  walkToRootUntilFound,
+} from '@google/adk';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {ADK_DISABLE_LOAD_DOTENV_ENV_VAR} from '../../../src/cli/utils/envs.js';
 import {logger} from '../../../src/utils/logger.js';
 
 describe('cli/utils/envs', () => {
   let tempDir: string;
 
   beforeEach(() => {
+    vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, undefined);
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-envs-test-'));
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     fs.rmSync(tempDir, {recursive: true, force: true});
     delete process.env['ADK_TEST_ENV_KEY_1'];
     delete process.env['ADK_TEST_ENV_KEY_2'];
     delete process.env['ADK_TEST_ENV_QUOTED'];
     delete process.env['ADK_TEST_ENV_SINGLE'];
+    delete process.env['ADK_TEST_OUTSIDE_SECRET'];
   });
 
   describe('walkToRootUntilFound', () => {
@@ -160,6 +168,136 @@ describe('cli/utils/envs', () => {
       expect(infoMessages).toEqual([
         ['No .nonexistent_adk_env_file_xyz file found for missing_agent'],
       ]);
+    });
+  });
+
+  describe('loadDotenvForAgent input validation', () => {
+    let parentDir: string;
+
+    beforeEach(() => {
+      parentDir = path.join(tempDir, 'parent');
+      fs.mkdirSync(path.join(parentDir, 'valid_agent'), {recursive: true});
+      fs.mkdirSync(path.join(tempDir, 'outside'), {recursive: true});
+      fs.writeFileSync(
+        path.join(tempDir, '.env'),
+        'ADK_TEST_OUTSIDE_SECRET=root\n',
+      );
+      fs.writeFileSync(
+        path.join(tempDir, 'outside', '.env'),
+        'ADK_TEST_OUTSIDE_SECRET=outside\n',
+      );
+    });
+
+    it.each([
+      '',
+      '.',
+      '..',
+      '../outside',
+      '../../etc',
+      'sub/nested',
+      'sub\\nested',
+      'C:evil',
+      'bad\x00name',
+    ])('rejects agentName %j when agentParentFolder is given', (agentName) => {
+      expect(() => loadDotenvForAgent(agentName, parentDir)).toThrow(
+        InputValidationError,
+      );
+      expect(process.env['ADK_TEST_OUTSIDE_SECRET']).toBeUndefined();
+    });
+
+    it.each([
+      '',
+      '.',
+      '..',
+      '../outside/agent.ts',
+      'foo/../../outside',
+      'bad\x00name',
+    ])(
+      'rejects agentName %j when agentParentFolder is omitted',
+      (agentName) => {
+        expect(() => loadDotenvForAgent(agentName)).toThrow(
+          InputValidationError,
+        );
+        expect(process.env['ADK_TEST_OUTSIDE_SECRET']).toBeUndefined();
+      },
+    );
+
+    it.each(['', '.', '..', '../.env', 'sub/.env', 'sub\\.env', '.env\x00'])(
+      'rejects filename %j',
+      (filename) => {
+        expect(() =>
+          loadDotenvForAgent('valid_agent', parentDir, filename),
+        ).toThrow(InputValidationError);
+        expect(process.env['ADK_TEST_OUTSIDE_SECRET']).toBeUndefined();
+      },
+    );
+
+    it.each(['', 'bad\x00dir'])(
+      'rejects agentParentFolder %j',
+      (agentParentFolder) => {
+        expect(() =>
+          loadDotenvForAgent('valid_agent', agentParentFolder),
+        ).toThrow(InputValidationError);
+        expect(process.env['ADK_TEST_OUTSIDE_SECRET']).toBeUndefined();
+      },
+    );
+
+    it('accepts an agentName that starts with two dots', () => {
+      fs.mkdirSync(path.join(parentDir, '..hidden_agent'));
+      fs.writeFileSync(
+        path.join(parentDir, '..hidden_agent', '.env'),
+        'ADK_TEST_ENV_KEY_1=hidden\n',
+      );
+
+      loadDotenvForAgent('..hidden_agent', parentDir);
+
+      expect(process.env['ADK_TEST_ENV_KEY_1']).toBe('hidden');
+    });
+  });
+
+  describe('ADK_DISABLE_LOAD_DOTENV', () => {
+    beforeEach(() => {
+      const agentDir = path.join(tempDir, 'testAgent');
+      fs.mkdirSync(agentDir, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, '.env'),
+        'ADK_TEST_ENV_KEY_1=loaded_value\n',
+      );
+    });
+
+    it('skips loading .env and logs a skip message when ADK_DISABLE_LOAD_DOTENV is enabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+      const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+
+      try {
+        loadDotenvForAgent('testAgent', tempDir);
+
+        expect(process.env['ADK_TEST_ENV_KEY_1']).toBeUndefined();
+        expect(infoSpy).toHaveBeenCalledWith(
+          `Skipping .env loading because ${ADK_DISABLE_LOAD_DOTENV_ENV_VAR} is enabled.`,
+        );
+      } finally {
+        infoSpy.mockRestore();
+      }
+    });
+
+    it('loads .env when ADK_DISABLE_LOAD_DOTENV is disabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '0');
+
+      loadDotenvForAgent('testAgent', tempDir);
+
+      expect(process.env['ADK_TEST_ENV_KEY_1']).toBe('loaded_value');
+    });
+
+    it('still validates agentName and filename when ADK_DISABLE_LOAD_DOTENV is enabled', () => {
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+
+      expect(() => loadDotenvForAgent('../outside', tempDir)).toThrow(
+        InputValidationError,
+      );
+      expect(() =>
+        loadDotenvForAgent('validAgent', tempDir, '../.env'),
+      ).toThrow(InputValidationError);
     });
   });
 });

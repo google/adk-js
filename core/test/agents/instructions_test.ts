@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {InvocationContext, ReadonlyContext} from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
-import {injectSessionState} from '../../src/agents/instructions.js';
+import {
+  injectSessionState,
+  InvocationContext,
+  ReadonlyContext,
+} from '@google/adk';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 /**
  * Builds a minimal ReadonlyContext backed by a plain-object invocation context.
@@ -68,6 +71,14 @@ describe('injectSessionState', () => {
     expect(await injectSessionState('count={count}', ctx)).toBe('count=42');
   });
 
+  it('replaces {key} with empty string when session state value is null or undefined', async () => {
+    const ctx = makeContext({nullKey: null, undefinedKey: undefined});
+    expect(await injectSessionState('Value: {nullKey}', ctx)).toBe('Value: ');
+    expect(await injectSessionState('Value: {undefinedKey}', ctx)).toBe(
+      'Value: ',
+    );
+  });
+
   it('replaces optional {key?} with value when key exists', async () => {
     const ctx = makeContext({title: 'Dr.'});
     expect(await injectSessionState('Hello {title?} Smith', ctx)).toBe(
@@ -87,6 +98,28 @@ describe('injectSessionState', () => {
     await expect(injectSessionState('Hello {missing}', ctx)).rejects.toThrow(
       'Context variable not found: `missing`',
     );
+  });
+
+  // In-memory and database sessions hand over state as a plain object, so it
+  // inherits these names from Object.prototype.
+  it.each(['toString', 'constructor', 'valueOf', 'hasOwnProperty'])(
+    'throws for {%s} when state has no such key',
+    async (key) => {
+      const ctx = makeContext({});
+      await expect(injectSessionState(`A {${key}} B`, ctx)).rejects.toThrow(
+        `Context variable not found: \`${key}\``,
+      );
+    },
+  );
+
+  it('replaces optional {toString?} with empty string when not in state', async () => {
+    const ctx = makeContext({});
+    expect(await injectSessionState('A {toString?} B', ctx)).toBe('A  B');
+  });
+
+  it('replaces {toString} when state has its own toString key', async () => {
+    const ctx = makeContext({toString: 'mine'});
+    expect(await injectSessionState('A {toString} B', ctx)).toBe('A mine B');
   });
 
   it('treats {{double_brace}} as a placeholder, replacing inner key from state', async () => {
@@ -221,6 +254,20 @@ describe('injectSessionState', () => {
       ).rejects.toThrow('Artifact missing.txt not found.');
     });
 
+    it('throws when artifact name is empty', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue(null),
+      };
+
+      const ctx = makeContext({}, mockArtifactService);
+      await expect(
+        injectSessionState('The artifact content is: {artifact.}', ctx),
+      ).rejects.toThrow('Artifact  not found.');
+      expect(mockArtifactService.loadArtifact).toHaveBeenCalledWith({
+        filename: '',
+      });
+    });
+
     it('resolves missing optional artifact to empty string', async () => {
       const mockArtifactService = {
         loadArtifact: vi.fn().mockResolvedValue(null),
@@ -331,16 +378,170 @@ describe('injectSessionState', () => {
     );
   });
 
-  it('serializes non-text Part artifact object to JSON string', async () => {
+  it('formats supported inline media artifacts as binary placeholders', async () => {
     const mockArtifactService = {
       loadArtifact: vi.fn().mockResolvedValue({
-        inlineData: {mimeType: 'text/plain', data: 'abc'},
+        inlineData: {mimeType: 'image/png', data: 'abc'},
       }),
     };
     const ctx = makeContext({}, mockArtifactService);
-    expect(await injectSessionState('Data: {artifact.data.bin}', ctx)).toBe(
-      'Data: {"inlineData":{"mimeType":"text/plain","data":"abc"}}',
+    expect(await injectSessionState('Data: {artifact.chart.png}', ctx)).toBe(
+      'Data: [Binary artifact: chart.png, type: image/png, size: 0.0 KB. Content cannot be displayed inline.]',
     );
+  });
+
+  it('formats inline PDF artifacts as binary placeholders', async () => {
+    const mockArtifactService = {
+      loadArtifact: vi.fn().mockResolvedValue({
+        inlineData: {mimeType: 'application/pdf', data: 'JVBERi0xLjQ='},
+      }),
+    };
+    const ctx = makeContext({}, mockArtifactService);
+    expect(await injectSessionState('Document: {artifact.doc.pdf}', ctx)).toBe(
+      'Document: [Binary artifact: doc.pdf, type: application/pdf, size: 0.0 KB. Content cannot be displayed inline.]',
+    );
+  });
+
+  it('formats fileData artifacts as text placeholders', async () => {
+    const mockArtifactService = {
+      loadArtifact: vi.fn().mockResolvedValue({
+        fileData: {
+          fileUri: 'gs://bucket/contract.pdf',
+          mimeType: 'application/pdf',
+        },
+      }),
+    };
+    const ctx = makeContext({}, mockArtifactService);
+    expect(
+      await injectSessionState('Document: {artifact.contract.pdf}', ctx),
+    ).toBe(
+      'Document: [Artifact: contract.pdf, uri: gs://bucket/contract.pdf, type: application/pdf.]',
+    );
+  });
+
+  it('serializes custom non-text Part artifact object to JSON string', async () => {
+    const mockArtifactService = {
+      loadArtifact: vi.fn().mockResolvedValue({
+        executableCode: {code: 'print(42)', language: 'PYTHON'},
+      }),
+    };
+    const ctx = makeContext({}, mockArtifactService);
+    expect(await injectSessionState('Data: {artifact.code}', ctx)).toBe(
+      'Data: {"executableCode":{"code":"print(42)","language":"PYTHON"}}',
+    );
+  });
+
+  describe('inlineData artifacts', () => {
+    // Base64 of 'Buy milk.' and of the bytes 00 01 02 03.
+    const textArtifact = {
+      inlineData: {mimeType: 'text/plain', data: 'QnV5IG1pbGsu'},
+    };
+    const binaryArtifact = {
+      inlineData: {mimeType: 'application/octet-stream', data: 'AAECAw=='},
+    };
+    const binaryPlaceholder =
+      '[Binary artifact: notes, type: application/octet-stream, size: 0.0 KB. Content cannot be displayed inline.]';
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('injects the decoded text of a text artifact', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue(textArtifact),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        'Notes: Buy milk.',
+      );
+    });
+
+    it('injects a placeholder for a binary artifact', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue(binaryArtifact),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        `Notes: ${binaryPlaceholder}`,
+      );
+    });
+
+    // 1484 bytes encode to 1980 base64 characters, the last one padding.
+    // Counting the padding as data gives 1485 bytes, which rounds to 1.5 KB.
+    it('reports the decoded size of a binary artifact', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue({
+          inlineData: {
+            mimeType: 'application/octet-stream',
+            data: Buffer.alloc(1484).toString('base64'),
+          },
+        }),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(
+        await injectSessionState('Notes: {artifact.notes}', ctx),
+      ).toContain('size: 1.4 KB');
+    });
+
+    it('does not need Buffer in a browser', async () => {
+      vi.stubGlobal('window', {atob: globalThis.atob.bind(globalThis)});
+      vi.stubGlobal('Buffer', undefined);
+      const mockArtifactService = {
+        loadArtifact: vi
+          .fn()
+          .mockResolvedValueOnce(textArtifact)
+          .mockResolvedValueOnce(binaryArtifact),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        'Notes: Buy milk.',
+      );
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        `Notes: ${binaryPlaceholder}`,
+      );
+    });
+
+    // 'Pz8_' is '???' in URL-safe base64. Node's Buffer reads it, atob does not.
+    it('reads URL-safe base64 in a browser', async () => {
+      vi.stubGlobal('window', {atob: globalThis.atob.bind(globalThis)});
+      vi.stubGlobal('Buffer', undefined);
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue({
+          inlineData: {mimeType: 'text/plain', data: 'Pz8_'},
+        }),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        'Notes: ???',
+      );
+    });
+
+    it('injects empty string for 0-byte text artifact', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue({
+          inlineData: {mimeType: 'text/plain', data: ''},
+        }),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.empty.txt}', ctx)).toBe(
+        'Notes: ',
+      );
+    });
+
+    it('normalizes mixed-case text MIME types with parameters', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue({
+          inlineData: {
+            mimeType: 'Text/Plain; charset=UTF-8',
+            data: 'QnV5IG1pbGsu',
+          },
+        }),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        'Notes: Buy milk.',
+      );
+    });
   });
 
   describe('workflow field placeholders', () => {
@@ -435,5 +636,46 @@ describe('injectSessionState', () => {
         await injectSessionState('{tone}: <City.city from lookup> now', ctx),
       ).toBe('formal: Rome now');
     });
+
+    it('does not resolve inherited Object.prototype properties on workflow input or outputsByNode', async () => {
+      const ctx = makeContext({}, undefined, {
+        input: {city: 'Paris'},
+        outputsByNode: {node: {city: 'Rome'}},
+      });
+
+      expect(await injectSessionState('A {Class.toString} B', ctx)).toBe(
+        'A {Class.toString} B',
+      );
+      expect(
+        await injectSessionState('A <Class.toString from node> B', ctx),
+      ).toBe('A <Class.toString from node> B');
+      expect(
+        await injectSessionState('A <Class.name from constructor> B', ctx),
+      ).toBe('A <Class.name from constructor> B');
+    });
+  });
+
+  describe('internal state key isolation', () => {
+    it.each([
+      '{__adk_internal_secret}',
+      '{__adk_internal_secret?}',
+      '{app:__adk_internal_secret}',
+      '{user:__adk_internal_secret}',
+      '{temp:__adk_internal_secret}',
+    ])(
+      'leaves internal state placeholder %s untouched even when present in state',
+      async (placeholder) => {
+        const ctx = makeContext({
+          __adk_internal_secret: 'top-secret',
+          'app:__adk_internal_secret': 'top-secret',
+          'user:__adk_internal_secret': 'top-secret',
+          'temp:__adk_internal_secret': 'top-secret',
+        });
+
+        expect(await injectSessionState(`Value: ${placeholder}`, ctx)).toBe(
+          `Value: ${placeholder}`,
+        );
+      },
+    );
   });
 });

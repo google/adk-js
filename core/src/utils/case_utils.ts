@@ -14,14 +14,22 @@ export function camelCaseKeys(val: unknown): unknown {
   if (Array.isArray(val)) {
     return val.map(camelCaseKeys);
   }
-  if (val !== null && typeof val === 'object' && val.constructor === Object) {
-    const obj = val as Record<string, unknown>;
-    const newObj: Record<string, unknown> = {};
-    for (const key of Object.keys(obj)) {
-      const camelKey = key.replace(/_([a-z])/g, (_, g) => g.toUpperCase());
-      newObj[camelKey] = camelCaseKeys(obj[key]);
+  if (val !== null && typeof val === 'object') {
+    const proto = Object.getPrototypeOf(val);
+    if (proto === Object.prototype || proto === null) {
+      const obj = val as Record<string, unknown>;
+      const newObj: Record<string, unknown> = {};
+      for (const key of Object.keys(obj)) {
+        const camelKey = key.replace(/_([a-z])/g, (_, g) => g.toUpperCase());
+        Object.defineProperty(newObj, camelKey, {
+          value: camelCaseKeys(obj[key]),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      return newObj;
     }
-    return newObj;
   }
   return val;
 }

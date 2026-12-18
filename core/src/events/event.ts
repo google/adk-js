@@ -8,7 +8,7 @@ import {FunctionCall, FunctionResponse} from '@google/genai';
 
 import {LlmResponse} from '../models/llm_response.js';
 
-import {randomUUID} from '../utils/env_aware_utils.js';
+import {newId, newIdOr} from '../utils/id_provider.js';
 import {toCamelCase, toSnakeCase} from '../utils/object_notation_utils.js';
 import {createEventActions, EventActions} from './event_actions.js';
 
@@ -65,22 +65,15 @@ export interface NodeInfo {
   messageAsOutput?: boolean;
 }
 
+// BEGIN_GENERATED_CODE: Event
+// Do not edit, code generation overwrites it.
 /**
  * Represents an event in a conversation between agents and users.
-
-  It is used to store the content of the conversation, as well as the actions
-  taken by the agents like function calls, etc.
+ *
+ * It is used to store the content of the conversation, as well as the actions
+ * taken by the agents like function calls, etc.
  */
 export interface Event extends LlmResponse {
-  /**
-   * Signature brand identifying this object as an ADK {@link Event}.
-   *
-   * Set by {@link createEvent} and checked by `isEvent`. Optional because
-   * events are also reconstructed from storage/session payloads, where the
-   * (non-serializable) brand is absent.
-   */
-  readonly [EVENT_SIGNATURE_SYMBOL]?: true;
-
   /**
    * The unique identifier of the event.
    * Do not assign the ID. It will be assigned by the session.
@@ -125,6 +118,16 @@ export interface Event extends LlmResponse {
    * The timestamp of the event.
    */
   timestamp: number;
+  // END_GENERATED_CODE: Event
+
+  /**
+   * Signature brand identifying this object as an ADK {@link Event}.
+   *
+   * Set by {@link createEvent} and checked by `isEvent`. Optional because
+   * events are also reconstructed from storage/session payloads, where the
+   * (non-serializable) brand is absent.
+   */
+  readonly [EVENT_SIGNATURE_SYMBOL]?: true;
 
   /**
    * Workflow: the structured output produced by the emitting node, if any.
@@ -222,7 +225,7 @@ export function getFunctionCalls(event: Event): FunctionCall[] {
 export const AF_FUNCTION_CALL_ID_PREFIX = 'adk-';
 
 export function generateClientFunctionCallId(): string {
-  return `${AF_FUNCTION_CALL_ID_PREFIX}${randomUUID()}`;
+  return `${AF_FUNCTION_CALL_ID_PREFIX}${newId()}`;
 }
 
 /**
@@ -253,6 +256,16 @@ export function getFunctionResponses(event: Event): FunctionResponse[] {
   }
 
   return funcResponses;
+}
+
+/**
+ * Returns whether `event` is a user-authored event without content parts, such
+ * as a `stateDelta`-only resume marker.
+ *
+ * @internal
+ */
+export function isContentlessUserEvent(event: Event): boolean {
+  return event.author === 'user' && !event.content?.parts?.length;
 }
 
 /**
@@ -352,8 +365,15 @@ export function isEvent(obj: unknown): obj is Event {
 
 /**
  * Generates a new unique ID for the event.
+ *
+ * The ID comes from the provider set with `setIdProvider`, or is 8 random
+ * alphanumeric characters when none is set.
  */
 export function createNewEventId(): string {
+  return newIdOr(createRandomEventId);
+}
+
+function createRandomEventId(): string {
   let id = '';
 
   for (let i = 0; i < 8; i++) {
@@ -383,6 +403,8 @@ const PRESERVE_KEYS_CAMEL_CASE = [
   'customMetadata',
   'content.parts.functionCall.args',
   'content.parts.functionResponse.response',
+  'actions.compaction.compactedContent.parts.functionCall.args',
+  'actions.compaction.compactedContent.parts.functionResponse.response',
   // Workflow: arbitrary node output, emitted route(s), and checkpointed node
   // state carry user-defined keys that must survive round-trips verbatim (a
   // node's original input is stashed under `actions.agentState` for HITL
@@ -390,6 +412,7 @@ const PRESERVE_KEYS_CAMEL_CASE = [
   'output',
   'route',
   'actions.agentState',
+  'actions.setModelResponse',
 ];
 
 /**
@@ -409,11 +432,14 @@ const PRESERVE_KEYS_SNAKE_CASE = [
   'custom_metadata',
   'content.parts.function_call.args',
   'content.parts.function_response.response',
+  'actions.compaction.compacted_content.parts.function_call.args',
+  'actions.compaction.compacted_content.parts.function_response.response',
   // Workflow: arbitrary node output, emitted route(s), and checkpointed node
   // state (see the camelCase list above).
   'output',
   'route',
   'actions.agent_state',
+  'actions.set_model_response',
 ];
 
 /**

@@ -10,33 +10,47 @@ import {
   ExecutionEventBus,
   RequestContext,
 } from '@a2a-js/sdk/server';
+import type {Content} from '@google/genai';
 import {RunConfig} from '../agents/run_config.js';
 import {Event as AdkEvent} from '../events/event.js';
 import {isRunner, Runner, RunnerConfig} from '../runner/runner.js';
-import {BaseSessionService} from '../sessions/base_session_service.js';
-import {Session} from '../sessions/session.js';
-import {randomUUID} from '../utils/env_aware_utils.js';
+import {Aclosing} from '../utils/context_utils.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   createTask,
-  createTaskArtifactUpdateEvent,
   createTaskFailedEvent,
   createTaskWorkingEvent,
+  isTaskArtifactUpdateEvent,
 } from './a2a_event.js';
+import {
+  type AdkEventToA2AEventsConverter,
+  convertEventToA2AEvents,
+} from './event_converter_utils.js';
 import {
   getFinalTaskStatusUpdate,
   getUnansweredRequestEvent,
 } from './event_processor_utils.js';
 import {createExecutorContext, ExecutorContext} from './executor_context.js';
+import {getA2ASessionMetadata} from './metadata_converter_utils.js';
 import {
-  getA2AEventMetadata,
-  getA2ASessionMetadata,
-} from './metadata_converter_utils.js';
-import {toA2AParts, toGenAIContent} from './part_converter_utils.js';
-import {getA2aRequestMetadata} from './request_metadata.js';
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  toA2APart,
+  toGenAIPart,
+} from './part_converter_utils.js';
+import {
+  type A2ARequestToAgentRunRequestConverter,
+  type AgentRunRequest,
+  convertA2ARequestToAgentRunRequest,
+  resolveA2aUserId,
+} from './request_converter_utils.js';
 
 /**
  * Represents a runner or a configuration for a runner.
+ *
+ * The executor resolves it one time, on the first request, and reuses the
+ * resulting runner: a function is called one time, not one time per request.
  */
 export type RunnerOrRunnerConfig =
   | Runner
@@ -53,7 +67,9 @@ export type BeforeExecuteCallback = (
 ) => Promise<void>;
 
 /**
- * Callback called after an ADK event is converted to an A2A event.
+ * Callback called after each A2A event returned by the event converter is ready
+ * to publish. Receives the `TaskArtifactUpdateEvent` for artifact updates and
+ * `undefined` for other A2A event kinds.
  */
 export type AfterEventCallback = (
   ctx: ExecutorContext,
@@ -79,13 +95,34 @@ export interface AgentExecutorConfig {
   beforeExecuteCallback?: BeforeExecuteCallback;
   afterEventCallback?: AfterEventCallback;
   afterExecuteCallback?: AfterExecuteCallback;
+  /**
+   * Optional custom converter from an A2A `Part` to one or more GenAI `Part`
+   * values for incoming requests and paused-task checks.
+   */
+  a2aPartConverter?: A2APartToGenAIPartConverter;
+  /**
+   * Optional custom converter from a GenAI `Part` to one or more A2A `Part`
+   * values for outgoing artifact and paused-task status updates.
+   */
+  genAIPartConverter?: GenAIPartToA2APartConverter;
+  /**
+   * Optional custom converter mapping an A2A `RequestContext` to an
+   * {@link AgentRunRequest}.
+   */
+  requestConverter?: A2ARequestToAgentRunRequestConverter;
+  /**
+   * Optional custom converter mapping an ADK `Event` to zero or more
+   * {@link A2AEvent} values.
+   */
+  eventConverter?: AdkEventToA2AEventsConverter;
 }
 
 /**
  * AgentExecutor invokes an ADK agent and translates session events to A2A events.
  */
 export class A2AAgentExecutor implements AgentExecutor {
-  private agentPartialArtifactIdsMap: Record<string, string> = {};
+  private runnerPromise?: Promise<Runner>;
+  private warnedUnauthenticatedUserName = false;
 
   constructor(private readonly config: AgentExecutorConfig) {}
 
@@ -98,25 +135,65 @@ export class A2AAgentExecutor implements AgentExecutor {
       throw new Error('message not provided');
     }
 
-    const userId = `A2A_USER_${ctx.contextId}`;
-    const sessionId = ctx.contextId;
-    const genAIUserMessage = toGenAIContent(a2aUserMessage);
-    const adkRunner = await getAdkRunner(this.config.runner);
-    const session = await getAdkSession(
-      userId,
-      sessionId,
-      adkRunner.sessionService,
-      adkRunner.appName,
-    );
-    const a2aMetadata = getA2aRequestMetadata(ctx);
-    const executorContext = createExecutorContext({
-      session,
-      userContent: genAIUserMessage,
-      requestContext: ctx,
-      a2aMetadata,
-    });
+    const adkRunner = await this.resolveRunner();
+    let executorContext: ExecutorContext | undefined;
+    let runRequest: AgentRunRequest | undefined;
+    let taskPublished = Boolean(ctx.task);
 
     try {
+      const a2aPartConverter = this.config.a2aPartConverter ?? toGenAIPart;
+      const genAIPartConverter = this.config.genAIPartConverter ?? toA2APart;
+      const requestConverter =
+        this.config.requestConverter ?? convertA2ARequestToAgentRunRequest;
+      const eventConverter =
+        this.config.eventConverter ?? convertEventToA2AEvents;
+
+      runRequest = requestConverter(ctx, a2aPartConverter);
+      const userId = requireUserId(runRequest);
+      let ignoredUnauthenticatedUserName = false;
+      const defaultUserId = resolveA2aUserId(ctx, () => {
+        ignoredUnauthenticatedUserName = true;
+      });
+      if (ignoredUnauthenticatedUserName && userId === defaultUserId) {
+        this.warnUnauthenticatedUserNameOnce();
+      }
+
+      const session = await adkRunner.sessionService.getOrCreateSession({
+        appName: adkRunner.appName,
+        userId,
+        ...(runRequest.sessionId ? {sessionId: runRequest.sessionId} : {}),
+      });
+      const sessionId = session.id;
+      const configCustomMetadata = this.config.runConfig?.customMetadata;
+      const requestCustomMetadata = runRequest.runConfig?.customMetadata;
+      const runConfig: RunConfig = {
+        ...this.config.runConfig,
+        ...runRequest.runConfig,
+        ...(configCustomMetadata || requestCustomMetadata
+          ? {
+              customMetadata: {
+                ...configCustomMetadata,
+                ...requestCustomMetadata,
+              },
+            }
+          : {}),
+        // Marked remote so the run knows this message came from a peer rather
+        // than from the operator: a human-in-the-loop gate is not answerable
+        // over A2A unless the deployment opts in.
+        remoteDelivered: true,
+      };
+      const a2aMetadata = runConfig.a2aMetadata;
+      const genAIUserMessage: Content = runRequest.newMessage ?? {
+        role: a2aUserMessage.role === 'user' ? 'user' : 'model',
+        parts: [],
+      };
+      executorContext = createExecutorContext({
+        session,
+        userContent: genAIUserMessage,
+        requestContext: ctx,
+        a2aMetadata,
+      });
+
       if (this.config.beforeExecuteCallback) {
         await this.config.beforeExecuteCallback(ctx, a2aMetadata);
       }
@@ -127,6 +204,8 @@ export class A2AAgentExecutor implements AgentExecutor {
         task: ctx.task,
         sessionEvents: session.events,
         genAIContent: genAIUserMessage,
+        a2aPartConverter: this.config.a2aPartConverter,
+        genAIPartConverter: this.config.genAIPartConverter,
       });
       if (unansweredRequestEvent) {
         await this.publishFinalTaskStatus({
@@ -150,6 +229,7 @@ export class A2AAgentExecutor implements AgentExecutor {
             metadata: getA2ASessionMetadata(executorContext),
           }),
         );
+        taskPublished = true;
       }
 
       eventBus.publish(
@@ -161,55 +241,94 @@ export class A2AAgentExecutor implements AgentExecutor {
       );
 
       const adkEvents: AdkEvent[] = [];
-      for await (const adkEvent of adkRunner.runAsync({
-        userId,
-        sessionId,
-        newMessage: genAIUserMessage,
-        // Marked remote so the run knows this message came from a peer rather
-        // than from the operator: a human-in-the-loop gate is not answerable
-        // over A2A unless the deployment opts in.
-        runConfig: {
-          ...this.config.runConfig,
-          remoteDelivered: true,
-          ...(a2aMetadata ? {a2aMetadata} : {}),
-        },
-      })) {
+      const partialArtifactIds = new Map<string, string>();
+      for await (const adkEvent of new Aclosing(
+        adkRunner.runAsync({
+          userId,
+          sessionId,
+          ...(runRequest.invocationId !== undefined
+            ? {invocationId: runRequest.invocationId}
+            : {}),
+          ...(runRequest.newMessage !== undefined
+            ? {newMessage: runRequest.newMessage}
+            : {}),
+          ...(runRequest.stateDelta !== undefined
+            ? {stateDelta: runRequest.stateDelta}
+            : {}),
+          runConfig,
+        }),
+      )) {
         adkEvents.push(adkEvent);
 
-        const a2aEvent = this.convertAdkEventToA2AEvent(
+        const a2aEvents = eventConverter({
           adkEvent,
           executorContext,
-        );
-        if (!a2aEvent) {
-          continue;
+          taskId: ctx.taskId,
+          contextId: ctx.contextId,
+          partConverter: genAIPartConverter,
+          partialArtifactIds,
+        });
+        for (const a2aEvent of a2aEvents) {
+          await this.config.afterEventCallback?.(
+            executorContext,
+            adkEvent,
+            isTaskArtifactUpdateEvent(a2aEvent) ? a2aEvent : undefined,
+          );
+
+          eventBus.publish(a2aEvent);
         }
-
-        await this.config.afterEventCallback?.(
-          executorContext,
-          adkEvent,
-          a2aEvent,
-        );
-
-        eventBus.publish(a2aEvent);
       }
 
       await this.publishFinalTaskStatus({
         executorContext,
         eventBus,
-        event: getFinalTaskStatusUpdate(adkEvents, executorContext),
+        event: getFinalTaskStatusUpdate(adkEvents, executorContext, {
+          partConverter: this.config.genAIPartConverter,
+        }),
       });
     } catch (e: unknown) {
-      const error = e as Error;
+      const error = e instanceof Error ? e : new Error(getErrorMessage(e));
+      const finalContext: ExecutorContext = executorContext ?? {
+        userId: runRequest?.userId ? runRequest.userId : resolveA2aUserId(ctx),
+        // Leave sessionId empty when requestConverter omitted it (no session was
+        // created); only fall back to ctx.contextId when requestConverter threw
+        // before returning a request.
+        sessionId: runRequest ? (runRequest.sessionId ?? '') : ctx.contextId,
+        appName: adkRunner.appName,
+        readonlyState: {},
+        events: [],
+        userContent: runRequest?.newMessage ?? {
+          role: a2aUserMessage.role === 'user' ? 'user' : 'model',
+          parts: [],
+        },
+        requestContext: ctx,
+        a2aMetadata: {
+          ...this.config.runConfig,
+          ...runRequest?.runConfig,
+        }.a2aMetadata,
+      };
+      const sessionMetadata = getA2ASessionMetadata(finalContext);
+
+      if (!taskPublished) {
+        eventBus.publish(
+          createTask({
+            taskId: ctx.taskId,
+            contextId: ctx.contextId,
+            message: a2aUserMessage,
+            metadata: sessionMetadata,
+          }),
+        );
+      }
 
       await this.publishFinalTaskStatus({
-        executorContext,
+        executorContext: finalContext,
         eventBus,
         error,
         event: createTaskFailedEvent({
           taskId: ctx.taskId,
           contextId: ctx.contextId,
           error: new Error(`Agent run failed: ${error.message}`),
-          metadata: getA2ASessionMetadata(executorContext),
+          metadata: sessionMetadata,
         }),
       });
     }
@@ -220,38 +339,36 @@ export class A2AAgentExecutor implements AgentExecutor {
     throw new Error('Task cancellation is not supported yet.');
   }
 
-  private convertAdkEventToA2AEvent(
-    adkEvent: AdkEvent,
-    executorContext: ExecutorContext,
-  ): TaskArtifactUpdateEvent | undefined {
-    const a2aParts = toA2AParts(
-      adkEvent.content?.parts,
-      adkEvent.longRunningToolIds,
+  /**
+   * Resolves the configured runner one time and shares it between requests,
+   * concurrent ones included. A failed resolution is not kept, so the next
+   * request tries again.
+   */
+  private resolveRunner(): Promise<Runner> {
+    if (!this.runnerPromise) {
+      const runnerPromise = getAdkRunner(this.config.runner);
+      this.runnerPromise = runnerPromise;
+      runnerPromise.catch(() => {
+        if (this.runnerPromise === runnerPromise) {
+          this.runnerPromise = undefined;
+        }
+      });
+    }
+
+    return this.runnerPromise;
+  }
+
+  private warnUnauthenticatedUserNameOnce(): void {
+    if (this.warnedUnauthenticatedUserName) {
+      return;
+    }
+    this.warnedUnauthenticatedUserName = true;
+    logger.warn(
+      'Ignoring the user name of an unauthenticated A2A caller. Requests ' +
+        'without an authenticated user run as A2A_USER_<contextId>, so ' +
+        'sessions, state, artifacts and memory stored under an unverified ' +
+        'name are no longer used.',
     );
-    if (a2aParts.length === 0) {
-      return undefined;
-    }
-
-    const artifactId =
-      this.agentPartialArtifactIdsMap[adkEvent.author!] || randomUUID();
-
-    const a2aEvent = createTaskArtifactUpdateEvent({
-      taskId: executorContext.requestContext.taskId,
-      contextId: executorContext.requestContext.contextId,
-      artifactId,
-      parts: a2aParts,
-      metadata: getA2AEventMetadata(adkEvent, executorContext),
-      append: adkEvent.partial,
-      lastChunk: !adkEvent.partial,
-    });
-
-    if (adkEvent.partial) {
-      this.agentPartialArtifactIdsMap[adkEvent.author!] = artifactId;
-    } else {
-      delete this.agentPartialArtifactIdsMap[adkEvent.author!];
-    }
-
-    return a2aEvent;
   }
 
   /**
@@ -278,29 +395,11 @@ export class A2AAgentExecutor implements AgentExecutor {
   }
 }
 
-/**
- * Gets or creates new ADK session.
- */
-async function getAdkSession(
-  userId: string,
-  sessionId: string,
-  sessionService: BaseSessionService,
-  appName: string,
-): Promise<Session> {
-  const session = await sessionService.getSession({
-    appName,
-    userId,
-    sessionId,
-  });
-  if (session) {
-    return session;
+function requireUserId(runRequest: AgentRunRequest | undefined): string {
+  if (!runRequest?.userId) {
+    throw new Error('The A2A request converter returned no userId.');
   }
-
-  return sessionService.createSession({
-    appName,
-    userId,
-    sessionId,
-  });
+  return runRequest.userId;
 }
 
 /**

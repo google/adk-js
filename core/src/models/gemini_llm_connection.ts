@@ -12,9 +12,10 @@ import {
   Session,
 } from '@google/genai';
 
+import {withoutLiveMediaParts} from '../utils/content_utils.js';
 import {LiveResponseAggregator} from '../utils/live_connection_utils.js';
 import {logger} from '../utils/logger.js';
-import {isGemini35LiveTranslate, isGemini3xLive} from '../utils/model_name.js';
+import {isGemini3xLive, isGeminiLiveTranslate} from '../utils/model_name.js';
 
 import {BaseLlmConnection} from './base_llm_connection.js';
 import {LlmResponse} from './llm_response.js';
@@ -39,10 +40,14 @@ export class GeminiLlmConnection implements BaseLlmConnection {
    * @param history The conversation history to send to the model.
    */
   async sendHistory(history: Content[]): Promise<void> {
-    // We ignore any audio from user during the agent transfer phase.
-    const contents = history.filter(
-      (content) => content.parts && content.parts[0]?.text,
-    );
+    // Audio parts and the references to the artifacts that a live session
+    // saved are removed first: the audio is already transcribed, the Live API
+    // does not accept audio as client content, and the model cannot resolve an
+    // `artifact://` reference. A content is sent when a part remains, so
+    // inline image and video parts are replayed.
+    const contents = history
+      .map(withoutLiveMediaParts)
+      .filter((content): content is Content => content !== undefined);
 
     if (contents.length > 0) {
       const isGemini3x = isGemini3xLive(this.modelVersion);
@@ -103,11 +108,11 @@ export class GeminiLlmConnection implements BaseLlmConnection {
     logger.debug('Sending LLM Blob:', blob);
     const isGemini3x = isGemini3xLive(this.modelVersion);
     const isNativeAudio = this.modelVersion?.includes('native-audio');
-    const isLiveTranslate = isGemini35LiveTranslate(this.modelVersion);
+    const isLiveTranslate = isGeminiLiveTranslate(this.modelVersion);
 
-    // Live Translate is excluded from the conversational 3.x routing above but
+    // Live Translate is excluded from the conversational 3+ routing above but
     // still sends audio/video over the realtime path (adk-python parity:
-    // `if self._is_gemini_3_x_live or self._is_gemini_3_5_live_translate:`).
+    // `if self._is_gemini_3_or_newer_live or self._is_gemini_live_translate:`).
     if (isGemini3x || isNativeAudio || isLiveTranslate) {
       if (blob.mimeType?.startsWith('audio/')) {
         this.geminiSession.sendRealtimeInput({audio: blob});

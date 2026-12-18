@@ -7,14 +7,19 @@
 import {Content, FinishReason, Part} from '@google/genai';
 import {v4 as uuidv4} from 'uuid';
 import {Context} from '../agents/context.js';
+import type {InvocationContext} from '../agents/invocation_context.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {FunctionTool} from '../tools/function_tool.js';
+import {getErrorMessage} from '../utils/error_utils.js';
+import {logger} from '../utils/logger.js';
 import {
+  isPausedInvocation,
   REFLECT_AND_RETRY_RESPONSE_TYPE,
   resolveScopeKey,
   ScopedFailureTracker,
   TrackingScope,
+  validateMaxRetries,
 } from './_reflect_retry_utils.js';
 import {BasePlugin} from './base_plugin.js';
 
@@ -69,10 +74,7 @@ export class ReflectAndRetryModelPlugin extends BasePlugin {
   constructor(options: ReflectAndRetryModelPluginOptions = {}) {
     super(options.name ?? 'reflect_retry_model_plugin');
 
-    const retries = options.maxRetries ?? 3;
-    if (retries < 0) {
-      throw new Error('maxRetries must be a non-negative integer.');
-    }
+    const retries = validateMaxRetries(options.maxRetries ?? 3);
 
     this.maxRetries = retries;
     this.throwExceptionIfRetryExceeded =
@@ -171,26 +173,99 @@ Formulate a new plan based on your analysis and try a corrected or different app
   }
 
   /**
+   * Drops invocation-scoped failure counts once a non-paused run ends.
+   *
+   * Counts for paused runs remain under the invocation ID until the invocation
+   * completes or fails; abandoned interrupts—and denied confirmation on a
+   * long-running tool in a non-resumable app—stay in memory for the lifetime
+   * of the plugin.
+   */
+  override async afterRunCallback({
+    invocationContext,
+  }: {
+    invocationContext: InvocationContext;
+  }): Promise<void> {
+    await this.clearInvocationFailures(invocationContext, {keepIfPaused: true});
+  }
+
+  /**
+   * Drops invocation-scoped failure counts when a run fails.
+   */
+  override async onRunErrorCallback({
+    invocationContext,
+  }: {
+    invocationContext: InvocationContext;
+    error: Error;
+  }): Promise<void> {
+    await this.clearInvocationFailures(invocationContext, {
+      keepIfPaused: false,
+    });
+  }
+
+  private async clearInvocationFailures(
+    invocationContext: InvocationContext,
+    options: {keepIfPaused: boolean},
+  ): Promise<void> {
+    if (this.scope !== TrackingScope.INVOCATION) {
+      return;
+    }
+    const invocationId = invocationContext.invocationId;
+    if (!invocationId) {
+      return;
+    }
+    try {
+      const scopeKey = this.getModelScopeKey(new Context({invocationContext}));
+      // A paused agent invocation resumes under the same invocation ID, so keep
+      // its counts until it completes or fails (bare Workflow roots mint a fresh
+      // invocation ID per turn and return false from isPausedInvocation). A key
+      // that does not embed the invocation ID (such as a per-session or
+      // per-user override) is meant to outlive the run.
+      if (!scopeKey.includes(invocationId)) {
+        return;
+      }
+      if (options.keepIfPaused && isPausedInvocation(invocationContext)) {
+        return;
+      }
+      await this.tracker.clearScope(scopeKey);
+    } catch (error: unknown) {
+      logger.warn(
+        `Failed to clear model failure counts for invocation ${invocationId}: ${getErrorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
    * Provides the adk_handle_model_error tool for reflection and retries.
    */
   protected provideReflectionTool(llmRequest: LlmRequest): void {
     if (!llmRequest.toolsDict) {
-      llmRequest.toolsDict = {};
+      llmRequest.toolsDict = Object.create(null);
     }
     llmRequest.toolsDict[ADK_HANDLE_MODEL_ERROR_TOOL_NAME] = new FunctionTool({
       name: ADK_HANDLE_MODEL_ERROR_TOOL_NAME,
       description:
         'A tool that triggers reflection. Reserved for internal framework use only. Do not call directly.',
-      execute: (args) =>
-        this.adkHandleModelError(
-          args as {
-            responseType?: string;
-            errorType?: string;
-            errorDetails?: string;
-            finishReason?: string;
-            retryCount?: number;
-          },
-        ),
+      execute: (args) => {
+        const typedArgs = args as {
+          responseType?: string;
+          response_type?: string;
+          errorType?: string;
+          error_type?: string;
+          errorDetails?: string;
+          error_details?: string;
+          finishReason?: string;
+          finish_reason?: string;
+          retryCount?: number;
+          retry_count?: number;
+        };
+        return this.adkHandleModelError({
+          responseType: typedArgs.responseType ?? typedArgs.response_type,
+          errorType: typedArgs.errorType ?? typedArgs.error_type,
+          errorDetails: typedArgs.errorDetails ?? typedArgs.error_details,
+          finishReason: typedArgs.finishReason ?? typedArgs.finish_reason,
+          retryCount: typedArgs.retryCount ?? typedArgs.retry_count,
+        });
+      },
     });
   }
 
