@@ -74,6 +74,26 @@ describe('validateAppName', () => {
       /reserved for end-user input/,
     );
   });
+
+  it.each<{label: string; name: string}>([
+    {label: 'empty string', name: ''},
+    {label: 'leading underscore', name: '_app'},
+    {label: 'dot', name: 'my.app'},
+    {label: 'backslash', name: 'my\\app'},
+    {label: 'path traversal', name: '../app'},
+    {label: 'punctuation', name: 'app!'},
+    {label: 'trailing LF', name: 'app\n'},
+    {label: 'trailing CRLF', name: 'app\r\n'},
+  ])('rejects $label', ({name}) => {
+    expect(() => validateAppName(name)).toThrow(/must start with a letter/);
+  });
+
+  it.each(['User', 'users', 'user-1', 'user1'])(
+    "allows '%s' because only exact 'user' is reserved",
+    (name) => {
+      expect(() => validateAppName(name)).not.toThrow();
+    },
+  );
 });
 
 describe('App', () => {
@@ -119,6 +139,29 @@ describe('App', () => {
           rootAgent: {name: 'fake'} as unknown as BaseAgent,
         }),
     ).toThrow(/expected a BaseAgent, a Workflow, or a node-like value/);
+  });
+
+  it('rejects invalid app names on construction', () => {
+    const rootAgent = new DummyAgent('root');
+
+    expect(() => new App({name: '../escape', rootAgent})).toThrow(
+      /Invalid app name/,
+    );
+  });
+
+  it('accepts hyphenated app names on construction', () => {
+    const rootAgent = new DummyAgent('root');
+    const app = new App({name: 'valid-name', rootAgent});
+
+    expect(app.name).toBe('valid-name');
+  });
+
+  it("rejects the reserved 'user' name on construction", () => {
+    const rootAgent = new DummyAgent('root');
+
+    expect(() => new App({name: 'user', rootAgent})).toThrow(
+      /reserved for end-user input/,
+    );
   });
 
   it('accepts a bare Workflow as the root and adapts it', () => {
