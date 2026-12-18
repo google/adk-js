@@ -16,6 +16,7 @@ import {logger} from '../utils/logger.js';
 export enum FeatureName {
   CLASSIFIER = 'CLASSIFIER',
   COMPUTER_USE = 'COMPUTER_USE',
+  JSON_SCHEMA_FOR_FUNC_DECL = 'JSON_SCHEMA_FOR_FUNC_DECL',
   PROGRESSIVE_SSE_STREAMING = 'PROGRESSIVE_SSE_STREAMING',
 }
 
@@ -43,6 +44,10 @@ const DEFAULT_FEATURES: Record<FeatureName, FeatureConfig> = {
   },
   [FeatureName.COMPUTER_USE]: {
     stage: FeatureStage.EXPERIMENTAL,
+    defaultOn: true,
+  },
+  [FeatureName.JSON_SCHEMA_FOR_FUNC_DECL]: {
+    stage: FeatureStage.STABLE,
     defaultOn: true,
   },
   [FeatureName.PROGRESSIVE_SSE_STREAMING]: {

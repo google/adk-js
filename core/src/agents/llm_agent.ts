@@ -79,6 +79,9 @@ import {
   defineStateProperty,
   isInternalStateKey,
 } from '../sessions/internal_state.js';
+import type {Session} from '../sessions/session.js';
+import {isSegmentPrefix} from '../utils/branch_trie.js';
+import {isInvocationCancellation} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
 import {Context} from './context.js';
@@ -618,6 +621,31 @@ export type AfterModelCallback =
   SingleAfterModelCallback | SingleAfterModelCallback[];
 
 /**
+ * A callback that runs when a model call encounters an error.
+ *
+ * @param params.context The current callback context.
+ * @param params.request The raw model request.
+ * @param params.error The error thrown during the model call.
+ * @returns The response to return to the user. When present, the error is
+ *     replaced with the returned response.
+ */
+export type SingleOnModelErrorCallback = (params: {
+  context: Context;
+  request: LlmRequest;
+  error: Error;
+}) => LlmResponse | undefined | Promise<LlmResponse | undefined>;
+
+/**
+ * A single callback or an array of callbacks invoked when a model call
+ * encounters an error.
+ *
+ * When an array is provided, the callbacks run in order until one returns a
+ * non-undefined response.
+ */
+export type OnModelErrorCallback =
+  SingleOnModelErrorCallback | SingleOnModelErrorCallback[];
+
+/**
  * A callback that runs before a tool is called.
  *
  * @param params.tool The tool to be called.
@@ -834,6 +862,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    * Callbacks to be called after calling the LLM.
    */
   afterModelCallback?: AfterModelCallback;
+
+  /**
+   * Callback or array of callbacks invoked when a model call encounters an
+   * error.
+   */
+  onModelErrorCallback?: OnModelErrorCallback;
 
   /**
    * Callbacks to be called before calling the tool.
@@ -1222,6 +1256,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   private hasWarnedGlobalInstruction = false;
   beforeModelCallback?: BeforeModelCallback;
   afterModelCallback?: AfterModelCallback;
+  onModelErrorCallback?: OnModelErrorCallback;
   beforeToolCallback?: BeforeToolCallback;
   afterToolCallback?: AfterToolCallback;
   onToolErrorCallback?: OnToolErrorCallback;
@@ -1269,6 +1304,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
     this.beforeModelCallback = config.beforeModelCallback;
     this.afterModelCallback = config.afterModelCallback;
+    this.onModelErrorCallback = config.onModelErrorCallback;
     this.beforeToolCallback = config.beforeToolCallback;
     this.afterToolCallback = config.afterToolCallback;
     this.onToolErrorCallback = config.onToolErrorCallback;
@@ -1547,6 +1583,16 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    */
   get canonicalAfterModelCallbacks(): SingleAfterModelCallback[] {
     return LlmAgent.normalizeCallbackArray(this.afterModelCallback);
+  }
+
+  /**
+   * The resolved onModelErrorCallback field as an array of
+   * {@link SingleOnModelErrorCallback}.
+   *
+   * This getter is only for use by Agent Development Kit.
+   */
+  get canonicalOnModelErrorCallbacks(): SingleOnModelErrorCallback[] {
+    return LlmAgent.normalizeCallbackArray(this.onModelErrorCallback);
   }
 
   /**
@@ -2585,6 +2631,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     invocationContext: InvocationContext,
     replayedCallEvents: Set<Event>,
   ): AsyncGenerator<Event, void, void> {
+    invocationContext.canonicalToolsCache = undefined;
+
     // Short-circuit immediately when resuming on an unresolved long-running
     // function call with no subsequent user event, avoiding wasted request or
     // toolset processing. When a user event follows (for example, plain-text
@@ -2734,7 +2782,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       getTransferTargets(this).length > 0;
     const getModel = () =>
       this.configuredModel ?? this.resolveLlm(invocationContext);
-    for (const toolUnion of allTools) {
+    const resolvedCanonicalTools: BaseTool[] = [];
+    for (let i = 0; i < allTools.length; i++) {
+      const toolUnion = allTools[i];
       const toolContext = new Context({
         invocationContext,
         eventActions: modelResponseEvent.actions,
@@ -2749,14 +2799,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       }
 
       // process all tools from this tool union
-      const tools = (
-        await convertToolUnionToTools({
-          toolUnion,
-          context: new ReadonlyContext(invocationContext),
-          getModel,
-          multipleTools,
-        })
-      ).filter((tool) => {
+      const convertedTools = await convertToolUnionToTools({
+        toolUnion,
+        context: new ReadonlyContext(invocationContext),
+        getModel,
+        multipleTools,
+      });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      if (i < this.tools.length) {
+        resolvedCanonicalTools.push(...convertedTools);
+      }
+      const tools = convertedTools.filter((tool) => {
         // If allowedTools is not set, allow all tools. Otherwise, only allow
         // tools that are in the allowedTools set.
         // The allowedTools set is populated by request processors.
@@ -2769,9 +2824,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           }) || tool.name === SET_MODEL_RESPONSE_TOOL_NAME
         );
       });
-      if (invocationContext.abortSignal?.aborted) {
-        return;
-      }
 
       for (const tool of tools) {
         await tool.processLlmRequest({toolContext, llmRequest});
@@ -2781,6 +2833,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
       }
     }
+    invocationContext.canonicalToolsCache = resolvedCanonicalTools;
     // =========================================================================
     // Global runtime interruption
     // =========================================================================
@@ -2830,11 +2883,26 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Calls the LLM
     // =========================================================================
-    const responsesGenerator = async function* (this: LlmAgent) {
+    try {
       for await (const llmResponse of new Aclosing(
         this.callLlmAsync(invocationContext, llmRequest, modelResponseEvent),
       )) {
         if (invocationContext.abortSignal?.aborted) {
+          return;
+        }
+
+        const recordedError = stepErrorState.get(modelResponseEvent);
+        if (
+          recordedError?.kind === 'unrecoveredError' &&
+          recordedError.response === llmResponse
+        ) {
+          stepErrorState.delete(modelResponseEvent);
+          yield createEvent({
+            invocationId: invocationContext.invocationId,
+            author: this.name,
+            branch: invocationContext.branch,
+            ...llmResponse,
+          });
           return;
         }
 
@@ -2869,17 +2937,45 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           yield event;
         }
       }
-    };
-
-    for await (const event of new Aclosing(
-      this.runAndHandleError(
-        responsesGenerator.call(this),
-        invocationContext,
-        llmRequest,
-        modelResponseEvent,
-      ),
-    )) {
-      yield event;
+    } catch (stepError: unknown) {
+      if (isInvocationCancellation(stepError, invocationContext.abortSignal)) {
+        throw stepError;
+      }
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      const recordedError = stepErrorState.get(modelResponseEvent);
+      if (
+        recordedError?.kind === 'callbackError' &&
+        Object.is(recordedError.value, stepError)
+      ) {
+        propagateErrorToTransferSink(invocationContext, recordedError);
+        throw stepError;
+      }
+      if (stepError instanceof Error) {
+        const {errorCode, errorMessage} = parseErrorResponseFields(stepError);
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: this.name,
+          branch: invocationContext.branch,
+          errorCode,
+          errorMessage,
+        });
+        return;
+      }
+      if (
+        recordedError?.kind === 'loggedUnknownError' &&
+        Object.is(recordedError.value, stepError)
+      ) {
+        propagateErrorToTransferSink(invocationContext, recordedError);
+      } else {
+        logger.error('Unknown error during response generation', stepError);
+        propagateErrorToTransferSink(invocationContext, {
+          kind: 'loggedUnknownError',
+          value: stepError,
+        });
+      }
+      throw stepError;
     }
   }
 
@@ -2978,6 +3074,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         invocationContext,
         functionCallEvent: mergedEvent,
         llmRequest,
+        modelResponseEvent,
       }),
     )) {
       if (invocationContext.abortSignal?.aborted) {
@@ -2992,10 +3089,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     invocationContext,
     functionCallEvent,
     llmRequest,
+    modelResponseEvent,
   }: {
     invocationContext: InvocationContext;
     functionCallEvent: Event;
     llmRequest: LlmRequest;
+    modelResponseEvent?: Event;
   }): AsyncGenerator<Event, void, void> {
     if (invocationContext.runConfig?.pauseOnToolCalls) {
       invocationContext.endInvocation = true;
@@ -3104,14 +3203,45 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     const nextAgentName = functionResponseEvent.actions.transferToAgent;
     if (nextAgentName) {
       const nextAgent = this.getAgentByName(invocationContext, nextAgentName);
-      for await (const event of new Aclosing(
-        nextAgent.runAsync(invocationContext),
-      )) {
-        if (invocationContext.abortSignal?.aborted) {
-          return;
-        }
+      const {session, invocationId, nodeToolDepth, branch} = invocationContext;
+      const sink: TransferErrorSink = {
+        invocationId,
+        nodeToolDepth,
+        branch,
+        propagated: [],
+      };
+      const sinks: Set<TransferErrorSink> =
+        activeTransferSinks.get(session) ?? new Set();
+      if (modelResponseEvent) {
+        activeTransferSinks.set(session, sinks.add(sink));
+      }
+      try {
+        for await (const event of new Aclosing(
+          nextAgent.runAsync(invocationContext),
+        )) {
+          if (invocationContext.abortSignal?.aborted) {
+            return;
+          }
 
-        yield event;
+          yield event;
+        }
+      } catch (error: unknown) {
+        if (modelResponseEvent) {
+          const matched = [...sink.propagated]
+            .reverse()
+            .find((s) => Object.is(s.value, error));
+          if (matched) {
+            stepErrorState.set(modelResponseEvent, matched);
+          }
+        }
+        throw error;
+      } finally {
+        if (modelResponseEvent) {
+          sinks.delete(sink);
+          if (sinks.size === 0) {
+            activeTransferSinks.delete(session);
+          }
+        }
       }
     }
   }
@@ -3245,6 +3375,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     llmRequest: LlmRequest,
     modelResponseEvent: Event,
   ): AsyncGenerator<LlmResponse, void, void> {
+    stepErrorState.delete(modelResponseEvent);
+
     // Runs before_model_callback if it exists.
     const beforeModelResponse = await this.handleBeforeModelCallback(
       invocationContext,
@@ -3271,41 +3403,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     invocationContext.incrementLlmCallCount();
-    const groundingToolCheckCache: {hasPropagatingTool?: boolean} = {};
     if (invocationContext.runConfig?.supportCfc) {
       invocationContext.liveRequestQueue ??= new LiveRequestQueue();
       const liveRequestQueue = invocationContext.liveRequestQueue;
       try {
-        for await (const llmResponse of new Aclosing(
-          this.runLiveFlow(invocationContext),
-        )) {
-          if (invocationContext.abortSignal?.aborted) {
-            return;
-          }
-          const alteredLlmResponse = await this.handleAfterModelCallback({
-            invocationContext,
-            llmResponse,
-            modelResponseEvent,
-            llmRequest,
-            groundingToolCheckCache,
-          });
-          if (invocationContext.abortSignal?.aborted) {
-            return;
-          }
-          const effectiveResponse = alteredLlmResponse
-            ? createEvent({...llmResponse, ...alteredLlmResponse})
-            : llmResponse;
-          // Only yield partial responses in SSE streaming mode.
-          if (
-            invocationContext.runConfig.streamingMode === StreamingMode.SSE ||
-            !effectiveResponse.partial
-          ) {
-            yield effectiveResponse;
-          }
-          if (effectiveResponse.turnComplete) {
-            liveRequestQueue.close();
-          }
-        }
+        yield* this.consumeModelStream({
+          responseGenerator: this.runLiveFlow(invocationContext),
+          invocationContext,
+          llmRequest,
+          modelResponseEvent,
+          liveRequestQueue,
+        });
       } finally {
         liveRequestQueue.close();
       }
@@ -3335,26 +3443,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           ),
       );
 
-      for await (const llmResponse of new Aclosing(responsesGenerator)) {
-        if (invocationContext.abortSignal?.aborted) {
-          return;
-        }
-
-        // Runs after_model_callback if it exists.
-        const alteredLlmResponse = await this.handleAfterModelCallback({
-          invocationContext,
-          llmResponse,
-          modelResponseEvent,
-          llmRequest,
-          groundingToolCheckCache,
-        });
-
-        if (invocationContext.abortSignal?.aborted) {
-          return;
-        }
-
-        yield alteredLlmResponse ?? llmResponse;
-      }
+      yield* this.consumeModelStream({
+        responseGenerator: responsesGenerator,
+        invocationContext,
+        llmRequest,
+        modelResponseEvent,
+      });
     }
   }
 
@@ -3407,13 +3501,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     llmResponse,
     llmRequest,
     response,
-    groundingToolCheckCache,
   }: {
     invocationContext: InvocationContext;
     llmResponse: LlmResponse;
     llmRequest: LlmRequest;
     response?: LlmResponse;
-    groundingToolCheckCache?: {hasPropagatingTool?: boolean};
   }): Promise<LlmResponse | undefined> {
     const groundingMetadata = readTempGroundingMetadata(
       invocationContext.session?.state,
@@ -3426,20 +3518,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       propagatesGroundingMetadata,
     );
     if (!hasPropagatingTool) {
-      if (groundingToolCheckCache?.hasPropagatingTool !== undefined) {
-        hasPropagatingTool = groundingToolCheckCache.hasPropagatingTool;
-      } else {
-        const tools = await this.canonicalTools(
+      let tools = invocationContext.canonicalToolsCache;
+      if (tools === undefined) {
+        tools = await this.canonicalTools(
           new ReadonlyContext(invocationContext),
         );
         if (invocationContext.abortSignal?.aborted) {
           return undefined;
         }
-        hasPropagatingTool = tools.some(propagatesGroundingMetadata);
-        if (groundingToolCheckCache) {
-          groundingToolCheckCache.hasPropagatingTool = hasPropagatingTool;
-        }
+        invocationContext.canonicalToolsCache = tools;
       }
+      hasPropagatingTool = tools.some(propagatesGroundingMetadata);
     }
 
     if (!hasPropagatingTool) {
@@ -3457,13 +3546,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     llmResponse,
     modelResponseEvent,
     llmRequest,
-    groundingToolCheckCache,
   }: {
     invocationContext: InvocationContext;
     llmResponse: LlmResponse;
     modelResponseEvent: Event;
     llmRequest: LlmRequest;
-    groundingToolCheckCache?: {hasPropagatingTool?: boolean};
   }): Promise<LlmResponse | undefined> {
     const callbackContext = new Context({
       invocationContext,
@@ -3486,7 +3573,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         llmResponse,
         llmRequest,
         response: afterModelCallbackResponse,
-        groundingToolCheckCache,
       });
       if (invocationContext.abortSignal?.aborted) {
         return undefined;
@@ -3514,7 +3600,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           llmResponse,
           llmRequest,
           response: callbackResponse,
-          groundingToolCheckCache,
         });
         if (invocationContext.abortSignal?.aborted) {
           return undefined;
@@ -3530,79 +3615,236 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext,
       llmResponse,
       llmRequest,
-      groundingToolCheckCache,
     });
   }
 
-  protected async *runAndHandleError<T extends LlmResponse | Event>(
+  private async handleOnModelErrorCallback({
+    invocationContext,
+    llmRequest,
+    modelResponseEvent,
+    error,
+  }: {
+    invocationContext: InvocationContext;
+    llmRequest: LlmRequest;
+    modelResponseEvent: Event;
+    error: Error;
+  }): Promise<LlmResponse | undefined> {
+    const callbackContext = new Context({
+      invocationContext,
+      eventActions: modelResponseEvent.actions,
+    });
+
+    // Plugin callbacks before canonical callbacks.
+    const pluginResponse =
+      await invocationContext.pluginManager.runOnModelErrorCallback({
+        callbackContext,
+        llmRequest,
+        error,
+      });
+    if (invocationContext.abortSignal?.aborted) {
+      return undefined;
+    }
+
+    if (pluginResponse) {
+      return pluginResponse;
+    }
+
+    for (const callback of this.canonicalOnModelErrorCallbacks) {
+      const callbackResponse = await callback({
+        context: callbackContext,
+        request: llmRequest,
+        error,
+      });
+
+      if (invocationContext.abortSignal?.aborted) {
+        return undefined;
+      }
+
+      if (callbackResponse) {
+        return callbackResponse;
+      }
+    }
+
+    return undefined;
+  }
+
+  private async *streamModelResponses<T extends LlmResponse>(
     responseGenerator: AsyncGenerator<T, void, void>,
     invocationContext: InvocationContext,
     llmRequest: LlmRequest,
     modelResponseEvent: Event,
-  ): AsyncGenerator<T, void, void> {
+  ): AsyncGenerator<
+    | {kind: 'response'; response: T | LlmResponse}
+    | {kind: 'error'; response: LlmResponse},
+    void,
+    void
+  > {
     try {
       for await (const response of new Aclosing(responseGenerator)) {
         if (invocationContext.abortSignal?.aborted) {
           return;
         }
 
-        yield response;
+        yield {kind: 'response', response};
       }
     } catch (modelError: unknown) {
-      // Return an LlmResponse with error details.
-      // Note: this will cause agent to work better if there's a loop.
-      const callbackContext = new Context({
-        invocationContext,
-        eventActions: modelResponseEvent.actions,
-      });
-
-      // Wrapped LLM should throw Error-typed errors
+      if (isInvocationCancellation(modelError, invocationContext.abortSignal)) {
+        throw modelError;
+      }
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
       if (modelError instanceof Error) {
-        // Try plugins to recover from the error
-        const onModelErrorCallbackResponse =
-          await invocationContext.pluginManager.runOnModelErrorCallback({
-            callbackContext: callbackContext,
-            llmRequest: llmRequest,
-            error: modelError as Error,
+        let recoveredResponse: LlmResponse | undefined;
+        try {
+          recoveredResponse = await this.handleOnModelErrorCallback({
+            invocationContext,
+            llmRequest,
+            modelResponseEvent,
+            error: modelError,
           });
-
-        if (onModelErrorCallbackResponse) {
-          yield onModelErrorCallbackResponse as T;
+        } catch (callbackError: unknown) {
+          if (
+            isInvocationCancellation(
+              callbackError,
+              invocationContext.abortSignal,
+            )
+          ) {
+            throw callbackError;
+          }
+          if (invocationContext.abortSignal?.aborted) {
+            return;
+          }
+          stepErrorState.set(modelResponseEvent, {
+            kind: 'callbackError',
+            value: callbackError,
+          });
+          throw callbackError;
+        }
+        if (invocationContext.abortSignal?.aborted) {
+          return;
+        }
+        if (recoveredResponse) {
+          yield {kind: 'response', response: recoveredResponse};
         } else {
-          // If no plugins, just return the message.
-          let errorCode = 'UNKNOWN_ERROR';
-          let errorMessage = modelError.message;
-
-          try {
-            const errorResponse = JSON.parse(modelError.message) as {
-              error: {code: number; message: string};
-            };
-            if (errorResponse?.error) {
-              errorCode = String(errorResponse.error.code || 'UNKNOWN_ERROR');
-              errorMessage = errorResponse.error.message || errorMessage;
-            }
-          } catch {
-            // Ignore JSON parse error, use original message.
-          }
-
-          if (modelResponseEvent.actions) {
-            yield createEvent({
-              invocationId: invocationContext.invocationId,
-              author: this.name,
-              errorCode,
-              errorMessage,
-            }) as T;
-          } else {
-            // We are yielding an LlmResponse
-            yield {
-              errorCode,
-              errorMessage,
-            } as T;
-          }
+          yield {
+            kind: 'error',
+            response: parseErrorResponseFields(modelError),
+          };
         }
       } else {
         logger.error('Unknown error during response generation', modelError);
+        stepErrorState.set(modelResponseEvent, {
+          kind: 'loggedUnknownError',
+          value: modelError,
+        });
         throw modelError;
+      }
+    }
+  }
+
+  private async *consumeModelStream({
+    responseGenerator,
+    invocationContext,
+    llmRequest,
+    modelResponseEvent,
+    liveRequestQueue,
+  }: {
+    responseGenerator: AsyncGenerator<LlmResponse, void, void>;
+    invocationContext: InvocationContext;
+    llmRequest: LlmRequest;
+    modelResponseEvent: Event;
+    liveRequestQueue?: LiveRequestQueue;
+  }): AsyncGenerator<LlmResponse, void, void> {
+    for await (const outcome of new Aclosing(
+      this.streamModelResponses(
+        responseGenerator,
+        invocationContext,
+        llmRequest,
+        modelResponseEvent,
+      ),
+    )) {
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+
+      if (outcome.kind === 'error') {
+        stepErrorState.set(modelResponseEvent, {
+          kind: 'unrecoveredError',
+          response: outcome.response,
+        });
+        yield outcome.response;
+        return;
+      }
+
+      const llmResponse = outcome.response;
+      const alteredLlmResponse = await this.handleAfterModelCallback({
+        invocationContext,
+        llmResponse,
+        modelResponseEvent,
+        llmRequest,
+      });
+
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+
+      if (liveRequestQueue) {
+        const effectiveResponse =
+          alteredLlmResponse && isEvent(llmResponse)
+            ? createEvent({...llmResponse, ...alteredLlmResponse})
+            : (alteredLlmResponse ?? llmResponse);
+        // Only yield partial responses in SSE streaming mode.
+        if (
+          invocationContext.runConfig?.streamingMode === StreamingMode.SSE ||
+          !effectiveResponse.partial
+        ) {
+          yield effectiveResponse;
+        }
+        if (effectiveResponse.turnComplete) {
+          liveRequestQueue.close();
+        }
+      } else {
+        yield alteredLlmResponse ?? llmResponse;
+      }
+    }
+  }
+
+  /**
+   * @deprecated `LlmAgent` now handles model errors directly inside
+   * {@link callLlmAsync} and step errors inside `runOneStepAsync`, so overrides
+   * of `runAndHandleError` are no longer invoked by `LlmAgent`. Because
+   * {@link callLlmAsync} catches unrecovered model errors internally and yields
+   * `{errorCode, errorMessage}` responses instead of throwing, subclasses
+   * wrapping `super.callLlmAsync` should configure
+   * {@link LlmAgentConfig.onModelErrorCallback} or inspect `response.errorCode`
+   * instead of relying on `runAndHandleError` or `try`/`catch`.
+   */
+  protected async *runAndHandleError<T extends LlmResponse | Event>(
+    responseGenerator: AsyncGenerator<T, void, void>,
+    invocationContext: InvocationContext,
+    llmRequest: LlmRequest,
+    modelResponseEvent: Event,
+  ): AsyncGenerator<T, void, void> {
+    for await (const outcome of new Aclosing(
+      this.streamModelResponses(
+        responseGenerator,
+        invocationContext,
+        llmRequest,
+        modelResponseEvent,
+      ),
+    )) {
+      if (outcome.kind === 'response') {
+        yield outcome.response as T;
+      } else if (modelResponseEvent.actions) {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: this.name,
+          branch: invocationContext.branch,
+          ...outcome.response,
+        }) as T;
+      } else {
+        yield outcome.response as T;
       }
     }
   }
@@ -3614,6 +3856,62 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   // TODO - b/425992518: LlmAgent features not implemented yet.
   // - codeExecutor
   // - configuring agents from a YAML file
+}
+
+type PropagatedStepErrorState =
+  | {kind: 'callbackError'; value: unknown}
+  | {kind: 'loggedUnknownError'; value: unknown};
+
+type StepErrorState =
+  {kind: 'unrecoveredError'; response: LlmResponse} | PropagatedStepErrorState;
+
+interface TransferErrorSink {
+  readonly invocationId: string;
+  readonly nodeToolDepth: number;
+  readonly branch?: string;
+  readonly propagated: PropagatedStepErrorState[];
+}
+
+const stepErrorState = new WeakMap<Event, StepErrorState>();
+const activeTransferSinks = new WeakMap<Session, Set<TransferErrorSink>>();
+
+function propagateErrorToTransferSink(
+  invocationContext: InvocationContext,
+  state: PropagatedStepErrorState,
+): void {
+  for (const sink of activeTransferSinks.get(invocationContext.session) ?? []) {
+    if (
+      sink.invocationId === invocationContext.invocationId &&
+      sink.nodeToolDepth === invocationContext.nodeToolDepth &&
+      isSegmentPrefix(invocationContext.branch ?? '', sink.branch ?? '')
+    ) {
+      sink.propagated.push(state);
+    }
+  }
+}
+
+function parseErrorResponseFields(error: Error): {
+  errorCode: string;
+  errorMessage: string;
+} {
+  let errorCode = 'UNKNOWN_ERROR';
+  let errorMessage = error.message;
+
+  try {
+    const errorResponse = JSON.parse(error.message) as {
+      error?: {code?: number | string; message?: string};
+    };
+    if (errorResponse?.error) {
+      errorCode = errorResponse.error.code
+        ? `${errorResponse.error.code}`
+        : 'UNKNOWN_ERROR';
+      errorMessage = errorResponse.error.message || errorMessage;
+    }
+  } catch {
+    // Ignore JSON parse error, use original message.
+  }
+
+  return {errorCode, errorMessage};
 }
 
 function collectAvailableAgentNames(agent: BaseAgent): string[] {

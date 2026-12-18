@@ -181,6 +181,30 @@ describe('MCPSessionManager', () => {
     expect(client.connect).toHaveBeenCalled();
   });
 
+  it('passes streamable HTTP timeout in milliseconds to connect while leaving request options empty', async () => {
+    const withTimeout = new MCPSessionManager({
+      type: 'StreamableHTTPConnectionParams',
+      url: 'http://test-url',
+      timeout: 18,
+    });
+    const clientWithTimeout = await withTimeout.createSession();
+    expect(clientWithTimeout.connect).toHaveBeenCalledWith(expect.anything(), {
+      timeout: 18000,
+    });
+    expect(withTimeout.getRequestOptions()).toEqual({});
+
+    const withoutTimeout = new MCPSessionManager({
+      type: 'StreamableHTTPConnectionParams',
+      url: 'http://test-url',
+    });
+    const clientWithoutTimeout = await withoutTimeout.createSession();
+    expect(clientWithoutTimeout.connect).toHaveBeenCalledWith(
+      expect.anything(),
+      {},
+    );
+    expect(withoutTimeout.getRequestOptions()).toEqual({});
+  });
+
   it('creates an http client with deprecated header param', async () => {
     const manager = new MCPSessionManager({
       type: 'StreamableHTTPConnectionParams',
@@ -697,6 +721,64 @@ describe('MCPSessionManager', () => {
 
       errorSpy.mockRestore();
     });
+
+    it('closes the failed client when connect rejects', async () => {
+      const closeSpy = vi.fn().mockResolvedValue(undefined);
+      const connectError = new Error('connection refused');
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockRejectedValue(connectError),
+          close: closeSpy,
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url',
+      });
+
+      await expect(manager.createSession()).rejects.toThrow(
+        'Failed to create MCP session: connection refused',
+      );
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
+    });
+
+    it('logs a warning if cleanup close rejects without masking the connect error', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const connectError = new Error('primary connect failure');
+      const closeError = new Error('cleanup close failure');
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockRejectedValue(connectError),
+          close: vi.fn().mockRejectedValue(closeError),
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+      });
+
+      try {
+        let caught: unknown;
+        try {
+          await manager.createSession();
+        } catch (err: unknown) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        if (caught instanceof Error) {
+          expect(caught.message).toContain('primary connect failure');
+          expect(caught.cause).toBe(connectError);
+        }
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Error during MCP session creation cleanup: cleanup close failure',
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
   });
 
   describe('SseConnectionParams', () => {
@@ -723,6 +805,31 @@ describe('MCPSessionManager', () => {
         },
       );
       expect(client.connect).toHaveBeenCalled();
+    });
+
+    it('passes SSE timeout in milliseconds to connect while leaving request options empty', async () => {
+      const withTimeout = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        timeout: 22,
+      });
+      const clientWithTimeout = await withTimeout.createSession();
+      expect(clientWithTimeout.connect).toHaveBeenCalledWith(
+        expect.anything(),
+        {timeout: 22000},
+      );
+      expect(withTimeout.getRequestOptions()).toEqual({});
+
+      const withoutTimeout = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+      });
+      const clientWithoutTimeout = await withoutTimeout.createSession();
+      expect(clientWithoutTimeout.connect).toHaveBeenCalledWith(
+        expect.anything(),
+        {},
+      );
+      expect(withoutTimeout.getRequestOptions()).toEqual({});
     });
 
     it('creates an SSE client with deprecated header param', async () => {

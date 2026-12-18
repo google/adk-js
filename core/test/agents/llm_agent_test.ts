@@ -53,12 +53,16 @@ import {
   LlmResponse,
   LongRunningFunctionTool,
   node,
+  NodeTool,
+  ParallelAgent,
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
+  ReflectAndRetryModelPlugin,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   RunAsyncToolRequest,
   Runner,
+  SequentialAgent,
   Session,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
@@ -70,7 +74,9 @@ import {
   validateGenerateContentConfig,
   VertexAiSearchTool,
   type LiveRequest,
+  type OnModelErrorCallback,
   type OnToolErrorCallback,
+  type SingleOnModelErrorCallback,
   type SingleOnToolErrorCallback,
 } from '@google/adk';
 import {
@@ -403,19 +409,16 @@ describe('LlmAgent.callLlm', () => {
       pluginManager,
     });
     llmRequest = {contents: [], liveConnectConfig: {}, toolsDict: {}};
-    modelResponseEvent = {id: 'evt_123'} as Event;
+    modelResponseEvent = createEvent({
+      id: 'evt_123',
+      invocationId: 'inv_123',
+      author: 'test_agent',
+    });
   });
 
   async function callLlmUnderTest(): Promise<LlmResponse[]> {
     const responses: LlmResponse[] = [];
-    const responseGenerator = agent.testCallLlmAsync(
-      invocationContext,
-      llmRequest,
-      modelResponseEvent,
-    );
-
-    for await (const response of agent.testRunAndHandleError(
-      responseGenerator,
+    for await (const response of agent.testCallLlmAsync(
       invocationContext,
       llmRequest,
       modelResponseEvent,
@@ -526,6 +529,62 @@ describe('LlmAgent.callLlm', () => {
 
     expect(result).toEqual([]);
     expect(canonicalAfterSpy).not.toHaveBeenCalled();
+  });
+
+  it('orders plugin before canonical onModelErrorCallback, gates afterModelCallback, respects abortSignal, and rethrows callback errors', async () => {
+    const agentRecovery: LlmResponse = {content: {parts: [{text: 'agent'}]}};
+    const afterOverride: LlmResponse = {content: {parts: [{text: 'after'}]}};
+    const canonicalErrSpy = vi.fn<SingleOnModelErrorCallback>(
+      () => agentRecovery,
+    );
+    const afterSpy = vi.fn<SingleAfterModelCallback>(() => afterOverride);
+    pluginManager.registerPlugin(mockPlugin);
+    mockPlugin.onModelErrorResponse = onModelErrorPluginResponse;
+    agent.model = new MockLlm(null, modelError);
+    agent.onModelErrorCallback = canonicalErrSpy;
+    agent.afterModelCallback = afterSpy;
+    expect(await callLlmUnderTest()).toEqual([afterOverride]);
+    expect(canonicalErrSpy).not.toHaveBeenCalled();
+
+    mockPlugin.onModelErrorResponse = undefined;
+    expect(await callLlmUnderTest()).toEqual([afterOverride]);
+    expect(canonicalErrSpy).toHaveBeenCalledTimes(1);
+    expect(afterSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({response: agentRecovery}),
+    );
+
+    agent.onModelErrorCallback = undefined;
+    afterSpy.mockClear();
+    expect(await callLlmUnderTest()).toEqual([
+      {errorCode: '500', errorMessage: 'LLM error'},
+    ]);
+    expect(afterSpy).not.toHaveBeenCalled();
+
+    const ctrl = new AbortController();
+    const abortPlugin = new (class extends BasePlugin {
+      override async onModelErrorCallback() {
+        ctrl.abort();
+        return undefined;
+      }
+    })('abortOnModelErrorPlugin');
+    canonicalErrSpy.mockClear();
+    agent.onModelErrorCallback = canonicalErrSpy;
+    invocationContext = invocationContext.clone({
+      pluginManager: new PluginManager([abortPlugin]),
+      abortSignal: ctrl.signal,
+    });
+    expect(await callLlmUnderTest()).toEqual([]);
+    expect(canonicalErrSpy).not.toHaveBeenCalled();
+
+    const cbFailure = new Error('callback exploded');
+    agent.onModelErrorCallback = () => {
+      throw cbFailure;
+    };
+    invocationContext = invocationContext.clone({
+      pluginManager: new PluginManager(),
+      abortSignal: undefined,
+    });
+    await expect(callLlmUnderTest()).rejects.toBe(cbFailure);
   });
 });
 
@@ -10696,10 +10755,106 @@ describe('LlmAgent grounding metadata propagation', () => {
     }
 
     expect(events).toHaveLength(3);
-    expect(getToolsSpy.mock.calls.length - getToolsCallsBeforeStream).toBe(1);
+    expect(getToolsSpy.mock.calls.length - getToolsCallsBeforeStream).toBe(0);
     for (const event of events) {
       expect(event.groundingMetadata).toBeUndefined();
     }
+  });
+
+  it('lazily populates canonicalToolsCache once when callLlmAsync starts with a cold cache', async () => {
+    const spy = vi.fn(async () => [createHelperTool()]);
+    const agent = new TestLlmAgent({
+      name: 'coldCacheAgent',
+      model: new StreamingMockLlm([
+        {content: {role: 'model', parts: [{text: 'c1'}]}, partial: true},
+        {content: {role: 'model', parts: [{text: 'c2'}]}, partial: true},
+        {content: {role: 'model', parts: [{text: 'c1c2'}]}, partial: false},
+      ]),
+      tools: [
+        new (class extends BaseToolset {
+          override getTools = spy;
+        })([]),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-cold-cache',
+      agent,
+      session: createSession({
+        id: 'sess-cold-cache',
+        appName: 'cacheApp',
+        state: {'temp:_adk_grounding_metadata': sampleGroundingMetadata},
+      }),
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      pluginManager: new PluginManager(),
+    });
+    const responses: LlmResponse[] = [];
+    for await (const r of agent.testCallLlmAsync(
+      ctx,
+      {contents: [], liveConnectConfig: {}, toolsDict: {}},
+      createEvent({invocationId: 'inv-cold-cache', author: 'coldCacheAgent'}),
+    )) {
+      responses.push(r);
+    }
+    expect(responses).toHaveLength(3);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(ctx.canonicalToolsCache).toHaveLength(1);
+  });
+
+  it('resets canonicalToolsCache between steps and isolates caches across transferred sub-agents', async () => {
+    const parentCaches: Array<string[] | undefined> = [];
+    let childCache: string[] | undefined;
+    const mkTool = (name: string) =>
+      new FunctionTool({name, description: name, execute: () => ({ok: true})});
+    const spyToolset = (getTools: () => Promise<BaseTool[]>) =>
+      new (class extends BaseToolset {
+        override getTools = getTools;
+      })([]);
+    const parentAgent = new LlmAgent({
+      name: 'parentCacheAgent',
+      model: new CountingMockLlm([
+        functionCallTurn('helperTool', {}),
+        functionCallTurn('triggerTransfer', {}),
+      ]),
+      tools: [
+        spyToolset(async () => [
+          createTransferTriggerTool('childCacheAgent'),
+          parentCaches.length === 0
+            ? createHelperTool()
+            : mkTool('stepTwoTool'),
+        ]),
+      ],
+      afterModelCallback: ({context}) => {
+        parentCaches.push(
+          context.invocationContext.canonicalToolsCache?.map((t) => t.name),
+        );
+        return undefined;
+      },
+      subAgents: [
+        new LlmAgent({
+          name: 'childCacheAgent',
+          model: new CountingMockLlm([
+            [{content: {role: 'model', parts: [{text: 'child done'}]}}],
+          ]),
+          tools: [spyToolset(async () => [mkTool('childOnlyTool')])],
+          afterModelCallback: ({context}) => {
+            childCache = context.invocationContext.canonicalToolsCache?.map(
+              (t) => t.name,
+            );
+            return undefined;
+          },
+        }),
+      ],
+    });
+    const events = await runSingleTurn({
+      agent: parentAgent,
+      stateMetadata: sampleGroundingMetadata,
+    });
+    expect(parentCaches).toEqual([
+      ['triggerTransfer', 'helperTool'],
+      ['triggerTransfer', 'stepTwoTool'],
+    ]);
+    expect(childCache).toEqual(['childOnlyTool']);
+    expect(events.at(-1)?.content?.parts?.[0]?.text).toBe('child done');
   });
 });
 
@@ -11396,5 +11551,482 @@ describe('LlmAgent agent-not-found error messages', () => {
     expect(errorMessage).toContain('agent0');
     expect(errorMessage).toContain('agent99');
     expect(errorMessage).not.toContain('showing first 20 of');
+  });
+});
+
+const modelText = (text: string, partial?: boolean): LlmResponse => ({
+  content: {role: 'model', parts: [{text}]},
+  ...(partial !== undefined ? {partial} : {}),
+});
+const noopTool = new FunctionTool({
+  name: 'noopTool',
+  description: 'No-op.',
+  execute: () => ({ok: true}),
+});
+const failModel = (msg = 'model failed') => new MockLlm(null, new Error(msg));
+const throwFn = (err: unknown) => () => {
+  throw err;
+};
+const transferHost = (name: string, target: BaseAgent) =>
+  new LlmAgent({
+    name,
+    model: new CountingMockLlm([functionCallTurn('triggerTransfer', {})]),
+    tools: [createTransferTriggerTool(target.name)],
+    subAgents: [target],
+  });
+
+class ScriptedModelLlm extends BaseLlm {
+  private i = 0;
+  constructor(
+    private readonly fns: Array<() => AsyncGenerator<LlmResponse>>,
+    private readonly onConnect?: () => Promise<BaseLlmConnection>,
+  ) {
+    super({model: 'gemini-2.5-flash'});
+  }
+  override async *generateContentAsync(): AsyncGenerator<LlmResponse> {
+    const fn = this.fns[Math.min(this.i++, this.fns.length - 1)];
+    if (fn) yield* fn();
+  }
+  override async connect(): Promise<BaseLlmConnection> {
+    return this.onConnect ? this.onConnect() : new MockLlmConnection();
+  }
+}
+
+const throwStream = (err: unknown, before?: () => void) =>
+  new ScriptedModelLlm([
+    async function* () {
+      yield* [];
+      before?.();
+      throw err;
+    },
+  ]);
+
+async function runEvents(opts: {
+  agent: BaseAgent;
+  plugins?: BasePlugin[];
+  runConfig?: ReturnType<typeof createRunConfig>;
+  abortSignal?: AbortSignal;
+}): Promise<Event[]> {
+  const runner = new InMemoryRunner({
+    agent: opts.agent,
+    appName: 'modelErrorApp',
+    plugins: opts.plugins ?? [],
+  });
+  const s = await runner.sessionService.createSession({
+    appName: 'modelErrorApp',
+    userId: 'user-1',
+  });
+  const events: Event[] = [];
+  for await (const e of runner.runAsync({
+    userId: s.userId,
+    sessionId: s.id,
+    newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    runConfig: opts.runConfig,
+    abortSignal: opts.abortSignal,
+  })) {
+    events.push(e);
+  }
+  return events;
+}
+
+describe('LlmAgent onModelErrorCallback', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('normalizes canonicalOnModelErrorCallbacks, recovers function calls, and gates responseProcessors', async () => {
+    const cb1: SingleOnModelErrorCallback = () => undefined;
+    const cb2: SingleOnModelErrorCallback = () => ({
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-rec', name: 'lookupItem', args: {}}}],
+      },
+    });
+    const listConfig: OnModelErrorCallback = [cb1, cb2];
+    expect(new LlmAgent({name: 'a'}).canonicalOnModelErrorCallbacks).toEqual(
+      [],
+    );
+    expect(
+      new LlmAgent({name: 'b', onModelErrorCallback: cb1})
+        .canonicalOnModelErrorCallbacks,
+    ).toEqual([cb1]);
+    expect(
+      new LlmAgent({name: 'c', onModelErrorCallback: listConfig})
+        .canonicalOnModelErrorCallbacks,
+    ).toEqual([cb1, cb2]);
+
+    const procSpy = vi.fn();
+    const proc = new (class extends BaseLlmResponseProcessor {
+      override async *runAsync(): AsyncGenerator<Event> {
+        procSpy();
+        yield* [];
+      }
+    })();
+    const toolSpy = vi.fn(() => ({item: 'recovered-data'}));
+    const recovered = await runEvents({
+      agent: new LlmAgent({
+        name: 'recoverToolAgent',
+        model: new ScriptedModelLlm([
+          async function* () {
+            yield* [];
+            throw new Error('transient');
+          },
+          async function* () {
+            yield modelText('final after recovery');
+          },
+        ]),
+        tools: [
+          new FunctionTool({
+            name: 'lookupItem',
+            description: 'Lookup.',
+            execute: toolSpy,
+          }),
+        ],
+        onModelErrorCallback: listConfig,
+        responseProcessors: [proc],
+      }),
+    });
+    expect(toolSpy).toHaveBeenCalledTimes(1);
+    expect(procSpy).toHaveBeenCalledTimes(2);
+    expect(recovered.at(-1)?.content?.parts?.[0]?.text).toBe(
+      'final after recovery',
+    );
+
+    procSpy.mockClear();
+    const unrecovered = await runEvents({
+      agent: new LlmAgent({
+        name: 'unrecoveredAgent',
+        model: failModel('fatal model error'),
+        onModelErrorCallback: cb1,
+        responseProcessors: [proc],
+      }),
+    });
+    expect(procSpy).not.toHaveBeenCalled();
+    expect(unrecovered).toEqual([
+      expect.objectContaining({
+        errorCode: 'UNKNOWN_ERROR',
+        errorMessage: 'fatal model error',
+      }),
+    ]);
+  });
+
+  it('recovers through afterModelCallback and postprocess in SSE and supportCfc modes', async () => {
+    const suffix =
+      (tag: string): SingleAfterModelCallback =>
+      ({response}) =>
+        modelText(
+          `${response.content?.parts?.[0]?.text ?? ''} ${tag}`,
+          response.partial,
+        );
+    const sseEvents = await runEvents({
+      agent: new LlmAgent({
+        name: 'sseRecoverAgent',
+        model: new ScriptedModelLlm([
+          async function* () {
+            yield modelText('partial', true);
+            throw new Error('stream dropped');
+          },
+        ]),
+        onModelErrorCallback: () => modelText('sse recovered', false),
+        afterModelCallback: suffix('[after]'),
+      }),
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    });
+    expect(sseEvents.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+      'partial [after]',
+      'sse recovered [after]',
+    ]);
+
+    const cfcEvents = await runEvents({
+      agent: new LlmAgent({
+        name: 'cfcRecoverAgent',
+        model: new ScriptedModelLlm([], async () => {
+          throw new Error('live connect failed');
+        }),
+        onModelErrorCallback: () => modelText('cfc recovered'),
+        afterModelCallback: suffix('[cfc]'),
+      }),
+      runConfig: createRunConfig({supportCfc: true}),
+    });
+    expect(cfcEvents).toEqual([
+      expect.objectContaining({
+        author: 'cfcRecoverAgent',
+        content: {role: 'model', parts: [{text: 'cfc recovered [cfc]'}]},
+      }),
+    ]);
+  });
+
+  it('rethrows AbortError and seals post-abort model or callback throws as INVOCATION_ABORTED', async () => {
+    const onErr = vi.fn<SingleOnModelErrorCallback>(() => modelText('unused'));
+    const c1 = new AbortController();
+    const abortErr = Object.assign(new Error('cancelled'), {
+      name: 'AbortError',
+    });
+    await expect(
+      runEvents({
+        agent: new LlmAgent({
+          name: 'abortErrAgent',
+          model: throwStream(abortErr, () => c1.abort()),
+          onModelErrorCallback: onErr,
+        }),
+        abortSignal: c1.signal,
+      }),
+    ).rejects.toBe(abortErr);
+
+    const c2 = new AbortController();
+    const postAbort = await runEvents({
+      agent: new LlmAgent({
+        name: 'postAbortAgent',
+        model: throwStream(new Error('socket closed'), () => c2.abort()),
+        onModelErrorCallback: onErr,
+      }),
+      abortSignal: c2.signal,
+    });
+    expect(onErr).not.toHaveBeenCalled();
+    expect(postAbort.map((e) => e.errorCode)).toEqual(['INVOCATION_ABORTED']);
+
+    const c3 = new AbortController();
+    const cbAbort = await runEvents({
+      agent: new LlmAgent({
+        name: 'postAbortCbAgent',
+        model: failModel(),
+        onModelErrorCallback: () => {
+          c3.abort();
+          throw new Error('post-abort callback failure');
+        },
+      }),
+      abortSignal: c3.signal,
+    });
+    expect(cbAbort.map((e) => e.errorCode)).toEqual(['INVOCATION_ABORTED']);
+  });
+
+  it('converts non-model step errors to UNKNOWN_ERROR without invoking onModelErrorCallback', async () => {
+    const onErr = vi.fn<SingleOnModelErrorCallback>(() => modelText('unused'));
+    const cases = [
+      {
+        agent: new LlmAgent({
+          name: 'beforeErr',
+          model: new MockLlm(modelText('ok')),
+          beforeModelCallback: throwFn(new Error('before model boom')),
+          onModelErrorCallback: onErr,
+        }),
+        msg: 'before model boom',
+      },
+      {
+        agent: new LlmAgent({
+          name: 'reflectErr',
+          model: new MockLlm({
+            finishReason: FinishReason.MALFORMED_FUNCTION_CALL,
+          }),
+          onModelErrorCallback: onErr,
+        }),
+        plugins: [
+          new ReflectAndRetryModelPlugin({
+            maxRetries: 0,
+            throwExceptionIfRetryExceeded: true,
+          }),
+        ],
+        msg: 'retry limit',
+      },
+      {
+        agent: new LlmAgent({
+          name: 'limitErr',
+          model: new CountingMockLlm([
+            functionCallTurn('noopTool', {}),
+            [modelText('turn 2')],
+          ]),
+          tools: [noopTool],
+          onModelErrorCallback: onErr,
+        }),
+        runConfig: createRunConfig({maxLlmCalls: 1}),
+        msg: 'Max number of llm calls limit',
+      },
+      {
+        agent: new LlmAgent({
+          name: 'postErr',
+          model: new CountingMockLlm([functionCallTurn('noopTool', {})]),
+          tools: [noopTool],
+          afterToolCallback: throwFn(new Error('after tool boom')),
+          onModelErrorCallback: onErr,
+        }),
+        msg: 'after tool boom',
+      },
+    ];
+    for (const c of cases) {
+      const events = await runEvents(c);
+      expect(events.at(-1)?.errorCode).toBe('UNKNOWN_ERROR');
+      expect(events.at(-1)?.errorMessage).toContain(c.msg);
+    }
+    expect(onErr).not.toHaveBeenCalled();
+  });
+
+  it('propagates plugin and agent onModelErrorCallback throws to error hooks and skips after hooks', async () => {
+    for (const source of ['agent', 'plugin'] as const) {
+      const thrown = new Error(`${source} callback boom`);
+      const hooks: string[] = [];
+      const observer = new (class extends BasePlugin {
+        override async onModelErrorCallback() {
+          if (source === 'plugin') throw thrown;
+          return undefined;
+        }
+        override async onAgentErrorCallback() {
+          hooks.push('onAgentError');
+        }
+        override async afterAgentCallback() {
+          hooks.push('afterAgent');
+          return undefined;
+        }
+        override async onRunErrorCallback() {
+          hooks.push('onRunError');
+        }
+        override async afterRunCallback() {
+          hooks.push('afterRun');
+        }
+      })('lifecycleObserver');
+
+      const caught = await runEvents({
+        agent: new LlmAgent({
+          name: `${source}ThrowAgent`,
+          model: failModel(),
+          onModelErrorCallback:
+            source === 'agent' ? throwFn(thrown) : undefined,
+        }),
+        plugins: [observer],
+      }).catch((err: unknown) => err);
+
+      expect(caught).toBeInstanceOf(Error);
+      if (source === 'agent') expect(caught).toBe(thrown);
+      else if (caught instanceof Error) expect(caught.cause).toBe(thrown);
+      expect(hooks).toEqual(['onAgentError', 'onRunError']);
+    }
+  });
+
+  it.each([
+    {topology: 'direct', mode: 'callbackError'},
+    {topology: 'direct', mode: 'callbackNonError'},
+    {topology: 'direct', mode: 'streamNonError'},
+    {topology: 'sequential', mode: 'callbackError'},
+    {topology: 'parallel', mode: 'callbackError'},
+    {topology: 'chained', mode: 'streamNonError'},
+  ] as const)(
+    'propagates $mode across $topology agent transfers without double logging',
+    async ({topology, mode}) => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const val: unknown =
+        mode === 'callbackError'
+          ? new Error('transferred callback boom')
+          : `${topology}-${mode}`;
+      const leaf = new LlmAgent({
+        name: 'leafAgent',
+        model: throwStream(
+          mode === 'streamNonError' ? val : new Error('leaf failed'),
+        ),
+        onModelErrorCallback:
+          mode === 'streamNonError' ? undefined : throwFn(val),
+      });
+      const target: BaseAgent =
+        topology === 'sequential'
+          ? new SequentialAgent({name: 'seqTarget', subAgents: [leaf]})
+          : topology === 'parallel'
+            ? new ParallelAgent({
+                name: 'parTarget',
+                subAgents: [
+                  leaf,
+                  new LlmAgent({
+                    name: 'sib',
+                    model: new MockLlm(modelText('ok')),
+                  }),
+                ],
+              })
+            : topology === 'chained'
+              ? transferHost('midAgent', leaf)
+              : leaf;
+      const root = transferHost('rootTransferAgent', target);
+      expect(await runEvents({agent: root}).catch((e: unknown) => e)).toBe(val);
+      expect(errorSpy).toHaveBeenCalledTimes(mode === 'streamNonError' ? 1 : 0);
+    },
+  );
+
+  it('propagates callback errors through a subclass overriding callLlmAsync via super.callLlmAsync', async () => {
+    const callbackError = new Error('delegating callback boom');
+    class DelegatingLlmAgent extends LlmAgent {
+      protected override async *callLlmAsync(
+        ctx: InvocationContext,
+        req: LlmRequest,
+        evt: Event,
+      ): AsyncGenerator<LlmResponse> {
+        yield* super.callLlmAsync(ctx, req, evt);
+      }
+    }
+    const agent = new DelegatingLlmAgent({
+      name: 'delegatingAgent',
+      model: failModel(),
+      onModelErrorCallback: throwFn(callbackError),
+    });
+    await expect(runEvents({agent})).rejects.toBe(callbackError);
+  });
+
+  it('isolates NodeTool inner callback errors from an outer transfer sink reusing the same Error', async () => {
+    const shared = new Error('shared inner and outer error');
+    const nested = new LlmAgent({
+      name: 'nestedNodeAgent',
+      inputSchema: z4.object({query: z4.string()}),
+      model: failModel('nested failed'),
+      onModelErrorCallback: throwFn(shared),
+    });
+    const caller = new LlmAgent({
+      name: 'nodeToolCaller',
+      model: new CountingMockLlm([
+        functionCallTurn('nestedNodeAgent', {query: 'hi'}),
+        [modelText('caller done')],
+      ]),
+      tools: [new NodeTool(nested)],
+      onToolErrorCallback: () => ({handledInner: true}),
+    });
+    const outerThrower = new (class extends BaseAgent {
+      protected override async *runAsyncImpl(): AsyncGenerator<Event> {
+        yield* [];
+        throw shared;
+      }
+      protected override async *runLiveImpl(): AsyncGenerator<Event> {
+        yield* [];
+      }
+    })({name: 'outerThrower'});
+    const root = transferHost(
+      'isolationRoot',
+      new SequentialAgent({
+        name: 'isolatedSeq',
+        subAgents: [caller, outerThrower],
+      }),
+    );
+    const events = await runEvents({agent: root});
+    expect(events.at(-1)?.errorCode).toBe('UNKNOWN_ERROR');
+    expect(events.at(-1)?.errorMessage).toBe('shared inner and outer error');
+  });
+
+  it('logs non-Error throws once for both model streams and postprocess', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const streamVal = {reason: 'raw stream failure'};
+    expect(
+      await runEvents({
+        agent: new LlmAgent({
+          name: 'streamNonErr',
+          model: throwStream(streamVal),
+        }),
+      }).catch((e: unknown) => e),
+    ).toBe(streamVal);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    errorSpy.mockClear();
+    const postVal = {reason: 'raw postprocess failure'};
+    expect(
+      await runEvents({
+        agent: new LlmAgent({
+          name: 'postNonErr',
+          model: new CountingMockLlm([functionCallTurn('noopTool', {})]),
+          tools: [noopTool],
+          afterToolCallback: throwFn(postVal),
+        }),
+      }).catch((e: unknown) => e),
+    ).toBe(postVal);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -73,6 +73,10 @@ export interface StreamableHTTPConnectionParams {
    * This field will be ignored if transportOptions is provided even if no headers are specified in transportOptions.
    */
   header?: Record<string, unknown>;
+  /**
+   * Connection timeout in seconds applied to `client.connect()`. When unset,
+   * the MCP SDK applies its own default timeout.
+   */
   timeout?: number;
   sseReadTimeout?: number;
   terminateOnClose?: boolean;
@@ -103,6 +107,10 @@ export interface SseConnectionParams {
    * `transportOptions.requestInit` is not provided.
    */
   headers?: Record<string, unknown>;
+  /**
+   * Connection timeout in seconds applied to `client.connect()`. When unset,
+   * the MCP SDK applies its own default timeout.
+   */
   timeout?: number;
   sseReadTimeout?: number;
   transportOptions?: SSEClientTransportOptions;
@@ -261,6 +269,10 @@ export class MCPSessionManager {
       () => import('@modelcontextprotocol/sdk/client/index.js'),
     );
     const client = new Client({name: 'MCPClient', version: '1.0.0'});
+    const connectOptions: RequestOptions =
+      this.connectionParams.timeout !== undefined
+        ? {timeout: this.connectionParams.timeout * 1000}
+        : {};
 
     try {
       switch (this.connectionParams.type) {
@@ -273,7 +285,7 @@ export class MCPSessionManager {
             this.connectionParams.serverParams,
           );
           transport.onerror = logTransportError;
-          await client.connect(transport, this.getRequestOptions());
+          await client.connect(transport, connectOptions);
           break;
         }
         case 'StreamableHTTPConnectionParams': {
@@ -286,7 +298,7 @@ export class MCPSessionManager {
             buildTransportOptions(this.connectionParams, headers),
           );
           transport.onerror = logTransportError;
-          await client.connect(transport);
+          await client.connect(transport, connectOptions);
           break;
         }
         case 'SseConnectionParams': {
@@ -299,7 +311,7 @@ export class MCPSessionManager {
             buildSseTransportOptions(this.connectionParams, headers),
           );
           transport.onerror = logTransportError;
-          await client.connect(transport);
+          await client.connect(transport, connectOptions);
           break;
         }
         default: {
@@ -309,6 +321,13 @@ export class MCPSessionManager {
         }
       }
     } catch (err) {
+      try {
+        await client.close();
+      } catch (closeErr) {
+        logger.warn(
+          'Error during MCP session creation cleanup: ' + formatError(closeErr),
+        );
+      }
       throw new Error('Failed to create MCP session: ' + formatError(err), {
         cause: err,
       });
