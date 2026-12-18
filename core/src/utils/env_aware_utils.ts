@@ -220,10 +220,8 @@ export function isBase64Encoded(data: string): boolean {
   }
 }
 
-function isWhitespaceCodeUnit(code: number): boolean {
+function isUnicodeWhitespaceCodeUnit(code: number): boolean {
   return (
-    code === 0x20 ||
-    (code >= 0x09 && code <= 0x0d) ||
     code === 0xa0 ||
     code === 0x1680 ||
     (code >= 0x2000 && code <= 0x200a) ||
@@ -237,6 +235,14 @@ function isWhitespaceCodeUnit(code: number): boolean {
 }
 
 /**
+ * Match-count window used by {@link base64ByteLength} to detect dense
+ * alternating whitespace/padding inputs (e.g. `'A '.repeat(n)`) where
+ * `RegExp.exec` match-array allocations would overtake a direct char-code scan.
+ */
+const BASE64_REGEX_DENSITY_WINDOW = 1024;
+const BASE64_REGEX_MIN_WINDOW_SPAN = 16384;
+
+/**
  * Returns the number of decoded bytes represented by a base64-encoded string
  * in O(1) auxiliary space, ignoring `=` padding and whitespace.
  *
@@ -244,15 +250,40 @@ function isWhitespaceCodeUnit(code: number): boolean {
  * @return The decoded byte count.
  */
 export function base64ByteLength(data: string): number {
-  let digits = 0;
-  for (let i = 0; i < data.length; i++) {
-    const code = data.charCodeAt(i);
-    if (code === 0x3d || isWhitespaceCodeUnit(code)) {
-      continue;
+  let ignored = 0;
+  const ignoredPattern = /[\s=]+/g;
+  let matchesInWindow = 0;
+  let windowStart = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = ignoredPattern.exec(data)) !== null) {
+    ignored += match[0].length;
+    matchesInWindow += 1;
+    if (matchesInWindow === BASE64_REGEX_DENSITY_WINDOW) {
+      const endIndex = ignoredPattern.lastIndex;
+      if (endIndex - windowStart < BASE64_REGEX_MIN_WINDOW_SPAN) {
+        for (let i = endIndex; i < data.length; i++) {
+          const code = data.charCodeAt(i);
+          if (code > 0x20 && code < 0xa0) {
+            if (code === 0x3d) {
+              ignored += 1;
+            }
+          } else if (
+            code === 0x20 ||
+            (code >= 0x09 && code <= 0x0d) ||
+            (code >= 0xa0 && isUnicodeWhitespaceCodeUnit(code))
+          ) {
+            ignored += 1;
+          }
+        }
+        break;
+      }
+      matchesInWindow = 0;
+      windowStart = endIndex;
     }
-    digits += 1;
   }
-  return Math.floor((digits * 3) / 4);
+
+  return Math.floor(((data.length - ignored) * 3) / 4);
 }
 
 /**

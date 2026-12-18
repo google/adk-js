@@ -405,15 +405,33 @@ function sendRawTcpUpgrade(options: {
 function readServerFramesUntilClose(options: {
   socket: Duplex;
   head: Buffer;
+  /**
+   * When true, echoes a masked client Close frame upon receiving a server
+   * Close frame so the server finishes the RFC 6455 close handshake
+   * immediately instead of waiting out the unresponsive-peer close timeout.
+   */
+  ackClose?: boolean;
 }): Promise<DecodedServerFrame[]> {
   return new Promise((resolve, reject) => {
     let buf: Buffer =
       options.head.length > 0 ? Buffer.from(options.head) : Buffer.alloc(0);
     const allFrames: DecodedServerFrame[] = [];
+    let closeAckSent = false;
     const drain = () => {
       const parsed = parseServerFrames(buf);
       allFrames.push(...parsed.frames);
       buf = parsed.remainder;
+      if (
+        options.ackClose &&
+        !closeAckSent &&
+        !options.socket.destroyed &&
+        parsed.frames.some((frame) => frame.opcode === 0x08)
+      ) {
+        closeAckSent = true;
+        options.socket.write(
+          buildClientFrame({opcode: 0x08, payload: Buffer.alloc(0)}),
+        );
+      }
     };
     drain();
     options.socket.on('data', (chunk: Buffer) => {
@@ -1915,6 +1933,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       const framesPromise = readServerFramesUntilClose({
         socket: upgrade.socket,
         head: upgrade.head,
+        ackClose: true,
       });
       const secretPayload = 'not-json-secret-payload';
       upgrade.socket.write(
@@ -1958,6 +1977,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       const frames = await readServerFramesUntilClose({
         socket: upgrade.socket,
         head: upgrade.head,
+        ackClose: true,
       });
       const closeFrame = frames.find((f) => f.opcode === 0x08);
       expect(closeFrame).toBeDefined();
@@ -1997,6 +2017,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       const framesPromise = readServerFramesUntilClose({
         socket: upgrade.socket,
         head: upgrade.head,
+        ackClose: true,
       });
 
       // Flood MAX_WS_INBOUND_QUEUE_MESSAGES + 1 valid masked JSON frames in one
@@ -2048,6 +2069,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       const framesPromise = readServerFramesUntilClose({
         socket: upgrade.socket,
         head: upgrade.head,
+        ackClose: true,
       });
 
       // Send a 3 MiB valid frame (below the 4 MiB pause high-water mark)
