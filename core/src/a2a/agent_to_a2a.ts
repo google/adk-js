@@ -32,6 +32,10 @@ import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {runWithRemoteTraceContext} from '../telemetry/api/instrumentation.js';
 import {describeValueType} from '../utils/error_utils.js';
+import {
+  type FileUriPolicy,
+  resolveFileUriPolicy,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
 import {
@@ -289,10 +293,27 @@ export interface ToA2aOptions {
   taskStore?: TaskStore;
   /** Optional A2A push notification configuration store. */
   pushConfigStore?: PushNotificationStore;
-  /** Optional A2A push notification sender. */
+  /**
+   * Optional A2A push notification sender.
+   *
+   * When omitted and `agentCard.capabilities?.pushNotifications` is truthy,
+   * {@link AdkDefaultRequestHandler} installs an SSRF-checked default sender
+   * backed by `pushConfigStore` (or an `InMemoryPushNotificationStore` when
+   * `pushConfigStore` is omitted).
+   */
   pushNotificationSender?: PushNotificationSender;
   /** Optional factory function that creates an {@link A2AAgentExecutor} from a {@link Runner}. */
   agentExecutorFactory?: (runner: Runner) => A2AAgentExecutor;
+  /**
+   * Policy deciding whether inbound `fileData.fileUri` references from A2A
+   * callers may reach the default {@link A2AAgentExecutor}. Defaults to
+   * `denyAllFileUris`.
+   *
+   * Disallowed URIs fail the task (`status.state === 'failed'`) before
+   * session lookup or creation rather than substituting a placeholder as
+   * `RemoteA2AAgent` does.
+   */
+  fileUriPolicy?: FileUriPolicy;
   /**
    * Optional security scheme definitions included on the generated `AgentCard`.
    * Ignored with a warning when {@link ToA2aOptions.agentCard} is provided.
@@ -403,6 +424,8 @@ export async function toA2a(
     );
   }
 
+  resolveFileUriPolicy(options.fileUriPolicy, 'toA2a fileUriPolicy');
+
   const {express: expressFactory, a2aExpress} = await loadExpressBindings();
 
   // Fail closed before doing any work: the A2A surface must be authenticated
@@ -474,6 +497,13 @@ export async function toA2a(
       options.credentialService ?? new InMemoryCredentialService(),
   };
 
+  if (options.agentExecutorFactory && options.fileUriPolicy !== undefined) {
+    logger.warn(
+      'Both agentExecutorFactory and fileUriPolicy were provided to toA2a; ' +
+        'fileUriPolicy is ignored because a custom agentExecutorFactory was supplied.',
+    );
+  }
+
   const agentExecutor = options.agentExecutorFactory
     ? options.agentExecutorFactory(
         options.runner ?? new Runner(defaultRunnerConfig),
@@ -483,22 +513,21 @@ export async function toA2a(
         runConfig: {
           streamingMode: StreamingMode.SSE,
         },
+        ...(options.fileUriPolicy !== undefined
+          ? {fileUriPolicy: options.fileUriPolicy}
+          : {}),
       });
 
   const taskStore =
     options.taskStore ?? new UserScopedTaskStore(new InMemoryTaskStore());
-  const requestHandler =
-    options.pushConfigStore !== undefined ||
-    options.pushNotificationSender !== undefined
-      ? new AdkDefaultRequestHandler(
-          agentCard,
-          taskStore,
-          agentExecutor,
-          undefined,
-          options.pushConfigStore,
-          options.pushNotificationSender,
-        )
-      : new AdkDefaultRequestHandler(agentCard, taskStore, agentExecutor);
+  const requestHandler = new AdkDefaultRequestHandler(
+    agentCard,
+    taskStore,
+    agentExecutor,
+    undefined,
+    options.pushConfigStore,
+    options.pushNotificationSender,
+  );
 
   const app = options.app ?? expressFactory();
   if (!options.app) {

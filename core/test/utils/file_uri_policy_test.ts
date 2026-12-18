@@ -21,7 +21,13 @@ import {
   type CollectedFileUri,
   type InboundUserPartsOptions,
 } from '@google/adk/internal';
-import {describe, expect, expectTypeOf, it, vi} from 'vitest';
+import type {Content} from '@google/genai';
+import {afterEach, describe, expect, expectTypeOf, it, vi} from 'vitest';
+import {
+  resolveFileUriPolicy,
+  sanitizeContentFileUris,
+} from '../../src/utils/file_uri_policy.js';
+import {logger} from '../../src/utils/logger.js';
 
 const CREDENTIAL_USER = 'alice';
 const CREDENTIAL_TOKEN = 'example-secret-token';
@@ -55,6 +61,8 @@ describe('FileUriPolicy barrel exports', () => {
     expect(Object.hasOwn(adkPublic, 'assertAllowedInboundUserParts')).toBe(
       false,
     );
+    expect(Object.hasOwn(adkPublic, 'resolveFileUriPolicy')).toBe(false);
+    expect(Object.hasOwn(adkPublic, 'sanitizeContentFileUris')).toBe(false);
   });
 
   it('exports internal content validators from @google/adk/internal', () => {
@@ -1063,5 +1071,316 @@ describe('shared content shape validation', () => {
     );
     expect(collectContentFileUris(parsed)).toEqual([]);
     expect(() => assertAllowedInboundUserParts(parsed)).not.toThrow();
+  });
+});
+
+describe('resolveFileUriPolicy', () => {
+  it('defaults to denyAllFileUris and preserves valid policy functions', () => {
+    const customPolicy: FileUriPolicy = () => true;
+
+    expect(resolveFileUriPolicy(undefined, 'test policy')).toBe(
+      denyAllFileUris,
+    );
+    expect(resolveFileUriPolicy(customPolicy, 'test policy')).toBe(
+      customPolicy,
+    );
+  });
+
+  it.each([null, 'allow', 123, {}])(
+    'throws TypeError for non-function policy %j',
+    (invalid) => {
+      expect(() =>
+        resolveFileUriPolicy(
+          // Testing runtime guard against untyped JavaScript callers.
+          invalid as unknown as FileUriPolicy,
+          'test policy',
+        ),
+      ).toThrow(TypeError);
+    },
+  );
+});
+
+describe('sanitizeContentFileUris', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeContent(parts?: Record<string, unknown>[]): Content {
+    return {
+      role: 'model',
+      ...(parts !== undefined ? {parts} : {}),
+    } as unknown as Content;
+  }
+
+  it('throws TypeError when policy is not a function, even on empty content', async () => {
+    await expect(
+      sanitizeContentFileUris(makeContent([]), {
+        // Testing runtime guard against untyped JavaScript callers.
+        policy: 'allow' as unknown as FileUriPolicy,
+      }),
+    ).rejects.toThrow(TypeError);
+  });
+
+  it('returns the original content when parts are absent, empty, or allowed, forwarding normalized context', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const noParts = makeContent();
+    const emptyParts = makeContent([]);
+
+    await expect(sanitizeContentFileUris(noParts)).resolves.toBe(noParts);
+    await expect(sanitizeContentFileUris(emptyParts)).resolves.toBe(emptyParts);
+
+    const seen: unknown[] = [];
+    const prefixPolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+    const allowedContent = makeContent([
+      {
+        fileData: {
+          fileUri: 'gs://public-bucket/doc.png',
+          mimeType: null,
+          mime_type: 'image/png',
+        },
+      },
+    ]);
+    const callerContext: FileUriPolicyContext = {
+      source: 'a2a',
+      appName: 'myApp',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      mimeType: 'text/plain',
+    };
+
+    const result = await sanitizeContentFileUris(allowedContent, {
+      policy: async (uri, ctx) => {
+        seen.push({uri, ctx});
+        return prefixPolicy(uri, ctx);
+      },
+      context: callerContext,
+    });
+
+    expect(result).toBe(allowedContent);
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(seen).toEqual([
+      {
+        uri: 'gs://public-bucket/doc.png',
+        ctx: {
+          source: 'a2a',
+          appName: 'myApp',
+          userId: 'user-1',
+          sessionId: 'sess-1',
+          mimeType: 'image/png',
+        },
+      },
+    ]);
+  });
+
+  it('replaces disallowed top-level fileData and file_data without mutating input or leaking URIs', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const input = makeContent([
+      {text: 'before'},
+      {
+        fileData: {
+          fileUri: 'gs://private-bucket/secret.pdf?token=abc',
+          mimeType: 'application/pdf',
+        },
+      },
+      {
+        file_data: {
+          file_uri: 'gs://private-bucket/b.txt',
+          mime_type: 'text/plain',
+        },
+      },
+    ]);
+    const snapshot = structuredClone(input);
+
+    const sanitized = await sanitizeContentFileUris(input);
+
+    expect(input).toEqual(snapshot);
+    expect(sanitized).not.toBe(input);
+    expect(sanitized.parts).toEqual([
+      {text: 'before'},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(sanitized.parts?.[1]).not.toBe(sanitized.parts?.[2]);
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    const warnings = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(warnings).not.toContain('private-bucket');
+    expect(warnings).not.toContain('token=abc');
+  });
+
+  it('fails closed on malformed shapes without calling policy, and on throwing or non-boolean policy results', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const policy = vi.fn<FileUriPolicy>(() => true);
+
+    const nonArrayParts = await sanitizeContentFileUris(
+      {role: 'model', parts: 'not-an-array'} as unknown as Content,
+      {policy},
+    );
+    expect(nonArrayParts.parts).toEqual([{text: '[Blocked file URI]'}]);
+
+    const malformed = await sanitizeContentFileUris(
+      {
+        role: 'model',
+        parts: [
+          new Date(),
+          {fileData: {fileUri: '   '}},
+          {
+            fileData: {fileUri: 'gs://ok/a.txt'},
+            file_data: {file_uri: ''},
+          },
+          {
+            fileData: {
+              fileUri: 'gs://ok/b.txt',
+              mimeType: 'image/png',
+              mime_type: 'text/plain',
+            },
+          },
+        ],
+      } as unknown as Content,
+      {policy},
+    );
+    expect(policy).not.toHaveBeenCalled();
+    expect(malformed.parts).toEqual([
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(warnSpy).toHaveBeenCalledTimes(5);
+
+    const validContent = makeContent([
+      {fileData: {fileUri: 'gs://allowed/a.txt'}},
+    ]);
+    const policies: FileUriPolicy[] = [
+      () => {
+        throw new Error('sync error');
+      },
+      async () => {
+        throw new Error('async error');
+      },
+      // Testing runtime fail-closed behavior for untyped policy returns.
+      (() => 'yes') as unknown as FileUriPolicy,
+    ];
+    for (const failingPolicy of policies) {
+      const blocked = await sanitizeContentFileUris(validContent, {
+        policy: failingPolicy,
+      });
+      expect(blocked.parts).toEqual([{text: '[Blocked file URI]'}]);
+    }
+  });
+
+  it('sanitizes nested functionResponse and function_response parts without mutating input', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const policy = allowFileUriPrefixes(['gs://public-bucket/']);
+    const unchanged = makeContent([
+      {functionResponse: {name: 'noParts', response: {ok: true}}},
+      {functionResponse: {name: 'nullParts', response: {}, parts: null}},
+    ]);
+    await expect(sanitizeContentFileUris(unchanged, {policy})).resolves.toBe(
+      unchanged,
+    );
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    const mixed = makeContent([
+      {
+        functionResponse: {
+          name: 'fetchFiles',
+          response: {ok: true},
+          parts: [
+            {inlineData: {data: 'aGk=', mimeType: 'text/plain'}},
+            {
+              fileData: {
+                fileUri: 'gs://public-bucket/allowed.txt',
+                mimeType: 'text/plain',
+              },
+            },
+            {
+              fileData: {
+                fileUri: 'gs://private-bucket/blocked-secret.txt?sig=xyz',
+                mimeType: 'text/plain',
+              },
+            },
+          ],
+        },
+      },
+      {
+        function_response: {
+          name: 'allBlocked',
+          response: {ok: true},
+          parts: [{file_data: {file_uri: 'https://evil.example/a.txt'}}],
+        },
+      },
+    ]);
+    const snapshot = structuredClone(mixed);
+
+    const sanitized = await sanitizeContentFileUris(mixed, {policy});
+
+    expect(mixed).toEqual(snapshot);
+    expect(sanitized.parts).toEqual([
+      {
+        functionResponse: {
+          name: 'fetchFiles',
+          response: {ok: true},
+          parts: [
+            {inlineData: {data: 'aGk=', mimeType: 'text/plain'}},
+            {
+              fileData: {
+                fileUri: 'gs://public-bucket/allowed.txt',
+                mimeType: 'text/plain',
+              },
+            },
+          ],
+        },
+      },
+      {text: '[Blocked file URI]'},
+      {function_response: {name: 'allBlocked', response: {ok: true}}},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    const warnings = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(warnings).not.toContain('blocked-secret.txt');
+    expect(warnings).not.toContain('sig=xyz');
+    expect(warnings).not.toContain('evil.example');
+  });
+
+  it('fails closed on malformed or prototype-inherited functionResponse shapes', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const policy = allowFileUriPrefixes(['gs://public-bucket/']);
+    const content = makeContent([
+      {functionResponse: 'not-a-record'},
+      {functionResponse: {name: 'badParts', response: {}, parts: 'not-array'}},
+      {
+        functionResponse: Object.create({
+          parts: [{fileData: {fileUri: 'gs://private-bucket/inherited.txt'}}],
+        }) as Record<string, unknown>,
+      },
+      {
+        functionResponse: {
+          name: 'badNested',
+          response: {},
+          parts: [
+            null,
+            Object.create({
+              fileData: {fileUri: 'gs://private-bucket/inherited-nested.txt'},
+            }),
+          ],
+        },
+      },
+    ]);
+
+    const sanitized = await sanitizeContentFileUris(content, {policy});
+
+    expect(sanitized.parts).toEqual([
+      {text: '[Blocked file URI]'},
+      {functionResponse: {name: 'badParts', response: {}}},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+      {functionResponse: {name: 'badNested', response: {}}},
+      {text: '[Blocked file URI]'},
+      {text: '[Blocked file URI]'},
+    ]);
+    expect(warnSpy).toHaveBeenCalledTimes(5);
+    const warnings = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(warnings).not.toContain('inherited.txt');
+    expect(warnings).not.toContain('inherited-nested.txt');
   });
 });
