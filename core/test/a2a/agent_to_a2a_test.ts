@@ -8,6 +8,7 @@ import {AgentCard, SecurityScheme, type Task} from '@a2a-js/sdk';
 import {
   DefaultRequestHandler,
   InMemoryTaskStore,
+  type PushNotificationSender,
   PushNotificationStore,
   ServerCallContext,
   TaskStore,
@@ -36,6 +37,7 @@ import {InMemoryMemoryService} from '../../src/memory/in_memory_memory_service.j
 import {Runner} from '../../src/runner/runner.js';
 import {BaseSessionService} from '../../src/sessions/base_session_service.js';
 import {InMemorySessionService} from '../../src/sessions/in_memory_session_service.js';
+import {allowFileUriPrefixes} from '../../src/utils/file_uri_policy.js';
 import {logger} from '../../src/utils/logger.js';
 import {START} from '../../src/workflow/base_node.js';
 import {node} from '../../src/workflow/node.js';
@@ -600,6 +602,10 @@ describe('toA2a', () => {
         expect.anything(),
         customTaskStore,
         expect.anything(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
       );
     });
 
@@ -627,7 +633,55 @@ describe('toA2a', () => {
         undefined,
         customPushStore,
         undefined,
+        undefined,
       );
+    });
+
+    it('forwards pushConfigStore and pushNotificationSender to AdkDefaultRequestHandler', async () => {
+      const customPushStore: PushNotificationStore = {
+        save: vi.fn(),
+        load: vi.fn(),
+        delete: vi.fn(),
+      };
+      const customSender: PushNotificationSender = {send: vi.fn()};
+
+      await toA2a(agent, {
+        allowUnauthenticated: true,
+        pushConfigStore: customPushStore,
+        pushNotificationSender: customSender,
+      });
+
+      expect(DefaultRequestHandler).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        undefined,
+        customPushStore,
+        customSender,
+        undefined,
+      );
+    });
+
+    it('forwards a custom runner to agentExecutorFactory when both are provided', async () => {
+      const {A2AAgentExecutor: RealA2AAgentExecutor} = await vi.importActual<
+        typeof import('../../src/a2a/agent_executor.js')
+      >('../../src/a2a/agent_executor.js');
+      const customRunner = new Runner({
+        agent,
+        appName: 'custom-app',
+        sessionService: new InMemorySessionService(),
+      });
+      const customExecutor = new RealA2AAgentExecutor({runner: customRunner});
+      const agentExecutorFactory = vi.fn(() => customExecutor);
+
+      await toA2a(agent, {
+        runner: customRunner,
+        agentExecutorFactory,
+        allowUnauthenticated: true,
+      });
+
+      expect(agentExecutorFactory).toHaveBeenCalledWith(customRunner);
+      expect(A2AAgentExecutor).not.toHaveBeenCalled();
     });
 
     it('forwards securitySchemes and defaultSkillSecurity to getA2AAgentCard', async () => {
@@ -1342,6 +1396,42 @@ describe('toA2a', () => {
       await expect(taskStore.load('task-both-fail', bobCtx)).resolves.toEqual(
         bobTask,
       );
+    });
+  });
+
+  describe('fileUriPolicy', () => {
+    it('forwards fileUriPolicy to the default A2AAgentExecutor', async () => {
+      const policy = allowFileUriPrefixes(['gs://public-bucket/']);
+
+      await toA2a(agent, {
+        allowUnauthenticated: true,
+        fileUriPolicy: policy,
+      });
+
+      expect(A2AAgentExecutor).toHaveBeenCalledWith(
+        expect.objectContaining({fileUriPolicy: policy}),
+      );
+    });
+
+    it('logs a warning when both agentExecutorFactory and fileUriPolicy are provided', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const customExecutor = {} as unknown as A2AAgentExecutor;
+
+      try {
+        await toA2a(agent, {
+          allowUnauthenticated: true,
+          agentExecutorFactory: () => customExecutor,
+          fileUriPolicy: allowFileUriPrefixes(['gs://public-bucket/']),
+        });
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'Both agentExecutorFactory and fileUriPolicy',
+          ),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 });

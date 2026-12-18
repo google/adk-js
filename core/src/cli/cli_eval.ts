@@ -29,6 +29,8 @@ import {Session} from '../sessions/session.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {logger} from '../utils/logger.js';
 import {
+  ConversationScenario,
+  ConversationScenarios,
   convertSessionToEvalFormat,
   createEmptyState,
   EvalCase,
@@ -867,6 +869,16 @@ function evalCaseToEvalEntry(evalCase: EvalCase | EvalEntry): EvalEntry {
     return evalCase;
   }
   const structured = evalCase;
+  if (!structured.conversation) {
+    if (structured.conversationScenario !== undefined) {
+      throw new InputValidationError(
+        `EvalCase '${structured.evalId}' uses conversationScenario without a static conversation, which is not yet supported by runEvals.`,
+      );
+    }
+    throw new InputValidationError(
+      `EvalCase '${structured.evalId}' must provide a conversation to run with runEvals.`,
+    );
+  }
   const data: EvaluationItem[] = structured.conversation.map((invocation) => {
     const query =
       invocation.userContent?.parts?.map((p) => p.text ?? '').join('') ?? '';
@@ -1652,16 +1664,27 @@ function normalizeInvocation(raw: unknown): EvalInvocation {
   };
 }
 
-function normalizeSessionInput(raw: unknown): EvalSessionInput {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function normalizeSessionInput(
+  raw: unknown,
+  options?: {readonly requireIds?: boolean},
+): EvalSessionInput {
+  if (!isPlainObject(raw)) {
     throw new InputValidationError(
       'Invalid EvalSessionInput: expected an object.',
     );
   }
-  const record = raw as Record<string, unknown>;
-  const rawAppName = record.appName ?? record.app_name ?? '';
-  const rawUserId = record.userId ?? record.user_id ?? '';
-  const rawState = record.state ?? {};
+  const fallback = options?.requireIds ? undefined : '';
+  const rawAppName = raw.appName ?? raw.app_name ?? fallback;
+  const rawUserId = raw.userId ?? raw.user_id ?? fallback;
+  const rawState = raw.state ?? {};
   if (typeof rawAppName !== 'string') {
     throw new InputValidationError(
       'Invalid EvalSessionInput: appName must be a string.',
@@ -1672,11 +1695,7 @@ function normalizeSessionInput(raw: unknown): EvalSessionInput {
       'Invalid EvalSessionInput: userId must be a string.',
     );
   }
-  if (
-    typeof rawState !== 'object' ||
-    rawState === null ||
-    Array.isArray(rawState)
-  ) {
+  if (!isPlainObject(rawState)) {
     throw new InputValidationError(
       'Invalid EvalSessionInput: state must be an object.',
     );
@@ -1684,8 +1703,78 @@ function normalizeSessionInput(raw: unknown): EvalSessionInput {
   return {
     appName: rawAppName,
     userId: rawUserId,
-    state: rawState as Record<string, unknown>,
+    state: rawState,
   };
+}
+
+function parseJsonObject(
+  content: string,
+  typeName: string,
+): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (e: unknown) {
+    throw new InputValidationError(`Invalid ${typeName} JSON.`, {cause: e});
+  }
+  if (!isPlainObject(parsed)) {
+    throw new InputValidationError(
+      `Invalid ${typeName}: expected a JSON object.`,
+    );
+  }
+  return parsed;
+}
+
+function normalizeConversationScenario(raw: unknown): ConversationScenario {
+  if (!isPlainObject(raw)) {
+    throw new InputValidationError(
+      'Invalid ConversationScenario: expected an object.',
+    );
+  }
+  const startingPrompt = raw.startingPrompt ?? raw.starting_prompt;
+  if (typeof startingPrompt !== 'string') {
+    throw new InputValidationError(
+      'Invalid ConversationScenario: startingPrompt must be a string.',
+    );
+  }
+  const conversationPlan = raw.conversationPlan ?? raw.conversation_plan;
+  if (typeof conversationPlan !== 'string') {
+    throw new InputValidationError(
+      'Invalid ConversationScenario: conversationPlan must be a string.',
+    );
+  }
+  return {startingPrompt, conversationPlan};
+}
+
+/**
+ * Parses a {@link ConversationScenarios} payload from JSON text, accepting both
+ * `camelCase` and `snake_case` field names.
+ *
+ * @throws {InputValidationError} If the JSON or any scenario entry is invalid.
+ */
+export function parseConversationScenariosJson(
+  content: string,
+): ConversationScenarios {
+  const record = parseJsonObject(content, 'ConversationScenarios');
+  const rawScenarios = record.scenarios ?? [];
+  if (!Array.isArray(rawScenarios)) {
+    throw new InputValidationError(
+      'Invalid ConversationScenarios: scenarios must be an array.',
+    );
+  }
+  return {scenarios: rawScenarios.map(normalizeConversationScenario)};
+}
+
+/**
+ * Parses an {@link EvalSessionInput} payload from JSON text, requiring
+ * `appName` and `userId` and accepting both `camelCase` and `snake_case` keys.
+ *
+ * @throws {InputValidationError} If the JSON or any required field is invalid.
+ */
+export function parseSessionInputJson(content: string): EvalSessionInput {
+  return normalizeSessionInput(parseJsonObject(content, 'EvalSessionInput'), {
+    requireIds: true,
+  });
 }
 
 /**
@@ -1695,34 +1784,54 @@ function normalizeSessionInput(raw: unknown): EvalSessionInput {
  * @throws {InputValidationError} If required fields are missing or invalid.
  */
 export function normalizeEvalCase(raw: unknown): EvalCase {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     throw new InputValidationError('Invalid EvalCase: expected an object.');
   }
-  const record = raw as Record<string, unknown>;
-  const rawEvalId = record.evalId ?? record.eval_id;
+  const rawEvalId = raw.evalId ?? raw.eval_id;
   if (typeof rawEvalId !== 'string') {
     throw new InputValidationError(
       'Invalid EvalCase: evalId must be a string.',
     );
   }
-  if (!Array.isArray(record.conversation)) {
+
+  const rawConversation = raw.conversation;
+  const rawScenario = raw.conversationScenario ?? raw.conversation_scenario;
+  const hasConversation =
+    rawConversation !== undefined && rawConversation !== null;
+  const hasConversationScenario =
+    rawScenario !== undefined && rawScenario !== null;
+
+  if (hasConversation === hasConversationScenario) {
     throw new InputValidationError(
-      'Invalid EvalCase: conversation must be an array.',
+      'Exactly one of conversation and conversationScenario must be provided in an EvalCase.',
     );
   }
-  const conversation = record.conversation.map(normalizeInvocation);
 
-  const rawSessionInput = record.sessionInput ?? record.session_input;
+  let conversation: EvalInvocation[] | undefined;
+  let conversationScenario: ConversationScenario | undefined;
+  if (hasConversation) {
+    if (!Array.isArray(rawConversation)) {
+      throw new InputValidationError(
+        'Invalid EvalCase: conversation must be an array.',
+      );
+    }
+    conversation = rawConversation.map(normalizeInvocation);
+  } else {
+    conversationScenario = normalizeConversationScenario(rawScenario);
+  }
+
+  const rawSessionInput = raw.sessionInput ?? raw.session_input;
   const sessionInput =
     rawSessionInput !== undefined && rawSessionInput !== null
       ? normalizeSessionInput(rawSessionInput)
       : undefined;
 
-  const creationTimestamp = readCreationTimestamp(record);
+  const creationTimestamp = readCreationTimestamp(raw);
 
   return {
     evalId: rawEvalId,
-    conversation,
+    ...(conversation !== undefined ? {conversation} : {}),
+    ...(conversationScenario !== undefined ? {conversationScenario} : {}),
     ...(sessionInput !== undefined ? {sessionInput} : {}),
     ...(creationTimestamp !== undefined ? {creationTimestamp} : {}),
   };

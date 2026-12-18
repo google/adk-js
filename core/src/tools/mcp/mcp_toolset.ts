@@ -21,9 +21,13 @@ import {logger} from '../../utils/logger.js';
 import {BaseTool} from '../base_tool.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 
-import {resolveAuthConfig} from './mcp_auth_utils.js';
+import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
 import {MCPConnectionParams, MCPSessionManager} from './mcp_session_manager.js';
-import {McpTool} from './mcp_tool.js';
+import {
+  McpTool,
+  type McpHeaderProvider,
+  type McpRequireConfirmation,
+} from './mcp_tool.js';
 
 export type {
   SseConnectionParams,
@@ -72,6 +76,26 @@ export interface McpToolsetOptions {
    * `authCredential`.
    */
   credentialKey?: string;
+  /**
+   * Whether discovered tools require user confirmation before running: a
+   * boolean, or a predicate over the call arguments and tool context. Defaults
+   * to `false`.
+   */
+  requireConfirmation?: McpRequireConfirmation;
+  /**
+   * Callback that supplies dynamic per-request HTTP headers from the current
+   * invocation's {@link ReadonlyContext} for both tool discovery (`getTools`)
+   * and discovered {@link McpTool} calls.
+   */
+  headerProvider?: McpHeaderProvider;
+  /**
+   * Controls whether discovered tools send `outputSchema` as
+   * `responseJsonSchema` when `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL` is
+   * enabled: `true` always sends non-empty schemas, `false` never sends them,
+   * and `undefined` (default) drops schemas whose compact serialized length
+   * exceeds 16,384 UTF-16 code units.
+   */
+  includeOutputSchema?: boolean;
 }
 
 function isMcpToolsetOptions(
@@ -150,15 +174,22 @@ function isMcpToolsetOptions(
  * `authCredential` and an optional `credentialKey`.
  *
  * Authentication is experimental. With an `authConfig`, each tool call sends
- * the resolved credential as HTTP headers; see {@link McpTool}.
+ * the resolved credential as HTTP headers; see {@link McpTool}. Dynamic headers
+ * from `headerProvider` apply during `getTools(context)` when a context is
+ * supplied and on every discovered tool call, while `requireConfirmation` gates
+ * execution of discovered tools on human approval.
  */
 export class McpToolset extends BaseToolset {
   private readonly mcpSessionManager: MCPSessionManager;
   private readonly authConfig?: AuthConfig;
+  private readonly requireConfirmation: McpRequireConfirmation;
+  private readonly headerProvider?: McpHeaderProvider;
+  private readonly includeOutputSchema?: boolean;
 
   /**
    * @param options The connection parameters, tool filter, prefixing options,
-   *     and optional authentication configuration.
+   *     and optional authentication, confirmation, and header-provider
+   *     configuration.
    */
   constructor(options: McpToolsetOptions);
   /**
@@ -195,10 +226,21 @@ export class McpToolset extends BaseToolset {
     }
     this.mcpSessionManager = new MCPSessionManager(options.connectionParams);
     this.authConfig = resolveAuthConfig(options, 'MCPToolset');
+    this.requireConfirmation = options.requireConfirmation ?? false;
+    this.headerProvider = options.headerProvider;
+    this.includeOutputSchema = options.includeOutputSchema;
   }
 
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    const session = await this.mcpSessionManager.createSession();
+    let headers: Record<string, string> | undefined;
+    if (this.headerProvider && context) {
+      const providedHeaders = await this.headerProvider(context);
+      const mergedHeaders = mergeHeaders(providedHeaders);
+      if (Object.keys(mergedHeaders).length > 0) {
+        headers = mergedHeaders;
+      }
+    }
+    const session = await this.mcpSessionManager.createSession(headers);
 
     let listResult: ListToolsResult;
     try {
@@ -223,6 +265,9 @@ export class McpToolset extends BaseToolset {
         mcpSessionManager: this.mcpSessionManager,
         originalName: tool.name,
         authConfig: this.authConfig,
+        requireConfirmation: this.requireConfirmation,
+        headerProvider: this.headerProvider,
+        includeOutputSchema: this.includeOutputSchema,
       });
     });
 

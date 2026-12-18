@@ -172,10 +172,14 @@ export function createLlmResponse(
   response: GenerateContentResponse,
 ): LlmResponse {
   const usageMetadata = withOwnInitialPromptTokenCount(response.usageMetadata);
+  const modelVersion = response.modelVersion;
 
   if (response.candidates && response.candidates.length > 0) {
     const candidate = response.candidates[0];
-    if (candidate.content?.parts && candidate.content.parts.length > 0) {
+    if (
+      (candidate.content?.parts && candidate.content.parts.length > 0) ||
+      candidate.finishReason === FinishReason.STOP
+    ) {
       return {
         content: candidate.content,
         groundingMetadata: candidate.groundingMetadata,
@@ -184,6 +188,7 @@ export function createLlmResponse(
         finishReason: candidate.finishReason,
         avgLogprobs: candidate.avgLogprobs,
         logprobsResult: candidate.logprobsResult,
+        modelVersion,
       };
     }
 
@@ -195,6 +200,7 @@ export function createLlmResponse(
       finishReason: candidate.finishReason,
       avgLogprobs: candidate.avgLogprobs,
       logprobsResult: candidate.logprobsResult,
+      modelVersion,
     };
   }
 
@@ -203,6 +209,7 @@ export function createLlmResponse(
       errorCode: response.promptFeedback.blockReason,
       errorMessage: response.promptFeedback.blockReasonMessage,
       usageMetadata: usageMetadata,
+      modelVersion,
     };
   }
 
@@ -211,5 +218,6 @@ export function createLlmResponse(
     errorCode: 'UNKNOWN_ERROR',
     errorMessage: 'Unknown error.',
     usageMetadata: usageMetadata,
+    modelVersion,
   };
 }

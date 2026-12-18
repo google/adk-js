@@ -27,6 +27,7 @@ import {
   SingleAgentCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
+  type SingleOnModelErrorCallback,
   createBaseAgentState,
   createEvent,
   createResumabilityConfig,
@@ -254,6 +255,9 @@ describe('BaseAgent', () => {
         async () => undefined,
       ] as SingleBeforeModelCallback[],
       afterModelCallback: [async () => undefined] as SingleAfterModelCallback[],
+      onModelErrorCallback: [
+        async () => undefined,
+      ] as SingleOnModelErrorCallback[],
       beforeToolCallback: [async () => undefined] as SingleBeforeToolCallback[],
       afterToolCallback: [async () => undefined] as SingleAfterToolCallback[],
       tools: [makeTool(toolName)],
@@ -283,6 +287,11 @@ describe('BaseAgent', () => {
         fixtures.afterModelCallback,
         originalAgent.afterModelCallback,
         clonedAgent.afterModelCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.onModelErrorCallback,
+        originalAgent.onModelErrorCallback,
+        clonedAgent.onModelErrorCallback,
       );
       expectShallowCopiedArrays(
         fixtures.beforeToolCallback,

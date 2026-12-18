@@ -4,12 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  createNoopMeter,
-  metrics,
-  ProxyTracerProvider,
-  trace,
-} from '@opentelemetry/api';
+import {createNoopMeter, metrics} from '@opentelemetry/api';
 import {logs} from '@opentelemetry/api-logs';
 import {OTLPLogExporter} from '@opentelemetry/exporter-logs-otlp-http';
 import {OTLPMetricExporter} from '@opentelemetry/exporter-metrics-otlp-http';
@@ -29,6 +24,8 @@ import {BatchSpanProcessor, SpanProcessor} from '@opentelemetry/sdk-trace-base';
 import {NodeTracerProvider} from '@opentelemetry/sdk-trace-node';
 
 import type {GoogleAuth} from 'google-auth-library';
+
+import {isTracerProviderRegistered} from '../tracer_provider.js';
 
 export interface OtelExportersConfig {
   enableTracing?: boolean;
@@ -190,44 +187,6 @@ function getOtelExporters(config = getOtelExportersConfig()): OTelHooks {
       ? [new BatchLogRecordProcessor({exporter: new OTLPLogExporter()})]
       : [],
   };
-}
-
-/**
- * Detects whether a global tracer provider has already been registered.
- *
- * Handles cases where trace.getTracerProvider returns undefined (e.g. in tests)
- * or a ProxyTracerProvider delegating to a NoopTracerProvider, including when
- * minification mangles class names.
- */
-function isTracerProviderRegistered(): boolean {
-  const provider = trace.getTracerProvider?.();
-  if (!provider) {
-    return false;
-  }
-  const noopDelegate =
-    typeof ProxyTracerProvider === 'function'
-      ? new ProxyTracerProvider()?.getDelegate?.()
-      : undefined;
-  const getDelegate = (
-    provider as {getDelegate?: () => {constructor?: {name?: string}}}
-  ).getDelegate;
-  if (typeof getDelegate === 'function') {
-    const delegate = getDelegate.call(provider);
-    if (!delegate) {
-      return false;
-    }
-    if (noopDelegate && delegate === noopDelegate) {
-      return false;
-    }
-    return delegate.constructor?.name !== 'NoopTracerProvider';
-  }
-  if (noopDelegate && provider === noopDelegate) {
-    return false;
-  }
-  return (
-    provider.constructor?.name !== 'ProxyTracerProvider' &&
-    provider.constructor?.name !== 'NoopTracerProvider'
-  );
 }
 
 /**

@@ -69,11 +69,11 @@
                   "parameters": {
                     "properties": {
                       "arg1": {
-                        "type": "STRING"
+                        "type": "string"
                       }
                     },
                     "required": ["arg1"],
-                    "type": "OBJECT"
+                    "type": "object"
                   },
                   "type": "function"
                 }
@@ -136,11 +136,11 @@
                       "parameters": {
                         "properties": {
                           "arg1": {
-                            "type": "STRING"
+                            "type": "string"
                           }
                         },
                         "required": ["arg1"],
-                        "type": "OBJECT"
+                        "type": "object"
                       },
                       "type": "function"
                     }
@@ -259,11 +259,11 @@
                   "parameters": {
                     "properties": {
                       "arg1": {
-                        "type": "STRING"
+                        "type": "string"
                       }
                     },
                     "required": ["arg1"],
-                    "type": "OBJECT"
+                    "type": "object"
                   },
                   "type": "function"
                 }
@@ -353,11 +353,11 @@
                       "parameters": {
                         "properties": {
                           "arg1": {
-                            "type": "STRING"
+                            "type": "string"
                           }
                         },
                         "required": ["arg1"],
-                        "type": "OBJECT"
+                        "type": "object"
                       },
                       "type": "function"
                     }

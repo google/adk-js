@@ -8,6 +8,7 @@ import {
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
+  allowFileUriPrefixes,
   AlreadyExistsError,
   App,
   type AuthenticatedCaller,
@@ -23,6 +24,7 @@ import {
   createEmptyState,
   createEvent,
   createEventActions,
+  denyAllFileUris,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -30,6 +32,9 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   Event,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+  getA2AAgentCard,
   getFunctionCalls,
   getFunctionResponses,
   getRegisteredEvalMetrics,
@@ -72,11 +77,15 @@ import {
 } from '@google/adk';
 import {
   Aclosing,
+  assertAllowedContentFileUris,
+  assertAllowedInboundUserParts,
+  collectContentFileUris,
   isCallerAllowedStateKey,
+  isLiveArtifactPart,
   isStrictlyInside,
   publicState,
 } from '@google/adk/internal';
-import {Content, type Modality} from '@google/genai';
+import {Content, type Modality, type Part} from '@google/genai';
 import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';
 import cors from 'cors';
@@ -129,7 +138,13 @@ import {
   validateArtifactNameSegment,
   validateLogoConfig,
   validateRequestPathSegment,
+  validateUrlPrefix,
 } from './path_validation_utils.js';
+import {
+  camelCaseEntries,
+  camelCaseKeysDeep,
+  isPlainRecord,
+} from './record_utils.js';
 import {
   createServiceOnlyMiddleware,
   isA2aRequestPath,
@@ -150,6 +165,8 @@ import {
   DeferredCloseWebSocket,
   isAllowedLiveModality,
   isLiveRequestObject,
+  type LiveInboundCloseError,
+  LiveInboundGate,
   MAX_WS_INBOUND_QUEUE_BYTES,
   MAX_WS_INBOUND_QUEUE_MESSAGES,
   MAX_WS_PAYLOAD_BYTES,
@@ -177,6 +194,39 @@ export const AUTH_TOKEN_ENV_VAR = 'ADK_AUTH_TOKEN';
  * command line.
  */
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
+
+/**
+ * Environment variable holding a comma-separated list of allowed
+ * `fileData.fileUri` prefixes when {@link ServerOptions.fileUriPolicy} is not
+ * provided explicitly.
+ */
+export const ALLOWED_FILE_URI_PREFIXES_ENV_VAR =
+  'ADK_ALLOWED_FILE_URI_PREFIXES';
+
+/**
+ * Parses a comma-separated list of allowed `fileData.fileUri` prefixes,
+ * trimming surrounding whitespace and rejecting empty entries (such as empty
+ * strings or leading, trailing, or consecutive commas).
+ *
+ * @param raw Raw comma-separated prefix list from a CLI flag or environment
+ *     variable.
+ * @param sourceName Option or environment variable name included in error
+ *     messages.
+ * @returns Trimmed, non-empty URI prefix strings.
+ * @throws {InputValidationError} If any comma-separated entry is empty.
+ */
+export function parseAllowedFileUriPrefixes(
+  raw: string,
+  sourceName: string,
+): string[] {
+  const prefixes = raw.split(',').map((entry) => entry.trim());
+  if (prefixes.some((entry) => entry.length === 0)) {
+    throw new InputValidationError(
+      `${sourceName} must not contain empty prefix entries.`,
+    );
+  }
+  return prefixes;
+}
 
 /**
  * HTTP request body for `POST /apps/:appName/users/:userId/sessions` in
@@ -309,6 +359,28 @@ export interface ServerOptions {
    * `serveDebugUI` is `true`.
    */
   logoImageUrl?: string;
+  /**
+   * Optional reverse-proxy root-relative URL path prefix starting with `'/'`
+   * (such as `'/adk'` or `'/api/v1'`). Whitespace is trimmed, trailing slashes
+   * are stripped, and `''` or `'/'` are treated as unset. When non-empty,
+   * `AdkApiServer` strips the prefix from incoming HTTP and A2A requests,
+   * accepts prefixed `/run_live` WebSocket upgrades, and prefixes generated A2A
+   * Agent Card URLs (supporting both prefix-stripping and prefix-retaining
+   * proxies); when `serveDebugUI` is `true`, it also emits `backendUrl` in
+   * `/dev-ui/assets/config/runtime-config.json` and prefixes `/` and `/dev-ui`
+   * redirects.
+   */
+  urlPrefix?: string;
+  /**
+   * Policy deciding whether caller-supplied `fileData.fileUri` references
+   * (including nested `functionResponse.parts`) are permitted across HTTP,
+   * Reasoning Engine, WebSocket `/run_live`, session initialization, eval case
+   * updates, and mounted A2A endpoints. Defaults fail-closed to
+   * {@link denyAllFileUris} unless configured here, via
+   * `--allowed_file_uri_prefixes`, or via the
+   * {@link ALLOWED_FILE_URI_PREFIXES_ENV_VAR} environment variable.
+   */
+  fileUriPolicy?: FileUriPolicy;
 }
 
 function resolveDirectoryBase(dir?: string): string {
@@ -318,6 +390,11 @@ function resolveDirectoryBase(dir?: string): string {
     return path.dirname(resolved);
   }
   return resolved;
+}
+
+function getQuerySuffix(url: string): string {
+  const queryIndex = url.indexOf('?');
+  return queryIndex !== -1 ? url.slice(queryIndex) : '';
 }
 
 /**
@@ -389,6 +466,7 @@ export class AdkApiServer {
   private readonly enableDevRoutes: boolean;
   private readonly authenticator?: AdkRequestAuthenticator;
   private readonly a2aAuthenticator?: AdkRequestAuthenticator;
+  private readonly fileUriPolicy: FileUriPolicy;
   private readonly authenticatedCallers = new WeakMap<
     AuthRequestLike,
     AuthenticatedCaller
@@ -411,6 +489,7 @@ export class AdkApiServer {
   private readonly extraPlugins: Array<string | BasePlugin>;
   private readonly logoText?: string;
   private readonly logoImageUrl?: string;
+  private readonly urlPrefix?: string;
   private requestHooks?: AgentRuntimeRequestHooks;
   private readonly wss = new WebSocketServer({
     noServer: true,
@@ -448,6 +527,7 @@ export class AdkApiServer {
     this.extraPlugins = options.extraPlugins ? [...options.extraPlugins] : [];
     this.serveDebugUI = options.serveDebugUI ?? false;
     this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
+    this.urlPrefix = validateUrlPrefix(options.urlPrefix);
     if (
       this.serveDebugUI &&
       (options.logoText !== undefined || options.logoImageUrl !== undefined)
@@ -537,6 +617,29 @@ export class AdkApiServer {
         this.a2aAuthenticator = bearerTokenAuthenticator(envA2aAuthToken, {
           userId: 'a2a-bearer-token',
         });
+      }
+    }
+
+    if (options.fileUriPolicy !== undefined) {
+      if (typeof options.fileUriPolicy !== 'function') {
+        throw new TypeError('AdkApiServer: fileUriPolicy must be a function.');
+      }
+      this.fileUriPolicy = options.fileUriPolicy;
+    } else {
+      const envAllowedFileUriPrefixes =
+        process.env[ALLOWED_FILE_URI_PREFIXES_ENV_VAR];
+      if (
+        envAllowedFileUriPrefixes !== undefined &&
+        envAllowedFileUriPrefixes.trim() !== ''
+      ) {
+        this.fileUriPolicy = allowFileUriPrefixes(
+          parseAllowedFileUriPrefixes(
+            envAllowedFileUriPrefixes,
+            ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+          ),
+        );
+      } else {
+        this.fileUriPolicy = denyAllFileUris;
       }
     }
 
@@ -650,12 +753,61 @@ export class AdkApiServer {
     };
   }
 
-  private parseAndAuthorizeRunRequest(
+  private async validateInboundUserMessage(
+    raw: unknown,
+    options: ValidateInboundUserContentOptions & {
+      readonly uriContext: Omit<FileUriPolicyContext, 'mimeType'>;
+    },
+  ): Promise<Content | undefined> {
+    const content = validateInboundUserContent(raw, options);
+    if (content !== undefined) {
+      await assertAllowedContentFileUris(
+        content,
+        this.fileUriPolicy,
+        options.uriContext,
+      );
+    }
+    return content;
+  }
+
+  private async assertAllowedSessionInitFileUris(
+    events: readonly Event[],
+    context: Omit<FileUriPolicyContext, 'mimeType'>,
+  ): Promise<void> {
+    for (const event of events) {
+      if (event.content === undefined) {
+        continue;
+      }
+      // Validate raw content/fileData/functionResponse shape first so malformed
+      // fileData objects are never skipped by the live-artifact exemption.
+      if (collectContentFileUris(event.content).length === 0) {
+        continue;
+      }
+      const partsToValidate: Part[] = [];
+      for (const part of event.content.parts ?? []) {
+        if (isLiveArtifactPart(part)) {
+          const {fileData: _liveArtifactFileData, ...rest} = part;
+          if (Object.keys(rest).length > 0) {
+            partsToValidate.push(rest);
+          }
+        } else {
+          partsToValidate.push(part);
+        }
+      }
+      await assertAllowedContentFileUris(
+        {parts: partsToValidate},
+        this.fileUriPolicy,
+        context,
+      );
+    }
+  }
+
+  private async parseAndAuthorizeRunRequest(
     req: Request,
     res: Response,
-  ): ParsedRunAgentRequest | undefined {
+  ): Promise<ParsedRunAgentRequest | undefined> {
     try {
-      const parsed = parseRunAgentRequest(req.body);
+      const {rawNewMessage, ...parsed} = parseRunAgentRequest(req.body);
       if (!this.authorizeTargetUser(req, res, parsed.userId)) {
         return undefined;
       }
@@ -666,7 +818,19 @@ export class AdkApiServer {
           this.getCallerStateOptions(req),
         );
       }
-      return parsed;
+      const newMessage = await this.validateInboundUserMessage(rawNewMessage, {
+        fieldName: 'newMessage',
+        uriContext: {
+          source: 'http',
+          appName: parsed.appName,
+          userId: parsed.userId,
+          sessionId: parsed.sessionId,
+        },
+      });
+      return {
+        ...parsed,
+        ...(newMessage !== undefined ? {newMessage} : {}),
+      };
     } catch (e: unknown) {
       if (e instanceof InputValidationError) {
         res.status(400).json({error: e.message});
@@ -697,27 +861,46 @@ export class AdkApiServer {
         const agentFile = await this.agentLoader.getAgentFile(appName);
         await using _bundleLease = agentFile.retain();
         const loaded = await agentFile.load();
-        const agent = isApp(loaded) ? loaded.rootAgent : loaded;
+        const agent = extractRootAgent(loaded);
         const adkApp = isApp(loaded) ? loaded : undefined;
         const runner = await this.getRunner(adkApp ?? agent, appName);
         if (!hadCachedRunner) {
           createdRunner = runner;
         }
 
-        await toA2a(agent, {
+        const sharedA2aOptions = {
           protocol: 'http',
           host: this.host,
           port: this.effectivePort,
-          basePath: `/a2a/${appName}`,
-          ...(agentCardPath ? {agentCard: agentCardPath} : {}),
           sessionService: this.sessionService,
           memoryService: this.memoryService,
           artifactService: this.artifactService,
           runner,
-          app: this.app,
           authentication,
           allowUnauthenticated: authentication === undefined,
-        });
+          fileUriPolicy: this.fileUriPolicy,
+        };
+        if (!agentCardPath && this.urlPrefix) {
+          const advertisedBaseUrl = `http://${this.host}:${this.effectivePort}${this.urlPrefix}/a2a/${appName}`;
+          const agentCard = await getA2AAgentCard(agent, [
+            {url: `${advertisedBaseUrl}/jsonrpc`, transport: 'JSONRPC'},
+            {url: `${advertisedBaseUrl}/rest`, transport: 'HTTP+JSON'},
+          ]);
+          const a2aApp = express();
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            agentCard,
+            app: a2aApp,
+          });
+          this.app.use(`/a2a/${appName}`, a2aApp);
+        } else {
+          await toA2a(agent, {
+            ...sharedA2aOptions,
+            basePath: `/a2a/${appName}`,
+            ...(agentCardPath ? {agentCard: agentCardPath} : {}),
+            app: this.app,
+          });
+        }
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
           if (this.runnerCache[appName] === createdRunner) {
@@ -838,6 +1021,17 @@ export class AdkApiServer {
       );
     }
 
+    if (this.urlPrefix) {
+      const prefixPath = this.urlPrefix;
+      app.use((req: Request, _res: Response, next: express.NextFunction) => {
+        if (req.path === prefixPath || req.path.startsWith(`${prefixPath}/`)) {
+          const strippedPath = req.path.slice(prefixPath.length) || '/';
+          req.url = `${strippedPath}${getQuerySuffix(req.url)}`;
+        }
+        next();
+      });
+    }
+
     // Registered immediately after CORS and before body parsing or routes so
     // public routes still succeed and unauthenticated callers receive 401 (with
     // CORS headers when `allowOrigins` is configured). CORS preflight requests
@@ -885,8 +1079,12 @@ export class AdkApiServer {
     });
 
     if (this.serveDebugUI) {
+      const redirectDevUiUrl = this.urlPrefix
+        ? `${this.urlPrefix}/dev-ui/`
+        : '/dev-ui/';
+
       app.get('/', (req: Request, res: Response) => {
-        res.redirect('/dev-ui/');
+        res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
       });
       // Registered before the static mount below so dynamic runtime config
       // always takes precedence over any bundled runtime-config.json on disk.
@@ -895,7 +1093,7 @@ export class AdkApiServer {
         (_req: Request, res: Response) => {
           res.setHeader('Cache-Control', 'no-store');
           res.json({
-            backendUrl: '',
+            backendUrl: this.urlPrefix ?? '',
             ...(this.logoText && this.logoImageUrl
               ? {logo: {text: this.logoText, imageUrl: this.logoImageUrl}}
               : {}),
@@ -911,6 +1109,19 @@ export class AdkApiServer {
           logoImageUrl: this.logoImageUrl ?? null,
         });
       });
+      // Match only bare `/dev-ui` (not `/dev-ui/`): Express uses non-strict
+      // routing by default, so an unguarded `/dev-ui` route would intercept
+      // `/dev-ui/` and create an infinite 302 redirect loop.
+      app.get(
+        '/dev-ui',
+        (req: Request, res: Response, next: express.NextFunction) => {
+          if (req.path.toLowerCase() === '/dev-ui') {
+            res.redirect(`${redirectDevUiUrl}${getQuerySuffix(req.url)}`);
+            return;
+          }
+          next();
+        },
+      );
       app.use(
         '/dev-ui',
         express.static(getBrowserDir(), {
@@ -1144,7 +1355,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
 
             const workflowHighlights = getWorkflowHighlights(
               sessionEvents,
@@ -1383,12 +1594,12 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions/:sessionId',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          // Session services trim the ID they store, so the existence check
-          // must use the trimmed ID too.
-          const sessionId = req.params['sessionId'].trim();
+          // Session services trim the ID they store, so preserve trimmed ID.
+          sessionId = req.params['sessionId'].trim();
           if (!sessionId) {
             throw new InputValidationError('Session ID cannot be empty.');
           }
@@ -1398,47 +1609,16 @@ export class AdkApiServer {
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
 
-          const existingSession = await this.sessionService.getSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
             sessionId,
-          });
-
-          if (existingSession) {
-            res
-              .status(400)
-              .json({error: `Session already exists: ${sessionId}`});
-            return;
-          }
-
-          const createdSession = await this.sessionService.createSession({
-            appName,
-            userId,
             state,
-            sessionId,
+            events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          if (e instanceof AlreadyExistsError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1446,57 +1626,30 @@ export class AdkApiServer {
     app.post(
       '/apps/:appName/users/:userId/sessions',
       async (req: Request, res: Response) => {
+        let sessionId: string | undefined;
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          const {state, sessionId, events} = parseCreateSessionBody(
+          const parsedBody = parseCreateSessionBody(
             req.body,
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
+          sessionId = parsedBody.sessionId;
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
-            const existingSession = await this.sessionService.getSession({
-              appName,
-              userId,
-              sessionId,
-            });
-            if (existingSession) {
-              res
-                .status(400)
-                .json({error: `Session already exists: ${sessionId}`});
-              return;
-            }
           }
 
-          const createdSession = await this.sessionService.createSession({
+          const createdSession = await this.createSession({
             appName,
             userId,
-            state,
-            ...(sessionId ? {sessionId} : {}),
+            sessionId,
+            state: parsedBody.state,
+            events: parsedBody.events,
           });
-
-          for (const event of events) {
-            await this.sessionService.appendEvent({
-              session: createdSession,
-              event: markRestored(event),
-            });
-          }
-
-          res.json(publicSession(createdSession));
+          res.json(createdSession);
         } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          if (e instanceof AlreadyExistsError) {
-            res.status(400).json({error: e.message});
-            return;
-          }
-          const error = `Failed to create session: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
+          this.handleCreateSessionError(res, e, sessionId);
         }
       },
     );
@@ -1893,7 +2046,7 @@ export class AdkApiServer {
             const appName = req.params['appName'];
             const evalSetId = req.params['evalSetId'];
             const rawBody: unknown = req.body ?? {};
-            if (!isJsonRecord(rawBody)) {
+            if (!isPlainRecord(rawBody)) {
               return res.status(400).json({
                 error: 'Invalid add session request: expected a JSON object.',
               });
@@ -1943,7 +2096,7 @@ export class AdkApiServer {
             const agentFile = await this.agentLoader.getAgentFile(appName);
             await using _bundleLease = agentFile.retain();
             const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const rootAgent = extractRootAgent(loaded);
             const initialSessionState = createEmptyState(
               rootAgent,
               filterCallerAllowedState(session.state),
@@ -2064,7 +2217,7 @@ export class AdkApiServer {
             const evalSetId = req.params['evalSetId'];
             const evalCaseId = req.params['evalCaseId'];
             const rawBody: unknown = req.body ?? {};
-            if (!isJsonRecord(rawBody)) {
+            if (!isPlainRecord(rawBody)) {
               return res.status(400).json({
                 error: 'Invalid EvalCase: expected a JSON object.',
               });
@@ -2100,6 +2253,13 @@ export class AdkApiServer {
                 updatedEvalCase.sessionInput.state,
                 'sessionInput.state',
                 this.getCallerStateOptions(req),
+              );
+            }
+            for (const invocation of updatedEvalCase.conversation ?? []) {
+              await assertAllowedContentFileUris(
+                invocation.userContent,
+                this.fileUriPolicy,
+                {source: 'eval', appName},
               );
             }
             await this.evalSetsManager.updateEvalCase(
@@ -2301,7 +2461,7 @@ export class AdkApiServer {
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
-      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      const parsed = await this.parseAndAuthorizeRunRequest(req, res);
       if (!parsed) {
         return;
       }
@@ -2391,7 +2551,7 @@ export class AdkApiServer {
       const isParsed =
         req.body && (Object.keys(req.body).length > 0 || !req.readable);
       if (isParsed) {
-        return Promise.resolve(isJsonRecord(req.body) ? req.body : {});
+        return Promise.resolve(isPlainRecord(req.body) ? req.body : {});
       }
       return new Promise((resolve) => {
         // Some clients send a Content-Type that `express.json` does not
@@ -2452,7 +2612,7 @@ export class AdkApiServer {
               return;
             }
           }
-          resolve(isJsonRecord(body) ? body : {});
+          resolve(isPlainRecord(body) ? body : {});
         });
       });
     };
@@ -2473,79 +2633,6 @@ export class AdkApiServer {
       return undefined;
     };
 
-    /** Converts snake_case keys to camelCase, leaving `a2aMetadata` as is. */
-    const snakeToCamelKeys = (value: unknown): unknown => {
-      if (Array.isArray(value)) {
-        return value.map(snakeToCamelKeys);
-      }
-      if (!isJsonRecord(value)) {
-        return value;
-      }
-      return Object.fromEntries(
-        Object.entries(value).map(([key, nested]) => {
-          const camelKey = key.replace(/_([a-z])/g, (_match, letter: string) =>
-            letter.toUpperCase(),
-          );
-          return [
-            camelKey,
-            camelKey === 'a2aMetadata' ? nested : snakeToCamelKeys(nested),
-          ];
-        }),
-      );
-    };
-
-    /**
-     * `RunConfig` fields that only the operator or the transport may set. An
-     * HTTP caller must not turn off a tool-confirmation safeguard, claim a
-     * remote origin for its message, or change telemetry capture.
-     */
-    const operatorOnlyRunConfigKeys: readonly string[] = [
-      'allowRemoteToolConfirmation',
-      'plainTextToolConfirmation',
-      'remoteDelivered',
-      'telemetry',
-    ];
-
-    /**
-     * Converts a caller-supplied run config to camelCase and removes the
-     * fields an HTTP caller may not set. It also removes a `maxLlmCalls` that
-     * is not a positive number, because that value removes the call limit.
-     */
-    const toCallerRunConfig = (
-      raw: Record<string, unknown>,
-    ): Record<string, unknown> => {
-      const converted = snakeToCamelKeys(raw) as Record<string, unknown>;
-      const filtered = Object.fromEntries(
-        Object.entries(converted).filter(
-          ([key]) => !operatorOnlyRunConfigKeys.includes(key),
-        ),
-      );
-      const maxLlmCalls = filtered['maxLlmCalls'];
-      if (
-        maxLlmCalls !== undefined &&
-        !(typeof maxLlmCalls === 'number' && maxLlmCalls > 0)
-      ) {
-        delete filtered['maxLlmCalls'];
-      }
-      return filtered;
-    };
-
-    /** Turns a string message into user `Content`, and defaults the role. */
-    const toReasoningEngineContent = (raw: unknown): Content | undefined => {
-      if (typeof raw === 'string') {
-        return {role: 'user', parts: [{text: raw}]};
-      }
-      if (!isJsonRecord(raw)) {
-        return undefined;
-      }
-      // The request body is untrusted JSON; the runner reads only the
-      // `Content` fields it knows.
-      const content = raw as Content;
-      return content.parts && !content.role
-        ? {...content, role: 'user'}
-        : content;
-    };
-
     const reasoningEngineQueryMethods: ReadonlyArray<string | undefined> = [
       undefined,
       'query',
@@ -2562,7 +2649,7 @@ export class AdkApiServer {
           appName: string;
           userId: string;
           sessionId?: string;
-          newMessage?: Content;
+          rawNewMessage?: unknown;
           stateDelta?: Record<string, unknown>;
           customMetadata?: Record<string, unknown>;
           runConfig?: RunConfig;
@@ -2574,7 +2661,7 @@ export class AdkApiServer {
       req: Request,
     ): Promise<ReasoningEngineRequest> => {
       const caller = this.authenticatedCallers.get(req);
-      const input = isJsonRecord(body['input']) ? body['input'] : {};
+      const input = isPlainRecord(body['input']) ? body['input'] : {};
       const sources = [input, body];
 
       const rawClassMethod = pickField([body], ['class_method', 'classMethod']);
@@ -2657,18 +2744,55 @@ export class AdkApiServer {
         appName,
         userId,
         sessionId,
-        newMessage: toReasoningEngineContent(
-          pickField(sources, ['newMessage', 'new_message', 'message']),
-        ),
-        stateDelta: isJsonRecord(stateDelta) ? stateDelta : undefined,
-        customMetadata: isJsonRecord(customMetadata)
+        rawNewMessage: pickField(sources, [
+          'newMessage',
+          'new_message',
+          'message',
+        ]),
+        stateDelta: isPlainRecord(stateDelta) ? stateDelta : undefined,
+        customMetadata: isPlainRecord(customMetadata)
           ? customMetadata
           : undefined,
-        // The runner reads only the `RunConfig` fields it knows.
-        runConfig: isJsonRecord(rawRunConfig)
-          ? (toCallerRunConfig(rawRunConfig) as RunConfig)
+        runConfig: isPlainRecord(rawRunConfig)
+          ? toCallerRunConfig(rawRunConfig)
           : undefined,
-        state: isJsonRecord(state) ? state : undefined,
+        state: isPlainRecord(state) ? state : undefined,
+      };
+    };
+
+    const prepareReasoningEngineQuery = async (
+      request: Extract<ReasoningEngineRequest, {status?: undefined}>,
+      res: Response,
+    ): Promise<{sessionId: string; newMessage?: Content} | undefined> => {
+      if (!reasoningEngineQueryMethods.includes(request.classMethod)) {
+        res
+          .status(400)
+          .json({error: `Unsupported class_method: ${request.classMethod}`});
+        return undefined;
+      }
+      const effectiveSessionId = request.sessionId ?? 'default-session';
+      const newMessage = await this.validateInboundUserMessage(
+        request.rawNewMessage,
+        {
+          fieldName: 'message',
+          allowString: true,
+          uriContext: {
+            source: 'reasoning_engine',
+            appName: request.appName,
+            userId: request.userId,
+            sessionId: effectiveSessionId,
+          },
+        },
+      );
+      const session = await this.sessionService.getOrCreateSession({
+        appName: request.appName,
+        userId: request.userId,
+        sessionId: effectiveSessionId,
+        state: {},
+      });
+      return {
+        sessionId: session.id,
+        ...(newMessage !== undefined ? {newMessage} : {}),
       };
     };
 
@@ -2751,20 +2875,10 @@ export class AdkApiServer {
             break;
         }
 
-        if (!reasoningEngineQueryMethods.includes(classMethod)) {
-          res
-            .status(400)
-            .json({error: `Unsupported class_method: ${classMethod}`});
+        const prepared = await prepareReasoningEngineQuery(request, res);
+        if (!prepared) {
           return;
         }
-
-        const effectiveSessionId = sessionId ?? 'default-session';
-        await this.sessionService.getOrCreateSession({
-          appName,
-          userId,
-          sessionId: effectiveSessionId,
-          state: {},
-        });
         const abortController = new AbortController();
         req.on('close', () => {
           abortController.abort();
@@ -2774,10 +2888,10 @@ export class AdkApiServer {
           this.executeAgentRun({
             appName,
             userId,
-            sessionId: effectiveSessionId,
+            sessionId: prepared.sessionId,
             // `Runner.runAsync` accepts a run with no new message, which this
             // route has always allowed.
-            newMessage: request.newMessage,
+            newMessage: prepared.newMessage,
             stateDelta: request.stateDelta,
             customMetadata: request.customMetadata,
             runConfig: request.runConfig,
@@ -2821,20 +2935,11 @@ export class AdkApiServer {
             res.status(request.status).json({error: request.error});
             return;
           }
-          const {classMethod, appName, userId, sessionId} = request;
-          if (!reasoningEngineQueryMethods.includes(classMethod)) {
-            res
-              .status(400)
-              .json({error: `Unsupported class_method: ${classMethod}`});
+          const {appName, userId} = request;
+          const prepared = await prepareReasoningEngineQuery(request, res);
+          if (!prepared) {
             return;
           }
-
-          const session = await this.sessionService.getOrCreateSession({
-            appName,
-            userId,
-            sessionId: sessionId ?? 'default-session',
-            state: {},
-          });
           const abortController = new AbortController();
           // `req` can emit 'close' as soon as its body is read, so only an
           // early close of the response aborts the run.
@@ -2858,9 +2963,9 @@ export class AdkApiServer {
             this.executeAgentRun({
               appName,
               userId,
-              sessionId: session.id,
+              sessionId: prepared.sessionId,
               // `Runner.runAsync` accepts a run with no new message.
-              newMessage: request.newMessage,
+              newMessage: prepared.newMessage,
               stateDelta: request.stateDelta,
               customMetadata: request.customMetadata,
               runConfig: request.runConfig,
@@ -2897,7 +3002,7 @@ export class AdkApiServer {
     );
 
     app.post('/run_sse', async (req: Request, res: Response) => {
-      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      const parsed = await this.parseAndAuthorizeRunRequest(req, res);
       if (!parsed) {
         return;
       }
@@ -3103,7 +3208,13 @@ export class AdkApiServer {
       return;
     }
 
-    if (reqUrl.pathname !== '/run_live') {
+    const prefixedRunLivePath = this.urlPrefix
+      ? `${this.urlPrefix}/run_live`
+      : undefined;
+    if (
+      reqUrl.pathname !== '/run_live' &&
+      reqUrl.pathname !== prefixedRunLivePath
+    ) {
       await rejectUpgrade({
         socket,
         statusLine: '404 Not Found',
@@ -3299,29 +3410,26 @@ export class AdkApiServer {
     let closeHandshakeStarted = false;
     let protocolClosed = false;
     let pendingProtocolClose: Promise<void> | null = null;
+    const isOpen = (targetWs = activeWs): boolean =>
+      targetWs !== undefined &&
+      !protocolClosed &&
+      !closeHandshakeStarted &&
+      targetWs.readyState === WebSocket.OPEN;
+    const isAborted = (): boolean =>
+      protocolClosed || closeHandshakeStarted || abortController.signal.aborted;
     const liveRequestQueue = new LiveRequestQueue({
       maxSize: MAX_WS_INBOUND_QUEUE_MESSAGES,
       maxBytes: MAX_WS_INBOUND_QUEUE_BYTES,
       highWaterMark: WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
       highWaterBytes: WS_INBOUND_QUEUE_HIGH_WATER_BYTES,
       onPause: () => {
-        if (
-          activeWs &&
-          !protocolClosed &&
-          !closeHandshakeStarted &&
-          activeWs.readyState === WebSocket.OPEN
-        ) {
-          activeWs.pause();
+        if (isOpen()) {
+          activeWs?.pause();
         }
       },
       onResume: () => {
-        if (
-          activeWs &&
-          !protocolClosed &&
-          !closeHandshakeStarted &&
-          activeWs.readyState === WebSocket.OPEN
-        ) {
-          activeWs.resume();
+        if (isOpen()) {
+          activeWs?.resume();
         }
       },
     });
@@ -3353,6 +3461,41 @@ export class AdkApiServer {
       })();
       return pendingProtocolClose;
     };
+
+    const closeWithError = (
+      targetWs: DeferredCloseWebSocket,
+      error: LiveInboundCloseError,
+    ): void => {
+      if (error.logMessage !== undefined) {
+        this.logger.warn(error.logMessage);
+      }
+      abortSession(targetWs);
+      void flushAndClose(error.code, error.reason);
+    };
+
+    const liveInboundGate = new LiveInboundGate({
+      queue: liveRequestQueue,
+      fileUriPolicy: this.fileUriPolicy,
+      uriContext: {
+        source: 'websocket',
+        appName,
+        userId,
+        sessionId,
+      },
+      // Disallow functionResponse on /run_live because live sessions execute
+      // tools server-side and do not accept client-forged tool responses.
+      validateContent: (rawContent) =>
+        validateInboundUserContent(rawContent, {
+          fieldName: 'LiveRequest.content',
+          allowFunctionResponse: false,
+        }),
+      isOpen: () => isOpen(),
+      onCloseError: (error) => {
+        if (activeWs !== undefined) {
+          closeWithError(activeWs, error);
+        }
+      },
+    });
 
     const flushAndReleaseDeferredClose = (): Promise<void> => {
       pendingProtocolClose ??= (async () => {
@@ -3409,11 +3552,7 @@ export class AdkApiServer {
         });
 
         upgradedWs.on('ping', (data: Buffer) => {
-          if (
-            protocolClosed ||
-            closeHandshakeStarted ||
-            upgradedWs.readyState !== WebSocket.OPEN
-          ) {
+          if (!isOpen(upgradedWs)) {
             return;
           }
           if (!sendWebSocketPong({ws: upgradedWs, data})) {
@@ -3422,11 +3561,7 @@ export class AdkApiServer {
         });
 
         upgradedWs.on('message', (data: RawData) => {
-          if (
-            protocolClosed ||
-            closeHandshakeStarted ||
-            upgradedWs.readyState !== WebSocket.OPEN
-          ) {
+          if (!isOpen(upgradedWs)) {
             return;
           }
           const payload = rawDataToBuffer(data);
@@ -3447,15 +3582,7 @@ export class AdkApiServer {
             );
             return;
           }
-          if (!liveRequestQueue.trySend(parsed, payload.byteLength)) {
-            if (!liveRequestQueue.closed) {
-              this.logger.warn(
-                'Closing run_live WebSocket: inbound message queue limit exceeded.',
-              );
-              abortSession(upgradedWs);
-              void flushAndClose(1009, 'Inbound message queue limit exceeded');
-            }
-          }
+          liveInboundGate.submit(parsed, payload.byteLength);
         });
 
         // `ws`'s `socketOnEnd` transitions to CLOSING without emitting 'close'
@@ -3485,11 +3612,7 @@ export class AdkApiServer {
     }
 
     const sendWsText = (text: string): boolean => {
-      if (
-        protocolClosed ||
-        closeHandshakeStarted ||
-        ws.readyState !== WebSocket.OPEN
-      ) {
+      if (!isOpen(ws)) {
         return false;
       }
       if (!sendWebSocketText({ws, text})) {
@@ -3505,11 +3628,11 @@ export class AdkApiServer {
         // one turn to drain buffered bad/close frames before loading.
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      if (
-        protocolClosed ||
-        closeHandshakeStarted ||
-        abortController.signal.aborted
-      ) {
+      if (isAborted()) {
+        return;
+      }
+      await liveInboundGate.waitForPending(abortController.signal);
+      if (isAborted()) {
         return;
       }
       // Resolve the app through the loader first, so an unknown app name
@@ -3520,11 +3643,7 @@ export class AdkApiServer {
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
       const runner = await this.getRunner(loaded, appName);
-      if (
-        protocolClosed ||
-        closeHandshakeStarted ||
-        abortController.signal.aborted
-      ) {
+      if (isAborted()) {
         return;
       }
       const runConfig: RunConfig =
@@ -3635,7 +3754,67 @@ export class AdkApiServer {
     await using _bundleLease = agentFile.retain();
     const loaded = await agentFile.load();
 
-    return isApp(loaded) ? loaded.rootAgent : loaded;
+    return extractRootAgent(loaded);
+  }
+
+  private async createSession({
+    appName,
+    userId,
+    sessionId,
+    state,
+    events,
+  }: {
+    appName: string;
+    userId: string;
+    sessionId?: string;
+    state: Record<string, unknown>;
+    events: Event[];
+  }): Promise<Session> {
+    await this.assertAllowedSessionInitFileUris(events, {
+      source: 'session_init',
+      appName,
+      userId,
+      ...(sessionId !== undefined ? {sessionId} : {}),
+    });
+    const createdSession = await this.sessionService.createSession({
+      appName,
+      userId,
+      state,
+      ...(sessionId !== undefined ? {sessionId} : {}),
+    });
+    this.logger.debug(`New session created: ${createdSession.id}`);
+
+    for (const event of events) {
+      await this.sessionService.appendEvent({
+        session: createdSession,
+        event: markRestored(event),
+      });
+    }
+
+    return publicSession(createdSession);
+  }
+
+  private handleCreateSessionError(
+    res: Response,
+    e: unknown,
+    sessionId?: string,
+  ): void {
+    if (e instanceof InputValidationError) {
+      res.status(400).json({error: e.message});
+      return;
+    }
+    if (e instanceof AlreadyExistsError) {
+      res.status(409).json({
+        error:
+          sessionId !== undefined
+            ? `Session already exists: ${sessionId}`
+            : getErrorMessage(e),
+      });
+      return;
+    }
+    const error = `Failed to create session: ${getErrorMessage(e)}`;
+    res.status(500).json({error});
+    this.logger.error(error);
   }
 
   /**
@@ -3810,7 +3989,7 @@ export class AdkApiServer {
       this.loadAgentDotenv(appName);
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
-      const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+      const rootAgent = extractRootAgent(loaded);
       if (!('subAgents' in rootAgent)) {
         res.status(400).json({
           error: 'Evaluation requires a BaseAgent rootAgent.',
@@ -3922,10 +4101,101 @@ export class AdkApiServer {
 }
 
 /**
- * Narrows a value to a non-null, non-array JSON object record.
+ * Extracts the root agent or workflow node from a loaded agent or {@link App}.
  */
-function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function extractRootAgent(loaded: RunnableRoot | App): RunnableRoot {
+  return isApp(loaded) ? loaded.rootAgent : loaded;
+}
+
+/**
+ * Closed allowlist of {@link RunConfig} keys that an untrusted HTTP caller may
+ * supply on Reasoning Engine run requests.
+ */
+const CALLER_ALLOWED_RUN_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'streamingMode',
+  'maxLlmCalls',
+  'speechConfig',
+  'responseModalities',
+  'outputAudioTranscription',
+  'inputAudioTranscription',
+  'enableAffectiveDialog',
+  'proactivity',
+  'realtimeInputConfig',
+  'contextWindowCompression',
+]);
+
+/**
+ * Extracts only caller-safe {@link RunConfig} fields in `camelCase`, skipping
+ * unlisted keys, prototype-polluting keys, non-positive or non-safe-integer
+ * `maxLlmCalls`, and `streamingMode` values other than `'none'` or `'sse'`.
+ */
+function toCallerRunConfig(raw: Record<string, unknown>): RunConfig {
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of camelCaseEntries(raw)) {
+    if (!CALLER_ALLOWED_RUN_CONFIG_KEYS.has(key) || value === undefined) {
+      continue;
+    }
+    if (key === 'maxLlmCalls') {
+      if (
+        typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value > 0
+      ) {
+        filtered[key] = value;
+      }
+      continue;
+    }
+    if (key === 'streamingMode') {
+      if (value === StreamingMode.NONE || value === StreamingMode.SSE) {
+        filtered[key] = value;
+      }
+      continue;
+    }
+    filtered[key] = camelCaseKeysDeep(value);
+  }
+  return filtered as RunConfig;
+}
+
+interface ValidateInboundUserContentOptions {
+  readonly fieldName: string;
+  readonly allowString?: boolean;
+  readonly allowFunctionResponse?: boolean;
+}
+
+/**
+ * Validates and normalizes an untrusted inbound user `Content` payload,
+ * enforcing plain-object shape (or string when `allowString` is true), `role`
+ * in `(undefined, null, 'user')` (normalizing omitted/`null` to `'user'`), and
+ * `assertAllowedInboundUserParts`.
+ */
+function validateInboundUserContent(
+  raw: unknown,
+  options: ValidateInboundUserContentOptions,
+): Content | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (options.allowString && typeof raw === 'string') {
+    return {role: 'user', parts: [{text: raw}]};
+  }
+  if (!isPlainRecord(raw)) {
+    throw new InputValidationError(
+      options.allowString
+        ? `${options.fieldName} must be a string or a plain object.`
+        : `${options.fieldName} must be a plain object.`,
+    );
+  }
+  const rawRole = Object.hasOwn(raw, 'role') ? raw['role'] : undefined;
+  const role = rawRole === null ? undefined : rawRole;
+  if (role !== undefined && role !== 'user') {
+    throw new InputValidationError(`${options.fieldName}.role must be 'user'.`);
+  }
+  assertAllowedInboundUserParts(raw, {
+    allowFunctionResponse: options.allowFunctionResponse ?? true,
+  });
+  const normalized: Record<string, unknown> =
+    rawRole === 'user' ? raw : {...raw, role: 'user'};
+  return normalized as Content;
 }
 
 /**
@@ -3934,13 +4204,13 @@ function isJsonRecord(value: unknown): value is Record<string, unknown> {
  * field names.
  */
 function parseEvalSetIdFromCreateBody(rawBody: unknown): string {
-  if (!isJsonRecord(rawBody)) {
+  if (!isPlainRecord(rawBody)) {
     throw new InputValidationError(
       'Invalid create eval set request: expected a JSON object.',
     );
   }
   const rawEvalSet = rawBody['evalSet'] ?? rawBody['eval_set'];
-  if (!isJsonRecord(rawEvalSet)) {
+  if (!isPlainRecord(rawEvalSet)) {
     throw new InputValidationError(
       'Invalid create eval set request: evalSet must be an object.',
     );
@@ -3955,7 +4225,7 @@ function parseEvalSetIdFromCreateBody(rawBody: unknown): string {
  * JSON wire boundary.
  */
 function parseUpdateMemoryRequest(rawBody: unknown): UpdateMemoryRequest {
-  if (!isJsonRecord(rawBody)) {
+  if (!isPlainRecord(rawBody)) {
     throw new InputValidationError('Update memory request is invalid.');
   }
   const rawSessionId =
@@ -3982,7 +4252,7 @@ function parseUpdateSessionRequest(
   rawBody: unknown,
   options?: CallerStateKeyOptions,
 ): UpdateSessionRequest {
-  if (!isJsonRecord(rawBody)) {
+  if (!isPlainRecord(rawBody)) {
     throw new InputValidationError('Update session request is invalid.');
   }
   const hasCamel =
@@ -4018,6 +4288,10 @@ interface ParsedRunAgentRequest {
   invocationId?: string;
 }
 
+type RawParsedRunAgentRequest = Omit<ParsedRunAgentRequest, 'newMessage'> & {
+  rawNewMessage?: unknown;
+};
+
 /**
  * Validates an optional invocation ID that may be omitted (`undefined` or
  * `null`), requiring a safe single path segment without control characters or
@@ -4048,12 +4322,12 @@ function parseOptionalInvocationId(
  * Validates and normalizes the JSON body for `POST /run` and `POST /run_sse`,
  * ensuring safe path segments, plain-object `stateDelta`, valid optional
  * `invocationId`, and at least one of `newMessage` or `invocationId`.
- * Caller `stateDelta` key policy is validated after user authorization in
- * `parseAndAuthorizeRunRequest`.
+ * Caller `stateDelta` key policy and `newMessage` content/URI validation run
+ * after user authorization in `parseAndAuthorizeRunRequest`.
  */
-function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
+function parseRunAgentRequest(rawBody: unknown): RawParsedRunAgentRequest {
   const body = rawBody === undefined ? {} : rawBody;
-  if (!isJsonRecord(body)) {
+  if (!isPlainRecord(body)) {
     throw new InputValidationError(
       'Invalid run request: expected a JSON object.',
     );
@@ -4065,7 +4339,7 @@ function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
   const rawStateDelta = body['stateDelta'];
   let stateDelta: Record<string, unknown> | undefined;
   if (rawStateDelta !== undefined && rawStateDelta !== null) {
-    if (!isJsonRecord(rawStateDelta)) {
+    if (!isPlainRecord(rawStateDelta)) {
       throw new InputValidationError('stateDelta must be a plain object.');
     }
     stateDelta = rawStateDelta;
@@ -4091,22 +4365,15 @@ function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
   const invocationId = camelInvocationId ?? snakeInvocationId;
 
   const rawNewMessage = body['newMessage'];
-  let newMessage: Content | undefined;
-  if (rawNewMessage !== undefined && rawNewMessage !== null) {
-    if (!isJsonRecord(rawNewMessage)) {
-      throw new InputValidationError('newMessage must be an object.');
-    }
-    // Validated above as a plain JSON object at the HTTP wire boundary.
-    newMessage = rawNewMessage as Content;
-  }
+  const hasNewMessage = rawNewMessage !== undefined && rawNewMessage !== null;
 
-  if (newMessage === undefined && invocationId === undefined) {
+  if (!hasNewMessage && invocationId === undefined) {
     throw new InputValidationError(
       'Either newMessage or invocationId is required.',
     );
   }
 
-  const customMetadata = isJsonRecord(body['customMetadata'])
+  const customMetadata = isPlainRecord(body['customMetadata'])
     ? body['customMetadata']
     : undefined;
 
@@ -4114,7 +4381,7 @@ function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
     appName,
     userId,
     sessionId,
-    ...(newMessage !== undefined ? {newMessage} : {}),
+    ...(hasNewMessage ? {rawNewMessage} : {}),
     streaming: Boolean(body['streaming']),
     ...(stateDelta !== undefined ? {stateDelta} : {}),
     ...(customMetadata !== undefined ? {customMetadata} : {}),
@@ -4141,7 +4408,7 @@ interface RawRunEvalRequestBody {
  * treating explicit `null` on optional fields as omitted.
  */
 function parseRunEvalRequest(rawBody: unknown): RunEvalRequest {
-  if (!isJsonRecord(rawBody)) {
+  if (!isPlainRecord(rawBody)) {
     throw new InputValidationError(
       'Invalid run eval request: expected a JSON object.',
     );
@@ -4190,7 +4457,7 @@ function extractEvalMetrics(raw: unknown): EvalMetric[] {
     throw new InputValidationError('Invalid evalMetrics: expected an array.');
   }
   return raw.map((item) => {
-    if (!isJsonRecord(item)) {
+    if (!isPlainRecord(item)) {
       throw new InputValidationError(
         'Invalid evalMetrics: each entry must define metricName and threshold.',
       );

@@ -25,6 +25,8 @@ import {
 import {
   isFastForwardable,
   reconstructNodeStates,
+  type RehydratedNode,
+  waitingInterrupts,
 } from '../../src/workflow/utils/rehydration_utils.js';
 import {Workflow} from '../../src/workflow/workflow.js';
 import {driveWorkflow} from './test_helpers.js';
@@ -288,6 +290,37 @@ describe('Phase 5b — rehydration utility', () => {
     ];
     expect(reconstructNodeStates(events).get('a')?.output).toBe('A');
   });
+
+  it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+    'treats inherited Object.prototype key %s as unanswered in waitingInterrupts',
+    (interruptId) => {
+      const prior: RehydratedNode = {
+        interruptIds: new Set([interruptId]),
+        resolvedResponses: new Map(),
+      };
+
+      expect(waitingInterrupts(prior, false, {})).toEqual([interruptId]);
+      expect(waitingInterrupts(prior, true, {})).toEqual([interruptId]);
+
+      const ownUndefined: Record<string, unknown> = {};
+      Object.defineProperty(ownUndefined, interruptId, {
+        value: undefined,
+        enumerable: true,
+        configurable: true,
+      });
+      expect(waitingInterrupts(prior, false, ownUndefined)).toEqual([
+        interruptId,
+      ]);
+
+      const ownAnswered: Record<string, unknown> = {};
+      Object.defineProperty(ownAnswered, interruptId, {
+        value: 'approved',
+        enumerable: true,
+        configurable: true,
+      });
+      expect(waitingInterrupts(prior, false, ownAnswered)).toBeUndefined();
+    },
+  );
 });
 
 describe('Phase 5b — a reply that answers no open interrupt', () => {

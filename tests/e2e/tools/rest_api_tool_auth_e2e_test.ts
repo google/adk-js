@@ -88,6 +88,8 @@ describe('RestApiTool Auth E2E', () => {
         endpoint,
         operation,
         authScheme,
+        undefined,
+        {allowPrivateNetworkAccess: true},
       );
 
       const agent = new LlmAgent({

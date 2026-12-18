@@ -45,10 +45,16 @@ export function parseUserAgent(userAgent: string): string {
   return 'Browser';
 }
 
-function getDefaultLabels(): string[] {
+function getDefaultLabels(options?: {
+  readonly excludeRuntimeTag?: boolean;
+}): string[] {
   let frameworkLabel = `${ADK_LABEL}/${version}`;
 
-  if (!isBrowser() && process.env[AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME]) {
+  if (
+    !options?.excludeRuntimeTag &&
+    !isBrowser() &&
+    process.env[AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME]
+  ) {
     frameworkLabel = `${frameworkLabel}+${AGENT_ENGINE_TELEMETRY_TAG}`;
   }
 
@@ -110,9 +116,15 @@ export function runWithDefaultClientLabel<R>(
 
 /**
  * Returns the current list of client labels that can be added to HTTP Headers.
+ *
+ * @param options Optional settings controlling which labels are included.
+ * @param options.excludeRuntimeTag Whether to omit the hosting runtime suffix.
+ *     Pass `true` for requests that do not target a Google API endpoint.
  */
-export function getClientLabels(): string[] {
-  const labels = getDefaultLabels();
+export function getClientLabels(options?: {
+  readonly excludeRuntimeTag?: boolean;
+}): string[] {
+  const labels = getDefaultLabels(options);
   const contextLabel = clientLabelLocalStorage.getStore();
   if (contextLabel) {
     labels.push(contextLabel);
@@ -125,9 +137,15 @@ export function getClientLabels(): string[] {
  *
  * Both headers carry the current client labels, including a label set with
  * {@link runWithClientLabel} when called inside that context.
+ *
+ * @param options Optional settings controlling which labels are included.
+ * @param options.excludeRuntimeTag Whether to omit the hosting runtime suffix.
+ *     Pass `true` for requests that do not target a Google API endpoint.
  */
-export function getTrackingHeaders(): Record<string, string> {
-  const headerValue = getClientLabels().join(' ');
+export function getTrackingHeaders(options?: {
+  readonly excludeRuntimeTag?: boolean;
+}): Record<string, string> {
+  const headerValue = getClientLabels(options).join(' ');
   return {
     'x-goog-api-client': headerValue,
     'user-agent': headerValue,

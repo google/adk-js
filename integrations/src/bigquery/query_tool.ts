@@ -39,6 +39,8 @@ const FORECAST_MODEL = 'TimesFM 2.0';
 const FORECAST_CONFIDENCE_LEVEL = 0.95;
 const DEFAULT_FORECAST_HORIZON = 10;
 const DEFAULT_TOP_K_INSIGHTS = 30;
+const DEFAULT_DETECT_ANOMALIES_HORIZON = 1000;
+const DEFAULT_ANOMALY_PROB_THRESHOLD = 0.95;
 const DEFAULT_PRUNING_METHOD = 'PRUNE_REDUNDANT_INSIGHTS';
 const VALID_PRUNING_METHODS = new Set([
   'NO_PRUNING',
@@ -47,6 +49,21 @@ const VALID_PRUNING_METHODS = new Set([
 const SUBQUERY_PREFIX_RE = /^(?:SELECT|WITH)(?:[\s(*]|\/\*|$)/;
 const TABLE_IDENTIFIER_RE = /^[A-Za-z0-9_.:-]+$/;
 const COLUMN_IDENTIFIER_RE = /^[A-Za-z0-9_-]+$/;
+const BIGQUERY_TOOL_LABEL_KEY = 'adk-bigquery-tool';
+const BIGQUERY_APPLICATION_NAME_LABEL_KEY = 'adk-bigquery-application-name';
+
+function buildBigQueryJobLabels(
+  callerId: string,
+  applicationName?: string,
+): Record<string, string> {
+  const labels: Record<string, string> = {
+    [BIGQUERY_TOOL_LABEL_KEY]: callerId,
+  };
+  if (applicationName) {
+    labels[BIGQUERY_APPLICATION_NAME_LABEL_KEY] = applicationName;
+  }
+  return labels;
+}
 
 interface BigQuerySessionInfo {
   sessionId: string;
@@ -185,7 +202,8 @@ export interface ExecuteSqlArgs {
   credentials?: BigQueryCredentials;
 
   /**
-   * Tool settings specifying write mode and query row limits.
+   * Tool settings specifying write mode, query row limits, `maximumBytesBilled`,
+   * and `applicationName` (used for `User-Agent` and BigQuery job labels).
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -224,8 +242,8 @@ export interface ExecuteSqlDryRunSuccessResult {
 
 /**
  * Result returned by {@link executeSql} when executing a query (`dry_run` is
- * omitted or `false`), as well as by {@link forecast} and
- * {@link analyzeContribution}.
+ * omitted or `false`), as well as by {@link forecast},
+ * {@link analyzeContribution}, and {@link detectAnomalies}.
  */
 export type ExecuteSqlQueryResult =
   ExecuteSqlSuccessResult | BigQueryToolErrorResult;
@@ -281,6 +299,8 @@ type PreparedExecuteSql =
   | {
       bqClient: BigQueryClient;
       maxQueryResultRows: number;
+      maximumBytesBilled?: number;
+      labels: Record<string, string>;
       connectionProperties?: BigQueryConnectionProperty[];
       dryRunResult?: BigQueryDryRunResult;
     };
@@ -298,6 +318,11 @@ async function prepareExecuteSql(options: {
   const validatedSettings = resolveValidatedBigQueryConfig(args);
   const maxQueryResultRows =
     validatedSettings?.maxQueryResultRows ?? DEFAULT_MAX_QUERY_RESULT_ROWS;
+  const maximumBytesBilled = validatedSettings?.maximumBytesBilled;
+  const labels = buildBigQueryJobLabels(
+    callerId,
+    validatedSettings?.applicationName,
+  );
   const effectiveProjectId = resolveValidatedProjectId(
     args.project_id,
     process.env['GOOGLE_CLOUD_PROJECT'],
@@ -346,6 +371,7 @@ async function prepareExecuteSql(options: {
         query: 'SELECT 1',
         projectId: bqClient.projectId,
         createSession: true,
+        labels,
       });
       throwIfAborted(signal);
       const sessionId = sessionCreatorJob.sessionInfo?.sessionId;
@@ -377,6 +403,7 @@ async function prepareExecuteSql(options: {
       query: args.query,
       projectId: bqClient.projectId,
       connectionProperties,
+      labels,
     });
     throwIfAborted(signal);
     if (
@@ -396,6 +423,7 @@ async function prepareExecuteSql(options: {
     dryRunResult = await bqClient.dryRun({
       query: args.query,
       projectId: bqClient.projectId,
+      labels,
     });
     throwIfAborted(signal);
     if (dryRunResult.statementType !== 'SELECT') {
@@ -411,6 +439,8 @@ async function prepareExecuteSql(options: {
   return {
     bqClient,
     maxQueryResultRows,
+    maximumBytesBilled,
+    labels,
     connectionProperties,
     dryRunResult,
   };
@@ -426,7 +456,11 @@ async function executePreparedQuery(options: {
     query,
     projectId: prepared.bqClient.projectId,
     maxResults: prepared.maxQueryResultRows,
+    labels: prepared.labels,
   };
+  if (prepared.maximumBytesBilled !== undefined) {
+    queryOptions.maximumBytesBilled = prepared.maximumBytesBilled;
+  }
   if (prepared.connectionProperties !== undefined) {
     queryOptions.connectionProperties = prepared.connectionProperties;
   }
@@ -500,6 +534,7 @@ async function runExecuteSql(options: {
         const dryRunOptions: BigQueryQueryOptions = {
           query: args.query,
           projectId: prepared.bqClient.projectId,
+          labels: prepared.labels,
         };
         if (prepared.connectionProperties !== undefined) {
           dryRunOptions.connectionProperties = prepared.connectionProperties;
@@ -525,8 +560,10 @@ async function runExecuteSql(options: {
 
 /**
  * Runs a BigQuery or BigQuery ML SQL query in the specified project and returns
- * up to `settings.maxQueryResultRows` rows (`50` by default). When `dry_run` is
- * `true`, validates the query without executing it and returns
+ * up to `settings.maxQueryResultRows` rows (`50` by default), optionally capping
+ * billed bytes via `settings.maximumBytesBilled` and attaching BigQuery job
+ * labels (`adk-bigquery-tool` and, when configured, `adk-bigquery-application-name`).
+ * When `dry_run` is `true`, validates the query without executing it and returns
  * `{status: 'SUCCESS', dry_run_info}` containing BigQuery's dry-run job
  * metadata.
  *
@@ -774,7 +811,9 @@ export interface ForecastArgs {
 
   /**
    * Tool settings specifying options such as `applicationName`,
-   * `computeProjectId`, `location`, `writeMode`, and `maxQueryResultRows`.
+   * `computeProjectId`, `location`, `writeMode`, `maximumBytesBilled`, and
+   * `maxQueryResultRows`. BigQuery jobs receive `adk-bigquery-tool` and optional
+   * `adk-bigquery-application-name` labels.
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -809,6 +848,166 @@ function isValidColumnIdentifier(name: unknown): name is string {
   return typeof name === 'string' && COLUMN_IDENTIFIER_RE.test(name);
 }
 
+function validateColumnIdentifierArray(
+  value: unknown,
+  fieldName: string,
+): {cols: string[]} | {error: BigQueryToolErrorResult} {
+  if (!Array.isArray(value)) {
+    return {
+      error: {
+        status: 'ERROR',
+        error_details: `${fieldName} must be an array.`,
+      },
+    };
+  }
+  const cols: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      return {
+        error: {
+          status: 'ERROR',
+          error_details: `All elements in ${fieldName} must be strings.`,
+        },
+      };
+    }
+    if (!isValidColumnIdentifier(item)) {
+      return {
+        error: {
+          status: 'ERROR',
+          error_details: `All elements in ${fieldName} must be valid identifiers.`,
+        },
+      };
+    }
+    cols.push(item);
+  }
+  return {cols};
+}
+
+function validatePositiveSafeInteger(
+  rawValue: unknown,
+  defaultValue: number,
+  fieldName: string,
+): {value: number} | {error: BigQueryToolErrorResult} {
+  const resolved = rawValue === undefined ? defaultValue : rawValue;
+  if (typeof resolved !== 'number' || !Number.isSafeInteger(resolved)) {
+    return {
+      error: {
+        status: 'ERROR',
+        error_details: `${fieldName} must be an integer.`,
+      },
+    };
+  }
+  if (resolved <= 0) {
+    return {
+      error: {
+        status: 'ERROR',
+        error_details: `${fieldName} must be a positive integer.`,
+      },
+    };
+  }
+  return {value: resolved};
+}
+
+interface ParsedSqlDataSource {
+  isSubquery: boolean;
+  value: string;
+}
+
+function parseQueryOrTableSource(
+  rawValue: unknown,
+): ParsedSqlDataSource | {error: BigQueryToolErrorResult} {
+  if (typeof rawValue !== 'string') {
+    return {
+      error: {
+        status: 'ERROR',
+        error_details: `Invalid BigQuery identifier: ${String(rawValue)}`,
+      },
+    };
+  }
+  const isSubquery = SUBQUERY_PREFIX_RE.test(rawValue.trim().toUpperCase());
+  if (!isSubquery && !isValidTableIdentifier(rawValue)) {
+    return {
+      error: {
+        status: 'ERROR',
+        error_details: `Invalid BigQuery identifier: ${rawValue}`,
+      },
+    };
+  }
+  return {isSubquery, value: rawValue};
+}
+
+function resolveProtectedSessionSettings(
+  validatedSettings: BigQueryToolConfig | undefined,
+  featureLabel: string,
+): {settings: BigQueryToolConfig} | {error: BigQueryToolErrorResult} {
+  const effectiveWriteMode = validatedSettings?.writeMode ?? WriteMode.BLOCKED;
+  if (
+    effectiveWriteMode !== WriteMode.PROTECTED &&
+    effectiveWriteMode !== WriteMode.ALLOWED
+  ) {
+    return {
+      error: {
+        status: 'ERROR',
+        error_details:
+          `${featureLabel} is not allowed in this session. To enable ` +
+          `${featureLabel}, set writeMode to WriteMode.PROTECTED or ` +
+          'WriteMode.ALLOWED in BigQueryToolConfig.',
+      },
+    };
+  }
+  const settings =
+    effectiveWriteMode === WriteMode.PROTECTED && validatedSettings
+      ? validatedSettings
+      : new BigQueryToolConfig({
+          writeMode: WriteMode.PROTECTED,
+          maximumBytesBilled: validatedSettings?.maximumBytesBilled,
+          maxQueryResultRows: validatedSettings?.maxQueryResultRows,
+          applicationName: validatedSettings?.applicationName,
+          computeProjectId: validatedSettings?.computeProjectId,
+          location: validatedSettings?.location,
+        });
+  return {settings};
+}
+
+async function executeTwoStepSessionQuery(options: {
+  projectId?: string;
+  createModelQuery: string;
+  followUpQuery: string;
+  credentials?: BigQueryCredentials;
+  settings: BigQueryToolConfig;
+  toolContext?: Context;
+  signal?: AbortSignal;
+  callerId: string;
+}): Promise<ExecuteSqlQueryResult> {
+  const prepared = await prepareExecuteSql({
+    args: {
+      project_id: options.projectId,
+      query: options.createModelQuery,
+      credentials: options.credentials,
+      settings: options.settings,
+      toolContext: options.toolContext,
+    },
+    effectiveToolContext: options.toolContext,
+    signal: options.signal,
+    callerId: options.callerId,
+  });
+  if ('error' in prepared) {
+    return prepared.error;
+  }
+
+  await executePreparedQuery({
+    query: options.createModelQuery,
+    prepared,
+    signal: options.signal,
+  });
+
+  return await executePreparedQuery({
+    query: options.followUpQuery,
+    prepared,
+    signal: options.signal,
+  });
+}
+
 function isSubqueryClientError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
     return false;
@@ -837,6 +1036,10 @@ async function validateSubquery(options: {
     const dryRunOptions: BigQueryQueryOptions = {
       query: options.subquery,
       projectId: bqClient.projectId,
+      labels: buildBigQueryJobLabels(
+        options.callerId,
+        options.settings?.applicationName,
+      ),
     };
     if (options.settings?.writeMode === WriteMode.PROTECTED) {
       const bqSessionInfo = getRememberedBigQuerySession({
@@ -874,6 +1077,34 @@ async function validateSubquery(options: {
   }
 }
 
+async function resolveSqlDataSource(options: {
+  source: ParsedSqlDataSource;
+  tableTemplate: (tableId: string) => string;
+  projectId?: string;
+  credentials?: BigQueryCredentials;
+  settings?: BigQueryToolConfig;
+  callerId: string;
+  toolContext?: Context;
+  signal?: AbortSignal;
+}): Promise<{sql: string} | {error: BigQueryToolErrorResult}> {
+  if (!options.source.isSubquery) {
+    return {sql: options.tableTemplate(options.source.value)};
+  }
+  const validationError = await validateSubquery({
+    subquery: options.source.value,
+    projectId: options.projectId,
+    credentials: options.credentials,
+    settings: options.settings,
+    callerId: options.callerId,
+    toolContext: options.toolContext,
+    signal: options.signal,
+  });
+  if (validationError) {
+    return {error: validationError};
+  }
+  return {sql: `(\n${options.source.value}\n)`};
+}
+
 /**
  * Runs a BigQuery AI time-series forecast using `AI.FORECAST` (`TimesFM 2.0`
  * with `confidence_level` `0.95`). Accepts either a BigQuery table identifier
@@ -901,21 +1132,15 @@ export async function forecast(
       return computeProjectError;
     }
 
-    const rawHorizon: unknown = args.horizon;
-    const horizon =
-      rawHorizon === undefined ? DEFAULT_FORECAST_HORIZON : rawHorizon;
-    if (typeof horizon !== 'number' || !Number.isSafeInteger(horizon)) {
-      return {
-        status: 'ERROR',
-        error_details: 'horizon must be an integer.',
-      };
+    const horizonResult = validatePositiveSafeInteger(
+      args.horizon,
+      DEFAULT_FORECAST_HORIZON,
+      'horizon',
+    );
+    if ('error' in horizonResult) {
+      return horizonResult.error;
     }
-    if (horizon <= 0) {
-      return {
-        status: 'ERROR',
-        error_details: 'horizon must be a positive integer.',
-      };
-    }
+    const horizon = horizonResult.value;
 
     if (!isValidColumnIdentifier(args.data_col)) {
       return {
@@ -933,62 +1158,31 @@ export async function forecast(
     const rawIdCols: unknown = args.id_cols;
     let validatedIdCols: string[] | undefined;
     if (rawIdCols !== undefined) {
-      if (!Array.isArray(rawIdCols)) {
-        return {
-          status: 'ERROR',
-          error_details: 'id_cols must be an array.',
-        };
+      const idColsResult = validateColumnIdentifierArray(rawIdCols, 'id_cols');
+      if ('error' in idColsResult) {
+        return idColsResult.error;
       }
-      validatedIdCols = [];
-      for (const item of rawIdCols) {
-        if (typeof item !== 'string') {
-          return {
-            status: 'ERROR',
-            error_details: 'All elements in id_cols must be strings.',
-          };
-        }
-        if (!isValidColumnIdentifier(item)) {
-          return {
-            status: 'ERROR',
-            error_details: 'All elements in id_cols must be valid identifiers.',
-          };
-        }
-        validatedIdCols.push(item);
-      }
+      validatedIdCols = idColsResult.cols;
     }
 
-    const rawHistoryData: unknown = args.history_data;
-    if (typeof rawHistoryData !== 'string') {
-      return {
-        status: 'ERROR',
-        error_details: `Invalid BigQuery identifier: ${String(rawHistoryData)}`,
-      };
+    const parsedHistory = parseQueryOrTableSource(args.history_data);
+    if ('error' in parsedHistory) {
+      return parsedHistory.error;
     }
-    const trimmedUpperHistoryData = rawHistoryData.trim().toUpperCase();
-    let historyDataSource: string;
-    if (SUBQUERY_PREFIX_RE.test(trimmedUpperHistoryData)) {
-      const validationError = await validateSubquery({
-        subquery: rawHistoryData,
-        projectId: effectiveProjectId,
-        credentials: args.credentials,
-        settings: validatedSettings,
-        callerId: 'forecast',
-        toolContext: effectiveToolContext,
-        signal,
-      });
-      if (validationError) {
-        return validationError;
-      }
-      historyDataSource = `(\n${rawHistoryData}\n)`;
-    } else {
-      if (!isValidTableIdentifier(rawHistoryData)) {
-        return {
-          status: 'ERROR',
-          error_details: `Invalid BigQuery identifier: ${rawHistoryData}`,
-        };
-      }
-      historyDataSource = `TABLE \`${rawHistoryData}\``;
+    const resolvedHistory = await resolveSqlDataSource({
+      source: parsedHistory,
+      tableTemplate: (tableId) => `TABLE \`${tableId}\``,
+      projectId: effectiveProjectId,
+      credentials: args.credentials,
+      settings: validatedSettings,
+      callerId: 'forecast',
+      toolContext: effectiveToolContext,
+      signal,
+    });
+    if ('error' in resolvedHistory) {
+      return resolvedHistory.error;
     }
+    const historyDataSource = resolvedHistory.sql;
 
     const queryLines = [
       '  SELECT * FROM AI.FORECAST(',
@@ -1127,8 +1321,10 @@ export interface AnalyzeContributionArgs {
   credentials?: BigQueryCredentials;
 
   /**
-   * Tool settings specifying write mode and query options. Must configure
-   * {@link WriteMode.PROTECTED} or {@link WriteMode.ALLOWED}.
+   * Tool settings specifying write mode, `maximumBytesBilled`,
+   * `applicationName` (used for `User-Agent` and BigQuery job labels), and
+   * other query options. Must configure {@link WriteMode.PROTECTED} or
+   * {@link WriteMode.ALLOWED}.
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -1179,49 +1375,24 @@ export async function analyzeContribution(
       return computeProjectError;
     }
 
-    const rawDimensionIdCols: unknown = args.dimension_id_cols;
-    if (!Array.isArray(rawDimensionIdCols)) {
-      return {
-        status: 'ERROR',
-        error_details: 'dimension_id_cols must be an array.',
-      };
+    const dimensionIdColsResult = validateColumnIdentifierArray(
+      args.dimension_id_cols,
+      'dimension_id_cols',
+    );
+    if ('error' in dimensionIdColsResult) {
+      return dimensionIdColsResult.error;
     }
-    const validatedDimensionIdCols: string[] = [];
-    for (const item of rawDimensionIdCols) {
-      if (typeof item !== 'string') {
-        return {
-          status: 'ERROR',
-          error_details: 'All elements in dimension_id_cols must be strings.',
-        };
-      }
-      if (!isValidColumnIdentifier(item)) {
-        return {
-          status: 'ERROR',
-          error_details:
-            'All elements in dimension_id_cols must be valid identifiers.',
-        };
-      }
-      validatedDimensionIdCols.push(item);
-    }
+    const validatedDimensionIdCols = dimensionIdColsResult.cols;
 
-    const rawTopKInsights: unknown = args.top_k_insights;
-    const topKInsights =
-      rawTopKInsights === undefined ? DEFAULT_TOP_K_INSIGHTS : rawTopKInsights;
-    if (
-      typeof topKInsights !== 'number' ||
-      !Number.isSafeInteger(topKInsights)
-    ) {
-      return {
-        status: 'ERROR',
-        error_details: 'top_k_insights must be an integer.',
-      };
+    const topKResult = validatePositiveSafeInteger(
+      args.top_k_insights,
+      DEFAULT_TOP_K_INSIGHTS,
+      'top_k_insights',
+    );
+    if ('error' in topKResult) {
+      return topKResult.error;
     }
-    if (topKInsights <= 0) {
-      return {
-        status: 'ERROR',
-        error_details: 'top_k_insights must be a positive integer.',
-      };
-    }
+    const topKInsights = topKResult.value;
 
     if (!isValidColumnIdentifier(args.is_test_col)) {
       return {
@@ -1259,66 +1430,34 @@ export async function analyzeContribution(
       };
     }
 
-    const rawInputData: unknown = args.input_data;
-    if (typeof rawInputData !== 'string') {
-      return {
-        status: 'ERROR',
-        error_details: `Invalid BigQuery identifier: ${String(rawInputData)}`,
-      };
-    }
-    const trimmedUpperInputData = rawInputData.trim().toUpperCase();
-    const isSubquery = SUBQUERY_PREFIX_RE.test(trimmedUpperInputData);
-    if (!isSubquery && !isValidTableIdentifier(rawInputData)) {
-      return {
-        status: 'ERROR',
-        error_details: `Invalid BigQuery identifier: ${rawInputData}`,
-      };
+    const parsedInput = parseQueryOrTableSource(args.input_data);
+    if ('error' in parsedInput) {
+      return parsedInput.error;
     }
 
-    const effectiveWriteMode =
-      validatedSettings?.writeMode ?? WriteMode.BLOCKED;
-    if (
-      effectiveWriteMode !== WriteMode.PROTECTED &&
-      effectiveWriteMode !== WriteMode.ALLOWED
-    ) {
-      return {
-        status: 'ERROR',
-        error_details:
-          'analyze_contribution is not allowed in this session. To enable ' +
-          'analyze_contribution, set writeMode to WriteMode.PROTECTED or ' +
-          'WriteMode.ALLOWED in BigQueryToolConfig.',
-      };
+    const protectedSettingsResult = resolveProtectedSessionSettings(
+      validatedSettings,
+      'analyze_contribution',
+    );
+    if ('error' in protectedSettingsResult) {
+      return protectedSettingsResult.error;
     }
+    const executeSqlSettings = protectedSettingsResult.settings;
 
-    const executeSqlSettings =
-      effectiveWriteMode === WriteMode.PROTECTED && validatedSettings
-        ? validatedSettings
-        : new BigQueryToolConfig({
-            writeMode: WriteMode.PROTECTED,
-            maxQueryResultRows: validatedSettings?.maxQueryResultRows,
-            applicationName: validatedSettings?.applicationName,
-            computeProjectId: validatedSettings?.computeProjectId,
-            location: validatedSettings?.location,
-          });
-
-    let inputDataSource: string;
-    if (isSubquery) {
-      const validationError = await validateSubquery({
-        subquery: rawInputData,
-        projectId: effectiveProjectId,
-        credentials: args.credentials,
-        settings: executeSqlSettings,
-        callerId: 'analyze_contribution',
-        toolContext: effectiveToolContext,
-        signal,
-      });
-      if (validationError) {
-        return validationError;
-      }
-      inputDataSource = `(\n${rawInputData}\n)`;
-    } else {
-      inputDataSource = `SELECT * FROM \`${rawInputData}\``;
+    const resolvedInput = await resolveSqlDataSource({
+      source: parsedInput,
+      tableTemplate: (tableId) => `SELECT * FROM \`${tableId}\``,
+      projectId: effectiveProjectId,
+      credentials: args.credentials,
+      settings: executeSqlSettings,
+      callerId: 'analyze_contribution',
+      toolContext: effectiveToolContext,
+      signal,
+    });
+    if ('error' in resolvedInput) {
+      return resolvedInput.error;
     }
+    const inputDataSource = resolvedInput.sql;
 
     const modelName = `contribution_analysis_model_${randomUUID().replaceAll('-', '_')}`;
     const idColsStr = `[${validatedDimensionIdCols.map((col) => `'${col}'`).join(', ')}]`;
@@ -1334,32 +1473,340 @@ export async function analyzeContribution(
     const createModelQuery = `\n  CREATE TEMP MODEL ${modelName}\n    OPTIONS (${optionsStr})\n  AS ${inputDataSource}\n  `;
     const getInsightsQuery = `\n  SELECT * FROM ML.GET_INSIGHTS(MODEL ${modelName})\n  `;
 
-    const prepared = await prepareExecuteSql({
-      args: {
-        project_id: effectiveProjectId,
-        query: createModelQuery,
-        credentials: args.credentials,
-        settings: executeSqlSettings,
-        toolContext: effectiveToolContext,
-      },
-      effectiveToolContext,
+    return await executeTwoStepSessionQuery({
+      projectId: effectiveProjectId,
+      createModelQuery,
+      followUpQuery: getInsightsQuery,
+      credentials: args.credentials,
+      settings: executeSqlSettings,
+      toolContext: effectiveToolContext,
       signal,
       callerId: 'analyze_contribution',
     });
-    if ('error' in prepared) {
-      return prepared.error;
+  } catch (error: unknown) {
+    return toBigQueryToolErrorOrThrowCancellation(error, signal);
+  }
+}
+
+/**
+ * Model-facing description for the `detect_anomalies` tool.
+ */
+export const DETECT_ANOMALIES_DESCRIPTION =
+  'Run a BigQuery time series ARIMA_PLUS model training and anomaly detection ' +
+  'using CREATE TEMP MODEL and ML.DETECT_ANOMALIES. ' +
+  "Returns {status: 'SUCCESS', rows} containing the anomaly detection results " +
+  '(is_anomaly, lower_bound, upper_bound, and anomaly_probability for each ' +
+  "data point), or {status: 'ERROR', error_details} on failure. Requires " +
+  'WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.';
+
+/**
+ * Zod parameter schema for {@link detectAnomalies}.
+ */
+export const detectAnomaliesParameters = z.object({
+  project_id: z
+    .string()
+    .describe('The GCP project id in which the query should be executed.'),
+  history_data: z
+    .string()
+    .describe(
+      'The table id of the BigQuery table containing the history time series data or a query statement that selects the history data.',
+    ),
+  times_series_timestamp_col: z
+    .string()
+    .describe(
+      'The name of the column containing the timestamp for each data point.',
+    ),
+  times_series_data_col: z
+    .string()
+    .describe(
+      'The name of the column containing the numerical values to be forecasted and anomaly detected.',
+    ),
+  horizon: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      'The number of time steps to forecast into the future. Defaults to 1000.',
+    ),
+  target_data: z
+    .string()
+    .optional()
+    .describe(
+      'The table id of the BigQuery table containing the target time series data or a query statement that selects the target data.',
+    ),
+  times_series_id_cols: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'The column names of the id columns to indicate each time series when there are multiple time series in the table.',
+    ),
+  anomaly_prob_threshold: z
+    .number()
+    .optional()
+    .describe(
+      'The probability threshold in [0, 1) to determine if a data point is an anomaly. Defaults to 0.95.',
+    ),
+});
+
+/**
+ * Arguments accepted by {@link detectAnomalies}.
+ */
+export interface DetectAnomaliesArgs {
+  /**
+   * Google Cloud project ID in which to run the anomaly detection queries.
+   * Falls back to `GOOGLE_CLOUD_PROJECT` when omitted or empty.
+   */
+  project_id?: string;
+
+  /**
+   * BigQuery table identifier or `SELECT`/`WITH` query providing the
+   * historical time-series data.
+   */
+  history_data: string;
+
+  /**
+   * Name of the column containing timestamps for each data point.
+   */
+  times_series_timestamp_col: string;
+
+  /**
+   * Name of the column containing numerical values to be forecasted and
+   * checked for anomalies.
+   */
+  times_series_data_col: string;
+
+  /**
+   * Number of time steps to forecast into the future. Must be a positive
+   * integer; defaults to `1000`.
+   */
+  horizon?: number;
+
+  /**
+   * Optional BigQuery table identifier or `SELECT`/`WITH` query providing the
+   * target time-series data to inspect for anomalies.
+   */
+  target_data?: string;
+
+  /**
+   * Optional column names identifying separate time series when analyzing
+   * multiple series in the table.
+   */
+  times_series_id_cols?: readonly string[];
+
+  /**
+   * Probability threshold used to classify a data point as an anomaly. Must be
+   * a finite number in `[0, 1)`; defaults to `0.95`.
+   */
+  anomaly_prob_threshold?: number;
+
+  /**
+   * Credentials injected by `GoogleTool`.
+   */
+  credentials?: BigQueryCredentials;
+
+  /**
+   * Tool settings specifying write mode, `maximumBytesBilled`,
+   * `applicationName` (used for `User-Agent` and BigQuery job labels), and
+   * other query options. Must configure {@link WriteMode.PROTECTED} or
+   * {@link WriteMode.ALLOWED}.
+   */
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
+   * Tool configuration specifying write mode and query settings.
+   *
+   * @deprecated Use {@link settings} instead.
+   */
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
+   * Tool execution context used for cancellation and BigQuery session scoping.
+   */
+  toolContext?: Context;
+}
+
+/**
+ * Runs a BigQuery ML time-series `ARIMA_PLUS` model training and anomaly
+ * detection workflow using `CREATE TEMP MODEL` and `ML.DETECT_ANOMALIES` in
+ * the same BigQuery session.
+ *
+ * Requires `settings.writeMode` (or deprecated `config.writeMode`) to be
+ * {@link WriteMode.PROTECTED} or {@link WriteMode.ALLOWED}. When
+ * {@link WriteMode.ALLOWED} is configured, the queries run with a copied
+ * {@link BigQueryToolConfig} using {@link WriteMode.PROTECTED} so temporary
+ * model creation and anomaly detection share one BigQuery session without
+ * mutating the caller's configuration.
+ */
+export async function detectAnomalies(
+  args: DetectAnomaliesArgs,
+  toolContext?: Context,
+): Promise<ExecuteSqlQueryResult> {
+  const effectiveToolContext = toolContext ?? args.toolContext;
+  const signal = effectiveToolContext?.abortSignal;
+  try {
+    throwIfAborted(signal);
+    const validatedSettings = resolveValidatedBigQueryConfig(args);
+    const effectiveProjectId = resolveValidatedProjectId(
+      args.project_id,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'project_id',
+    );
+    const computeProjectError = checkComputeProjectId(
+      effectiveProjectId,
+      validatedSettings?.computeProjectId,
+    );
+    if (computeProjectError) {
+      return computeProjectError;
     }
 
-    await executePreparedQuery({
-      query: createModelQuery,
-      prepared,
+    const horizonResult = validatePositiveSafeInteger(
+      args.horizon,
+      DEFAULT_DETECT_ANOMALIES_HORIZON,
+      'horizon',
+    );
+    if ('error' in horizonResult) {
+      return horizonResult.error;
+    }
+
+    const rawThreshold: unknown = args.anomaly_prob_threshold;
+    const anomalyProbThreshold =
+      rawThreshold === undefined
+        ? DEFAULT_ANOMALY_PROB_THRESHOLD
+        : rawThreshold;
+    if (
+      typeof anomalyProbThreshold !== 'number' ||
+      !Number.isFinite(anomalyProbThreshold)
+    ) {
+      return {
+        status: 'ERROR',
+        error_details: 'anomaly_prob_threshold must be a number.',
+      };
+    }
+    if (anomalyProbThreshold < 0 || anomalyProbThreshold >= 1) {
+      return {
+        status: 'ERROR',
+        error_details: 'anomaly_prob_threshold must be in [0, 1).',
+      };
+    }
+
+    if (!isValidColumnIdentifier(args.times_series_timestamp_col)) {
+      return {
+        status: 'ERROR',
+        error_details: `Invalid BigQuery identifier: ${String(args.times_series_timestamp_col)}`,
+      };
+    }
+    if (!isValidColumnIdentifier(args.times_series_data_col)) {
+      return {
+        status: 'ERROR',
+        error_details: `Invalid BigQuery identifier: ${String(args.times_series_data_col)}`,
+      };
+    }
+
+    const rawIdCols: unknown = args.times_series_id_cols;
+    let validatedIdCols: string[] | undefined;
+    if (rawIdCols !== undefined) {
+      const idColsResult = validateColumnIdentifierArray(
+        rawIdCols,
+        'times_series_id_cols',
+      );
+      if ('error' in idColsResult) {
+        return idColsResult.error;
+      }
+      validatedIdCols = idColsResult.cols;
+    }
+
+    const parsedHistory = parseQueryOrTableSource(args.history_data);
+    if ('error' in parsedHistory) {
+      return parsedHistory.error;
+    }
+
+    const rawTargetData: unknown = args.target_data;
+    let parsedTarget: ParsedSqlDataSource | undefined;
+    if (rawTargetData !== undefined && rawTargetData !== '') {
+      const targetResult = parseQueryOrTableSource(rawTargetData);
+      if ('error' in targetResult) {
+        return targetResult.error;
+      }
+      parsedTarget = targetResult;
+    }
+
+    const protectedSettingsResult = resolveProtectedSessionSettings(
+      validatedSettings,
+      'anomaly detection',
+    );
+    if ('error' in protectedSettingsResult) {
+      return protectedSettingsResult.error;
+    }
+    const executeSqlSettings = protectedSettingsResult.settings;
+
+    const resolvedHistory = await resolveSqlDataSource({
+      source: parsedHistory,
+      tableTemplate: (tableId) => `SELECT * FROM \`${tableId}\``,
+      projectId: effectiveProjectId,
+      credentials: args.credentials,
+      settings: executeSqlSettings,
+      callerId: 'detect_anomalies',
+      toolContext: effectiveToolContext,
       signal,
     });
+    if ('error' in resolvedHistory) {
+      return resolvedHistory.error;
+    }
 
-    return await executePreparedQuery({
-      query: getInsightsQuery,
-      prepared,
+    let targetDataSource: string | undefined;
+    if (parsedTarget !== undefined) {
+      const resolvedTarget = await resolveSqlDataSource({
+        source: parsedTarget,
+        tableTemplate: (tableId) => `(SELECT * FROM \`${tableId}\`)`,
+        projectId: effectiveProjectId,
+        credentials: args.credentials,
+        settings: executeSqlSettings,
+        callerId: 'detect_anomalies',
+        toolContext: effectiveToolContext,
+        signal,
+      });
+      if ('error' in resolvedTarget) {
+        return resolvedTarget.error;
+      }
+      targetDataSource = resolvedTarget.sql;
+    }
+
+    const options = [
+      "MODEL_TYPE = 'ARIMA_PLUS'",
+      `TIME_SERIES_TIMESTAMP_COL = '${args.times_series_timestamp_col}'`,
+      `TIME_SERIES_DATA_COL = '${args.times_series_data_col}'`,
+      `HORIZON = ${horizonResult.value}`,
+    ];
+    if (validatedIdCols && validatedIdCols.length > 0) {
+      const idColsStr = `[${validatedIdCols.map((col) => `'${col}'`).join(', ')}]`;
+      options.push(`TIME_SERIES_ID_COL = ${idColsStr}`);
+    }
+    const optionsStr = options.join(', ');
+
+    const modelName = `detect_anomalies_model_${randomUUID().replaceAll('-', '_')}`;
+    const createModelQuery = `\n  CREATE TEMP MODEL ${modelName}\n    OPTIONS (${optionsStr})\n  AS ${resolvedHistory.sql}\n  `;
+
+    const orderByIdCols =
+      validatedIdCols && validatedIdCols.length > 0
+        ? `${validatedIdCols.map((col) => `\`${col}\``).join(', ')}, `
+        : '';
+
+    const thresholdSql =
+      anomalyProbThreshold === 0 ? '0.0' : String(anomalyProbThreshold);
+    const targetArg =
+      targetDataSource !== undefined ? `, ${targetDataSource}` : '';
+    const anomalyDetectionQuery = `\n  SELECT * FROM ML.DETECT_ANOMALIES(MODEL ${modelName}, STRUCT(${thresholdSql} AS anomaly_prob_threshold)${targetArg}) ORDER BY ${orderByIdCols}\`${args.times_series_timestamp_col}\`\n  `;
+
+    return await executeTwoStepSessionQuery({
+      projectId: effectiveProjectId,
+      createModelQuery,
+      followUpQuery: anomalyDetectionQuery,
+      credentials: args.credentials,
+      settings: executeSqlSettings,
+      toolContext: effectiveToolContext,
       signal,
+      callerId: 'detect_anomalies',
     });
   } catch (error: unknown) {
     return toBigQueryToolErrorOrThrowCancellation(error, signal);

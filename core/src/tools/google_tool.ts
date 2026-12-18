@@ -9,6 +9,7 @@ import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
 import {Context} from '../agents/context.js';
+import {isPlainObject} from '../utils/content_utils.js';
 import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {SchemaLike} from '../utils/schema.js';
 import {isZodObject, isZodV4Schema} from '../utils/simple_zod_to_json.js';
@@ -514,5 +515,14 @@ export class GoogleTool<
       settings: request.toolSettings,
     } as GoogleToolExecuteInput<TParameters, TSettings>;
     return await this.googleExecute(finalInput, request.toolContext);
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return isPlainObject(response) &&
+      Object.hasOwn(response, 'status') &&
+      response['status'] === 'ERROR'
+      ? 'TOOL_ERROR'
+      : undefined;
   }
 }

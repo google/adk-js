@@ -39,6 +39,11 @@ const PRINTABLE_ASCII_NO_SPACE_RE = /^[\x21-\x7e]*$/;
 export const DEFAULT_MAX_QUERY_RESULT_ROWS = 50;
 
 /**
+ * Minimum `maximumBytesBilled` value (10 MiB) enforced by BigQuery on-demand pricing.
+ */
+const MIN_MAXIMUM_BYTES_BILLED = 10_485_760;
+
+/**
  * Validates `maxQueryResultRows` when provided and returns the effective
  * positive integer row limit, defaulting to {@link DEFAULT_MAX_QUERY_RESULT_ROWS}.
  */
@@ -47,6 +52,25 @@ export function resolveMaxQueryResultRows(value?: number): number {
     throw new RangeError('maxQueryResultRows must be a positive integer.');
   }
   return value ?? DEFAULT_MAX_QUERY_RESULT_ROWS;
+}
+
+/**
+ * Validates `maximumBytesBilled` when provided, rejecting non-safe integers or
+ * values below `10485760` (10 MiB) with `RangeError`.
+ */
+function validateMaximumBytesBilled(value?: number): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(value)) {
+    throw new RangeError('maximumBytesBilled must be a safe integer.');
+  }
+  if (value < MIN_MAXIMUM_BYTES_BILLED) {
+    throw new RangeError(
+      'In BigQuery on-demand pricing, charges are rounded up to the nearest MB, with a minimum 10 MB data processed per table referenced by the query, and with a minimum 10 MB data processed per query. So maximumBytesBilled must be set >= 10485760.',
+    );
+  }
+  return value;
 }
 
 /**
@@ -93,6 +117,13 @@ export interface BigQueryToolConfigOptions {
   writeMode?: WriteMode;
 
   /**
+   * Maximum number of bytes to bill for a query. Must be a safe integer
+   * `>= 10485760` (BigQuery's 10 MiB on-demand pricing minimum); omit or pass
+   * `undefined` for no cap (`0` is rejected with `RangeError`).
+   */
+  maximumBytesBilled?: number;
+
+  /**
    * Maximum number of rows to return from a query. Must be a positive integer;
    * defaults to `50`.
    */
@@ -100,14 +131,19 @@ export interface BigQueryToolConfigOptions {
 
   /**
    * Name of the application using the BigQuery tools, appended to the client
-   * `User-Agent` header for tracking or support purposes. Must contain only
-   * printable ASCII characters without spaces or other whitespace.
+   * `User-Agent` header and added to BigQuery job labels under
+   * `'adk-bigquery-application-name'` for usage discovery and tracking only
+   * (not for security-sensitive decisions). Must contain only printable ASCII
+   * characters without spaces or other whitespace; the label value is the name
+   * unchanged, so it should also meet BigQuery's label value requirements
+   * (lowercase letters, digits, `_`, and `-`; at most 63 characters).
    */
   applicationName?: string;
 
   /**
    * Google Cloud project ID used as a compute guardrail so SQL execution,
-   * forecast, and contribution analysis operations run only in this project.
+   * forecast, contribution analysis, and anomaly detection operations run only
+   * in this project.
    */
   computeProjectId?: string;
 
@@ -122,6 +158,7 @@ export interface BigQueryToolConfigOptions {
 const ALLOWED_BIGQUERY_TOOL_CONFIG_KEYS: ReadonlySet<string> = new Set(
   Object.keys({
     writeMode: undefined,
+    maximumBytesBilled: undefined,
     maxQueryResultRows: undefined,
     applicationName: undefined,
     computeProjectId: undefined,
@@ -198,6 +235,12 @@ export class BigQueryToolConfig {
   readonly writeMode: WriteMode;
 
   /**
+   * Maximum number of bytes to bill for a query when set (safe integer
+   * `>= 10485760`; `undefined` means no cap).
+   */
+  readonly maximumBytesBilled?: number;
+
+  /**
    * Maximum number of rows to return from a query. Must be a positive integer;
    * defaults to `50`.
    */
@@ -205,13 +248,15 @@ export class BigQueryToolConfig {
 
   /**
    * Name of the application using the BigQuery tools, appended to the client
-   * `User-Agent` header when set.
+   * `User-Agent` header and added to BigQuery job labels under
+   * `'adk-bigquery-application-name'` for usage discovery and tracking only
+   * (not for security-sensitive decisions).
    */
   readonly applicationName?: string;
 
   /**
-   * Google Cloud project ID restricting where SQL execution, forecast, and
-   * contribution analysis operations may run.
+   * Google Cloud project ID restricting where SQL execution, forecast,
+   * contribution analysis, and anomaly detection operations may run.
    */
   readonly computeProjectId?: string;
 
@@ -238,6 +283,9 @@ export class BigQueryToolConfig {
       );
     }
     this.writeMode = options.writeMode ?? WriteMode.BLOCKED;
+    this.maximumBytesBilled = validateMaximumBytesBilled(
+      options.maximumBytesBilled,
+    );
     this.maxQueryResultRows = resolveMaxQueryResultRows(
       options.maxQueryResultRows,
     );

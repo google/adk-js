@@ -330,14 +330,37 @@ function describeUnsupportedPartKind(part: Part): string {
   return keys.length > 0 ? keys.join(', ') : 'empty part';
 }
 
+function formatContentArrayItem(item: unknown): string {
+  if (
+    isPlainRecord(item) &&
+    item['type'] === 'text' &&
+    typeof item['text'] === 'string'
+  ) {
+    return item['text'];
+  }
+  if (typeof item === 'string') {
+    return item;
+  }
+  return JSON.stringify(item) ?? '';
+}
+
 function formatFunctionResponseContent(
   response: Record<string, unknown> | undefined,
 ): string {
   if (!response) {
     return '';
   }
+  if (Object.hasOwn(response, 'content')) {
+    const content = response['content'];
+    if (Array.isArray(content) && content.length > 0) {
+      return content.map(formatContentArrayItem).join('\n');
+    }
+    if (typeof content === 'string' && content.length > 0) {
+      return content;
+    }
+  }
   const keys = Object.keys(response);
-  if (keys.length === 1 && 'result' in response) {
+  if (keys.length === 1 && Object.hasOwn(response, 'result')) {
     const result = response['result'];
     if (result === null || result === undefined) {
       return '';

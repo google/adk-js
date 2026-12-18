@@ -11,6 +11,7 @@ import {
   InvocationContext,
   LlmAgent,
   NodeTool,
+  type OnToolErrorCallback,
   PluginManager,
   PolicyOutcome,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
@@ -18,9 +19,10 @@ import {
   createEvent,
   createEventActions,
   createSession,
+  getFunctionResponses,
   node,
 } from '@google/adk';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_input_llm_request_processor.js';
 import {internalStateKey} from '../../../src/sessions/internal_state.js';
@@ -103,12 +105,17 @@ function structuredAnswerEvent(): Event {
 async function run(
   tool: NodeTool,
   events: Event[],
-  options: {plugins?: BasePlugin[]; state?: Record<string, unknown>} = {},
+  options: {
+    plugins?: BasePlugin[];
+    state?: Record<string, unknown>;
+    onToolErrorCallback?: OnToolErrorCallback;
+  } = {},
 ): Promise<Event[]> {
   const agent = new LlmAgent({
     name: AGENT_NAME,
     model: 'gemini-2.5-flash',
     tools: [tool],
+    onToolErrorCallback: options.onToolErrorCallback,
   });
   const invocationContext = new InvocationContext({
     invocationId: 'inv-1',
@@ -539,4 +546,29 @@ describe('RequestInputLlmRequestProcessor resume inputs', () => {
       expect(runs).toEqual([{topic: 'kelp'}]);
     },
   );
+
+  it('invokes agent onToolErrorCallback when a resumed node tool throws', async () => {
+    const failingNode = node(
+      () => {
+        throw new Error('node resume boom');
+      },
+      {name: 'research', inputSchema: z.object({topic: z.string()})},
+    );
+    const onToolError = vi.fn(() => ({recovered: 'fromNodeError'}));
+
+    const yielded = await run(
+      new NodeTool(failingNode),
+      [...pausedNodeToolEvents(AGENT_NAME), structuredAnswerEvent()],
+      {onToolErrorCallback: onToolError},
+    );
+
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    expect(yielded.flatMap((event) => getFunctionResponses(event))).toEqual([
+      {
+        id: 'node-call-1',
+        name: 'research',
+        response: {recovered: 'fromNodeError'},
+      },
+    ]);
+  });
 });

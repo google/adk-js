@@ -223,6 +223,14 @@ export abstract class BasePlugin {
   }
 
   /**
+   * Closes the plugin and releases any resources it holds.
+   *
+   * Override this method when the plugin owns network connections, timers, or
+   * other resources that must be cleaned up on shutdown.
+   */
+  async close(): Promise<void> {}
+
+  /**
    * Observes an error escaping an agent's execution or lifecycle callbacks.
    *
    * Notification-only: return values are ignored and callback failures are

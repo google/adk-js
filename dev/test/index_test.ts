@@ -23,7 +23,10 @@ import {
   type AgentFileOptions,
   AgentLoader,
   type AgentLoadFailure,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+  allowFileUriPrefixes,
   type ApiCreateSessionRequest,
+  type ArtifactServiceFactory,
   AUTH_TOKEN_ENV_VAR,
   type AuthenticatedCaller,
   type AuthRequestLike,
@@ -32,7 +35,12 @@ import {
   type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
   type ConformanceRunMode,
+  denyAllFileUris,
   FileModuleType,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+  type FileUriPolicySource,
+  getServiceRegistry,
   googleIapAuthenticator,
   type GoogleIapAuthenticatorOptions,
   googleIdTokenAuthenticator,
@@ -42,9 +50,11 @@ import {
   isReplayConfigError,
   isReplayPlugin,
   isReplayVerificationError,
+  isServiceRegistry,
   isSharedValue,
   isUserAuthorizedForTarget,
   type LlmRecording,
+  type MemoryServiceFactory,
   type Recording,
   type Recordings,
   RecordingsPlugin,
@@ -56,6 +66,11 @@ import {
   type RunAgentConformanceOptions,
   type RunAgentRequest,
   type ServerOptions,
+  type ServiceFactory,
+  type ServiceFactoryOptions,
+  ServiceRegistry,
+  type SessionServiceFactory,
+  type SessionServiceFactoryOptions,
   SharedValue,
   type SharedValueOptions,
   toA2aUserBuilder,
@@ -202,6 +217,35 @@ describe('@google/adk-devtools entry point', () => {
     expect(runReq.invocationId).toBe('inv-1');
   });
 
+  it('re-exports FileUriPolicy helpers, env constant, and types', () => {
+    expect(ALLOWED_FILE_URI_PREFIXES_ENV_VAR).toBe(
+      'ADK_ALLOWED_FILE_URI_PREFIXES',
+    );
+    expect(denyAllFileUris).toBeTypeOf('function');
+    expect(allowFileUriPrefixes).toBeTypeOf('function');
+
+    const source: FileUriPolicySource = 'http';
+    const context: FileUriPolicyContext = {
+      source,
+      appName: 'demoApp',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      mimeType: 'application/pdf',
+    };
+    const policy: FileUriPolicy = allowFileUriPrefixes([
+      'gs://allowed-bucket/public/',
+    ]);
+    const serverOpts: ServerOptions = {
+      fileUriPolicy: policy,
+    };
+
+    expect(denyAllFileUris('gs://allowed-bucket/public/a.pdf', context)).toBe(
+      false,
+    );
+    expect(policy('gs://allowed-bucket/public/a.pdf', context)).toBe(true);
+    expect(serverOpts.fileUriPolicy).toBe(policy);
+  });
+
   it('exports AdkWebServerClient, AdkWebServerClientOptions, and ApiCreateSessionRequest without colliding with @google/adk', async () => {
     expect(AdkWebServerClient).toBeDefined();
     const webClientOptions: AdkWebServerClientOptions = {
@@ -281,5 +325,31 @@ describe('@google/adk-devtools entry point', () => {
     };
     const bundle: Recordings = {recordings: [entry, toolEntry]};
     expect(bundle.recordings).toHaveLength(2);
+  });
+
+  it('exports ServiceRegistry, isServiceRegistry, getServiceRegistry, and factory types', () => {
+    expect(ServiceRegistry).toBeDefined();
+    expect(isServiceRegistry(getServiceRegistry())).toBe(true);
+
+    const isolated = new ServiceRegistry();
+    expect(isServiceRegistry(isolated)).toBe(true);
+
+    const baseOpts: ServiceFactoryOptions = {agentsDir: '/tmp/agents'};
+    const sessionOpts: SessionServiceFactoryOptions = {
+      ...baseOpts,
+      sessionDbOptions: {debug: false},
+    };
+    const genericFactory: ServiceFactory = () => {
+      throw new Error('not invoked');
+    };
+    const sessionFactory: SessionServiceFactory | undefined = undefined;
+    const artifactFactory: ArtifactServiceFactory | undefined = undefined;
+    const memoryFactory: MemoryServiceFactory | undefined = undefined;
+
+    expect(sessionOpts.agentsDir).toBe('/tmp/agents');
+    expect(typeof genericFactory).toBe('function');
+    expect(sessionFactory).toBeUndefined();
+    expect(artifactFactory).toBeUndefined();
+    expect(memoryFactory).toBeUndefined();
   });
 });

@@ -177,8 +177,9 @@ export abstract class BaseAgent<
    * order they are listed until a callback does not return undefined.
    *
    * Each callback takes a single {@link Context} argument. Returning `Content`
-   * emits it as the agent's response, appended to the event history; return
-   * `undefined` to leave the response as the agent produced it.
+   * appends an additional event with the provided content to the event history
+   * as an additional agent response; return `undefined` to leave the response
+   * as the agent produced it.
    */
   readonly afterAgentCallback: SingleAgentCallback[];
 
@@ -545,6 +546,7 @@ export abstract class BaseAgent<
     return new InvocationContext({
       ...parentContext,
       agent: this,
+      canonicalToolsCache: undefined,
     });
   }
 

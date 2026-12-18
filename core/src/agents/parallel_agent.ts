@@ -35,7 +35,7 @@ export function isParallelAgent(obj: unknown): obj is ParallelAgent {
 }
 
 /**
- * A shell agent that run its sub-agents in parallel in isolated manner.
+ * A shell agent that runs its sub-agents in parallel on separate branches.
  *
  * This approach is beneficial for scenarios requiring multiple perspectives or
  * attempts on a single task, such as:

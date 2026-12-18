@@ -526,7 +526,7 @@ describe('PluginManager', () => {
 
   it('names only BasePlugin callback methods', () => {
     expectTypeOf<PluginCallbackName>().toEqualTypeOf<
-      Exclude<keyof BasePlugin, 'name'>
+      Exclude<keyof BasePlugin, 'name' | 'close'>
     >();
   });
 
@@ -616,5 +616,119 @@ describe('PluginManager', () => {
     });
     expect(plugin1.callLog).toEqual(['beforeModelCall']);
     expect(plugin2.callLog).toEqual(['beforeModelCall']);
+  });
+
+  describe('close and shutdown configuration', () => {
+    const hang = () => new Promise<void>(() => {});
+
+    it('calls close on all registered plugins and clears close timers', async () => {
+      const close1 = vi.spyOn(plugin1, 'close').mockResolvedValue(undefined);
+      const close2 = vi.spyOn(plugin2, 'close').mockResolvedValue(undefined);
+      service.registerPlugin(plugin1);
+      service.registerPlugin(plugin2);
+      vi.useFakeTimers();
+      try {
+        await service.close();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(close1).toHaveBeenCalledOnce();
+      expect(close2).toHaveBeenCalledOnce();
+    });
+
+    it('closes remaining plugins, logs errors, and aggregates failures in order', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const err1 = new TypeError('Shutdown error');
+      const err3 = new RangeError('third failure');
+      vi.spyOn(plugin1, 'close').mockRejectedValue(err1);
+      const close2 = vi.spyOn(plugin2, 'close').mockResolvedValue(undefined);
+      const plugin3 = new TestPlugin('plugin3');
+      const close3 = vi.spyOn(plugin3, 'close').mockRejectedValue(err3);
+
+      service.registerPlugin(plugin1);
+      const sMsg = "Failed to close plugins: 'plugin1': TypeError";
+      const sErr = await service.close().catch((e: unknown) => e);
+      expect(sErr).toMatchObject({message: sMsg, cause: err1});
+      const multi = await new PluginManager([plugin1, plugin2, plugin3])
+        .close()
+        .catch((e: unknown) => e);
+      const mMsg =
+        "Failed to close plugins: 'plugin1': TypeError, 'plugin3': RangeError";
+      expect(close2).toHaveBeenCalledOnce();
+      expect(close3).toHaveBeenCalledOnce();
+      expect(errorSpy).toHaveBeenCalledTimes(3);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('Shutdown error');
+      expect(multi).toMatchObject({
+        message: mMsg,
+        cause: expect.any(AggregateError),
+      });
+      expect(multi).toMatchObject({cause: {errors: [err1, err3]}});
+    });
+
+    it('logs serialized details and uses value type for non-Error close rejections', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const rejection = {detail: 'boom'};
+      vi.spyOn(plugin1, 'close').mockRejectedValue(rejection);
+      service.registerPlugin(plugin1);
+
+      const caught = await service.close().catch((e: unknown) => e);
+      expect(caught).toMatchObject({
+        message: "Failed to close plugins: 'plugin1': Object",
+        cause: rejection,
+      });
+      expect(errorSpy).toHaveBeenCalledOnce();
+      const loggedMessage = errorSpy.mock.calls[0]?.[0];
+      expect(loggedMessage).toContain('{"detail":"boom"}');
+      expect(loggedMessage).not.toContain('[object Object]');
+    });
+
+    it('times out hanging plugins concurrently within one closeTimeoutMs window', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      vi.spyOn(plugin1, 'close').mockImplementation(hang);
+      vi.spyOn(plugin2, 'close').mockImplementation(hang);
+      const cfg = {plugins: [plugin1, plugin2], closeTimeoutMs: 50};
+      const manager = new PluginManager(cfg);
+      vi.useFakeTimers();
+      try {
+        const promise = manager.close().catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(50);
+        const tMsg =
+          "Failed to close plugins: 'plugin1': TimeoutError, 'plugin2': TimeoutError";
+        expect(await promise).toMatchObject({message: tMsg});
+        expect(vi.getTimerCount()).toBe(0);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('accepts options or positional arguments, rejects invalid closeTimeoutMs, and honors setSkipClosingPlugins', async () => {
+      const maxCfg = {plugins: [plugin1], closeTimeoutMs: 2_147_483_647};
+      const optMgr = new PluginManager(maxCfg);
+      const posMgr = new PluginManager([plugin2], {closeTimeoutMs: 250});
+      expect(optMgr.getPlugin('plugin1')).toBe(plugin1);
+      expect(posMgr.getPlugin('plugin2')).toBe(plugin2);
+      await expect(optMgr.close()).resolves.toBeUndefined();
+      await expect(posMgr.close()).resolves.toBeUndefined();
+      const badOpt = (ms: number) => () =>
+        new PluginManager({closeTimeoutMs: ms});
+      for (const bad of [0, -1, NaN, Infinity, 2_147_483_648]) {
+        expect(badOpt(bad)).toThrow(RangeError);
+      }
+      const badPos = () => new PluginManager([plugin1], {closeTimeoutMs: 0});
+      expect(badPos).toThrow(RangeError);
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const closeSpy = vi.spyOn(plugin1, 'close').mockImplementation(hang);
+      const skipMgr = new PluginManager([plugin1], {closeTimeoutMs: 10});
+      skipMgr.setSkipClosingPlugins(true);
+      await expect(skipMgr.close()).resolves.toBeUndefined();
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(debugSpy.mock.calls[0]?.[0]).toContain('Skipping plugin close');
+      closeSpy.mockResolvedValue(undefined);
+      skipMgr.setSkipClosingPlugins(false);
+      await expect(skipMgr.close()).resolves.toBeUndefined();
+      expect(closeSpy).toHaveBeenCalledOnce();
+    });
   });
 });

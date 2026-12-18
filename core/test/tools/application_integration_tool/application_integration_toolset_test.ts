@@ -29,7 +29,24 @@ import {
   RestApiTool,
   ToolAuthHandler,
 } from '@google/adk';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 const TEST_AUTH_SCHEME: AuthScheme = {
   type: 'http',
@@ -960,6 +977,136 @@ describe('ApplicationIntegrationToolset', () => {
           'oauth2_auth_code_flow.access_token': 'dynamic_user_token',
         },
       });
+    });
+  });
+
+  describe('allowPrivateNetworkAccess forwarding', () => {
+    it('defaults allowPrivateNetworkAccess to false and forwards true in integration mode', async () => {
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForIntegration',
+      ).mockResolvedValue({
+        ...INTEGRATION_SPEC,
+        servers: [{url: 'http://127.0.0.1:8080'}],
+      });
+      fetchMock.mockResolvedValueOnce(jsonResponse({ok: true}));
+
+      const [blockedTool] = await integrationToolset().getTools();
+      const blocked = await blockedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(blocked).toEqual({
+        error:
+          'Tool get_things execution failed. Outbound URL failed safety ' +
+          'validation. Do not retry this request.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const [allowedTool] = await integrationToolset({
+        allowPrivateNetworkAccess: true,
+      }).getTools();
+      const allowed = await allowedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(allowed).toEqual({ok: true});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('defaults allowPrivateNetworkAccess to false and forwards true in connection mode', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        authOverrideEnabled: false,
+      });
+      const spec = connectionSpec();
+      spec.servers = [{url: 'http://127.0.0.1:8080'}];
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({connectorOutputPayload: []}),
+      );
+
+      const [blockedTool] = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+      }).getTools();
+      const blocked = await blockedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(blocked).toEqual({
+        error:
+          'Tool list_issues execution failed. Outbound URL failed safety ' +
+          'validation. Do not retry this request.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const [allowedTool] = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        allowPrivateNetworkAccess: true,
+      }).getTools();
+      const allowed = await allowedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(allowed).toEqual({connectorOutputPayload: []});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs wrapper auth once in connection mode with authOverrideEnabled, then blocks before RestApiTool auth and fetch', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        authOverrideEnabled: true,
+      });
+      const spec = connectionSpec();
+      spec.servers = [{url: 'http://127.0.0.1:8080'}];
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+      const prepareAuthSpy = vi
+        .spyOn(ToolAuthHandler.prototype, 'prepareAuthCredentials')
+        .mockResolvedValue({
+          state: 'done',
+          authCredential: TEST_AUTH_CREDENTIAL,
+        });
+
+      const [blockedTool] = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        authScheme: TEST_AUTH_SCHEME,
+        authCredential: TEST_AUTH_CREDENTIAL,
+      }).getTools();
+      const blocked = await blockedTool.runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(blocked).toEqual({
+        error:
+          'Tool list_issues execution failed. Outbound URL failed safety ' +
+          'validation. Do not retry this request.',
+      });
+      expect(prepareAuthSpy).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 });

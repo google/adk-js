@@ -139,10 +139,17 @@ async function describeCalendarToolset(
     const prefixedTools = await prefixedToolset.getToolsWithPrefix();
     const unprefixedTools = await prefixedToolset.getTools();
 
+    const headersToolset = new CalendarToolset({
+      toolFilter: ['calendar_calendars_get'],
+      additionalHeaders: {'X-Goog-User-Project': 'example-quota-project'},
+    });
+    const headersTools = await headersToolset.getTools();
+
     await unfilteredToolset.close();
     await toolset.close();
     await saToolset.close();
     await prefixedToolset.close();
+    await headersToolset.close();
 
     return [
       `All tools (${allTools.length}): ${allTools.map((t) => t.name).join(', ')}`,
@@ -155,6 +162,7 @@ async function describeCalendarToolset(
       `Service account tools (${saTools.length}): ${saTools.map((t) => t.name).join(', ')}`,
       `getToolsWithPrefix() with toolNamePrefix 'work': ${prefixedTools.map((t) => t.name).join(', ')}`,
       `getTools() on the same toolset: ${unprefixedTools.map((t) => t.name).join(', ')}`,
+      `additionalHeaders tools (${headersTools.length}) with X-Goog-User-Project configured`,
     ];
   } finally {
     activeStubCount--;

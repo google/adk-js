@@ -1641,4 +1641,60 @@ describe('ContentRequestProcessor', () => {
       expect(contents).toEqual([{role: 'user', parts: [{text: 'Keep me'}]}]);
     });
   });
+
+  it('anchors current turn on the latest visible branch event when includeContents is none in multi-branch history', async () => {
+    const msg = (
+      branch: string,
+      author: string,
+      role: 'user' | 'model',
+      text: string,
+    ) =>
+      createEvent({
+        invocationId: 'inv-1',
+        branch,
+        author,
+        content: {role, parts: [{text}]},
+      });
+    const session = createSession({
+      id: 'sess-multi-branch',
+      appName: 'test-app',
+      userId: 'user-1',
+      events: [
+        msg('root', 'user', 'user', 'First user message'),
+        msg('root.parentAgent', 'siblingAgent', 'model', 'Sibling response'),
+        msg('root.uncleAgent', 'cousinAgent', 'model', 'Cousin response'),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-1',
+      branch: 'root.parentAgent',
+      agent: new LlmAgent({
+        name: 'currentAgent',
+        model: 'gemini-flash-latest',
+        includeContents: 'none',
+      }),
+      session,
+      pluginManager: new PluginManager([]),
+    });
+    const llmRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(ctx, llmRequest)) {
+      /* empty */
+    }
+
+    expect(llmRequest.contents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[siblingAgent] said: Sibling response'},
+        ],
+      },
+    ]);
+  });
 });

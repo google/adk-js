@@ -30,3 +30,19 @@ export function getErrorMessage(e: unknown): string {
     return String(e);
   }
 }
+
+/**
+ * Extracts the string `code` property from an errno-like error object, or
+ * returns `undefined` when absent.
+ */
+export function getErrnoCode(error: unknown): string | undefined {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+  ) {
+    return error.code;
+  }
+  return undefined;
+}

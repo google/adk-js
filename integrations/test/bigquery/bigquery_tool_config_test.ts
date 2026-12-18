@@ -181,6 +181,7 @@ describe('BigQueryToolConfig and WriteMode', () => {
   it('allows known optional BigQueryToolConfig keys with undefined values', () => {
     const config = new BigQueryToolConfig({
       writeMode: undefined,
+      maximumBytesBilled: undefined,
       maxQueryResultRows: undefined,
       applicationName: undefined,
       computeProjectId: undefined,
@@ -188,11 +189,41 @@ describe('BigQueryToolConfig and WriteMode', () => {
     });
 
     expect(config.writeMode).toBe(WriteMode.BLOCKED);
+    expect(config.maximumBytesBilled).toBeUndefined();
     expect(config.maxQueryResultRows).toBe(50);
     expect(config.applicationName).toBeUndefined();
     expect(config.computeProjectId).toBeUndefined();
     expect(config.location).toBeUndefined();
   });
+
+  it('defaults maximumBytesBilled to undefined and accepts the 10 MiB minimum', () => {
+    expect(new BigQueryToolConfig().maximumBytesBilled).toBeUndefined();
+    expect(
+      new BigQueryToolConfig({maximumBytesBilled: 10_485_760})
+        .maximumBytesBilled,
+    ).toBe(10_485_760);
+  });
+
+  it.each([
+    [10_485_759, 'must be set >= 10485760'],
+    [0, 'must be set >= 10485760'],
+    [-1, 'must be set >= 10485760'],
+    [1.5, 'must be a safe integer.'],
+    [Number.NaN, 'must be a safe integer.'],
+    [Number.MAX_SAFE_INTEGER + 1, 'must be a safe integer.'],
+  ])(
+    'throws RangeError when maximumBytesBilled is %s',
+    (invalidBytes, message) => {
+      expect(
+        () => new BigQueryToolConfig({maximumBytesBilled: invalidBytes}),
+      ).toThrow(RangeError);
+      expect(() =>
+        resolveValidatedBigQueryConfig({
+          settings: {maximumBytesBilled: invalidBytes},
+        }),
+      ).toThrow(`maximumBytesBilled ${message}`);
+    },
+  );
 });
 
 describe('validateApplicationName', () => {

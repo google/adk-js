@@ -14,15 +14,17 @@ import {
   RunnableRoot,
   Runner,
 } from '@google/adk';
-import {exec, spawn} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import {promisify} from 'node:util';
 import {afterAll, beforeAll, describe, expect, it} from 'vitest';
 import {AgentFile, AgentLoader} from '../../../dev/src/utils/agent_loader.js';
-import {PLATFORM_TIMEOUT_MULTIPLIER, sendInput} from '../test_case_utils.js';
+import {
+  linkFixtureDependencies,
+  PLATFORM_TIMEOUT_MULTIPLIER,
+  sendInput,
+} from '../test_case_utils.js';
 
-const execAsync = promisify(exec);
 const dirname = process.cwd();
 const TEST_EXECUTION_TIMEOUT = 60000 * PLATFORM_TIMEOUT_MULTIPLIER;
 const HOOK_TIMEOUT = 120000;
@@ -62,7 +64,7 @@ describe('App loader CLI integration', () => {
       );
 
       beforeAll(async () => {
-        await execAsync('npm install', {cwd: projectPath});
+        await linkFixtureDependencies(projectPath);
       }, HOOK_TIMEOUT);
 
       it(
@@ -109,7 +111,7 @@ describe('AgentLoader discovery and loading integration', () => {
   let loader: AgentLoader;
 
   beforeAll(async () => {
-    await execAsync('npm install', {cwd: projectPath});
+    await linkFixtureDependencies(projectPath);
     await fs.writeFile(
       path.join(projectPath, 'node_modules', 'agent.js'),
       `const {BaseAgent} = require('@google/adk');

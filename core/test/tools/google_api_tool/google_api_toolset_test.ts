@@ -21,8 +21,26 @@ import {
   ServiceAccount,
   ServiceAccountCredentialExchanger,
 } from '@google/adk';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {Type} from '@google/genai';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {GoogleApiSpec} from '../../../src/tools/google_api_tool/googleapi_to_openapi_converter.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createTestServiceAccount(
   scopes: string[] = ['scope1', 'scope2'],
@@ -111,6 +129,57 @@ const MOCK_DISCOVERY_SPEC: GoogleApiSpec = {
 describe('GoogleApiToolset', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('exposes Calendar event type filters as arrays with item constraints', async () => {
+    // Calendar v3 Discovery: resources.events.methods.list.parameters.eventTypes.
+    const spec = {
+      name: 'calendar',
+      version: 'v3',
+      rootUrl: 'https://www.googleapis.com/',
+      servicePath: 'calendar/v3/',
+      resources: {
+        events: {
+          methods: {
+            list: {
+              id: 'calendar.events.list',
+              path: 'calendars/{calendarId}/events',
+              httpMethod: 'GET',
+              parameters: {
+                calendarId: {type: 'string', location: 'path', required: true},
+                eventTypes: {
+                  type: 'string',
+                  location: 'query',
+                  repeated: true,
+                  enum: ['default', 'outOfOffice'],
+                },
+                maxResults: {
+                  type: 'integer',
+                  location: 'query',
+                  format: 'int32',
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(spec), {status: 200}),
+    );
+
+    const tools = await new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+    }).getTools();
+    expect(tools).toHaveLength(1);
+    const parameters = tools[0]._getDeclaration().parameters;
+    expect(parameters?.properties?.['event_types']).toMatchObject({
+      type: Type.ARRAY,
+      items: {type: Type.STRING, enum: ['default', 'outOfOffice']},
+    });
+    expect(parameters?.properties?.['event_types']?.enum).toBeUndefined();
+    expect(parameters?.properties?.['max_results']?.type).toBe(Type.INTEGER);
   });
 
   it('stores the api name, version and tool filter from the constructor options', () => {
@@ -753,5 +822,161 @@ describe('GoogleApiToolset', () => {
     const tools = await toolset.getTools();
     expect(tools.length).toBe(2);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  async function runCalendarGetWithAdditionalHeaders(
+    additionalHeaders: Record<string, string>,
+    onCreated?: () => void,
+  ) {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify(MOCK_DISCOVERY_SPEC)))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary', summary: 'Primary'})),
+      );
+    vi.spyOn(
+      ServiceAccountCredentialExchanger.prototype,
+      'exchange',
+    ).mockResolvedValue({
+      credential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'bearer',
+          credentials: {token: 'sa-access-token'},
+        },
+      },
+      wasExchanged: true,
+    });
+
+    const toolset = new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+      additionalHeaders,
+    });
+    onCreated?.();
+
+    const tools = await toolset.getTools();
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-additional-headers',
+        agent: new LlmAgent({name: 'testAgent'}),
+        session: createSession({id: 'sess-additional-headers', appName: 'app'}),
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId: 'call-additional-headers',
+    });
+
+    await tools[0].runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    return {fetchSpy};
+  }
+
+  it('forwards additionalHeaders from constructor options to created tools and sends them on runAsync', async () => {
+    const {fetchSpy} = await runCalendarGetWithAdditionalHeaders({
+      'developer-token': 'token-1',
+    });
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'https://www.googleapis.com/calendar/v3/calendars/primary',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer sa-access-token',
+          'developer-token': 'token-1',
+        }),
+      }),
+    );
+  });
+
+  it('defensively copies additionalHeaders before fetching Discovery', async () => {
+    const headers: Record<string, string> = {'developer-token': 'original'};
+    const {fetchSpy} = await runCalendarGetWithAdditionalHeaders(
+      headers,
+      () => {
+        headers['developer-token'] = 'mutated';
+      },
+    );
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'https://www.googleapis.com/calendar/v3/calendars/primary',
+      expect.objectContaining({
+        headers: expect.objectContaining({'developer-token': 'original'}),
+      }),
+    );
+  });
+
+  it('defaults allowPrivateNetworkAccess to false and forwards true to OpenAPIToolset', async () => {
+    const localSpec: GoogleApiSpec = {
+      ...MOCK_DISCOVERY_SPEC,
+      rootUrl: 'http://127.0.0.1:8080/',
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(localSpec), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(localSpec), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary'}), {status: 200}),
+      );
+    const exchangeSpy = vi
+      .spyOn(ServiceAccountCredentialExchanger.prototype, 'exchange')
+      .mockResolvedValue({
+        credential: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'sa-token'}},
+        },
+        wasExchanged: true,
+      });
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-google-ssrf',
+        agent: new LlmAgent({name: 'googleApiSecurityAgent'}),
+        session: createSession({id: 'session-google-1', appName: 'security'}),
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId: 'call-google-ssrf',
+    });
+
+    const [blockedTool] = await new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+    }).getTools();
+    const blocked = await blockedTool.runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    expect(blocked).toEqual({
+      error:
+        'Tool calendar_calendars_get execution failed. Outbound URL failed ' +
+        'safety validation. Do not retry this request.',
+    });
+    expect(exchangeSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const [allowedTool] = await new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+      allowPrivateNetworkAccess: true,
+    }).getTools();
+    const allowed = await allowedTool.runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    expect(allowed).toEqual({id: 'primary'});
+    expect(exchangeSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 });

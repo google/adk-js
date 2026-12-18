@@ -149,15 +149,18 @@ per operation, applies `prefix` to the name, and applies the `authScheme` and
 filter later hides. Every tool is logged at `info` as `Parsed tool: <name>`,
 which is how you check a spec produced the names you expected.
 
-**4. On each call, the tool assembles a request.** `RestApiTool` prepares the
+**4. On each call, the tool assembles a request.** `RestApiTool` fills each
+omitted required parameter with its non-null schema `default`, prepares the
 credential through `ToolAuthHandler`, initializes a default
 `User-Agent: google-adk/<version> (tool: <name>)` header, places each argument
 according to the `in` value of the parameter it came from — path arguments
-percent-encoded and substituted, query arguments appended, header arguments set
-(overriding default headers case-insensitively), cookie arguments serialized into
-one `Cookie` header, body arguments assembled using the first media type the
-request body declares — sends it, and parses the response as JSON when the
-server says it is JSON.
+percent-encoded and substituted, query arguments appended, header arguments set,
+cookie arguments serialized into one `Cookie` header, body arguments assembled
+using the first media type the request body declares — applies the credential,
+merges any headers set with `setDefaultHeaders` that are not already present
+(matched case-insensitively), applies `headerProvider` (replacing matching header
+names case-insensitively), sends the request, and parses the response as JSON
+when the server says it is JSON.
 
 ### Names the model sees
 
@@ -189,7 +192,8 @@ a mismatch renames a parameter between the two SDKs.
 
 The declaration the model receives is a Gemini `Schema`, not the raw OpenAPI
 schema, and the two are not the same language. The conversion keeps the fields
-Gemini declares, drops `title` and `default`, and retains `format` only when it
+Gemini declares, drops `title` and `default` (step 4 still applies a required
+parameter's `default`), and retains `format` only when it
 is `'int32'` or `'int64'` on an `integer` or `number` schema or `'date-time'` or
 `'enum'` on a `string` schema (dropping unsupported formats such as `'date'`,
 `'email'`, `'uuid'`, `'float'`, and `'double'`, as well as formats on untyped
@@ -227,18 +231,19 @@ HTTP error responses (`status >= 400`) are returned to the model as error
 objects rather than thrown as exceptions, whereas `fetch` transport rejections
 (such as DNS or connection failures) propagate as errors:
 
-| Outcome                     | Behavior                                                            |
-| :-------------------------- | :------------------------------------------------------------------ |
-| HTTP status `>= 400`        | Returns `{error: 'Tool <name> execution failed. … <errorDetails>'}` |
-| A `fetch` transport failure | Rejects and propagates the error to the caller                      |
+| Outcome                     | Behavior                                                                                                    |
+| :-------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| HTTP status `>= 400`        | Returns `{error: 'Tool <name> execution failed. … Execution Error: Status Code: <status>, <errorDetails>'}` |
+| A `fetch` transport failure | Rejects and propagates the error to the caller                                                              |
 
 Returning HTTP `>= 400` failures as objects is deliberate. The model is the
 caller, and it can act on a failure it can read: correct an argument, try
 another value, or tell the user. An exception would end the turn instead. The
-message names the tool, includes the response body, and tells the model to stop
-after three attempts, because a model that reads only "the call failed" tends to
-repeat the call. Say in the agent's instruction what to do with an error, or it
-may report the error text as though it were the answer.
+message names the tool, includes the HTTP status code and the response body, and
+tells the model to stop after three attempts, because a model that reads only
+"the call failed" tends to repeat the call. Say in the agent's instruction what
+to do with an error, or it may report the error text as though it were the
+answer.
 
 ## Configuring authentication
 
@@ -535,6 +540,18 @@ operation, auth scheme and auth credential. The seventh is options.
 spec parser walked is not walked twice. The supplied parser stays authoritative,
 so a parameter it renamed is not renamed back.
 
+Call `tool.setDefaultHeaders(headers)` on a `RestApiTool` to attach fallback HTTP
+headers sent on every invocation when no higher-precedence header sets the same
+name (case-insensitively). Calling `setDefaultHeaders` replaces any previously
+configured defaults, copies the input object, and validates header names and
+values, throwing `InputValidationError` on invalid characters or non-string
+values. Default headers sit below the default `User-Agent`, OpenAPI `in: 'header'`
+and `in: 'cookie'` parameters, `Content-Type`, credential headers, and
+`headerProvider` headers. Default `Content-Type` headers are skipped for
+`FormData` and `URLSearchParams` bodies (`multipart/form-data` and
+`application/x-www-form-urlencoded`) so `fetch` sets the form content type and
+multipart boundary.
+
 ## Advanced applications
 
 ### Selecting one operation
@@ -603,6 +620,17 @@ the toolset applies one credential to every tool it built:
 ```ts
 tool.configureAuthScheme({type: 'apiKey', name: 'X-Api-Key', in: 'header'});
 tool.configureAuthCredential({authType: AuthCredentialTypes.API_KEY, apiKey});
+```
+
+### Setting default headers on a tool
+
+Use `setDefaultHeaders` on a `RestApiTool` when every call needs static fallback
+headers that never overwrite `Content-Type`, OpenAPI header or cookie
+parameters, credentials, or `headerProvider` headers:
+
+```ts
+const getPet = toolset.getTool('get_pet');
+getPet?.setDefaultHeaders({'X-Client-Name': 'petstore-cli'});
 ```
 
 ### Reading one operation on its own

@@ -4,13 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {
+  GenerateContentConfig,
+  LiveConnectConfig,
+  ProactivityConfig,
+} from '@google/genai';
+import {isPlainObject} from 'lodash-es';
+
 import {Event} from '../../events/event.js';
 import {isBaseLlm} from '../../models/base_llm.js';
 import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
+import {isGemini3xLive, isGemini4OrNewerLive} from '../../utils/model_name.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
-import {shouldIncludeOutputAudioTranscription} from '../run_config.js';
+import {
+  type RunConfig,
+  shouldIncludeOutputAudioTranscription,
+} from '../run_config.js';
 import {
   hasTransferTargets,
   isAgentTransferLlmRequestProcessor,
@@ -29,6 +40,34 @@ export function hasFunctionTools(agent: LlmAgent): boolean {
     ) &&
       hasTransferTargets(agent))
   );
+}
+
+/**
+ * Copies the agent's `generateContentConfig` for a single request.
+ *
+ * A spread copy alone would leave every nested array and object shared with the
+ * agent, so a write while the request is built, such as the `adk_agent_name`
+ * label or an edit in a `beforeModelCallback`, would persist on the agent and
+ * reach its later requests and those of any other agent given the same config.
+ * Each array and plain object is copied one level deep, as in adk-python, and
+ * so are the `httpOptions` headers.
+ */
+function copyRequestScopedFields(
+  config: GenerateContentConfig,
+): GenerateContentConfig {
+  const copy: Record<string, unknown> = {...config};
+  for (const [key, value] of Object.entries(copy)) {
+    if (Array.isArray(value)) {
+      copy[key] = [...value];
+    } else if (isPlainObject(value)) {
+      copy[key] = {...(value as Record<string, unknown>)};
+    }
+  }
+  const requestConfig = copy as GenerateContentConfig;
+  if (requestConfig.httpOptions?.headers) {
+    requestConfig.httpOptions.headers = {...requestConfig.httpOptions.headers};
+  }
+  return requestConfig;
 }
 
 function isStructuredOutputTurn(
@@ -58,6 +97,62 @@ function needsOutputSchemaToolCheck(
     isStructuredOutputTurn(agent, invocationContext) &&
     hasRequestTools(agent, llmRequest)
   );
+}
+
+/**
+ * Returns a shallow copy of `proactivity` without `proactiveAudio`, or
+ * `undefined` when no other non-nullish properties remain.
+ */
+function stripProactiveAudio(
+  proactivity: ProactivityConfig,
+): ProactivityConfig | undefined {
+  const {proactiveAudio: _omitted, ...remaining} = proactivity;
+  return Object.values(remaining).some((value) => value != null)
+    ? remaining
+    : undefined;
+}
+
+/**
+ * Applies `enableAffectiveDialog` and `proactivity` from `runConfig` onto
+ * `liveConnectConfig`, stripping fields unsupported by Gemini 3+ and 4+ Live
+ * models without mutating `runConfig.proactivity`.
+ *
+ * @internal
+ */
+export function applyLiveAffectiveAndProactivityConfig({
+  liveConnectConfig,
+  runConfig,
+  model,
+  preserveWhenUnset = false,
+}: {
+  liveConnectConfig: LiveConnectConfig;
+  runConfig: Pick<RunConfig, 'enableAffectiveDialog' | 'proactivity'>;
+  model: string | undefined;
+  preserveWhenUnset?: boolean;
+}): void {
+  if (isGemini3xLive(model)) {
+    delete liveConnectConfig.enableAffectiveDialog;
+    const sourceProactivity = preserveWhenUnset
+      ? (runConfig.proactivity ?? liveConnectConfig.proactivity)
+      : runConfig.proactivity;
+    const sanitizedProactivity =
+      sourceProactivity && isGemini4OrNewerLive(model)
+        ? stripProactiveAudio(sourceProactivity)
+        : undefined;
+    if (sanitizedProactivity !== undefined) {
+      liveConnectConfig.proactivity = sanitizedProactivity;
+    } else {
+      delete liveConnectConfig.proactivity;
+    }
+    return;
+  }
+
+  if (!preserveWhenUnset || runConfig.enableAffectiveDialog != null) {
+    liveConnectConfig.enableAffectiveDialog = runConfig.enableAffectiveDialog;
+  }
+  if (!preserveWhenUnset || runConfig.proactivity != null) {
+    liveConnectConfig.proactivity = runConfig.proactivity;
+  }
 }
 
 /**
@@ -118,7 +213,9 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     // set model string, not model instance.
     llmRequest.model = llm.model;
 
-    llmRequest.config = {...(agent.generateContentConfig ?? {})};
+    llmRequest.config = copyRequestScopedFields(
+      agent.generateContentConfig ?? {},
+    );
     const configured = agent.configuredModel;
     const capabilityModel = isBaseLlm(configured) ? configured : llm;
     // Models that cannot take an output schema alongside tools get the
@@ -161,9 +258,11 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
       }
       llmRequest.liveConnectConfig.realtimeInputConfig =
         runConfig.realtimeInputConfig;
-      llmRequest.liveConnectConfig.enableAffectiveDialog =
-        runConfig.enableAffectiveDialog;
-      llmRequest.liveConnectConfig.proactivity = runConfig.proactivity;
+      applyLiveAffectiveAndProactivityConfig({
+        liveConnectConfig: llmRequest.liveConnectConfig,
+        runConfig,
+        model: llmRequest.model,
+      });
       llmRequest.liveConnectConfig.sessionResumption =
         runConfig.sessionResumption
           ? {...runConfig.sessionResumption}

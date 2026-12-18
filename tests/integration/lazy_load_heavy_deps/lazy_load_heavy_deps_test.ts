@@ -19,10 +19,11 @@ const BARREL_ENTRY = 'core/src/index.ts';
 
 /**
  * Packages that must load on first use rather than on `import '@google/adk'`.
- * Each one costs hundreds of milliseconds to evaluate, and an agent on the
- * default in-memory services never touches any of them.
+ * Each one either costs hundreds of milliseconds to evaluate or requires a
+ * newer Node.js runtime, and an agent on the default in-memory services never
+ * touches any of them.
  */
-const DEFERRED_PACKAGES = ['@mikro-orm/core'];
+const DEFERRED_PACKAGES = ['@mikro-orm/core', 'node:sqlite'];
 
 /**
  * A package the barrel genuinely does load at startup. It proves the trace

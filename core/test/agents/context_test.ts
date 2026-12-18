@@ -5,6 +5,7 @@
  */
 
 import {
+  type ArtifactVersion,
   type AuthConfig,
   type AuthCredential,
   AuthCredentialTypes,
@@ -198,6 +199,32 @@ describe('Context', () => {
       });
     });
 
+    it('forwards customMetadata to artifactService.saveArtifact', async () => {
+      const artifactService = createMockArtifactService({
+        saveArtifact: vi.fn().mockResolvedValue(1),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+      const testArtifact: Part = {text: 'test content'};
+
+      const version = await context.saveArtifact(
+        'test-file.txt',
+        testArtifact,
+        {source: 'unit'},
+      );
+
+      expect(version).toBe(1);
+      expect(artifactService.saveArtifact).toHaveBeenCalledWith({
+        filename: 'test-file.txt',
+        artifact: testArtifact,
+        customMetadata: {source: 'unit'},
+      });
+      expect(context.eventActions.artifactDelta).toEqual({
+        'test-file.txt': 1,
+      });
+    });
+
     it('delegates loadArtifact to artifactService', async () => {
       const testArtifact: Part = {text: 'test content'};
       const artifactService = createMockArtifactService({
@@ -214,6 +241,82 @@ describe('Context', () => {
         filename: 'test-file.txt',
         version: undefined,
       });
+    });
+  });
+
+  describe('getArtifactVersion', () => {
+    it('delegates to artifactService for latest and specific versions across Context and ToolContext', async () => {
+      const latestVersion: ArtifactVersion = {
+        version: 2,
+        canonicalUri:
+          'artifact://apps/test-app/users/test-user/sessions/test-session-id/artifacts/report.txt/versions/2',
+        mimeType: 'text/plain',
+        customMetadata: {source: 'latest'},
+      };
+      const specificVersion: ArtifactVersion = {
+        version: 1,
+        canonicalUri:
+          'artifact://apps/test-app/users/test-user/sessions/test-session-id/artifacts/report.txt/versions/1',
+        mimeType: 'text/plain',
+        customMetadata: {source: 'initial'},
+      };
+      const getArtifactVersion = vi
+        .fn()
+        .mockResolvedValueOnce(latestVersion)
+        .mockResolvedValueOnce(specificVersion);
+      const artifactService = createMockArtifactService({getArtifactVersion});
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+      const toolContext = new ToolContext({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+
+      expect(ToolContext.prototype.getArtifactVersion).toBe(
+        CallbackContext.prototype.getArtifactVersion,
+      );
+
+      await expect(context.getArtifactVersion('report.txt')).resolves.toEqual(
+        latestVersion,
+      );
+      await expect(
+        toolContext.getArtifactVersion('report.txt', 1),
+      ).resolves.toEqual(specificVersion);
+      expect(getArtifactVersion).toHaveBeenNthCalledWith(1, {
+        filename: 'report.txt',
+        version: undefined,
+      });
+      expect(getArtifactVersion).toHaveBeenNthCalledWith(2, {
+        filename: 'report.txt',
+        version: 1,
+      });
+    });
+
+    it('returns undefined when the requested artifact version is missing', async () => {
+      const artifactService = createMockArtifactService({
+        getArtifactVersion: vi.fn().mockResolvedValue(undefined),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+
+      await expect(
+        context.getArtifactVersion('missing.txt', 99),
+      ).resolves.toBeUndefined();
+      expect(artifactService.getArtifactVersion).toHaveBeenCalledWith({
+        filename: 'missing.txt',
+        version: 99,
+      });
+    });
+
+    it('rejects when artifactService is not initialized', async () => {
+      const context = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+
+      await expect(context.getArtifactVersion('report.txt')).rejects.toThrow(
+        'Artifact service is not initialized.',
+      );
     });
   });
 

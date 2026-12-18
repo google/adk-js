@@ -461,6 +461,12 @@ describe('oauth2_utils', () => {
       const uri = 'not-a-valid-url';
       expect(parseAuthorizationCode(uri)).toBeUndefined();
     });
+
+    it('parses code when authResponseUri ends with a trailing hash', () => {
+      expect(
+        parseAuthorizationCode('https://example.com/callback?code=auth-code#'),
+      ).toBe('auth-code');
+    });
   });
 
   describe('createOAuth2TokenRequestBody', () => {

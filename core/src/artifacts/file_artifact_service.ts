@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Part} from '@google/genai';
+import type {Part} from '@google/genai';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -13,10 +13,17 @@ import {
   InputValidationError,
   isInputValidationError,
 } from '../errors/input_validation_error.js';
+import {isJsonObject} from '../utils/json_utils.js';
 import {logger} from '../utils/logger.js';
 import {SAFE_ARTIFACT_SEGMENT_RE} from '../utils/resource_name_validation.js';
 
 import {
+  isRewindTombstone,
+  MAX_ARTIFACT_REFERENCE_DEPTH,
+  resolveArtifactReference,
+  validateArtifactPayload,
+} from './artifact_util.js';
+import type {
   ArtifactVersion,
   BaseArtifactService,
   DeleteArtifactRequest,
@@ -27,7 +34,23 @@ import {
 } from './base_artifact_service.js';
 
 const USER_NAMESPACE_PREFIX = 'user:';
+const METADATA_FILENAME = 'metadata.json';
+const VERSIONS_DIRNAME = 'versions';
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+const NON_NEGATIVE_INT_RE = /^(?:0|[1-9]\d*)$/;
+
+function isReservedMetadataFilename(name: string): boolean {
+  return name.replace(/[ .]+$/, '').toLowerCase() === METADATA_FILENAME;
+}
+
+function hasReservedVersionsSegment(relativePath: string): boolean {
+  return relativePath
+    .split(path.sep)
+    .some(
+      (segment) =>
+        segment.replace(/[ .]+$/, '').toLowerCase() === VERSIONS_DIRNAME,
+    );
+}
 
 function isErrorWithCode(e: unknown, ...codes: readonly string[]): boolean {
   return (
@@ -280,21 +303,25 @@ async function assertScopeRootInsideRoot({
 
 async function resolveContainedArtifactLocation({
   rootDir,
+  appName,
   userId,
   sessionId,
   filename,
 }: {
   rootDir: string;
+  appName: string;
   userId: string;
   sessionId: string | undefined;
   filename: string;
-}): Promise<{artifactDir: string; scopeRoot: string}> {
-  const {artifactDir, scopeRoot, structuralSegments} = resolveArtifactLocation({
-    rootDir,
-    userId,
-    sessionId,
-    filename,
-  });
+}): Promise<{artifactDir: string; relativePath: string; scopeRoot: string}> {
+  const {artifactDir, relativePath, scopeRoot, structuralSegments} =
+    resolveArtifactLocation({
+      rootDir,
+      appName,
+      userId,
+      sessionId,
+      filename,
+    });
   await assertScopeRootInsideRoot({
     scopeRoot,
     rootDir,
@@ -306,8 +333,7 @@ async function resolveContainedArtifactLocation({
     rootDir: scopeRoot,
     label: 'artifactDir',
   });
-  const artifactSegments = path
-    .relative(scopeRoot, artifactDir)
+  const artifactSegments = relativePath
     .split(path.sep)
     .filter((segment) => segment.length > 0);
   await assertNoSymlinksInChain({
@@ -315,7 +341,7 @@ async function resolveContainedArtifactLocation({
     segments: artifactSegments,
     label: 'artifactDir',
   });
-  return {artifactDir, scopeRoot};
+  return {artifactDir, relativePath, scopeRoot};
 }
 
 /**
@@ -324,6 +350,7 @@ async function resolveContainedArtifactLocation({
 interface FileArtifactVersion extends ArtifactVersion {
   fileName?: string;
   fileUri?: string;
+  displayName?: string;
 }
 
 /**
@@ -333,23 +360,33 @@ interface FileArtifactVersion extends ArtifactVersion {
  *
  * Storage layout matches the cloud and in-memory services:
  * root/
- * └── users/
- *     └── {userId}/
- *         ├── sessions/
- *         │   └── {sessionId}/
- *         │       └── artifacts/
- *         │           └── {artifactPath}/  // derived from filename
- *         │               └── versions/
- *         │                   └── {version}/
- *         │                       ├── {originalFilename}
- *         │                       └── metadata.json
- *         └── artifacts/
- *             └── {artifactPath}/...
+ * └── apps/
+ *     └── {appName}/
+ *         └── users/
+ *             └── {userId}/
+ *                 ├── sessions/
+ *                 │   └── {sessionId}/
+ *                 │       └── artifacts/
+ *                 │           └── {artifactPath}/  // derived from filename
+ *                 │               └── versions/
+ *                 │                   ├── .{version}.pending/  // in progress
+ *                 │                   └── {version}/
+ *                 │                       ├── {originalFilename}
+ *                 │                       └── metadata.json
+ *                 └── artifacts/
+ *                     └── {artifactPath}/...
+ *
+ * Pre-existing unscoped `root/users/{userId}/...` trees cannot be attributed
+ * to a single application when multiple apps share a root, so they are never
+ * read from or deleted.
  *
  * Artifact paths are derived from the provided filenames: separators create
  * nested directories, and path traversal is rejected to keep the layout
  * portable across filesystems. `{artifactPath}` therefore mirrors the
  * sanitized, scope-relative path derived from each filename.
+ *
+ * Saves stage into `.{version}.pending` and publish with a single rename so
+ * readers observe only complete versions.
  */
 export class FileArtifactService implements BaseArtifactService {
   private readonly rootDir: string;
@@ -360,118 +397,128 @@ export class FileArtifactService implements BaseArtifactService {
         ? fileURLToPath(rootDirOrUri)
         : rootDirOrUri;
       this.rootDir = path.resolve(rootDir);
-    } catch (e) {
+    } catch (e: unknown) {
       throw new Error(`Invalid root directory: ${rootDirOrUri}`, {cause: e});
     }
   }
 
   async saveArtifact({
+    appName,
     userId,
     sessionId,
     filename,
     artifact,
     customMetadata,
   }: SaveArtifactRequest): Promise<number> {
-    if (!artifact.inlineData && !artifact.text && !artifact.fileData) {
-      throw new Error('Artifact must have either inlineData or text content.');
-    }
-
-    const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
-      rootDir: this.rootDir,
-      userId,
-      sessionId,
-      filename,
-    });
-    if (
-      path
-        .basename(artifactDir)
-        .replace(/[ .]+$/, '')
-        .toLowerCase() === 'metadata.json'
-    ) {
-      throw new InputValidationError(
-        'Artifact filename is reserved for version metadata.',
-      );
-    }
-    await fs.mkdir(artifactDir, {recursive: true});
-
-    const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
-    const nextVersion =
-      versions.length > 0 ? versions[versions.length - 1] + 1 : 0;
-
-    const versionsDir = getVersionsDir(artifactDir);
-    const versionDir = path.join(versionsDir, nextVersion.toString());
-    await assertContainedVersionDir(versionDir, scopeRoot);
-    await fs.mkdir(versionDir, {recursive: true});
-
-    const storedFilename = path.basename(artifactDir); // using the directory name which is the sanitized filename
-    const contentPath = path.join(versionDir, storedFilename);
-    await assertContainedVersionFile({
-      targetPath: contentPath,
-      versionDir,
-      label: 'contentPath',
-    });
-    const metadataPath = path.join(versionDir, 'metadata.json');
-    await assertContainedVersionFile({
-      targetPath: metadataPath,
-      versionDir,
-      label: 'metadataPath',
-    });
-
-    let mimeType: string | undefined;
-    let fileUri: string | undefined;
-    if (artifact.inlineData) {
-      const data = artifact.inlineData.data || '';
-      // GenAI SDK Part data is in Base64 format. See https://googleapis.github.io/js-genai/release_docs/interfaces/types.Part.html
-      await fs.writeFile(contentPath, Buffer.from(data, 'base64'));
-      mimeType = artifact.inlineData.mimeType || 'application/octet-stream';
-    } else if (artifact.text !== undefined) {
-      await fs.writeFile(contentPath, artifact.text, 'utf-8');
-    } else {
-      fileUri = artifact.fileData!.fileUri;
-      if (!fileUri) {
-        throw new Error('Artifact fileData must have a fileUri.');
-      }
-      mimeType = artifact.fileData!.mimeType;
-    }
-
-    const canonicalUri = buildCanonicalUri(artifactDir, nextVersion);
-    const metadata: FileArtifactVersion = {
-      fileName: filename,
-      mimeType,
-      fileUri,
-      version: nextVersion,
-      canonicalUri,
-      customMetadata,
-    };
-
-    await writeMetadata(metadataPath, metadata);
-
-    return nextVersion;
-  }
-
-  async loadArtifact({
-    userId,
-    sessionId,
-    filename,
-    version,
-  }: LoadArtifactRequest): Promise<Part | undefined> {
-    try {
-      const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
+    const {artifactDir, relativePath, scopeRoot} =
+      await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
+        appName,
         userId,
         sessionId,
         filename,
       });
+    const validated = validateArtifactPayload({
+      artifact,
+      appName,
+      userId,
+      sessionId,
+    });
+    if (isReservedMetadataFilename(path.basename(artifactDir))) {
+      throw new InputValidationError(
+        'Artifact filename is reserved for version metadata.',
+      );
+    }
+    if (hasReservedVersionsSegment(relativePath)) {
+      throw new InputValidationError(
+        "Artifact filename must not contain a reserved 'versions' path segment.",
+      );
+    }
 
-      try {
-        await fs.access(artifactDir);
-      } catch (e: unknown) {
-        logger.warn(
-          `[FileArtifactService] loadArtifact: Artifact ${filename} not found`,
-          e,
-        );
-        return undefined;
+    await fs.mkdir(artifactDir, {recursive: true});
+    const {
+      version: nextVersion,
+      stagingDir,
+      versionDir,
+    } = await reserveVersionDir({artifactDir, scopeRoot});
+
+    const storedFilename = path.basename(artifactDir);
+    const contentPath = path.join(stagingDir, storedFilename);
+    const metadataPath = path.join(stagingDir, METADATA_FILENAME);
+
+    try {
+      let mimeType: string | undefined;
+      let fileUri: string | undefined;
+      let displayName: string | undefined;
+
+      switch (validated.kind) {
+        case 'inlineData': {
+          // GenAI SDK Part data is in Base64 format.
+          await fs.writeFile(
+            contentPath,
+            Buffer.from(validated.data, 'base64'),
+          );
+          mimeType = validated.mimeType || 'application/octet-stream';
+          displayName = validated.displayName || undefined;
+          break;
+        }
+        case 'text': {
+          await fs.writeFile(contentPath, Buffer.from(validated.text, 'utf-8'));
+          break;
+        }
+        case 'fileData': {
+          fileUri = validated.fileUri;
+          mimeType = validated.isReference ? undefined : validated.mimeType;
+          displayName = validated.displayName || undefined;
+          break;
+        }
+        default: {
+          const exhaustive: never = validated;
+          throw new Error(
+            `Unsupported artifact payload: ${JSON.stringify(exhaustive)}`,
+          );
+        }
       }
+
+      const metadata: FileArtifactVersion = {
+        fileName: filename,
+        canonicalUri: buildCanonicalUri(artifactDir, nextVersion),
+        version: nextVersion,
+        createTime: Date.now(),
+        customMetadata: customMetadata ? {...customMetadata} : {},
+        ...(mimeType !== undefined ? {mimeType} : {}),
+        ...(fileUri !== undefined ? {fileUri} : {}),
+        ...(displayName !== undefined ? {displayName} : {}),
+      };
+
+      await writeMetadata(metadataPath, metadata);
+      await fs.rename(stagingDir, versionDir);
+    } catch (e: unknown) {
+      await fs
+        .rm(stagingDir, {recursive: true, force: true})
+        .catch(() => undefined);
+      throw e;
+    }
+
+    return nextVersion;
+  }
+
+  async loadArtifact(request: LoadArtifactRequest): Promise<Part | undefined> {
+    return this.loadArtifactWithDepth(request, MAX_ARTIFACT_REFERENCE_DEPTH);
+  }
+
+  private async loadArtifactWithDepth(
+    {appName, userId, sessionId, filename, version}: LoadArtifactRequest,
+    remainingDepth: number,
+  ): Promise<Part | undefined> {
+    try {
+      const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
+        rootDir: this.rootDir,
+        appName,
+        userId,
+        sessionId,
+        filename,
+      });
 
       const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
       if (versions.length === 0) {
@@ -495,18 +542,46 @@ export class FileArtifactService implements BaseArtifactService {
         getVersionsDir(artifactDir),
         versionToLoad.toString(),
       );
-      await assertContainedVersionDir(versionDir, scopeRoot);
-      const metadataPath = path.join(versionDir, 'metadata.json');
-      await assertContainedVersionFile({
-        targetPath: metadataPath,
-        versionDir,
-        label: 'metadataPath',
+      const metadata = await readVersionMetadata({
+        artifactDir,
+        scopeRoot,
+        version: versionToLoad,
       });
-      const metadata = await readMetadata(metadataPath);
+      const displayName =
+        typeof metadata?.displayName === 'string' &&
+        metadata.displayName.length > 0
+          ? metadata.displayName
+          : undefined;
 
-      if (metadata.fileUri) {
+      if (metadata?.fileUri) {
+        if (metadata.fileUri.startsWith('artifact://')) {
+          const parsedUri = resolveArtifactReference({
+            fileUri: metadata.fileUri,
+            appName,
+            userId,
+            sessionId,
+            remainingDepth,
+          });
+          return await this.loadArtifactWithDepth(
+            {
+              appName: parsedUri.appName,
+              userId: parsedUri.userId,
+              sessionId: parsedUri.sessionId,
+              filename: parsedUri.filename,
+              version: parsedUri.version,
+            },
+            remainingDepth - 1,
+          );
+        }
+
         return {
-          fileData: {fileUri: metadata.fileUri, mimeType: metadata.mimeType},
+          fileData: {
+            fileUri: metadata.fileUri,
+            ...(metadata.mimeType !== undefined
+              ? {mimeType: metadata.mimeType}
+              : {}),
+            ...(displayName !== undefined ? {displayName} : {}),
+          },
         };
       }
 
@@ -517,15 +592,20 @@ export class FileArtifactService implements BaseArtifactService {
         label: 'contentPath',
       });
 
-      if (metadata.mimeType) {
+      if (metadata?.mimeType) {
         try {
           const data = await fs.readFile(contentPath);
-          return {
+          const part: Part = {
             inlineData: {
               mimeType: metadata.mimeType,
               data: data.toString('base64'),
+              ...(displayName !== undefined ? {displayName} : {}),
             },
           };
+          if (isRewindTombstone(part)) {
+            return undefined;
+          }
+          return part;
         } catch {
           logger.warn(
             `[FileArtifactService] loadArtifact: Artifact ${filename} missing at ${contentPath}`,
@@ -535,11 +615,15 @@ export class FileArtifactService implements BaseArtifactService {
       }
 
       try {
-        const text = await fs.readFile(contentPath, 'utf-8');
+        const bytes = await fs.readFile(contentPath);
+        const text = new TextDecoder('utf-8', {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(bytes);
         return {text};
       } catch {
         logger.warn(
-          `[FileArtifactService] loadArtifact: Text artifact ${filename} missing at ${contentPath}`,
+          `[FileArtifactService] loadArtifact: Text artifact ${filename} missing or unreadable at ${contentPath}`,
         );
         return undefined;
       }
@@ -556,11 +640,12 @@ export class FileArtifactService implements BaseArtifactService {
   }
 
   async listArtifactKeys({
+    appName,
     userId,
     sessionId,
   }: ListArtifactKeysRequest): Promise<string[]> {
     const filenames: Set<string> = new Set();
-    const userRoot = getUserRoot(this.rootDir, userId);
+    const userRoot = getAppUserRoot({rootDir: this.rootDir, appName, userId});
 
     // Session artifacts
     if (sessionId !== undefined) {
@@ -569,6 +654,8 @@ export class FileArtifactService implements BaseArtifactService {
         scopeRoot: sessionRoot,
         rootDir: this.rootDir,
         structuralSegments: [
+          'apps',
+          appName,
           'users',
           userId,
           'sessions',
@@ -577,19 +664,8 @@ export class FileArtifactService implements BaseArtifactService {
         ],
         label: 'sessionRoot',
       });
-      for await (const artifactDir of iterateArtifactDirs(sessionRoot)) {
-        await assertRealPathInsideRoot({
-          targetPath: artifactDir,
-          rootDir: sessionRoot,
-          label: 'artifactDir',
-        });
-        const metadata = await getLatestMetadata(artifactDir, sessionRoot);
-        if (metadata?.fileName) {
-          filenames.add(metadata.fileName);
-        } else {
-          const rel = path.relative(sessionRoot, artifactDir);
-          filenames.add(asPosixPath(rel));
-        }
+      for (const key of await listScopeArtifactKeys(sessionRoot, '')) {
+        filenames.add(key);
       }
     }
 
@@ -598,52 +674,59 @@ export class FileArtifactService implements BaseArtifactService {
     await assertScopeRootInsideRoot({
       scopeRoot: artifactsRoot,
       rootDir: this.rootDir,
-      structuralSegments: ['users', userId, 'artifacts'],
+      structuralSegments: ['apps', appName, 'users', userId, 'artifacts'],
       label: 'artifactsRoot',
     });
-    for await (const artifactDir of iterateArtifactDirs(artifactsRoot)) {
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: artifactsRoot,
-        label: 'artifactDir',
-      });
-      const metadata = await getLatestMetadata(artifactDir, artifactsRoot);
-      if (metadata?.fileName) {
-        filenames.add(metadata.fileName);
-      } else {
-        const rel = path.relative(artifactsRoot, artifactDir);
-        filenames.add(`${USER_NAMESPACE_PREFIX}${asPosixPath(rel)}`);
-      }
+    for (const key of await listScopeArtifactKeys(
+      artifactsRoot,
+      USER_NAMESPACE_PREFIX,
+    )) {
+      filenames.add(key);
     }
 
     return Array.from(filenames).sort();
   }
 
   async deleteArtifact({
+    appName,
     userId,
     sessionId,
     filename,
   }: DeleteArtifactRequest): Promise<void> {
-    try {
-      const {artifactDir} = await resolveContainedArtifactLocation({
-        rootDir: this.rootDir,
-        userId,
-        sessionId,
-        filename,
-      });
-      await fs.rm(artifactDir, {recursive: true, force: true});
-    } catch (e: unknown) {
-      if (isInputValidationError(e)) {
-        throw e;
-      }
-      logger.warn(
-        `[FileArtifactService] deleteArtifact: Failed to delete artifact ${filename}`,
-        e,
-      );
+    const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
+      rootDir: this.rootDir,
+      appName,
+      userId,
+      sessionId,
+      filename,
+    });
+    const versionsDir = getVersionsDir(artifactDir);
+    await assertRealPathInsideRoot({
+      targetPath: versionsDir,
+      rootDir: scopeRoot,
+      label: 'versionsDir',
+    });
+    const exists = await assertNotSymlink({
+      targetPath: versionsDir,
+      label: 'versionsDir',
+    });
+    if (!exists) {
+      return;
     }
+
+    // Delete only this artifact's versions/ directory so nested artifacts
+    // under the same parent directory (e.g. "doc/nested") stay intact.
+    await fs.rm(versionsDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+    await pruneEmptyDirs(artifactDir, scopeRoot);
   }
 
   async listVersions({
+    appName,
     userId,
     sessionId,
     filename,
@@ -651,6 +734,7 @@ export class FileArtifactService implements BaseArtifactService {
     try {
       const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
+        appName,
         userId,
         sessionId,
         filename,
@@ -669,6 +753,7 @@ export class FileArtifactService implements BaseArtifactService {
   }
 
   async listArtifactVersions({
+    appName,
     userId,
     sessionId,
     filename,
@@ -676,41 +761,37 @@ export class FileArtifactService implements BaseArtifactService {
     try {
       const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
+        appName,
         userId,
         sessionId,
         filename,
       });
       const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
-      const artifactVersions: ArtifactVersion[] = [];
-
-      for (const version of versions) {
-        const versionDir = path.join(
-          getVersionsDir(artifactDir),
-          version.toString(),
-        );
-        const metadataPath = path.join(versionDir, 'metadata.json');
-        try {
-          await assertContainedVersionDir(versionDir, scopeRoot);
-          await assertContainedVersionFile({
-            targetPath: metadataPath,
-            versionDir,
-            label: 'metadataPath',
-          });
-          const metadata = await readMetadata(metadataPath);
-          artifactVersions.push(
-            buildArtifactVersion({artifactDir, version, metadata}),
-          );
-        } catch (e: unknown) {
-          if (isInputValidationError(e)) {
-            throw e;
+      const artifactVersions = await Promise.all(
+        versions.map(async (version) => {
+          try {
+            const metadata = await readVersionMetadata({
+              artifactDir,
+              scopeRoot,
+              version,
+            });
+            return buildArtifactVersion({artifactDir, version, metadata});
+          } catch (e: unknown) {
+            if (isInputValidationError(e)) {
+              throw e;
+            }
+            logger.warn(
+              `[FileArtifactService] listArtifactVersions: Failed to read artifact version ${version} at ${artifactDir}`,
+              e,
+            );
+            return undefined;
           }
-          logger.warn(
-            `[FileArtifactService] listArtifactVersions: Failed to read artifact version ${version} at ${artifactDir}`,
-            e,
-          );
-        }
-      }
-      return artifactVersions;
+        }),
+      );
+      return artifactVersions.filter(
+        (artifactVersion): artifactVersion is ArtifactVersion =>
+          artifactVersion !== undefined,
+      );
     } catch (e: unknown) {
       if (isInputValidationError(e)) {
         throw e;
@@ -724,6 +805,7 @@ export class FileArtifactService implements BaseArtifactService {
   }
 
   async getArtifactVersion({
+    appName,
     userId,
     sessionId,
     filename,
@@ -732,6 +814,7 @@ export class FileArtifactService implements BaseArtifactService {
     try {
       const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
+        appName,
         userId,
         sessionId,
         filename,
@@ -752,18 +835,11 @@ export class FileArtifactService implements BaseArtifactService {
         versionToRead = version;
       }
 
-      const versionDir = path.join(
-        getVersionsDir(artifactDir),
-        versionToRead.toString(),
-      );
-      await assertContainedVersionDir(versionDir, scopeRoot);
-      const metadataPath = path.join(versionDir, 'metadata.json');
-      await assertContainedVersionFile({
-        targetPath: metadataPath,
-        versionDir,
-        label: 'metadataPath',
+      const metadata = await readVersionMetadata({
+        artifactDir,
+        scopeRoot,
+        version: versionToRead,
       });
-      const metadata = await readMetadata(metadataPath);
       return buildArtifactVersion({
         artifactDir,
         version: versionToRead,
@@ -783,7 +859,7 @@ export class FileArtifactService implements BaseArtifactService {
 }
 
 /**
- * Validates that a segment (`userId` or `sessionId`) matches
+ * Validates that a segment (`appName`, `userId`, or `sessionId`) matches
  * `SAFE_ARTIFACT_SEGMENT_RE`.
  *
  * @throws {InputValidationError} If `value` is not a non-empty string matching
@@ -821,11 +897,21 @@ export function assertInsideRoot(
 }
 
 /**
- * Returns the storage directory for a user's artifacts under `rootDir`.
+ * Returns the app-scoped storage directory for a user's artifacts under
+ * `rootDir`.
  */
-export function getUserRoot(rootDir: string, userId: string): string {
+export function getAppUserRoot({
+  rootDir,
+  appName,
+  userId,
+}: {
+  rootDir: string;
+  appName: string;
+  userId: string;
+}): string {
+  assertSafeSegment(appName, 'appName');
   assertSafeSegment(userId, 'userId');
-  const result = path.join(rootDir, 'users', userId);
+  const result = path.join(rootDir, 'apps', appName, 'users', userId);
   assertInsideRoot(result, rootDir, 'userRoot');
   return result;
 }
@@ -848,21 +934,24 @@ export function getSessionArtifactsDir(
 }
 
 function getVersionsDir(artifactDir: string): string {
-  return path.join(artifactDir, 'versions');
+  return path.join(artifactDir, VERSIONS_DIRNAME);
 }
 
 function resolveArtifactLocation({
   rootDir,
+  appName,
   userId,
   sessionId,
   filename,
 }: {
   rootDir: string;
+  appName: string;
   userId: string;
   sessionId: string | undefined;
   filename: string;
 }): {
   artifactDir: string;
+  relativePath: string;
   scopeRoot: string;
   structuralSegments: readonly string[];
 } {
@@ -872,16 +961,24 @@ function resolveArtifactLocation({
     );
   }
 
-  const userRoot = getUserRoot(rootDir, userId);
+  const userRoot = getAppUserRoot({rootDir, appName, userId});
   let scopeRoot: string;
   let structuralSegments: readonly string[];
 
   if (sessionId === undefined || filename.startsWith(USER_NAMESPACE_PREFIX)) {
     scopeRoot = getUserArtifactsDir(userRoot);
-    structuralSegments = ['users', userId, 'artifacts'];
+    structuralSegments = ['apps', appName, 'users', userId, 'artifacts'];
   } else {
     scopeRoot = getSessionArtifactsDir(userRoot, sessionId);
-    structuralSegments = ['users', userId, 'sessions', sessionId, 'artifacts'];
+    structuralSegments = [
+      'apps',
+      appName,
+      'users',
+      userId,
+      'sessions',
+      sessionId,
+      'artifacts',
+    ];
   }
 
   let cleanFilename = filename;
@@ -906,19 +1003,22 @@ function resolveArtifactLocation({
     );
   }
 
-  const resolvedDir = path.resolve(scopeRoot, cleanFilename);
+  const normalizedFilename = cleanFilename.replace(/\\/g, '/');
+  const resolvedDir = path.resolve(scopeRoot, normalizedFilename);
   const relative = path.relative(scopeRoot, resolvedDir);
   if (isRelativeOutsideRoot(relative, true)) {
     throw new InputValidationError(
       `[FileArtifactService] Artifact filename ${filename} escapes storage directory.`,
     );
   }
+  const relativePath =
+    relative === '' || relative === '.' ? 'artifact' : relative;
   const artifactDir =
     relative === '' || relative === '.'
       ? path.join(scopeRoot, 'artifact')
       : resolvedDir;
 
-  return {artifactDir, scopeRoot, structuralSegments};
+  return {artifactDir, relativePath, scopeRoot, structuralSegments};
 }
 
 /**
@@ -942,17 +1042,133 @@ async function getArtifactVersionsFromDir(
   try {
     const files = await fs.readdir(versionsDir, {withFileTypes: true});
     const versions = files
-      .filter((dirent) => dirent.isDirectory())
-      .map((dirent) => parseInt(dirent.name, 10))
-      .filter((v) => !isNaN(v));
+      .filter(
+        (dirent) =>
+          dirent.isDirectory() && NON_NEGATIVE_INT_RE.test(dirent.name),
+      )
+      .map((dirent) => Number(dirent.name))
+      .filter((v) => Number.isSafeInteger(v));
     return versions.sort((a, b) => a - b);
   } catch (e: unknown) {
+    if (isErrorWithCode(e, 'ENOENT')) {
+      return [];
+    }
     logger.warn(
       `[FileArtifactService] getArtifactVersionsFromDir: Failed to list artifact versions from ${artifactDir}`,
       e,
     );
     return [];
   }
+}
+
+/**
+ * Atomically reserves a version number via an exclusive `.{version}.pending`
+ * staging directory before returning the staging and final version paths.
+ */
+async function reserveVersionDir({
+  artifactDir,
+  scopeRoot,
+}: {
+  artifactDir: string;
+  scopeRoot: string;
+}): Promise<{version: number; stagingDir: string; versionDir: string}> {
+  // Listing validates versionsDir containment before anything is created.
+  const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
+  const versionsDir = getVersionsDir(artifactDir);
+  await fs.mkdir(versionsDir, {recursive: true});
+  let version = versions.length > 0 ? versions[versions.length - 1] + 1 : 0;
+
+  while (true) {
+    if (!Number.isSafeInteger(version)) {
+      throw new RangeError(
+        '[FileArtifactService] Artifact version number exceeds Number.MAX_SAFE_INTEGER.',
+      );
+    }
+    const versionDir = path.join(versionsDir, version.toString());
+    const stagingDir = path.join(versionsDir, `.${version}.pending`);
+
+    try {
+      await fs.mkdir(stagingDir);
+    } catch (e: unknown) {
+      if (isErrorWithCode(e, 'EEXIST')) {
+        version += 1;
+        continue;
+      }
+      throw e;
+    }
+
+    try {
+      await assertContainedVersionDir(versionDir, scopeRoot);
+      await fs.lstat(versionDir);
+    } catch (e: unknown) {
+      if (isErrorWithCode(e, 'ENOENT')) {
+        return {version, stagingDir, versionDir};
+      }
+      await fs
+        .rm(stagingDir, {recursive: true, force: true})
+        .catch(() => undefined);
+      throw e;
+    }
+
+    await fs.rmdir(stagingDir);
+    version += 1;
+  }
+}
+
+/**
+ * Removes `leafDir` and any empty ancestor directories up to, but never
+ * including, `stopAtDir`.
+ */
+async function pruneEmptyDirs(
+  leafDir: string,
+  stopAtDir: string,
+): Promise<void> {
+  const resolvedStop = path.resolve(stopAtDir);
+  let current = path.resolve(leafDir);
+  while (
+    current !== resolvedStop &&
+    !isPathOutsideRoot(resolvedStop, current)
+  ) {
+    try {
+      await fs.rmdir(current);
+    } catch {
+      return;
+    }
+    current = path.dirname(current);
+  }
+}
+
+/**
+ * Lists the artifact keys stored under `scopeRoot`, skipping directories that
+ * hold no published version. A record without a stored `fileName` falls back
+ * to `fallbackPrefix` plus its scope-relative path.
+ */
+async function listScopeArtifactKeys(
+  scopeRoot: string,
+  fallbackPrefix: string,
+): Promise<string[]> {
+  const keys: string[] = [];
+  for await (const artifactDir of iterateArtifactDirs(scopeRoot)) {
+    await assertRealPathInsideRoot({
+      targetPath: artifactDir,
+      rootDir: scopeRoot,
+      label: 'artifactDir',
+    });
+    const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
+    if (versions.length === 0) {
+      continue;
+    }
+    const metadata = await readVersionMetadata({
+      artifactDir,
+      scopeRoot,
+      version: versions[versions.length - 1],
+    });
+    keys.push(
+      metadata?.fileName ||
+        `${fallbackPrefix}${asPosixPath(path.relative(scopeRoot, artifactDir))}`,
+    );
+  }
+  return keys;
 }
 
 /**
@@ -968,9 +1184,9 @@ function buildCanonicalUri(artifactDir: string, version: number): string {
 }
 
 /**
- * Builds an {@link ArtifactVersion} payload from on-disk metadata, recomputing
- * `canonicalUri` from layout unless the record is a legacy `fileUri`-only
- * entry with no `canonicalUri`.
+ * Builds an {@link ArtifactVersion} payload from on-disk metadata, deriving
+ * `canonicalUri` from the storage layout so tampered metadata cannot dictate
+ * the URI or expose internal fields.
  */
 function buildArtifactVersion({
   artifactDir,
@@ -979,80 +1195,113 @@ function buildArtifactVersion({
 }: {
   artifactDir: string;
   version: number;
-  metadata: FileArtifactVersion;
+  metadata?: FileArtifactVersion;
 }): ArtifactVersion {
-  if (metadata.fileUri && metadata.canonicalUri === undefined) {
-    return {...metadata, version};
-  }
   return {
-    ...metadata,
     version,
     canonicalUri: buildCanonicalUri(artifactDir, version),
+    customMetadata: metadata?.customMetadata
+      ? {...metadata.customMetadata}
+      : {},
+    ...(metadata?.createTime !== undefined
+      ? {createTime: metadata.createTime}
+      : {}),
+    ...(metadata?.mimeType !== undefined ? {mimeType: metadata.mimeType} : {}),
   };
 }
 
 /**
- * Writes the metadata to the metadata file.
- *
- * @param metadataPath The path to the metadata file.
- * @param metadata The metadata to write.
+ * Writes the metadata to the metadata file as compact single-line JSON.
  */
 async function writeMetadata(
   metadataPath: string,
   metadata: FileArtifactVersion,
 ): Promise<void> {
-  await fs.writeFile(metadataPath, JSON.stringify(metadata, null, 2), 'utf-8');
+  const serialized = JSON.stringify(metadata);
+  await fs.writeFile(metadataPath, serialized, 'utf-8');
+}
+
+function parseFileArtifactVersion(
+  value: unknown,
+): FileArtifactVersion | undefined {
+  if (!isJsonObject(value) || typeof value['version'] !== 'number') {
+    return undefined;
+  }
+  const parsed: FileArtifactVersion = {
+    version: value['version'],
+  };
+  if (typeof value['fileName'] === 'string') {
+    parsed.fileName = value['fileName'];
+  }
+  if (typeof value['mimeType'] === 'string') {
+    parsed.mimeType = value['mimeType'];
+  }
+  if (typeof value['fileUri'] === 'string') {
+    parsed.fileUri = value['fileUri'];
+  }
+  if (typeof value['displayName'] === 'string') {
+    parsed.displayName = value['displayName'];
+  }
+  if (
+    typeof value['createTime'] === 'number' &&
+    Number.isFinite(value['createTime'])
+  ) {
+    parsed.createTime = value['createTime'];
+  }
+  if (isJsonObject(value['customMetadata'])) {
+    parsed.customMetadata = value['customMetadata'];
+  }
+  return parsed;
 }
 
 /**
- * Reads the metadata from the metadata file.
- *
- * @param metadataPath The path to the metadata file.
- * @returns A promise that resolves to the metadata.
+ * Reads the metadata from the metadata file, returning `undefined` when the
+ * file is absent, unreadable, or malformed.
  */
 async function readMetadata(
   metadataPath: string,
-): Promise<FileArtifactVersion> {
-  const content = await fs.readFile(metadataPath, 'utf-8');
-  return JSON.parse(content) as FileArtifactVersion;
-}
-
-/**
- * Gets the latest metadata for an artifact.
- *
- * @param artifactDir The artifact directory.
- * @param scopeRoot The user or session artifact scope directory.
- * @returns A promise that resolves to the latest metadata.
- */
-async function getLatestMetadata(
-  artifactDir: string,
-  scopeRoot: string,
 ): Promise<FileArtifactVersion | undefined> {
-  const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
-  if (versions.length === 0) {
+  try {
+    const rawBytes = await fs.readFile(metadataPath);
+    const content = new TextDecoder('utf-8', {fatal: true}).decode(rawBytes);
+    const parsed: unknown = JSON.parse(content);
+    const metadata = parseFileArtifactVersion(parsed);
+    if (!metadata) {
+      logger.warn(
+        `[FileArtifactService] readMetadata: Invalid metadata schema at ${metadataPath}`,
+      );
+    }
+    return metadata;
+  } catch (e: unknown) {
+    if (isErrorWithCode(e, 'ENOENT')) {
+      return undefined;
+    }
+    logger.warn(
+      `[FileArtifactService] readMetadata: Failed to read metadata from ${metadataPath}`,
+      e,
+    );
     return undefined;
   }
-  const latestVersion = versions[versions.length - 1];
-  const versionDir = path.join(
-    getVersionsDir(artifactDir),
-    latestVersion.toString(),
-  );
+}
+
+async function readVersionMetadata({
+  artifactDir,
+  scopeRoot,
+  version,
+}: {
+  artifactDir: string;
+  scopeRoot: string;
+  version: number;
+}): Promise<FileArtifactVersion | undefined> {
+  const versionDir = path.join(getVersionsDir(artifactDir), version.toString());
   await assertContainedVersionDir(versionDir, scopeRoot);
-  const metadataPath = path.join(versionDir, 'metadata.json');
+  const metadataPath = path.join(versionDir, METADATA_FILENAME);
   await assertContainedVersionFile({
     targetPath: metadataPath,
     versionDir,
     label: 'metadataPath',
   });
-  try {
-    return await readMetadata(metadataPath);
-  } catch (e: unknown) {
-    logger.warn(
-      `[FileArtifactService] getLatestMetadata: Failed to read metadata from ${metadataPath}`,
-      e,
-    );
-    return undefined;
-  }
+  return readMetadata(metadataPath);
 }
 
 /**
@@ -1068,7 +1317,7 @@ async function* iterateArtifactDirs(
   try {
     const entries = await fs.readdir(dir, {withFileTypes: true});
     const hasVersions = entries.some(
-      (e) => e.isDirectory() && e.name === 'versions',
+      (e) => e.isDirectory() && e.name === VERSIONS_DIRNAME,
     );
 
     if (includeSelf && hasVersions) {
@@ -1080,14 +1329,17 @@ async function* iterateArtifactDirs(
       // it ('doc' and 'doc/nested'), so keep walking, skipping only the stored
       // versions of this artifact (the scope root has no versions of its own,
       // so a direct child named 'versions' is an artifact directory).
-      if (entry.isDirectory() && (!includeSelf || entry.name !== 'versions')) {
+      if (
+        entry.isDirectory() &&
+        (!includeSelf || entry.name !== VERSIONS_DIRNAME)
+      ) {
         const subdir = path.join(dir, entry.name);
         for await (const foundDir of iterateArtifactDirs(subdir, true)) {
           yield foundDir;
         }
       }
     }
-  } catch (_e: unknown) {
+  } catch {
     // ignore access errors
   }
 }

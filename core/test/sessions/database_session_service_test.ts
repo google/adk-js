@@ -11,7 +11,10 @@ import {
   createSession,
   DatabaseSessionService,
   Event,
+  FunctionNode,
+  isFinalResponse,
   isStaleSessionError,
+  Runner,
   StaleSessionError,
   State,
 } from '@google/adk';
@@ -35,6 +38,7 @@ import {
   getStateWriteStamp,
   recordStateWrite,
 } from '../../src/sessions/state_write_order.js';
+import {isJsonObject} from '../../src/utils/json_utils.js';
 
 type CapturedMikroOrm = Awaited<ReturnType<typeof MikroORM.init>>;
 
@@ -195,6 +199,72 @@ describe('DatabaseSessionService', () => {
     });
   });
 
+  it('persists inputTranscription and outputTranscription in events.event_data', async () => {
+    const tempDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adk-db-transcription-'),
+    );
+    const dbPath = path.join(tempDir, 'sessions.db');
+    const sqliteService = new DatabaseSessionService(`sqlite://${dbPath}`);
+    let orm: CapturedMikroOrm | undefined;
+
+    try {
+      orm = await initCapturingOrm(sqliteService);
+      const session = await sqliteService.createSession({
+        appName: 'transcription-app',
+        userId: 'user-1',
+      });
+      const event = createEvent({
+        invocationId: 'inv-transcription',
+        author: 'user',
+        inputTranscription: {text: 'hello from user', finished: true},
+        outputTranscription: {text: 'hello from model', finished: true},
+      });
+
+      await sqliteService.appendEvent({session, event});
+
+      const reloaded = await sqliteService.getSession({
+        appName: 'transcription-app',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(reloaded?.events).toHaveLength(1);
+      expect(reloaded?.events[0]?.inputTranscription).toEqual({
+        text: 'hello from user',
+        finished: true,
+      });
+      expect(reloaded?.events[0]?.outputTranscription).toEqual({
+        text: 'hello from model',
+        finished: true,
+      });
+
+      const rows: unknown = await orm.em
+        .getConnection()
+        .execute('SELECT event_data FROM events WHERE id = ?', [event.id]);
+      if (!Array.isArray(rows) || rows.length !== 1 || !isJsonObject(rows[0])) {
+        throw new Error('Expected a single events row.');
+      }
+      const rawEventData = rows[0]['event_data'];
+      if (typeof rawEventData !== 'string') {
+        throw new Error('Expected event_data to be a JSON string.');
+      }
+      const storedPayload: unknown = JSON.parse(rawEventData);
+      if (!isJsonObject(storedPayload)) {
+        throw new Error('Expected event_data to parse to a JSON object.');
+      }
+      expect(storedPayload['input_transcription']).toEqual({
+        text: 'hello from user',
+        finished: true,
+      });
+      expect(storedPayload['output_transcription']).toEqual({
+        text: 'hello from model',
+        finished: true,
+      });
+    } finally {
+      await orm?.close(true);
+      await fs.rm(tempDir, {recursive: true, force: true});
+    }
+  });
+
   describe('internal state boundaries and __proto__ hardening', () => {
     it('strips bare and scoped ADK-internal keys in createSession while preserving them in appendEvent', async () => {
       const session = await service.createSession({
@@ -324,6 +394,7 @@ describe('DatabaseSessionService', () => {
         sessionId: 's-order',
         state: {
           attempts: 0,
+          count: 0,
           'app:version': 'v0',
           'user:tier': 'basic',
         },
@@ -339,6 +410,7 @@ describe('DatabaseSessionService', () => {
       const newerDelta: Record<string, unknown> = {};
       const newerState = new State(session.state, newerDelta);
       newerState.set('attempts', 2);
+      newerState.set('count', 9);
       newerState.set('app:version', 'v2');
       newerState.set('user:tier', 'gold');
       newerState.set('temp:scratch', 'new-temp');
@@ -356,6 +428,11 @@ describe('DatabaseSessionService', () => {
       });
       await service.appendEvent({session, event: olderEvent});
 
+      expect(session.state['count']).toBe(9);
+      expect(session.events[0].actions.stateDelta).not.toHaveProperty(
+        'temp:scratch',
+      );
+
       expect(session.state['attempts']).toBe(2);
       expect(session.state['app:version']).toBe('v2');
       expect(session.state['user:tier']).toBe('gold');
@@ -368,6 +445,7 @@ describe('DatabaseSessionService', () => {
         sessionId: 's-order',
       });
       expect(afterOlderStored?.state['attempts']).toBe(1);
+      expect(afterOlderStored?.state['count']).toBe(0);
       expect(afterOlderStored?.state['app:version']).toBe('v1');
       expect(afterOlderStored?.state['user:tier']).toBe('silver');
 
@@ -397,6 +475,7 @@ describe('DatabaseSessionService', () => {
       expect(afterMidStored?.state['app:version']).toBe('v1');
       expect(afterMidStored?.state['user:tier']).toBe('silver');
       expect(afterMidStored?.state['unrelated']).toBe('ok');
+      expect(newerState.get('unrelated')).toBe('ok');
 
       // Committing the newer stamped event updates storage to B's values.
       const newerEvent = createEvent({
@@ -418,6 +497,7 @@ describe('DatabaseSessionService', () => {
         sessionId: 's-order',
       });
       expect(afterNewerStored?.state['attempts']).toBe(2);
+      expect(afterNewerStored?.state['count']).toBe(9);
       expect(afterNewerStored?.state['app:version']).toBe('v2');
       expect(afterNewerStored?.state['user:tier']).toBe('gold');
       expect(afterNewerStored?.state['unrelated']).toBe('ok');
@@ -1998,6 +2078,47 @@ describe('DatabaseSessionService', () => {
     expect(loadedSession?.events.length).toBe(1);
   });
 
+  it('keeps a running node and its children on the same state after an event is stored', async () => {
+    const key = {appName: 'test-app', userId: 'test-user', sessionId: 's1'};
+    await service.createSession(key);
+
+    let release!: () => void;
+    const committed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads: unknown[] = [];
+    const primer = new FunctionNode('primer', () => 'first');
+    const reader = new FunctionNode('reader', (ctx) => {
+      reads.push(ctx.state.get('second'));
+      return 'read';
+    });
+    const writer = new FunctionNode('writer', async (ctx) => {
+      await ctx.runNode(primer);
+      // The runner releases this only after it has stored the primer's event.
+      await committed;
+      ctx.state.set('second', 2);
+      reads.push(ctx.invocationContext.session.state['second']);
+      await ctx.runNode(reader);
+      return 'second';
+    });
+    const runner = new Runner({
+      appName: key.appName,
+      agent: writer,
+      sessionService: service,
+    });
+
+    for await (const event of runner.runAsync({
+      userId: key.userId,
+      sessionId: key.sessionId,
+      newMessage: {role: 'user', parts: [{text: 'run'}]},
+    })) {
+      if (event.output === 'first') release();
+    }
+
+    expect(reads).toEqual([2, 2]);
+    expect((await service.getSession(key))?.state['second']).toBe(2);
+  });
+
   it('should persist app state across sessions', async () => {
     // Create first session and update app state
     await service.createSession({
@@ -3350,6 +3471,7 @@ describe('DatabaseSessionService stale-session reload', () => {
   it('reloads stored events and state into a stale copy before appending', async () => {
     const copyA = (await service.getSession(key))!;
     const copyB = (await service.getSession(key))!;
+    const viewB = new State(copyB.state);
 
     const eventA = createEvent({
       timestamp: copyA.lastUpdateTime + 1000,
@@ -3381,6 +3503,7 @@ describe('DatabaseSessionService stale-session reload', () => {
     ]);
     expect(copyB.state['count']).toBe(2);
     expect(copyB.state['fromA']).toBe('yes');
+    expect(viewB.get('fromA')).toBe('yes');
     expect(copyB.state['fromB']).toBe('yes');
     expect(copyB.state[`${State.USER_PREFIX}pref`]).toBe('A');
     expect(copyB.state[`${State.APP_PREFIX}theme`]).toBe('dark');
@@ -5296,4 +5419,116 @@ describe('DatabaseSessionService actions.compaction persistence', () => {
       await orm.close(true);
     }
   });
+});
+
+describe('DatabaseSessionService legacy stored EventActions normalization', () => {
+  const defaultActions = {
+    stateDelta: {},
+    artifactDelta: {},
+    requestedAuthConfigs: {},
+    requestedToolConfirmations: {},
+  };
+
+  async function insertAndLoadLegacyEvent(
+    eventData: Record<string, unknown>,
+  ): Promise<Event> {
+    const sqliteService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    const orm = await initCapturingOrm(sqliteService);
+    try {
+      await sqliteService.createSession({
+        appName: 'legacy-actions-app',
+        userId: 'user-1',
+        sessionId: 'sess-legacy',
+      });
+      await orm.driver
+        .getConnection()
+        .execute(
+          'INSERT INTO events (id, app_name, user_id, session_id, invocation_id, timestamp, event_data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [
+            'evt-legacy',
+            'legacy-actions-app',
+            'user-1',
+            'sess-legacy',
+            'inv-legacy-1',
+            1000,
+            JSON.stringify({
+              id: 'evt-legacy',
+              invocation_id: 'inv-legacy-1',
+              author: 'model',
+              timestamp: 1000,
+              content: {role: 'model', parts: [{text: 'done'}]},
+              ...eventData,
+            }),
+          ],
+        );
+      const loaded = await sqliteService.getSession({
+        appName: 'legacy-actions-app',
+        userId: 'user-1',
+        sessionId: 'sess-legacy',
+      });
+      expect(loaded?.events).toHaveLength(1);
+      const [event] = loaded?.events ?? [];
+      if (!event) {
+        throw new Error('Expected loaded event.');
+      }
+      return event;
+    } finally {
+      await orm.close(true);
+    }
+  }
+
+  it.each([
+    [
+      'partial actions',
+      {
+        actions: {
+          state_delta: {step: 1},
+          transfer_to_agent: 'helper',
+          escalate: true,
+        },
+      },
+      {
+        ...defaultActions,
+        stateDelta: {step: 1},
+        transferToAgent: 'helper',
+        escalate: true,
+      },
+    ],
+    ['omitted actions', {}, defaultActions],
+    ['null actions', {actions: null}, defaultActions],
+    ['array actions', {actions: ['bad']}, defaultActions],
+    [
+      'null action map fields',
+      {
+        actions: {
+          state_delta: null,
+          artifact_delta: null,
+          skip_summarization: true,
+        },
+      },
+      {...defaultActions, skipSummarization: true},
+    ],
+    [
+      'non-record action map fields',
+      {
+        actions: {
+          state_delta: null,
+          artifact_delta: [],
+          requested_auth_configs: 'bad',
+          requested_tool_confirmations: 42,
+          escalate: true,
+        },
+      },
+      {...defaultActions, escalate: true},
+    ],
+  ])(
+    'fills missing default EventActions records for %s',
+    async (_, eventData, expectedActions) => {
+      const loadedEvent = await insertAndLoadLegacyEvent(eventData);
+      expect(loadedEvent.actions).toEqual(expectedActions);
+      expect(isFinalResponse(loadedEvent)).toBe(true);
+    },
+  );
 });

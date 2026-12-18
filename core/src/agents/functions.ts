@@ -37,6 +37,7 @@ import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
 import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
+import {isPlainObject} from '../utils/content_utils.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
@@ -54,9 +55,10 @@ import {
 } from '../telemetry/api/instrumentation.js';
 
 import {hasNodeToolBrand} from '../workflow/nodes/node_tool_symbol.js';
-import {
+import type {
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
+  SingleOnToolErrorCallback,
 } from './llm_agent.js';
 
 /**
@@ -329,13 +331,13 @@ function buildResponseEvent(
  * events into a single event in the original `functionCall` order.
  *
  * Runtime behavior for each call:
- * - Resolve the named tool. If the name cannot be resolved, run the plugin
- *   `onToolErrorCallback` hooks and answer the call with their response or the
- *   resolution error, skipping the before/after tool callbacks below.
+ * - Resolve the named tool. If the name cannot be resolved, run plugin and
+ *   canonical `onToolErrorCallbacks` and answer the call with their response or
+ *   the resolution error, skipping the before/after tool callbacks below.
  * - Run plugin and canonical `beforeToolCallbacks`; if a callback provides a
  *   response, skip calling the tool.
- * - Execute the tool, routing unhandled errors through plugin
- *   `onToolErrorCallback` hooks or returning an `{error}` response.
+ * - Execute the tool, routing unhandled errors through plugin and canonical
+ *   `onToolErrorCallbacks` or returning an `{error}` response.
  * - Run plugin and canonical `afterToolCallbacks`; if a callback provides a
  *   response, replace the tool response.
  * - Defer long-running tools whose final response is nullish while preserving
@@ -350,6 +352,7 @@ export async function handleFunctionCallsAsync({
   toolsDict,
   beforeToolCallbacks,
   afterToolCallbacks,
+  onToolErrorCallbacks = [],
   filters,
   toolConfirmationDict,
   resumeInputsDict,
@@ -359,6 +362,7 @@ export async function handleFunctionCallsAsync({
   toolsDict: Record<string, BaseTool>;
   beforeToolCallbacks: SingleBeforeToolCallback[];
   afterToolCallbacks: SingleAfterToolCallback[];
+  onToolErrorCallbacks?: readonly SingleOnToolErrorCallback[];
   filters?: Set<string>;
   toolConfirmationDict?: Record<string, ToolConfirmation>;
   resumeInputsDict?: Record<string, ResumeInputs>;
@@ -370,6 +374,7 @@ export async function handleFunctionCallsAsync({
     toolsDict: toolsDict,
     beforeToolCallbacks: beforeToolCallbacks,
     afterToolCallbacks: afterToolCallbacks,
+    onToolErrorCallbacks,
     filters: filters,
     toolConfirmationDict: toolConfirmationDict,
     resumeInputsDict: resumeInputsDict,
@@ -391,6 +396,7 @@ export async function handleFunctionCallsLive({
   toolsDict,
   beforeToolCallbacks,
   afterToolCallbacks,
+  onToolErrorCallbacks = [],
   filters,
   toolConfirmationDict,
   resumeInputsDict,
@@ -400,6 +406,7 @@ export async function handleFunctionCallsLive({
   toolsDict: Record<string, BaseTool>;
   beforeToolCallbacks: SingleBeforeToolCallback[];
   afterToolCallbacks: SingleAfterToolCallback[];
+  onToolErrorCallbacks?: readonly SingleOnToolErrorCallback[];
   filters?: Set<string>;
   toolConfirmationDict?: Record<string, ToolConfirmation>;
   resumeInputsDict?: Record<string, ResumeInputs>;
@@ -411,6 +418,7 @@ export async function handleFunctionCallsLive({
     toolsDict,
     beforeToolCallbacks,
     afterToolCallbacks,
+    onToolErrorCallbacks,
     filters,
     toolConfirmationDict,
     resumeInputsDict,
@@ -485,27 +493,80 @@ class ToolNotFoundPlaceholder extends BaseTool {
   override async runAsync(): Promise<never> {
     throw this.resolutionError;
   }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR');
+  }
+}
+
+/**
+ * Runs plugin and agent `onToolErrorCallback` hooks in order, returning the
+ * first non-nullish response or `undefined` when none handles the error.
+ */
+async function runOnToolErrorCallbacks({
+  invocationContext,
+  tool,
+  toolArgs,
+  toolContext,
+  error,
+  onToolErrorCallbacks,
+}: {
+  invocationContext: InvocationContext;
+  tool: BaseTool;
+  toolArgs: Record<string, unknown>;
+  toolContext: Context;
+  error: Error;
+  onToolErrorCallbacks: readonly SingleOnToolErrorCallback[];
+}): Promise<Record<string, unknown> | undefined> {
+  const pluginResponse =
+    await invocationContext.pluginManager.runOnToolErrorCallback({
+      tool,
+      toolArgs,
+      toolContext,
+      error,
+    });
+  if (pluginResponse != null) {
+    return pluginResponse;
+  }
+
+  for (const callback of onToolErrorCallbacks) {
+    const callbackResponse = await callback({
+      tool,
+      args: toolArgs,
+      context: toolContext,
+      error,
+    });
+    if (callbackResponse != null) {
+      return callbackResponse;
+    }
+  }
+
+  return undefined;
 }
 
 /**
  * Answers a function call naming a tool this agent cannot call.
  *
  * Failing to resolve the tool is a tool error, not a model error, so it runs
- * through the same on-tool-error callbacks a registered tool that throws does.
- * With no plugin response the model is handed the error as the call's result:
- * leaving the call unanswered makes the next request identical to this one, and
- * the model re-issues it until `maxLlmCalls` trips.
+ * through the same plugin and canonical `onToolErrorCallbacks` a registered
+ * tool that throws does. With no callback response the model is handed the
+ * error as the call's result: leaving the call unanswered makes the next
+ * request identical to this one, and the model re-issues it until
+ * `maxLlmCalls` trips.
  */
 async function answerUnresolvableCall({
   invocationContext,
   functionCall,
   toolsDict,
   toolContext,
+  onToolErrorCallbacks,
 }: {
   invocationContext: InvocationContext;
   functionCall: FunctionCall;
   toolsDict: Record<string, BaseTool>;
   toolContext: Context;
+  onToolErrorCallbacks: readonly SingleOnToolErrorCallback[];
 }): Promise<Event> {
   // The sibling path opens `execute_tool <name>` inside `callToolAsync`.
   // Without this an unresolvable call is the one tool interaction that
@@ -520,21 +581,22 @@ async function answerUnresolvableCall({
     : {};
   return recordToolExecution(
     {tool, args: functionArgs, invocationContext},
-    async () => {
-      const onToolErrorResponse =
-        await invocationContext.pluginManager.runOnToolErrorCallback({
-          tool,
-          toolArgs: functionArgs,
-          toolContext,
-          error,
-        });
+    async (scope) => {
+      const onToolErrorResponse = await runOnToolErrorCallbacks({
+        invocationContext,
+        tool,
+        toolArgs: functionArgs,
+        toolContext,
+        error,
+        onToolErrorCallbacks,
+      });
 
       if (onToolErrorResponse == null) {
-        // Only an unhandled failure is the operator's problem; a plugin that
-        // answers these has made them an expected condition. The tool inventory
-        // belongs here rather than in the model's payload — the model already has
-        // its declarations, and a large toolset would cost kilobytes per
-        // occurrence.
+        // Only an unhandled failure is the operator's problem; a plugin or
+        // agent callback that answers these has made them an expected
+        // condition. The tool inventory belongs here rather than in the
+        // model's payload — the model already has its declarations, and a
+        // large toolset would cost kilobytes per occurrence.
         const callableTools = Object.keys(toolsDict);
         logger.warn(
           `Could not resolve tool '${toolName}' for function call ` +
@@ -544,12 +606,18 @@ async function answerUnresolvableCall({
         );
       }
 
-      return buildResponseEvent(
+      const rawResult = onToolErrorResponse ?? {error: error.message};
+      const responseEvent = buildResponseEvent(
         tool,
-        onToolErrorResponse ?? {error: error.message},
+        rawResult,
         toolContext,
         invocationContext,
       );
+      scope.recordSuccess({
+        functionResponseEvent: responseEvent,
+        rawResult,
+      });
+      return responseEvent;
     },
   );
 }
@@ -560,6 +628,7 @@ interface ExecuteSingleFunctionCallParams {
   toolsDict: Record<string, BaseTool>;
   beforeToolCallbacks: SingleBeforeToolCallback[];
   afterToolCallbacks: SingleAfterToolCallback[];
+  onToolErrorCallbacks: readonly SingleOnToolErrorCallback[];
   toolConfirmation?: ToolConfirmation;
   resumeInputs?: ResumeInputs;
   isLive?: boolean;
@@ -575,6 +644,7 @@ async function executeSingleFunctionCall({
   toolsDict,
   beforeToolCallbacks,
   afterToolCallbacks,
+  onToolErrorCallbacks,
   toolConfirmation,
   resumeInputs,
   isLive = false,
@@ -599,6 +669,7 @@ async function executeSingleFunctionCall({
       functionCall,
       toolsDict,
       toolContext,
+      onToolErrorCallbacks,
     });
   }
 
@@ -658,13 +729,14 @@ async function executeSingleFunctionCall({
       }
     } catch (e: unknown) {
       if (e instanceof Error) {
-        const onToolErrorResponse =
-          await invocationContext.pluginManager.runOnToolErrorCallback({
-            tool,
-            toolArgs: functionArgs,
-            toolContext,
-            error: e,
-          });
+        const onToolErrorResponse = await runOnToolErrorCallbacks({
+          invocationContext,
+          tool,
+          toolArgs: functionArgs,
+          toolContext,
+          error: e,
+          onToolErrorCallbacks,
+        });
 
         // Set function response to the result of the error callback and
         // continue execution, do not shortcut
@@ -761,14 +833,6 @@ async function executeSingleFunctionCall({
     actions: toolContext.actions,
     branch: invocationContext.branch,
   });
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 /**
@@ -885,6 +949,7 @@ export async function handleFunctionCallList({
   toolsDict,
   beforeToolCallbacks,
   afterToolCallbacks,
+  onToolErrorCallbacks = [],
   filters,
   toolConfirmationDict,
   resumeInputsDict,
@@ -895,6 +960,7 @@ export async function handleFunctionCallList({
   toolsDict: Record<string, BaseTool>;
   beforeToolCallbacks: SingleBeforeToolCallback[];
   afterToolCallbacks: SingleAfterToolCallback[];
+  onToolErrorCallbacks?: readonly SingleOnToolErrorCallback[];
   filters?: Set<string>;
   toolConfirmationDict?: Record<string, ToolConfirmation>;
   /**
@@ -922,6 +988,7 @@ export async function handleFunctionCallList({
         toolsDict,
         beforeToolCallbacks,
         afterToolCallbacks,
+        onToolErrorCallbacks,
         toolConfirmation:
           toolConfirmationDict &&
           functionCall.id &&

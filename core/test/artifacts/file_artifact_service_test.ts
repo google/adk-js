@@ -4,21 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FileArtifactService} from '@google/adk';
+import {FileArtifactService, type LoadArtifactRequest} from '@google/adk';
 import {Part} from '@google/genai';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import {pathToFileURL} from 'url';
-import {describe, expect, it} from 'vitest';
+import {fileURLToPath, pathToFileURL} from 'url';
+import {describe, expect, it, vi} from 'vitest';
 import {
   assertInsideRoot,
   assertSafeSegment,
+  getAppUserRoot,
   getSessionArtifactsDir,
-  getUserRoot,
 } from '../../src/artifacts/file_artifact_service.js';
 import {InputValidationError} from '../../src/errors/input_validation_error.js';
-import {runArtifactServiceTests} from './artifact_service_test_utils.js';
+import {
+  runArtifactReferenceAndValidationTests,
+  runArtifactServiceTests,
+} from './artifact_service_test_utils.js';
 
 describe('FileArtifactService', () => {
   let rootDir: string;
@@ -34,6 +37,12 @@ describe('FileArtifactService', () => {
         await fs.rm(rootDir, {recursive: true, force: true});
       }
     },
+  );
+
+  // Reuses the rootDir that the shared suite above creates before each test.
+  runArtifactReferenceAndValidationTests(
+    async () => new FileArtifactService(rootDir),
+    async () => {},
   );
 
   describe('reserved metadata filenames', () => {
@@ -82,16 +91,12 @@ describe('FileArtifactService', () => {
     it.each(['metadata.json', 'nested/Metadata.JSON', 'user:metadata.json'])(
       'allows reading, listing and deleting legacy %s records',
       async (filename) => {
-        const userRoot = getUserRoot(rootDir, key.userId);
+        const userRoot = getAppUserRoot({rootDir, ...key});
         const scopeRoot = filename.startsWith('user:')
           ? path.join(userRoot, 'artifacts')
           : getSessionArtifactsDir(userRoot, key.sessionId);
-        const versionDir = path.join(
-          scopeRoot,
-          filename.replace(/^user:/, ''),
-          'versions',
-          '0',
-        );
+        const relativeName = filename.replace(/^user:/, '');
+        const versionDir = path.join(scopeRoot, relativeName, 'versions', '0');
         await fs.mkdir(versionDir, {recursive: true});
         const metadata = {
           fileName: filename,
@@ -103,6 +108,14 @@ describe('FileArtifactService', () => {
           path.join(versionDir, 'metadata.json'),
           JSON.stringify(metadata),
         );
+        const expectedVersion = {
+          version: 0,
+          canonicalUri: pathToFileURL(
+            path.join(versionDir, path.basename(relativeName)),
+          ).toString(),
+          mimeType: metadata.mimeType,
+          customMetadata: {},
+        };
         const service = new FileArtifactService(rootDir);
         const artifactKey = {...key, filename};
         expect(await service.loadArtifact(artifactKey)).toEqual({
@@ -110,9 +123,11 @@ describe('FileArtifactService', () => {
         });
         expect(await service.listArtifactKeys(key)).toEqual([filename]);
         expect(await service.listVersions(artifactKey)).toEqual([0]);
-        expect(await service.getArtifactVersion(artifactKey)).toEqual(metadata);
+        expect(await service.getArtifactVersion(artifactKey)).toEqual(
+          expectedVersion,
+        );
         expect(await service.listArtifactVersions(artifactKey)).toEqual([
-          metadata,
+          expectedVersion,
         ]);
         await service.deleteArtifact(artifactKey);
         expect(await service.listArtifactKeys(key)).toEqual([]);
@@ -143,7 +158,10 @@ describe('FileArtifactService', () => {
         });
 
         const versionDir = path.join(
-          getSessionArtifactsDir(getUserRoot(rootDir, userId), sessionId),
+          getSessionArtifactsDir(
+            getAppUserRoot({rootDir, appName, userId}),
+            sessionId,
+          ),
           'report.pdf',
           'versions',
           '0',
@@ -227,31 +245,44 @@ describe('FileArtifactService', () => {
     });
 
     const ROOT = '/tmp/adk-test-root';
+    const userRoot = (userId: string) =>
+      getAppUserRoot({rootDir: ROOT, appName: 'app', userId});
 
     describe('assertSafeSegment - valid inputs', () => {
       it('allows a plain alphanumeric userId', () => {
-        expect(() => getUserRoot(ROOT, 'alice')).not.toThrow();
+        expect(() => userRoot('alice')).not.toThrow();
       });
       it('allows a UUID as userId', () => {
         expect(() =>
-          getUserRoot(ROOT, '550e8400-e29b-41d4-a716-446655440000'),
+          userRoot('550e8400-e29b-41d4-a716-446655440000'),
         ).not.toThrow();
       });
       it('allows an email-style userId', () => {
-        expect(() => getUserRoot(ROOT, 'user.name@org')).not.toThrow();
+        expect(() => userRoot('user.name@org')).not.toThrow();
       });
       it('allows a plain alphanumeric sessionId', () => {
         expect(() =>
-          getSessionArtifactsDir(`${ROOT}/users/alice`, 'session-abc123'),
+          getSessionArtifactsDir(
+            `${ROOT}/apps/app/users/alice`,
+            'session-abc123',
+          ),
         ).not.toThrow();
       });
-      it('allows literal percent characters in userId and sessionId while staying inside root', () => {
-        expect(getUserRoot(ROOT, 'team%2Fproject')).toBe(
-          path.join(ROOT, 'users', 'team%2Fproject'),
-        );
-        expect(getSessionArtifactsDir(`${ROOT}/users/alice`, 'sess%2F1')).toBe(
+      it('allows literal percent characters in appName, userId, and sessionId while staying inside root', () => {
+        expect(
+          getAppUserRoot({
+            rootDir: ROOT,
+            appName: 'org%2Fapp',
+            userId: 'team%2Fproject',
+          }),
+        ).toBe(path.join(ROOT, 'apps', 'org%2Fapp', 'users', 'team%2Fproject'));
+        expect(
+          getSessionArtifactsDir(`${ROOT}/apps/app/users/alice`, 'sess%2F1'),
+        ).toBe(
           path.join(
             ROOT,
+            'apps',
+            'app',
             'users',
             'alice',
             'sessions',
@@ -264,16 +295,16 @@ describe('FileArtifactService', () => {
 
     describe('assertSafeSegment - userId attacks', () => {
       it('blocks dot-dot-slash traversal in userId', () => {
-        expect(() => getUserRoot(ROOT, '../../etc')).toThrow('Invalid userId');
+        expect(() => userRoot('../../etc')).toThrow('Invalid userId');
       });
       it('blocks forward slash in userId', () => {
-        expect(() => getUserRoot(ROOT, 'a/b')).toThrow('Invalid userId');
+        expect(() => userRoot('a/b')).toThrow('Invalid userId');
       });
       it('blocks null byte in userId', () => {
-        expect(() => getUserRoot(ROOT, 'alice\x00')).toThrow('Invalid userId');
+        expect(() => userRoot('alice\x00')).toThrow('Invalid userId');
       });
       it('blocks empty string as userId', () => {
-        expect(() => getUserRoot(ROOT, '')).toThrow('Invalid userId');
+        expect(() => userRoot('')).toThrow('Invalid userId');
       });
     });
 
@@ -358,6 +389,11 @@ describe('FileArtifactService', () => {
       'C:secret.txt',
       'user:../secret.txt',
       'bad\x00name.txt',
+      '\\\\server\\share\\file.txt',
+      '//server/share/file.txt',
+      '\\rooted\\file.txt',
+      'C:/absolute/path.txt',
+      'user:/absolute/path.txt',
     ])(
       'rejects traversal or absolute filename %j with InputValidationError across all operations',
       async (filename) => {
@@ -388,6 +424,23 @@ describe('FileArtifactService', () => {
         );
       },
     );
+
+    it('rejects an absolute filename pointing inside the storage scope', async () => {
+      const service = new FileArtifactService(rootDir);
+      const inScopeAbsolute = path.join(
+        getAppUserRoot({rootDir, appName: 'app', userId: 'alice'}),
+        'artifacts',
+        'diagram.png',
+      );
+      await expect(
+        service.saveArtifact({
+          appName: 'app',
+          userId: 'alice',
+          filename: inScopeAbsolute,
+          artifact: {text: 'bad'},
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
 
     it('rejects non-string filenames with InputValidationError instead of swallowing', async () => {
       const service = new FileArtifactService(rootDir);
@@ -431,7 +484,7 @@ describe('FileArtifactService', () => {
         await fs.mkdir(root, {recursive: true});
         await fs.mkdir(outside, {recursive: true});
         const artifactsDir = getSessionArtifactsDir(
-          getUserRoot(root, key.userId),
+          getAppUserRoot({rootDir: root, ...key}),
           key.sessionId,
         );
         await fs.mkdir(artifactsDir, {recursive: true});
@@ -780,31 +833,58 @@ describe('FileArtifactService', () => {
         }
       });
 
-      it('lists and manages artifacts literally named versions and user:versions without treating scope root as an escape', async () => {
+      it('lists and manages legacy artifacts literally named versions and user:versions without treating scope root as an escape', async () => {
         const {base, root, outside, artifactsDir} = await createSandboxDirs();
         try {
           const service = new FileArtifactService(root);
+          const userArtifactsDir = path.join(
+            getAppUserRoot({rootDir: root, ...key}),
+            'artifacts',
+          );
 
           await service.saveArtifact({
             ...key,
             filename: 'report.txt',
             artifact: {text: 'report'},
           });
-          await service.saveArtifact({
-            ...key,
-            filename: 'versions',
-            artifact: {text: 'session-versions-content'},
-          });
-          await service.saveArtifact({
-            ...key,
-            filename: 'user:versions',
-            artifact: {text: 'user-versions-content'},
-          });
-          await service.saveArtifact({
-            ...key,
-            filename: 'versions/nested.txt',
-            artifact: {text: 'nested-under-versions'},
-          });
+
+          const seedLegacyArtifact = async (
+            scopeDir: string,
+            fileName: string,
+            text: string,
+          ) => {
+            const artifactDir = path.join(
+              scopeDir,
+              fileName.replace(/^user:/, ''),
+            );
+            const versionDir = path.join(artifactDir, 'versions', '0');
+            await fs.mkdir(versionDir, {recursive: true});
+            await fs.writeFile(
+              path.join(versionDir, path.basename(artifactDir)),
+              text,
+            );
+            await fs.writeFile(
+              path.join(versionDir, 'metadata.json'),
+              JSON.stringify({fileName, version: 0}),
+            );
+            return artifactDir;
+          };
+
+          await seedLegacyArtifact(
+            artifactsDir,
+            'versions',
+            'session-versions-content',
+          );
+          await seedLegacyArtifact(
+            userArtifactsDir,
+            'user:versions',
+            'user-versions-content',
+          );
+          await seedLegacyArtifact(
+            artifactsDir,
+            'versions/nested.txt',
+            'nested-under-versions',
+          );
 
           expect(await service.listArtifactKeys(key)).toEqual([
             'report.txt',
@@ -850,11 +930,47 @@ describe('FileArtifactService', () => {
           );
 
           await service.deleteArtifact({...key, filename: 'versions'});
+          expect(await service.listArtifactKeys(key)).toEqual([
+            'report.txt',
+            'user:versions',
+            'versions/nested.txt',
+          ]);
+          expect(
+            await service.loadArtifact({
+              ...key,
+              filename: 'versions/nested.txt',
+            }),
+          ).toEqual({text: 'nested-under-versions'});
+
+          await service.deleteArtifact({
+            ...key,
+            filename: 'versions/nested.txt',
+          });
           await service.deleteArtifact({...key, filename: 'user:versions'});
           expect(await service.listArtifactKeys(key)).toEqual(['report.txt']);
 
+          // A legacy record under a nested versions segment stays readable
+          // and deletable although saveArtifact now rejects that segment.
+          const legacyKey = {...key, filename: 'project/versions/readme.txt'};
+          const legacyDir = await seedLegacyArtifact(
+            artifactsDir,
+            legacyKey.filename,
+            'legacy',
+          );
+          expect(await service.loadArtifact(legacyKey)).toEqual({
+            text: 'legacy',
+          });
+          await service.deleteArtifact(legacyKey);
+          await expect(fs.access(legacyDir)).rejects.toThrow();
+
           // Out-of-root symlink at scopeRoot/versions must still reject.
           await fs.symlink(outside, path.join(artifactsDir, 'versions'));
+          await expect(
+            service.loadArtifact({...key, filename: 'versions'}),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.deleteArtifact({...key, filename: 'versions'}),
+          ).rejects.toThrow(InputValidationError);
           await expect(
             service.saveArtifact({
               ...key,
@@ -867,12 +983,17 @@ describe('FileArtifactService', () => {
         }
       });
 
-      it('rejects intra-root symlinks crossing user or session scope boundaries', async () => {
+      it('rejects intra-root symlinks crossing app, user, or session scope boundaries', async () => {
         const {base, root} = await createSandboxDirs();
         try {
           const service = new FileArtifactService(root);
           const aliceKey = {
             appName: 'app',
+            userId: 'alice',
+            sessionId: 'sess-1',
+          };
+          const otherAppKey = {
+            appName: 'other-app',
             userId: 'alice',
             sessionId: 'sess-1',
           };
@@ -905,28 +1026,52 @@ describe('FileArtifactService', () => {
 
           const aliceArtifactDir = path.join(
             getSessionArtifactsDir(
-              getUserRoot(root, aliceKey.userId),
+              getAppUserRoot({rootDir: root, ...aliceKey}),
               aliceKey.sessionId,
             ),
             'secret.txt',
           );
           const malloryOtherSessionArtifactDir = path.join(
             getSessionArtifactsDir(
-              getUserRoot(root, malloryOtherSessionKey.userId),
+              getAppUserRoot({rootDir: root, ...malloryOtherSessionKey}),
               malloryOtherSessionKey.sessionId,
             ),
             's1-secret.txt',
           );
           const malloryUserArtifactDir = path.join(
-            getUserRoot(root, mallorySessionKey.userId),
+            getAppUserRoot({rootDir: root, ...mallorySessionKey}),
             'artifacts',
             'profile.txt',
           );
           const malloryArtifactsDir = getSessionArtifactsDir(
-            getUserRoot(root, mallorySessionKey.userId),
+            getAppUserRoot({rootDir: root, ...mallorySessionKey}),
             mallorySessionKey.sessionId,
           );
           await fs.mkdir(malloryArtifactsDir, {recursive: true});
+
+          // Cross-app symlink: other-app/alice/sess-1/artifacts/stolen -> app/alice/sess-1/artifacts/secret.txt
+          const otherAppArtifactsDir = getSessionArtifactsDir(
+            getAppUserRoot({rootDir: root, ...otherAppKey}),
+            otherAppKey.sessionId,
+          );
+          await fs.mkdir(otherAppArtifactsDir, {recursive: true});
+          await fs.symlink(
+            aliceArtifactDir,
+            path.join(otherAppArtifactsDir, 'stolen'),
+          );
+          await expect(
+            service.loadArtifact({...otherAppKey, filename: 'stolen'}),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.saveArtifact({
+              ...otherAppKey,
+              filename: 'stolen',
+              artifact: {text: 'overwritten'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.deleteArtifact({...otherAppKey, filename: 'stolen'}),
+          ).rejects.toThrow(InputValidationError);
 
           // 1. Cross-user symlink: mallory/sess-2/artifacts/stolen -> alice/sess-1/artifacts/secret.txt
           await fs.symlink(
@@ -1027,14 +1172,14 @@ describe('FileArtifactService', () => {
             sessionId: 'sess-3',
           };
           const symlinkScopeSessionDir = path.join(
-            getUserRoot(root, symlinkScopeKey.userId),
+            getAppUserRoot({rootDir: root, ...symlinkScopeKey}),
             'sessions',
             symlinkScopeKey.sessionId,
           );
           await fs.mkdir(symlinkScopeSessionDir, {recursive: true});
           await fs.symlink(
             getSessionArtifactsDir(
-              getUserRoot(root, aliceKey.userId),
+              getAppUserRoot({rootDir: root, ...aliceKey}),
               aliceKey.sessionId,
             ),
             path.join(symlinkScopeSessionDir, 'artifacts'),
@@ -1134,7 +1279,7 @@ describe('FileArtifactService', () => {
         },
       );
 
-      it('overwrites tampered canonicalUri on fileData artifacts while preserving legacy fileUri-only metadata', async () => {
+      it('overwrites tampered canonicalUri on fileData artifacts and normalizes legacy fileUri-only metadata', async () => {
         const {base, root, artifactsDir} = await createSandboxDirs();
         try {
           const service = new FileArtifactService(root);
@@ -1184,7 +1329,8 @@ describe('FileArtifactService', () => {
           });
           expect(versionsMeta[0]?.canonicalUri).toBe(expectedUri);
 
-          // Legacy fileUri-only metadata without canonicalUri must not fabricate one.
+          // Hand-edited or legacy fileUri-only metadata without canonicalUri
+          // still derives canonicalUri from layout and strips internal fields.
           const legacyDir = path.join(
             artifactsDir,
             'legacy.pdf',
@@ -1196,21 +1342,37 @@ describe('FileArtifactService', () => {
             fileName: 'legacy.pdf',
             version: 0,
             fileUri: 'gs://bucket/legacy.pdf',
+            displayName: 'Legacy PDF',
           };
           await fs.writeFile(
             path.join(legacyDir, 'metadata.json'),
             JSON.stringify(legacyMeta),
             'utf-8',
           );
+          const expectedLegacyVersion = {
+            version: 0,
+            canonicalUri: pathToFileURL(
+              path.join(legacyDir, 'legacy.pdf'),
+            ).toString(),
+            customMetadata: {},
+          };
+          expect(
+            await service.loadArtifact({...key, filename: 'legacy.pdf'}),
+          ).toEqual({
+            fileData: {
+              fileUri: 'gs://bucket/legacy.pdf',
+              displayName: 'Legacy PDF',
+            },
+          });
           expect(
             await service.getArtifactVersion({...key, filename: 'legacy.pdf'}),
-          ).toEqual(legacyMeta);
+          ).toEqual(expectedLegacyVersion);
           expect(
             await service.listArtifactVersions({
               ...key,
               filename: 'legacy.pdf',
             }),
-          ).toEqual([legacyMeta]);
+          ).toEqual([expectedLegacyVersion]);
         } finally {
           await fs.rm(base, {recursive: true, force: true});
         }
@@ -1609,6 +1771,531 @@ describe('FileArtifactService', () => {
           sessionId: '',
         }),
       ).rejects.toBeInstanceOf(InputValidationError);
+    });
+
+    it('shares user-scoped versions across omitted sessionId and user:-prefixed session calls and allows session named user', async () => {
+      const service = new FileArtifactService(rootDir);
+      const user = {appName: 'test-app', userId: 'alice'};
+      const bare = {...user, filename: 'prefs.json'};
+      const prefixed = {
+        ...user,
+        sessionId: 'sess-1',
+        filename: 'user:prefs.json',
+      };
+
+      expect(
+        await service.saveArtifact({...bare, artifact: {text: '{"step":0}'}}),
+      ).toBe(0);
+      expect(
+        await service.saveArtifact({
+          ...prefixed,
+          artifact: {text: '{"step":1}'},
+        }),
+      ).toBe(1);
+      expect(await service.listVersions(bare)).toEqual([0, 1]);
+      expect(await service.loadArtifact(prefixed)).toEqual({
+        text: '{"step":1}',
+      });
+
+      await service.deleteArtifact(prefixed);
+      expect(await service.loadArtifact(bare)).toBeUndefined();
+
+      const sessionNamedUser = {
+        ...user,
+        sessionId: 'user',
+        filename: 'session-note.txt',
+      };
+      await service.saveArtifact({
+        ...sessionNamedUser,
+        artifact: {text: 'in-session-named-user'},
+      });
+      expect(await service.loadArtifact(sessionNamedUser)).toEqual({
+        text: 'in-session-named-user',
+      });
+      expect(await service.listArtifactKeys(user)).toEqual([]);
+    });
+  });
+
+  describe('app-scoped storage, metadata, staging, and deletion', () => {
+    const scope = {appName: 'app', userId: 'user', sessionId: 'session'};
+
+    function sessionVersionsDir(filename: string): string {
+      return path.join(
+        getSessionArtifactsDir(
+          getAppUserRoot({rootDir, appName: 'app', userId: 'user'}),
+          'session',
+        ),
+        filename,
+        'versions',
+      );
+    }
+
+    async function expectNoArtifact(
+      service: FileArtifactService,
+      request: LoadArtifactRequest,
+    ): Promise<void> {
+      expect(await service.loadArtifact(request)).toBeUndefined();
+      expect(await service.listArtifactKeys(request)).toEqual([]);
+      expect(await service.listVersions(request)).toEqual([]);
+      expect(await service.listArtifactVersions(request)).toEqual([]);
+      expect(await service.getArtifactVersion(request)).toBeUndefined();
+    }
+
+    it('writes compact single-line camelCase metadata and serves layout-derived canonicalUri and saved createTime to a reopened service', async () => {
+      const fixedTimeMs = Date.UTC(2025, 0, 1, 12, 0, 0);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(fixedTimeMs);
+        const request = {...scope, filename: 'docs/report.txt'};
+        const payload = Buffer.from('binary-content', 'utf-8');
+        const artifact: Part = {
+          inlineData: {
+            data: payload.toString('base64'),
+            mimeType: 'application/octet-stream',
+            displayName: 'Quarterly Report',
+          },
+        };
+        await new FileArtifactService(rootDir).saveArtifact({
+          ...request,
+          artifact,
+        });
+
+        const versionDir = path.join(
+          sessionVersionsDir('docs/report.txt'),
+          '0',
+        );
+        const canonicalUri = pathToFileURL(
+          path.join(versionDir, 'report.txt'),
+        ).toString();
+        const rawMetadata = await fs.readFile(
+          path.join(versionDir, 'metadata.json'),
+          'utf-8',
+        );
+        expect(rawMetadata).not.toContain('\n');
+        expect(JSON.parse(rawMetadata)).toEqual({
+          fileName: 'docs/report.txt',
+          mimeType: 'application/octet-stream',
+          canonicalUri,
+          version: 0,
+          createTime: fixedTimeMs,
+          customMetadata: {},
+          displayName: 'Quarterly Report',
+        });
+        expect(await fs.readFile(fileURLToPath(canonicalUri))).toEqual(payload);
+
+        vi.setSystemTime(fixedTimeMs + 60_000);
+        const reopened = new FileArtifactService(rootDir);
+        const expectedVersion = {
+          version: 0,
+          canonicalUri,
+          mimeType: 'application/octet-stream',
+          createTime: fixedTimeMs,
+          customMetadata: {},
+        };
+        expect(await reopened.listArtifactVersions(request)).toEqual([
+          expectedVersion,
+        ]);
+        expect(
+          await reopened.getArtifactVersion({...request, version: 0}),
+        ).toEqual(expectedVersion);
+        expect(await reopened.getArtifactVersion(request)).toEqual(
+          expectedVersion,
+        );
+        expect(await reopened.loadArtifact(request)).toEqual(artifact);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('preserves displayName on external fileData artifacts', async () => {
+      const service = new FileArtifactService(rootDir);
+      const request = {...scope, filename: 'annual.pdf'};
+      const artifact: Part = {
+        fileData: {
+          fileUri: 'gs://bucket/report.pdf',
+          mimeType: 'application/pdf',
+          displayName: 'Annual Report',
+        },
+      };
+
+      await service.saveArtifact({...request, artifact});
+
+      expect(await service.loadArtifact(request)).toEqual(artifact);
+    });
+
+    it.each<[filename: string, sessionId: string | undefined]>([
+      ['report.txt', 'session'],
+      ['user:profile.txt', undefined],
+    ])(
+      'isolates %s across apps for all artifact operations',
+      async (filename, sessionId) => {
+        const service = new FileArtifactService(rootDir);
+        const appA = {appName: 'app-a', userId: 'user', sessionId, filename};
+        const appB = {...appA, appName: 'app-b'};
+
+        await service.saveArtifact({...appA, artifact: {text: 'secret-a'}});
+        await expectNoArtifact(service, appB);
+
+        expect(
+          await service.saveArtifact({...appB, artifact: {text: 'secret-b'}}),
+        ).toBe(0);
+        await service.deleteArtifact(appB);
+        await expectNoArtifact(service, appB);
+        expect(await service.loadArtifact(appA)).toEqual({text: 'secret-a'});
+      },
+    );
+
+    it('never reads, reuses, or deletes legacy unscoped root/users trees', async () => {
+      const legacyVersionsDir = path.join(
+        rootDir,
+        'users',
+        'user',
+        'sessions',
+        'session',
+        'artifacts',
+        'report.txt',
+        'versions',
+      );
+      for (const version of [0, 1]) {
+        const versionDir = path.join(legacyVersionsDir, version.toString());
+        await fs.mkdir(versionDir, {recursive: true});
+        await fs.writeFile(path.join(versionDir, 'report.txt'), 'legacy');
+        await fs.writeFile(
+          path.join(versionDir, 'metadata.json'),
+          JSON.stringify({fileName: 'report.txt', version}),
+        );
+      }
+      const service = new FileArtifactService(rootDir);
+      const request = {...scope, filename: 'report.txt'};
+
+      await expectNoArtifact(service, request);
+      expect(
+        await service.saveArtifact({...request, artifact: {text: 'current'}}),
+      ).toBe(0);
+      await service.deleteArtifact(request);
+      await expectNoArtifact(service, request);
+      expect((await fs.readdir(legacyVersionsDir)).sort()).toEqual(['0', '1']);
+    });
+
+    it.each(['../evil', 'a/b', 'a\\b', '', 'app\x00'])(
+      'rejects invalid appName %j with InputValidationError across all operations',
+      async (appName) => {
+        const service = new FileArtifactService(rootDir);
+        const request = {...scope, appName, filename: 'note.txt'};
+
+        for (const operation of [
+          () => service.saveArtifact({...request, artifact: {text: 'bad'}}),
+          () => service.loadArtifact(request),
+          () => service.listArtifactKeys(request),
+          () => service.deleteArtifact(request),
+          () => service.listVersions(request),
+          () => service.listArtifactVersions(request),
+          () => service.getArtifactVersion(request),
+        ]) {
+          const failure = operation();
+          await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+          await expect(failure).rejects.toThrow('Invalid appName');
+        }
+        expect(await fs.readdir(rootDir)).toEqual([]);
+      },
+    );
+
+    it('reserves distinct versions for concurrent saves without overwriting any payload', async () => {
+      const service = new FileArtifactService(rootDir);
+      const request = {...scope, filename: 'report.txt'};
+      const texts = ['first', 'second', 'third', 'fourth'];
+
+      const versions = await Promise.all(
+        texts.map((text) =>
+          service.saveArtifact({...request, artifact: {text}}),
+        ),
+      );
+
+      expect([...versions].sort()).toEqual([0, 1, 2, 3]);
+      const loaded = await Promise.all(
+        versions.map((version) => service.loadArtifact({...request, version})),
+      );
+      expect(loaded).toEqual(texts.map((text) => ({text})));
+      expect(
+        (await fs.readdir(sessionVersionsDir('report.txt'))).sort(),
+      ).toEqual(['0', '1', '2', '3']);
+    });
+
+    it('discards staging directory when customMetadata serialization fails and keeps prior versions intact', async () => {
+      const service = new FileArtifactService(rootDir);
+      const request = {...scope, filename: 'report.txt'};
+      await service.saveArtifact({...request, artifact: {text: 'v0'}});
+
+      const circular: Record<string, unknown> = {};
+      circular['loop'] = circular;
+
+      await expect(
+        service.saveArtifact({
+          ...request,
+          artifact: {text: 'poison'},
+          customMetadata: circular,
+        }),
+      ).rejects.toThrow(TypeError);
+
+      expect(await service.listVersions(request)).toEqual([0]);
+      expect(await service.loadArtifact(request)).toEqual({text: 'v0'});
+      expect(await fs.readdir(sessionVersionsDir('report.txt'))).toEqual(['0']);
+    });
+
+    it('skips an abandoned .0.pending reservation and keeps it on disk', async () => {
+      const service = new FileArtifactService(rootDir);
+      const request = {...scope, filename: 'report.txt'};
+      const versionsDir = sessionVersionsDir('report.txt');
+      await fs.mkdir(path.join(versionsDir, '.0.pending'), {recursive: true});
+
+      expect(await service.listArtifactKeys(scope)).toEqual([]);
+      expect(
+        await service.saveArtifact({...request, artifact: {text: 'complete'}}),
+      ).toBe(1);
+
+      expect(await service.listVersions(request)).toEqual([1]);
+      expect((await fs.readdir(versionsDir)).sort()).toEqual([
+        '.0.pending',
+        '1',
+      ]);
+    });
+
+    it('ignores non-numeric and zero-padded directories inside versions/', async () => {
+      const service = new FileArtifactService(rootDir);
+      const request = {...scope, filename: 'doc.txt'};
+      await service.saveArtifact({...request, artifact: {text: 'v0'}});
+
+      for (const name of ['0foo', '-1', '.1.pending', '00', '01']) {
+        await fs.mkdir(path.join(sessionVersionsDir('doc.txt'), name));
+      }
+
+      expect(await service.listVersions(request)).toEqual([0]);
+    });
+
+    it('rejects saving when the next version exceeds Number.MAX_SAFE_INTEGER', async () => {
+      const service = new FileArtifactService(rootDir);
+      const maxVersion = String(Number.MAX_SAFE_INTEGER);
+      const versionsDir = sessionVersionsDir('max-version.txt');
+      await fs.mkdir(path.join(versionsDir, maxVersion), {recursive: true});
+
+      await expect(
+        service.saveArtifact({
+          ...scope,
+          filename: 'max-version.txt',
+          artifact: {text: 'overflow'},
+        }),
+      ).rejects.toThrow(RangeError);
+      expect(await fs.readdir(versionsDir)).toEqual([maxVersion]);
+
+      const pendingVersionsDir = sessionVersionsDir('max-pending.txt');
+      const prevVersion = String(Number.MAX_SAFE_INTEGER - 1);
+      const pendingMax = `.${maxVersion}.pending`;
+      await fs.mkdir(path.join(pendingVersionsDir, prevVersion), {
+        recursive: true,
+      });
+      await fs.mkdir(path.join(pendingVersionsDir, pendingMax), {
+        recursive: true,
+      });
+
+      await expect(
+        service.saveArtifact({
+          ...scope,
+          filename: 'max-pending.txt',
+          artifact: {text: 'overflow'},
+        }),
+      ).rejects.toThrow(RangeError);
+      expect((await fs.readdir(pendingVersionsDir)).sort()).toEqual([
+        pendingMax,
+        prevVersion,
+      ]);
+    });
+
+    it('deletes only versions/ under concurrent deletes so nested artifacts remain intact and prunes empty parents without removing scopeRoot', async () => {
+      const service = new FileArtifactService(rootDir);
+      for (const filename of ['doc', 'doc/nested', 'lone/deep/item.txt']) {
+        await service.saveArtifact({
+          ...scope,
+          filename,
+          artifact: {text: filename},
+        });
+      }
+
+      await Promise.all([
+        service.deleteArtifact({...scope, filename: 'doc'}),
+        new FileArtifactService(rootDir).deleteArtifact({
+          ...scope,
+          filename: 'doc',
+        }),
+      ]);
+      expect(
+        await service.loadArtifact({...scope, filename: 'doc'}),
+      ).toBeUndefined();
+      expect(
+        await service.loadArtifact({...scope, filename: 'doc/nested'}),
+      ).toEqual({text: 'doc/nested'});
+      expect(await service.listArtifactKeys(scope)).toEqual([
+        'doc/nested',
+        'lone/deep/item.txt',
+      ]);
+
+      await service.deleteArtifact({...scope, filename: 'lone/deep/item.txt'});
+      const scopeRoot = path.dirname(path.dirname(sessionVersionsDir('doc')));
+      expect(await fs.readdir(scopeRoot)).toEqual(['doc']);
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'propagates permission errors during deleteArtifact and keeps the artifact readable',
+      async () => {
+        const service = new FileArtifactService(rootDir);
+        const request = {...scope, filename: 'doc'};
+        await service.saveArtifact({...request, artifact: {text: 'saved'}});
+
+        const versionDir = path.join(sessionVersionsDir('doc'), '0');
+        await fs.chmod(versionDir, 0o500);
+        try {
+          await expect(service.deleteArtifact(request)).rejects.toThrow(
+            expect.objectContaining({code: 'EACCES'}),
+          );
+        } finally {
+          await fs.chmod(versionDir, 0o700);
+        }
+
+        expect(await service.loadArtifact(request)).toEqual({text: 'saved'});
+      },
+    );
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'skips unreadable versions in listArtifactVersions and still rethrows sibling InputValidationError',
+      async () => {
+        const service = new FileArtifactService(rootDir);
+        const request = {...scope, filename: 'doc.txt'};
+        await service.saveArtifact({...request, artifact: {text: 'v0'}});
+        await service.saveArtifact({...request, artifact: {text: 'v1'}});
+
+        const version0Dir = path.join(sessionVersionsDir('doc.txt'), '0');
+        const version1Dir = path.join(sessionVersionsDir('doc.txt'), '1');
+        await fs.chmod(version0Dir, 0o600);
+        try {
+          const versions = await service.listArtifactVersions(request);
+          expect(versions).toHaveLength(1);
+          expect(versions[0]?.version).toBe(1);
+
+          const v1MetadataPath = path.join(version1Dir, 'metadata.json');
+          await fs.unlink(v1MetadataPath);
+          await fs.symlink(path.join(version1Dir, 'doc.txt'), v1MetadataPath);
+          await expect(service.listArtifactVersions(request)).rejects.toThrow(
+            InputValidationError,
+          );
+        } finally {
+          await fs.chmod(version0Dir, 0o700);
+        }
+      },
+    );
+
+    it.each<[filename: string, sessionId: string | undefined]>([
+      ['versions', 'session'],
+      ['user:versions', 'session'],
+      ['versions/report.txt', 'session'],
+      ['nested/VeRsIoNs/report.txt', 'session'],
+      ['nested/report.txt/versions', 'session'],
+      ['nested\\versions\\report.txt', 'session'],
+      ['user:shared/versions/report.txt', 'session'],
+      ['shared/versions/report.txt', undefined],
+      ['docs/versions./v2.md', 'session'],
+      ['docs/versions /v2.md', 'session'],
+      ['private-sentinel/versions/report.txt', 'session'],
+    ])(
+      'rejects reserved versions path %j before writing any files',
+      async (filename, sessionId) => {
+        const service = new FileArtifactService(rootDir);
+        const failure = service.saveArtifact({
+          ...scope,
+          sessionId,
+          filename,
+          artifact: {text: 'payload'},
+        });
+
+        await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(failure).rejects.toThrow("reserved 'versions'");
+        await expect(failure).rejects.not.toThrow('private-sentinel');
+        expect(await fs.readdir(rootDir)).toEqual([]);
+      },
+    );
+
+    it.each([
+      'nested/releases/report.txt',
+      'nested/versions.txt',
+      'reversions/file',
+    ])(
+      'allows non-reserved path %s even when rootDir, appName, userId, and sessionId are named versions',
+      async (filename) => {
+        const service = new FileArtifactService(path.join(rootDir, 'versions'));
+        const request = {
+          appName: 'versions',
+          userId: 'versions',
+          sessionId: 'versions',
+          filename,
+        };
+
+        expect(
+          await service.saveArtifact({...request, artifact: {text: 'payload'}}),
+        ).toBe(0);
+        expect(await service.loadArtifact(request)).toEqual({text: 'payload'});
+      },
+    );
+
+    it.each<[filename: string, text: string]>([
+      ['report.txt', '\u00e9\r\n\u4e16\u754c\rthird\n'],
+      ['user:export.csv', '\uFEFFcol1,col2\n1,2\n'],
+    ])(
+      'preserves exact UTF-8 bytes, BOM, and line endings on disk for %s',
+      async (filename, text) => {
+        const service = new FileArtifactService(rootDir);
+        const request = {...scope, filename};
+
+        await service.saveArtifact({...request, artifact: {text}});
+
+        const metadata = await service.getArtifactVersion(request);
+        const payloadPath = fileURLToPath(metadata?.canonicalUri ?? '');
+        expect(await fs.readFile(payloadPath)).toEqual(
+          Buffer.from(text, 'utf-8'),
+        );
+        expect(await service.loadArtifact(request)).toEqual({text});
+      },
+    );
+
+    it('lists keys and returns undefined on load when metadata.json is a directory or malformed', async () => {
+      const service = new FileArtifactService(rootDir);
+      await fs.mkdir(
+        path.join(sessionVersionsDir('shadowed'), '0', 'metadata.json'),
+        {recursive: true},
+      );
+      expect(await service.listArtifactKeys(scope)).toEqual(['shadowed']);
+
+      const request = {...scope, filename: 'blob.bin'};
+      await service.saveArtifact({
+        ...request,
+        artifact: {
+          inlineData: {
+            data: Buffer.from([0xff]).toString('base64'),
+            mimeType: 'application/octet-stream',
+          },
+        },
+      });
+      const metadataPath = path.join(
+        sessionVersionsDir('blob.bin'),
+        '0',
+        'metadata.json',
+      );
+      for (const badBytes of [Buffer.from([0xff]), Buffer.from('{', 'utf-8')]) {
+        await fs.writeFile(metadataPath, badBytes);
+
+        expect(await service.listArtifactKeys(scope)).toEqual([
+          'blob.bin',
+          'shadowed',
+        ]);
+        expect(await service.loadArtifact(request)).toBeUndefined();
+      }
     });
   });
 });

@@ -156,6 +156,11 @@ export interface RunConfig {
   a2aMetadata?: Record<string, unknown>;
 
   /**
+   * Custom metadata for the current invocation.
+   */
+  customMetadata?: Record<string, unknown>;
+
+  /**
    * If true, a `requireConfirmation` gate may be answered by a message that
    * arrived over A2A.
    *

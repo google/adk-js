@@ -5,11 +5,17 @@
  */
 
 import {
+  Context,
+  createSession,
   IntentMismatchError,
-  ToolConfirmation,
+  InvocationContext,
   isIntentMismatchError,
+  LlmAgent,
+  PluginManager,
+  ToolConfirmation,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {evaluateToolConfirmation} from '../../src/tools/tool_confirmation.js';
 
 describe('ToolConfirmation', () => {
   it('stores all provided fields', () => {
@@ -95,5 +101,58 @@ describe('IntentMismatchError', () => {
   it('does not match an unrelated error or a non-error', () => {
     expect(isIntentMismatchError(new Error('nope'))).toBe(false);
     expect(isIntentMismatchError('IntentMismatchError')).toBe(false);
+  });
+});
+
+describe('evaluateToolConfirmation', () => {
+  it('pauses when unconfirmed, rejects when denied, and passes through when approved', () => {
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-confirm',
+      agent: new LlmAgent({name: 'confirmAgent'}),
+      session: createSession({id: 'sess-confirm', appName: 'app'}),
+      pluginManager: new PluginManager(),
+    });
+    const pendingContext = new Context({
+      invocationContext,
+      functionCallId: 'fc-confirm',
+    });
+
+    expect(
+      evaluateToolConfirmation({
+        toolName: 'deleteItem',
+        toolContext: pendingContext,
+      }),
+    ).toEqual({
+      error: 'This tool call requires confirmation, please approve or reject.',
+    });
+    expect(pendingContext.actions.skipSummarization).toBe(true);
+    expect(
+      pendingContext.actions.requestedToolConfirmations['fc-confirm']?.hint,
+    ).toBe(
+      'Please approve or reject the tool call deleteItem() by responding ' +
+        'with a FunctionResponse with an expected ToolConfirmation payload.',
+    );
+
+    expect(
+      evaluateToolConfirmation({
+        toolName: 'deleteItem',
+        toolContext: new Context({
+          invocationContext,
+          functionCallId: 'fc-confirm',
+          toolConfirmation: new ToolConfirmation({confirmed: false}),
+        }),
+      }),
+    ).toEqual({error: 'This tool call is rejected.'});
+
+    expect(
+      evaluateToolConfirmation({
+        toolName: 'deleteItem',
+        toolContext: new Context({
+          invocationContext,
+          functionCallId: 'fc-confirm',
+          toolConfirmation: new ToolConfirmation({confirmed: true}),
+        }),
+      }),
+    ).toBeUndefined();
   });
 });

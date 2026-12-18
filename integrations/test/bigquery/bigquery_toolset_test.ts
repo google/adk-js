@@ -62,9 +62,11 @@ const ALL_TOOL_NAMES = [
   'get_dataset_info',
   'list_table_ids',
   'get_table_info',
+  'get_job_info',
   'execute_sql',
   'forecast',
   'analyze_contribution',
+  'detect_anomalies',
   'ask_data_insights',
 ];
 
@@ -73,6 +75,16 @@ function createCredentialsConfig(): BigQueryCredentialsConfig {
     clientId: 'abc',
     clientSecret: 'def',
   });
+}
+
+function mockProtectedSessionDryRun(sessionId: string) {
+  return vi
+    .spyOn(BigQueryClient.prototype, 'dryRun')
+    .mockImplementation(async (opts) => ({
+      statementType: opts.createSession ? 'SELECT' : 'CREATE_MODEL',
+      ...(opts.createSession ? {sessionInfo: {sessionId}} : {}),
+      destinationTable: {datasetId: '_anonymous_dataset'},
+    }));
 }
 
 describe('BigQueryToolset', () => {
@@ -93,13 +105,13 @@ describe('BigQueryToolset', () => {
     expect(toolset.toolConfig.writeMode).toBe(WriteMode.BLOCKED);
   });
 
-  it('exposes all eight BigQuery tools by default', async () => {
+  it('exposes all ten BigQuery tools by default', async () => {
     const toolset = new BigQueryToolset({
       credentialsConfig: createCredentialsConfig(),
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(8);
+    expect(tools).toHaveLength(10);
     expect(
       tools.every(
         (tool) =>
@@ -126,7 +138,7 @@ describe('BigQueryToolset', () => {
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(8);
+    expect(tools).toHaveLength(10);
     for (const tool of tools) {
       expect(isGoogleTool(tool)).toBe(true);
       expect(isBigQueryTool(tool)).toBe(true);
@@ -140,9 +152,11 @@ describe('BigQueryToolset', () => {
   it.each([
     {selectedTools: ['list_dataset_ids', 'get_dataset_info']},
     {selectedTools: ['list_table_ids', 'get_table_info']},
+    {selectedTools: ['get_job_info']},
     {selectedTools: ['execute_sql']},
     {selectedTools: ['forecast']},
     {selectedTools: ['analyze_contribution']},
+    {selectedTools: ['detect_anomalies']},
     {selectedTools: ['ask_data_insights']},
   ])(
     'exposes only the tools named in toolFilter $selectedTools',
@@ -356,6 +370,7 @@ describe('BigQueryToolset', () => {
       query: 'SELECT id FROM tbl',
       projectId: 'my-project',
       maxResults: 2,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(sqlResult).toEqual({
       status: 'SUCCESS',
@@ -510,6 +525,7 @@ describe('BigQueryToolset', () => {
     expect(dryRunSpy).toHaveBeenCalledWith({
       query: 'SELECT COUNT(*) FROM my_dataset.my_table',
       projectId: 'my-project',
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).toHaveBeenCalledOnce();
   });
@@ -558,17 +574,20 @@ describe('BigQueryToolset', () => {
       query: 'SELECT 1',
       projectId: 'my-project',
       createSession: true,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
       query: 'CREATE TEMP TABLE my_table AS SELECT 1',
       projectId: 'my-project',
       connectionProperties: [{key: 'session_id', value: 'toolset-bq-session'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
     expect(querySpy).toHaveBeenCalledWith({
       query: 'CREATE TEMP TABLE my_table AS SELECT 1',
       projectId: 'my-project',
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'toolset-bq-session'}],
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 
@@ -601,6 +620,7 @@ describe('BigQueryToolset', () => {
       query: 'CREATE TABLE my_dataset.new_table AS SELECT 1',
       projectId: 'my-project',
       maxResults: 50,
+      labels: {'adk-bigquery-tool': 'execute_sql'},
     });
   });
 
@@ -802,21 +822,7 @@ describe('BigQueryToolset', () => {
   });
 
   it('declares analyze_contribution parameters and executes analyze_contribution through BigQueryToolset', async () => {
-    const dryRunSpy = vi
-      .spyOn(BigQueryClient.prototype, 'dryRun')
-      .mockImplementation(async (opts) => {
-        if (opts.createSession) {
-          return {
-            statementType: 'SELECT',
-            sessionInfo: {sessionId: 'toolset-contrib-session'},
-            destinationTable: {datasetId: '_anonymous_dataset'},
-          };
-        }
-        return {
-          statementType: 'CREATE_MODEL',
-          destinationTable: {datasetId: '_anonymous_dataset'},
-        };
-      });
+    const dryRunSpy = mockProtectedSessionDryRun('toolset-contrib-session');
     const insightRows = [{store_id: 'S1', difference: 20}];
     const querySpy = vi
       .spyOn(BigQueryClient.prototype, 'query')
@@ -903,6 +909,7 @@ describe('BigQueryToolset', () => {
       connectionProperties: [
         {key: 'session_id', value: 'toolset-contrib-session'},
       ],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
     });
     expect(querySpy).toHaveBeenNthCalledWith(2, {
       query: expect.stringContaining(
@@ -912,6 +919,92 @@ describe('BigQueryToolset', () => {
       maxResults: 50,
       connectionProperties: [
         {key: 'session_id', value: 'toolset-contrib-session'},
+      ],
+      labels: {'adk-bigquery-tool': 'analyze_contribution'},
+    });
+  });
+
+  it('declares get_job_info and executes through BigQueryToolset', async () => {
+    const meta = {kind: 'bigquery#job', id: 'p:US.bquxjob_123'};
+    const spy = vi
+      .spyOn(BigQueryClient.prototype, 'getJob')
+      .mockImplementation(async function (this: BigQueryClient, ref) {
+        expect(this.location).toBe('US');
+        expect(this.userAgent).toBe(`${BIGQUERY_USER_AGENT} job get_job_info`);
+        expect(ref).toEqual({projectId: 'p', jobId: 'bquxjob_123'});
+        return meta;
+      });
+    const [tool] = await new BigQueryToolset({
+      toolFilter: ['get_job_info'],
+      toolConfig: {applicationName: 'job', location: 'US'},
+    }).getTools();
+    expect(tool?._getDeclaration()?.parameters?.required).toEqual([
+      'project_id',
+      'job_id',
+    ]);
+    const res = await tool?.runAsync({
+      args: {project_id: 'p', job_id: 'bquxjob_123'},
+      toolContext: createRealContext(),
+    });
+    expect(res).toEqual(meta);
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
+  it('declares detect_anomalies and executes through BigQueryToolset', async () => {
+    const dryRunSpy = mockProtectedSessionDryRun('toolset-anomaly-session');
+    const rows = [{ts_timestamp: '2025-01-01', is_anomaly: true}];
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(rows);
+    const [blocked] = await new BigQueryToolset({
+      toolFilter: ['detect_anomalies'],
+    }).getTools();
+    const decl = blocked?._getDeclaration();
+    expect(decl?.name).toBe('detect_anomalies');
+    expect(decl?.parameters?.required).toEqual([
+      'project_id',
+      'history_data',
+      'times_series_timestamp_col',
+      'times_series_data_col',
+    ]);
+    const p = decl?.parameters?.properties ?? {};
+    expect([
+      p['horizon']?.type,
+      p['target_data']?.type,
+      p['times_series_id_cols']?.type,
+      p['anomaly_prob_threshold']?.type,
+    ]).toEqual([Type.INTEGER, Type.STRING, Type.ARRAY, Type.NUMBER]);
+    const args = {
+      project_id: 'p',
+      history_data: 'ds.h',
+      times_series_timestamp_col: 'ts',
+      times_series_data_col: 'val',
+    };
+    const ctx = createRealContext({sessionId: 'bq-toolset-anomaly'});
+    expect(await blocked?.runAsync({args, toolContext: ctx})).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringContaining(
+        'anomaly detection is not allowed',
+      ),
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+
+    const [tool] = await new BigQueryToolset({
+      toolFilter: ['detect_anomalies'],
+      toolConfig: {writeMode: WriteMode.PROTECTED},
+    }).getTools();
+    const ok = await tool?.runAsync({
+      args: {...args, target_data: 'ds.t'},
+      toolContext: ctx,
+    });
+    expect(ok).toEqual({status: 'SUCCESS', rows});
+    expect(querySpy.mock.calls[1]?.[0]).toMatchObject({
+      query: expect.stringContaining(
+        'ML.DETECT_ANOMALIES(MODEL detect_anomalies_model_',
+      ),
+      connectionProperties: [
+        {key: 'session_id', value: 'toolset-anomaly-session'},
       ],
     });
   });

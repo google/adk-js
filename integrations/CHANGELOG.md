@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.7.0](https://github.com/google/adk-js/compare/integrations-v2.6.0...integrations-v2.7.0) (2026-12-18)
+
+
+### Features
+
+* **integrations:** add BigQuery maximumBytesBilled config and job labels ([#1650](https://github.com/google/adk-js/issues/1650)) ([31929d7](https://github.com/google/adk-js/commit/31929d70795a8f03c2419e47f784d1ee791af06d))
+* **integrations:** add get_job_info and detect_anomalies tools ([#1638](https://github.com/google/adk-js/issues/1638)) ([c66d157](https://github.com/google/adk-js/commit/c66d157715e999cc3be7886013d7376ccc6d59af))
+* **models:** add 429 guidance, Anthropic content extraction, and live logging ([#1659](https://github.com/google/adk-js/issues/1659)) ([550ea4c](https://github.com/google/adk-js/commit/550ea4cea7fdc8973f15dbc291bd370fa25a58fd))
+* **plugins:** forward BigQuery analytics close timeout and require AGENT_STARTING in eval views ([#1663](https://github.com/google/adk-js/issues/1663)) ([82f8ebb](https://github.com/google/adk-js/commit/82f8ebba08320b5ddc0c812f5d2d355b148bc3ab))
+
+
+### Bug Fixes
+
+* eliminate Windows NTFS fs.rm and Date.now races ([#1678](https://github.com/google/adk-js/issues/1678)) ([91d87e8](https://github.com/google/adk-js/commit/91d87e8c95c99f91978228609953b89bd638a856))
+* **integrations:** harden BigQuery, Spanner, and Bigtable resource and model validation ([#1606](https://github.com/google/adk-js/issues/1606)) ([5e2ecd0](https://github.com/google/adk-js/commit/5e2ecd0d287022092804e287acc82775a9b29d20))
+* **telemetry:** move @opentelemetry/api to peerDependencies and warn on missing TracerProvider ([#1676](https://github.com/google/adk-js/issues/1676)) ([bf99b44](https://github.com/google/adk-js/commit/bf99b440348ddbfb33bc8708fbbae22f361ca17e))
+* **tools:** align Gemini 1.x error wording and add tool schema and CrewAI tests ([#1636](https://github.com/google/adk-js/issues/1636)) ([a36e2bb](https://github.com/google/adk-js/commit/a36e2bb3ff35394cc829e3a29e393c19a3c046f1))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.6.0 to ^2.7.0
+
 ## [2.6.0](https://github.com/google/adk-js/compare/integrations-v2.5.0...integrations-v2.6.0) (2026-12-10)
 
 

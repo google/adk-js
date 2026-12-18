@@ -14,9 +14,9 @@ import {getGoogleLlmVariant, GoogleLLMVariant} from './variant_utils.js';
  * time as tools, which is strictly more reliable than the prompt-based
  * `set_model_response` workaround.
  *
- * Early Access Program model names encode no numeric version, so this returns
- * `false` for them even on Vertex AI, where they do support the capability.
- * That under-reporting is a known gap.
+ * Unnumbered current Gemini model names (such as `gemini-flash-latest` and
+ * early-access names) also return `true` on Vertex AI, while legacy
+ * pre-Gemini-3 unnumbered names remain excluded via {@link isGemini2OrAbove}.
  *
  * @param model A simple or path-based model name, or a `BaseLlm` instance.
  * @return True if the model supports an output schema alongside tools.

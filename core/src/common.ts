@@ -77,6 +77,7 @@ export type {
 export {
   LlmAgent as Agent,
   LlmAgent,
+  isInstructionProviderObject,
   isLlmAgent,
   validateGenerateContentConfig,
 } from './agents/llm_agent.js';
@@ -86,12 +87,17 @@ export type {
   BeforeModelCallback,
   BeforeToolCallback,
   InstructionProvider,
+  InstructionProviderObject,
   LlmAgentConfig,
   LlmAgentSchema,
+  OnModelErrorCallback,
+  OnToolErrorCallback,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
+  SingleOnModelErrorCallback,
+  SingleOnToolErrorCallback,
   ToolUnion,
 } from './agents/llm_agent.js';
 export {
@@ -253,6 +259,10 @@ export {BaseEnvironment} from './environment/base_environment.js';
 export type {ExecutionResult} from './environment/base_environment.js';
 export {AlreadyExistsError} from './errors/already_exists_error.js';
 export {InputValidationError} from './errors/input_validation_error.js';
+export {
+  InvocationNotFoundError,
+  isInvocationNotFoundError,
+} from './errors/invocation_not_found_error.js';
 export {NotFoundError} from './errors/not_found_error.js';
 export {SessionNotFoundError} from './errors/session_not_found_error.js';
 export {
@@ -403,8 +413,16 @@ export type {
 export {GlobalInstructionPlugin} from './plugins/global_instruction_plugin.js';
 export {LoggingPlugin} from './plugins/logging_plugin.js';
 export type {LoggingPluginOptions} from './plugins/logging_plugin.js';
+export {MultimodalToolResultsPlugin} from './plugins/multimodal_tool_results_plugin.js';
+export type {
+  MultimodalToolResultsPluginOptions,
+  MultimodalToolResultsRetention,
+} from './plugins/multimodal_tool_results_plugin.js';
 export {PluginManager} from './plugins/plugin_manager.js';
-export type {PluginCallbackName} from './plugins/plugin_manager.js';
+export type {
+  PluginCallbackName,
+  PluginManagerOptions,
+} from './plugins/plugin_manager.js';
 export {
   ADK_HANDLE_MODEL_ERROR_TOOL_NAME,
   RESERVED_TOOL_CALL_ERROR_TYPE,
@@ -444,7 +462,11 @@ export {
   isRoutableLlmAgent,
   isRunner,
 } from './runner/runner.js';
-export type {RunnerConfig} from './runner/runner.js';
+export type {
+  RewindAsyncParams,
+  RunDebugOptions,
+  RunnerConfig,
+} from './runner/runner.js';
 export {BaseSessionService} from './sessions/base_session_service.js';
 export type {
   AppendEventRequest,
@@ -590,6 +612,16 @@ export {
 export {LOAD_MEMORY, LoadMemoryTool} from './tools/load_memory_tool.js';
 export {LongRunningFunctionTool} from './tools/long_running_tool.js';
 export {
+  ModelConsultContextConfig,
+  ModelConsultTool,
+  isModelConsultContextConfig,
+} from './tools/model_consult/index.js';
+export type {
+  ModelConsultContextConfigOptions,
+  ModelConsultToolOptions,
+  ThinkingLevelName,
+} from './tools/model_consult/index.js';
+export {
   PRELOAD_MEMORY,
   PreloadMemoryTool,
 } from './tools/preload_memory_tool.js';
@@ -654,10 +686,24 @@ export type {
 } from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
+export {
+  allowFileUriPrefixes,
+  denyAllFileUris,
+} from './utils/file_uri_policy.js';
+export type {
+  FileUriPolicy,
+  FileUriPolicyContext,
+  FileUriPolicySource,
+} from './utils/file_uri_policy.js';
 export {toGeminiSchema} from './utils/gemini_schema_util.js';
 export type {MCPToolSchema} from './utils/gemini_schema_util.js';
 export {genaiSchemaToJsonSchema} from './utils/genai_schema_to_json.js';
-export {newId, resetIdProvider, setIdProvider} from './utils/id_provider.js';
+export {
+  newId,
+  resetIdProvider,
+  setIdProvider,
+  urandomIdProvider,
+} from './utils/id_provider.js';
 export type {IdProvider} from './utils/id_provider.js';
 export {
   LogLevel,
@@ -693,6 +739,7 @@ export {ListSkillsTool} from './tools/skill/list_skills_tool.js';
 export {LoadSkillTool} from './tools/skill/load_skill_tool.js';
 export {SearchSkillsTool} from './tools/skill/search_skills_tool.js';
 
+export {experimental, stable} from './features/feature_decorator.js';
 export * from './features/feature_registry.js';
 export * from './memory/base_memory_service.js';
 export {
@@ -786,6 +833,8 @@ export {
   convertSessionToEvalInvocations,
 } from './cli/utils/evals.js';
 export type {
+  ConversationScenario,
+  ConversationScenarios,
   EvalCase,
   EvalIntermediateData,
   EvalInvocation,

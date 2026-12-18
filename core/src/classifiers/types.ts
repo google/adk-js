@@ -6,31 +6,13 @@
 
 import type {Content} from '@google/genai';
 
+import {isGenAiPart, isPlainObject} from '../utils/content_utils.js';
+
 /**
  * Maximum nesting depth allowed for {@link JSONContent}, matching the limit in
  * the Python, Kotlin, and Java ADK classifier implementations.
  */
 export const MAX_JSON_CONTENT_DEPTH = 200;
-
-const PART_KEYS = new Set([
-  'text',
-  'inlineData',
-  'fileData',
-  'functionCall',
-  'functionResponse',
-  'executableCode',
-  'codeExecutionResult',
-  'videoMetadata',
-  'thought',
-  'thoughtSignature',
-  'partMetadata',
-  'mediaResolution',
-  'mediaProcessing',
-  'speechMetadata',
-  'toolCall',
-  'toolResponse',
-  'audioTranscription',
-]);
 
 const QUESTION_ALLOWED_KEYS = new Set(['type', 'instructions', 'criteria']);
 const CHOICE_ANSWER_ALLOWED_KEYS = new Set([
@@ -266,51 +248,14 @@ function mapOwnProperties<TIn, TOut>(
  * Returns whether `value` is a plain JSON object (prototype is `Object.prototype`
  * or `null`).
  */
-export function isPlainJsonObject(
-  value: unknown,
-): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function isValidPartFieldValue(key: string, val: unknown): boolean {
-  if (val === undefined) {
-    return true;
-  }
-  switch (key) {
-    case 'text':
-    case 'thoughtSignature':
-      return typeof val === 'string';
-    case 'thought':
-      return typeof val === 'boolean';
-    default:
-      return isPlainJsonObject(val);
-  }
-}
-
-function isPartObject(value: unknown): value is Record<string, unknown> {
-  if (!isPlainJsonObject(value)) {
-    return false;
-  }
-  const keys = Object.keys(value);
-  return (
-    keys.length > 0 &&
-    keys.every(
-      (key) => PART_KEYS.has(key) && isValidPartFieldValue(key, value[key]),
-    ) &&
-    keys.some((key) => value[key] !== undefined)
-  );
-}
+export const isPlainJsonObject = isPlainObject;
 
 function isUnambiguousPartObject(value: unknown): boolean {
-  if (!isPartObject(value)) {
-    return false;
-  }
-  return Object.keys(value).some(
-    (key) => key !== 'text' && PART_KEYS.has(key) && value[key] !== undefined,
+  return (
+    isGenAiPart(value) &&
+    Object.entries(value).some(
+      ([key, entry]) => key !== 'text' && entry !== undefined,
+    )
   );
 }
 
@@ -332,11 +277,11 @@ export function isClassifierContentInput(value: unknown): value is Content {
   }
   const parts = value['parts'];
   if (role === undefined || role === 'user' || role === 'model') {
-    return parts.length > 0 ? parts.every(isPartObject) : role !== undefined;
+    return parts.length > 0 ? parts.every(isGenAiPart) : role !== undefined;
   }
   return (
     parts.length > 0 &&
-    parts.every(isPartObject) &&
+    parts.every(isGenAiPart) &&
     parts.some(isUnambiguousPartObject)
   );
 }

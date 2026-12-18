@@ -5,7 +5,9 @@
  */
 
 export {
+  allowFileUriPrefixes,
   bearerTokenAuthenticator,
+  denyAllFileUris,
   googleIapAuthenticator,
   googleIdTokenAuthenticator,
   isUserAuthorizedForTarget,
@@ -16,9 +18,25 @@ export type {
   AuthRequestLike,
   AuthenticatedCaller,
   BearerTokenAuthenticatorOptions,
+  FileUriPolicy,
+  FileUriPolicyContext,
+  FileUriPolicySource,
   GoogleIapAuthenticatorOptions,
   GoogleIdTokenAuthenticatorOptions,
 } from '@google/adk';
+export {
+  ServiceRegistry,
+  getServiceRegistry,
+  isServiceRegistry,
+} from './cli/service_registry.js';
+export type {
+  ArtifactServiceFactory,
+  MemoryServiceFactory,
+  ServiceFactory,
+  ServiceFactoryOptions,
+  SessionServiceFactory,
+  SessionServiceFactoryOptions,
+} from './cli/service_registry.js';
 export {AdkWebServerClient} from './conformance/adk_web_server_client.js';
 export type {
   AdkWebServerClientOptions,
@@ -52,6 +70,7 @@ export type {
 } from './server/adk_api_client.js';
 export {
   A2A_AUTH_TOKEN_ENV_VAR,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
   AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
 } from './server/adk_api_server.js';

@@ -16,7 +16,6 @@ import {
   AuthScheme,
   OpenIdConnectWithConfig,
 } from '../../../auth/auth_schemes.js';
-import {registerDefaultServiceAccountExchanger} from '../../../auth/credential_manager.js';
 import {camelCaseKeys} from '../../../utils/case_utils.js';
 import {formatError} from '../../../utils/error_utils.js';
 import {
@@ -25,7 +24,6 @@ import {
 } from '../../../utils/http_header_utils.js';
 import {assertSafeOutboundUrl} from '../../../utils/resource_name_validation.js';
 import {ApiParameter} from '../openapi_spec_parser/operation_parser.js';
-import {ServiceAccountCredentialExchanger} from './credential_exchangers/service_account_exchanger.js';
 
 /**
  * Prefix that marks a tool parameter as auth-injected rather than
@@ -617,10 +615,3 @@ export function recordToAuthScheme(data: Record<string, unknown>): AuthScheme {
       throw new Error(`Invalid security scheme type: ${securityType}`);
   }
 }
-
-// Register the Node-only default ServiceAccountCredentialExchanger factory so
-// bundled Node runtimes resolve it without a relative dynamic import, while
-// keeping browser entry points free of `node:crypto` and `google-auth-library`.
-registerDefaultServiceAccountExchanger(
-  () => new ServiceAccountCredentialExchanger(),
-);

@@ -114,6 +114,14 @@ describe('VertexAiSessionService', () => {
     mockClient = {
       createInternal: vi.fn().mockResolvedValue({
         name: 'operations/test-operation-id',
+        done: true,
+        response: {
+          name: 'projects/p/locations/l/sessions/test-id',
+          sessionState: {},
+          update_time: {
+            timestamp: new Date().toISOString(),
+          },
+        },
       }),
       getSessionOperationInternal: vi.fn().mockResolvedValue({
         done: true,
@@ -208,6 +216,20 @@ describe('VertexAiSessionService', () => {
         sessions: mockClient as unknown as Sessions,
       });
 
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
+
+    it('throws when projectId, location, and expressModeApiKey are specified together', () => {
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: 'test-project',
+            location: 'us-central1',
+            expressModeApiKey: 'test-api-key',
+          }),
+      ).toThrow(
+        'Cannot specify project or location and expressModeApiKey. Either use project and location, or just the expressModeApiKey.',
+      );
       expect(clientConstructor).not.toHaveBeenCalled();
     });
   });
@@ -823,6 +845,40 @@ describe('VertexAiSessionService', () => {
         config: {filter: expectedFilter, pageToken: 'page-3-token'},
       });
       expect(session?.events.map((e) => e.id)).toEqual(['e2', 'e3']);
+    });
+
+    it('keeps events whose timestamp is newer than session updateTime', async () => {
+      const sessionUpdateTime = '2024-12-12T12:12:12.123456Z';
+      const newerEventTime = '2024-12-12T12:12:13.123456Z';
+
+      mockClient.get.mockResolvedValue({
+        name: 'projects/test-project/locations/test-location/reasoningEngines/12345/sessions/my-session-id',
+        userId: 'testUser',
+        updateTime: sessionUpdateTime,
+      });
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/test-project/locations/test-location/reasoningEngines/12345/sessions/my-session-id/events/newer-event',
+            invocationId: 'inv-newer',
+            author: 'user',
+            timestamp: newerEventTime,
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session?.events).toHaveLength(1);
+      expect(session?.events[0]?.id).toBe('newer-event');
+      expect(session?.events[0]?.timestamp).toBe(Date.parse(newerEventTime));
+      expect(session?.events[0]?.timestamp).toBeGreaterThan(
+        session?.lastUpdateTime ?? 0,
+      );
     });
 
     it('does not fetch subsequent event pages if session does not belong to user', async () => {
@@ -3744,7 +3800,7 @@ describe('VertexAiSessionService', () => {
       });
 
     it('createSession returns state with a null prototype', async () => {
-      mockClient.getSessionOperationInternal.mockResolvedValue({
+      mockClient.createInternal.mockResolvedValueOnce({
         done: true,
         response: {
           name: 'projects/p/locations/l/sessions/test-id',
@@ -3762,7 +3818,7 @@ describe('VertexAiSessionService', () => {
     });
 
     it('createSession returns a null-prototype state when the API returns none', async () => {
-      mockClient.getSessionOperationInternal.mockResolvedValue({
+      mockClient.createInternal.mockResolvedValueOnce({
         done: true,
         response: {name: 'projects/p/locations/l/sessions/test-id'},
       });
@@ -4140,7 +4196,7 @@ describe('VertexAiSessionService', () => {
 
     it('accepts 256-character sessionId across createSession, getSession, deleteSession, and appendEvent', async () => {
       const longSessionId = 's'.repeat(256);
-      mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+      mockClient.createInternal.mockResolvedValueOnce({
         done: true,
         response: {
           name: `projects/p/locations/l/sessions/${longSessionId}`,
@@ -4360,7 +4416,7 @@ describe('VertexAiSessionService', () => {
     it.each(['_session-1', '-session_2', 'sess_3-abc'])(
       'accepts session ID %j with leading underscores or hyphens across lifecycle operations',
       async (validSessionId) => {
-        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+        mockClient.createInternal.mockResolvedValueOnce({
           done: true,
           response: {
             name: `projects/p/locations/l/sessions/${validSessionId}`,
@@ -4471,7 +4527,7 @@ describe('VertexAiSessionService', () => {
       'extracts the short session ID from full resource name %s in createSession, getSession, and deleteSession',
       async (fullSessionName) => {
         const scopedService = createScopedService();
-        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+        mockClient.createInternal.mockResolvedValueOnce({
           done: true,
           response: {
             name: 'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/_sess-1',

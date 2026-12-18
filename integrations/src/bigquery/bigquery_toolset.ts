@@ -26,6 +26,8 @@ import {
 import {
   getDatasetInfo,
   getDatasetInfoParameters,
+  getJobInfo,
+  getJobInfoParameters,
   getTableInfo,
   getTableInfoParameters,
   listDatasetIds,
@@ -37,6 +39,9 @@ import {
   ANALYZE_CONTRIBUTION_DESCRIPTION,
   analyzeContribution,
   analyzeContributionParameters,
+  DETECT_ANOMALIES_DESCRIPTION,
+  detectAnomalies,
+  detectAnomaliesParameters,
   executeSqlParameters,
   forecast,
   FORECAST_DESCRIPTION,
@@ -62,9 +67,9 @@ export interface BigQueryToolsetOptions {
   credentialsConfig?: BigQueryCredentialsConfig;
 
   /**
-   * Optional BigQuery tool configuration (such as write mode, query row
-   * limits, application name, compute project ID, and location) shared across
-   * all tools in the toolset.
+   * Optional BigQuery tool configuration (such as write mode,
+   * `maximumBytesBilled`, query row limits, application name, compute project
+   * ID, and location) shared across all tools in the toolset.
    */
   toolConfig?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -143,6 +148,20 @@ function createBigQueryTools(
       toolSettings,
     }),
     new BigQueryTool({
+      name: 'get_job_info',
+      description:
+        'Get metadata information about a BigQuery job, including job ' +
+        'configuration, job statistics (such as slot usage and bytes ' +
+        'processed), job status, and original query. If given a job reference ' +
+        "like 'project:LOCATION.job_id', pass project as project_id and only " +
+        'the trailing job id as job_id. On failure, returns ' +
+        "{status: 'ERROR', error_details}.",
+      parameters: getJobInfoParameters,
+      execute: getJobInfo,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
       name: 'execute_sql',
       description: getExecuteSqlDescription(toolSettings),
       parameters: executeSqlParameters,
@@ -167,6 +186,14 @@ function createBigQueryTools(
       toolSettings,
     }),
     new BigQueryTool({
+      name: 'detect_anomalies',
+      description: DETECT_ANOMALIES_DESCRIPTION,
+      parameters: detectAnomaliesParameters,
+      execute: detectAnomalies,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
       name: 'ask_data_insights',
       description: ASK_DATA_INSIGHTS_DESCRIPTION,
       parameters: askDataInsightsParameters,
@@ -179,15 +206,17 @@ function createBigQueryTools(
 
 /**
  * Toolset providing first-party BigQuery metadata, SQL execution, time-series
- * forecasting, contribution analysis, and data insights tools:
- * `get_dataset_info`, `get_table_info`, `list_dataset_ids`, `list_table_ids`,
- * `execute_sql`, `forecast`, `analyze_contribution`, and `ask_data_insights`.
+ * forecasting, contribution analysis, anomaly detection, and data insights
+ * tools: `get_dataset_info`, `get_table_info`, `list_dataset_ids`,
+ * `list_table_ids`, `get_job_info`, `execute_sql`, `forecast`,
+ * `analyze_contribution`, `detect_anomalies`, and `ask_data_insights`.
  *
  * In default read-only mode, `execute_sql` verifies that queries are SELECT
- * statements before running and `analyze_contribution` is disabled. Configure
- * `toolConfig` with `writeMode: WriteMode.PROTECTED` to allow session-scoped
- * anonymous dataset writes (and enable `analyze_contribution`), or
- * `writeMode: WriteMode.ALLOWED` to permit all DDL and DML write queries.
+ * statements before running and `analyze_contribution` and `detect_anomalies`
+ * are disabled. Configure `toolConfig` with `writeMode: WriteMode.PROTECTED`
+ * to allow session-scoped anonymous dataset writes (and enable
+ * `analyze_contribution` and `detect_anomalies`), or `writeMode: WriteMode.ALLOWED`
+ * to permit all DDL and DML write queries.
  */
 export class BigQueryToolset extends BaseToolset {
   readonly [BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] = true;

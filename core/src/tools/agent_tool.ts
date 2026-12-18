@@ -182,7 +182,9 @@ function propagateGroundingMetadataIfPresent(
  * session inheriting the parent `appName` (falling back to the wrapped agent's
  * name when absent), forwarding non-internal parent state (excluding `temp:`,
  * `_adk*`, and `__adk_internal_*` keys), and merging non-internal, non-`temp:`
- * emitted state deltas back into `toolContext.state`.
+ * emitted state deltas back into `toolContext.state`. The child {@link Runner}
+ * is closed once on exit, and inherited parent plugins are marked to skip
+ * closing when `includePlugins` is enabled.
  *
  * @param config The configuration of the agent tool.
  */
@@ -281,6 +283,10 @@ export class AgentTool extends BaseTool {
       ],
     };
 
+    if (toolContext.abortSignal?.aborted) {
+      return '';
+    }
+
     const parentAppName =
       toolContext.invocationContext.appName ??
       toolContext.invocationContext.session?.appName;
@@ -303,60 +309,80 @@ export class AgentTool extends BaseTool {
       ),
     });
 
-    // Strip ADK-internal, _adk*, and temp: keys so internal and framework
-    // control-plane state stays isolated to its owning session while
-    // non-internal app:/user:/session keys propagate into the ephemeral child.
-    const parentState = Object.fromEntries(
-      Object.entries(publicState(toolContext.state.toRecord())).filter(
-        ([key]) =>
-          !key.startsWith(State.TEMP_PREFIX) &&
-          !key.startsWith(ADK_STATE_PREFIX),
-      ),
-    );
-    const session = await runner.sessionService.createSession({
-      appName: childAppName,
-      userId: toolContext.invocationContext.userId,
-      state: parentState,
-    });
-
-    if (toolContext.abortSignal?.aborted) {
-      return '';
+    if (this.includePlugins) {
+      // Parent runner owns inherited plugins; keep them open once Runner.close()
+      // closes its plugin manager.
+      runner.pluginManager.setSkipClosingPlugins(true);
     }
+    // Guard against double-closing while Runner.runAsync still closes itself in
+    // its own finally block.
+    let closed = false;
+    const baseClose = runner.close.bind(runner);
+    runner.close = async () => {
+      if (!closed) {
+        closed = true;
+        await baseClose();
+      }
+    };
 
     let lastContent: Content | undefined;
     let lastErrorMessage: string | undefined;
     let lastGroundingMetadata: GroundingMetadata | undefined;
-    for await (const event of new Aclosing(
-      runner.runAsync({
-        userId: session.userId,
-        sessionId: session.id,
-        newMessage: content,
-        abortSignal: toolContext.abortSignal,
-      }),
-    )) {
+    try {
+      // Strip ADK-internal, _adk*, and temp: keys so internal and framework
+      // control-plane state stays isolated to its owning session while
+      // non-internal app:/user:/session keys propagate into the ephemeral child.
+      const parentState = Object.fromEntries(
+        Object.entries(publicState(toolContext.state.toRecord())).filter(
+          ([key]) =>
+            !key.startsWith(State.TEMP_PREFIX) &&
+            !key.startsWith(ADK_STATE_PREFIX),
+        ),
+      );
+      const session = await runner.sessionService.createSession({
+        appName: childAppName,
+        userId: toolContext.invocationContext.userId,
+        state: parentState,
+      });
+
       if (toolContext.abortSignal?.aborted) {
-        return;
+        return '';
       }
 
-      if (event.actions.stateDelta) {
-        const filteredDelta = Object.fromEntries(
-          Object.entries(event.actions.stateDelta).filter(
-            ([key]) =>
-              !key.startsWith(State.TEMP_PREFIX) && !isInternalStateKey(key),
-          ),
-        );
-        if (Object.keys(filteredDelta).length > 0) {
-          toolContext.state.update(filteredDelta);
+      for await (const event of new Aclosing(
+        runner.runAsync({
+          userId: session.userId,
+          sessionId: session.id,
+          newMessage: content,
+          abortSignal: toolContext.abortSignal,
+        }),
+      )) {
+        if (toolContext.abortSignal?.aborted) {
+          return;
+        }
+
+        if (event.actions.stateDelta) {
+          const filteredDelta = Object.fromEntries(
+            Object.entries(event.actions.stateDelta).filter(
+              ([key]) =>
+                !key.startsWith(State.TEMP_PREFIX) && !isInternalStateKey(key),
+            ),
+          );
+          if (Object.keys(filteredDelta).length > 0) {
+            toolContext.state.update(filteredDelta);
+          }
+        }
+
+        if (event.errorMessage) {
+          lastErrorMessage = event.errorMessage;
+        }
+        if (event.content?.parts?.length) {
+          lastContent = event.content;
+          lastGroundingMetadata = event.groundingMetadata;
         }
       }
-
-      if (event.errorMessage) {
-        lastErrorMessage = event.errorMessage;
-      }
-      if (event.content?.parts?.length) {
-        lastContent = event.content;
-        lastGroundingMetadata = event.groundingMetadata;
-      }
+    } finally {
+      await runner.close();
     }
 
     if (!lastContent?.parts?.length) {
@@ -364,10 +390,23 @@ export class AgentTool extends BaseTool {
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
-    // Exclude thoughts from the merged text.
     const mergedText = lastContent.parts
       .filter((part) => !part.thought)
-      .map((part) => part.text)
+      .map((part) => {
+        // Keep code and its output out of the JSON passed to schema validation.
+        if (hasOutputSchema || part.text) {
+          return part.text;
+        }
+        const output = part.codeExecutionResult?.output;
+        if (!output) {
+          return part.executableCode?.code;
+        }
+        let end = output.length;
+        while (end > 0 && output[end - 1] === '\n') {
+          end--;
+        }
+        return output.slice(0, end);
+      })
       .filter((text) => text)
       .join('\n');
 

@@ -265,4 +265,106 @@ describe('FeatureRegistry', () => {
       },
     );
   });
+
+  describe('registry lookups and overrides', () => {
+    const asFlag = (name: string): FeatureName => name as FeatureName;
+    const prototypeKeys = [
+      'constructor',
+      'toString',
+      '__proto__',
+      'hasOwnProperty',
+    ].map(asFlag);
+
+    beforeEach(() => {
+      for (const key of Object.keys(process.env)) {
+        if (key.startsWith('ADK_ENABLE_') || key.startsWith('ADK_DISABLE_')) {
+          delete process.env[key];
+        }
+      }
+    });
+
+    it('returns undefined from getFeatureConfig for unregistered and Object.prototype keys', () => {
+      for (const key of [asFlag('UNKNOWN_FEATURE'), ...prototypeKeys]) {
+        expect(getFeatureConfig(key)).toBeUndefined();
+      }
+    });
+
+    it('throws is not registered for unregistered and Object.prototype keys on registry checks and overrides', async () => {
+      for (const key of [asFlag('UNKNOWN_FEATURE'), ...prototypeKeys]) {
+        expect(() => isFeatureEnabled(key)).toThrowError(/is not registered/);
+        expect(() => overrideFeatureEnabled(key, true)).toThrowError(
+          /is not registered/,
+        );
+        await expect(
+          withTemporaryFeatureOverride(key, true, () => {}),
+        ).rejects.toThrowError(/is not registered/);
+      }
+    });
+
+    it('returns expected state without warning for disabled WIP/experimental and stable features', async () => {
+      const {logger} = await import('../../src/utils/logger.js');
+      const registry = await import('../../src/features/feature_registry.js');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const wipFlag = asFlag('DISABLED_WIP_REGISTRY_TEST');
+      const stableFlag = asFlag('ENABLED_STABLE_REGISTRY_TEST');
+      const stableConfig = {stage: FeatureStage.STABLE, defaultOn: true};
+      registry.registerFeature(wipFlag, {
+        stage: FeatureStage.WIP,
+        defaultOn: false,
+      });
+      registry.registerFeature(stableFlag, stableConfig);
+
+      expect(registry.getFeatureConfig(stableFlag)).toEqual(stableConfig);
+      expect(registry.isFeatureEnabled(wipFlag)).toBe(false);
+      expect(
+        registry.isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING),
+      ).toBe(false);
+      expect(registry.isFeatureEnabled(stableFlag)).toBe(true);
+      process.env[`ADK_DISABLE_${stableFlag}`] = 'true';
+      expect(registry.isFeatureEnabled(stableFlag)).toBe(false);
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('has a registered config for every FeatureName enum member', () => {
+      for (const name of Object.values(FeatureName)) {
+        expect(getFeatureConfig(name)).toBeDefined();
+      }
+    });
+
+    it('registers JSON_SCHEMA_FOR_FUNC_DECL as STABLE with defaultOn true and honors disable env and overrides', async () => {
+      delete process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'];
+      const {logger} = await import('../../src/utils/logger.js');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const registry = await import('../../src/features/feature_registry.js');
+
+      expect(
+        registry.getFeatureConfig(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toEqual({
+        stage: FeatureStage.STABLE,
+        defaultOn: true,
+      });
+      expect(
+        registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      process.env['ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL'] = '1';
+      expect(
+        registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toBe(false);
+
+      await registry.withTemporaryFeatureOverride(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL,
+        true,
+        () => {
+          expect(
+            registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+          ).toBe(true);
+        },
+      );
+      expect(
+        registry.isFeatureEnabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL),
+      ).toBe(false);
+    });
+  });
 });

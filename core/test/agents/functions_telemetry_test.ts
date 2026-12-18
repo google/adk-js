@@ -11,15 +11,17 @@
  */
 
 import {
+  AuthSchemeType,
   createSession,
   functionsExportedForTestingOnly,
   FunctionTool,
   InvocationContext,
   LlmAgent,
   PluginManager,
+  RestApiTool,
 } from '@google/adk';
 import {FunctionCall} from '@google/genai';
-import {context, trace} from '@opentelemetry/api';
+import {context, SpanStatusCode, trace} from '@opentelemetry/api';
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
 import {
   BasicTracerProvider,
@@ -27,8 +29,9 @@ import {
   SimpleSpanProcessor,
   type ReadableSpan,
 } from '@opentelemetry/sdk-trace-base';
-import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod';
+import {logger} from '../../src/utils/logger.js';
 
 const {handleFunctionCallList} = functionsExportedForTestingOnly;
 
@@ -58,6 +61,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   await provider.shutdown();
   trace.disable();
   context.disable();
@@ -145,6 +150,132 @@ describe('tool span attributes from the function call path', () => {
     expect(onlySpan('execute_tool missingTool').attributes).toMatchObject({
       'gen_ai.tool.name': 'missingTool',
       'gen_ai.agent.name': 'test_agent',
+    });
+  });
+
+  it('marks execute_tool span ERROR from runAsync tool error detection without leaking raw details', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response('secret-internal-failure', {status: 500}),
+        ),
+    );
+    const restTool = new RestApiTool(
+      'restApiTool',
+      'Calls a REST endpoint.',
+      {baseUrl: 'http://localhost:8080', path: '/items', method: 'get'},
+      {responses: {'200': {description: 'OK'}}},
+      undefined,
+      undefined,
+      {allowPrivateNetworkAccess: true},
+    );
+
+    await handleFunctionCallList({
+      invocationContext: createInvocationContext(),
+      functionCalls: [{id: 'call-500', name: 'restApiTool', args: {}}],
+      toolsDict: {restApiTool: restTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    const span = onlySpan('execute_tool restApiTool');
+    expect(span.status).toEqual({
+      code: SpanStatusCode.ERROR,
+      message: 'HTTP_ERROR',
+    });
+    expect(span.attributes['error.type']).toBe('HTTP_ERROR');
+    expect(span.status.message).not.toContain('secret-internal-failure');
+  });
+
+  it('keeps execute_tool span UNSET when a tool pauses for auth or confirmation', async () => {
+    const authTool = new FunctionTool({
+      name: 'authTool',
+      description: 'Requests auth credentials.',
+      execute: (_args, toolContext) => {
+        toolContext?.requestCredential({
+          authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+          credentialKey: 'auth-pause-key',
+        });
+        return {error: 'Authentication required.'};
+      },
+    });
+    const confirmTool = new FunctionTool({
+      name: 'confirmTool',
+      description: 'Requests confirmation.',
+      requireConfirmation: true,
+      execute: () => ({result: 'done'}),
+    });
+
+    await handleFunctionCallList({
+      invocationContext: createInvocationContext(),
+      functionCalls: [{id: 'call-auth', name: 'authTool', args: {}}],
+      toolsDict: {authTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    const authSpan = onlySpan('execute_tool authTool');
+    expect(authSpan.status.code).toBe(SpanStatusCode.UNSET);
+    expect(authSpan.attributes['error.type']).toBeUndefined();
+
+    exporter.reset();
+
+    await handleFunctionCallList({
+      invocationContext: createInvocationContext(),
+      functionCalls: [{id: 'call-confirm', name: 'confirmTool', args: {}}],
+      toolsDict: {confirmTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    const confirmSpan = onlySpan('execute_tool confirmTool');
+    expect(confirmSpan.status.code).toBe(SpanStatusCode.UNSET);
+    expect(confirmSpan.attributes['error.type']).toBeUndefined();
+  });
+
+  it('marks an unhandled unresolvable tool call as ERROR and leaves a recovered call UNSET', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    const unhandledEvent = await handleFunctionCallList({
+      invocationContext: createInvocationContext(),
+      functionCalls: [{id: 'call-missing', name: 'unknownTool', args: {}}],
+      toolsDict: {echoTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    expect(unhandledEvent).not.toBeNull();
+    const unhandledSpan = onlySpan('execute_tool unknownTool');
+    expect(unhandledSpan.status).toEqual({
+      code: SpanStatusCode.ERROR,
+      message: 'TOOL_ERROR',
+    });
+    expect(unhandledSpan.attributes).toMatchObject({
+      'error.type': 'TOOL_ERROR',
+      'gen_ai.tool.call.id': 'call-missing',
+      'gcp.vertex.agent.event_id': unhandledEvent?.id,
+    });
+
+    exporter.reset();
+
+    const recoveredEvent = await handleFunctionCallList({
+      invocationContext: createInvocationContext(),
+      functionCalls: [{id: 'call-recovered', name: 'unknownTool', args: {}}],
+      toolsDict: {echoTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      onToolErrorCallbacks: [() => ({result: 'recovered'})],
+    });
+
+    expect(recoveredEvent).not.toBeNull();
+    const recoveredSpan = onlySpan('execute_tool unknownTool');
+    expect(recoveredSpan.status.code).toBe(SpanStatusCode.UNSET);
+    expect(recoveredSpan.attributes['error.type']).toBeUndefined();
+    expect(recoveredSpan.attributes).toMatchObject({
+      'gen_ai.tool.call.id': 'call-recovered',
+      'gcp.vertex.agent.event_id': recoveredEvent?.id,
     });
   });
 });

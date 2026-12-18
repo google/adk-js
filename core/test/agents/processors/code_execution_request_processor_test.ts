@@ -14,6 +14,7 @@ import {
   InMemoryArtifactService,
   InMemoryRunner,
   InvocationContext,
+  type InvocationContextParams,
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
@@ -83,7 +84,10 @@ class RecordingCodeExecutor extends BaseCodeExecutor {
   }
 }
 
-function createMockInvocationContext(agent: BaseAgent): InvocationContext {
+function createMockInvocationContext(
+  agent: BaseAgent,
+  overrides: Partial<InvocationContextParams> = {},
+): InvocationContext {
   return new InvocationContext({
     invocationId: 'test-invocation',
     agent,
@@ -94,6 +98,7 @@ function createMockInvocationContext(agent: BaseAgent): InvocationContext {
       userId: 'test-user',
     }),
     pluginManager: new PluginManager([]),
+    ...overrides,
   });
 }
 
@@ -351,6 +356,11 @@ print(json.dumps([crop('short'), crop('a' * 65), crop('abcd', 3), crop('abcd', 2
             contentEncoding: FileContentEncoding.BASE64,
             mimeType: 'image/png',
           },
+          {
+            name: 'implicit.png',
+            content: encoded,
+            mimeType: 'image/png',
+          },
         ],
       });
       const {ctx, artifactService} = createContextWithArtifacts(
@@ -358,14 +368,46 @@ print(json.dumps([crop('short'), crop('a' * 65), crop('abcd', 3), crop('abcd', 2
       );
       const saveSpy = vi.spyOn(artifactService, 'saveArtifact');
 
-      await collectEvents(
-        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, createCsvRequest()),
-      );
+      try {
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, createCsvRequest()),
+        );
 
-      expect(saveSpy).toHaveBeenCalledWith({
-        filename: 'chart.png',
-        artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
+        expect(saveSpy).toHaveBeenCalledTimes(2);
+        expect(saveSpy).toHaveBeenNthCalledWith(1, {
+          filename: 'chart.png',
+          artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
+        });
+        expect(saveSpy).toHaveBeenNthCalledWith(2, {
+          filename: 'implicit.png',
+          artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
+        });
+      } finally {
+        saveSpy.mockRestore();
+      }
+    });
+
+    it('logs executed preprocessing code at debug level', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'explored',
+        stderr: '',
+        outputFiles: [],
       });
+      const {ctx} = createContextWithArtifacts(createAgent(executor));
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      try {
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, createCsvRequest()),
+        );
+
+        expect(executor.inputs).toHaveLength(1);
+        expect(debugSpy).toHaveBeenCalledWith(
+          `Executed code:\n\`\`\`\n${executor.inputs[0].code}\n\`\`\``,
+        );
+      } finally {
+        debugSpy.mockRestore();
+      }
     });
 
     it.each(['constructor', 'toString', '__proto__'])(
@@ -1002,6 +1044,43 @@ describe('CodeExecutionResponseProcessor', () => {
       );
       expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
       expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+
+    it('logs executed code block at debug level', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'hello',
+        stderr: '',
+        outputFiles: [],
+      });
+      const agent = new LlmAgent({
+        name: 'debugLogAgent',
+        model: 'gemini-flash-latest',
+        codeExecutor: executor,
+      });
+      const {ctx} = createContextWithArtifacts(agent);
+      const llmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'Here is some code:'},
+            {text: '```python\nprint("hello")\n```'},
+          ],
+        },
+      };
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      try {
+        await collectEvents(responseProcessor.runAsync(ctx, llmResponse));
+
+        expect(executor.inputs).toHaveLength(1);
+        expect(debugSpy).toHaveBeenCalledTimes(1);
+        expect(debugSpy).toHaveBeenCalledWith(
+          'Executed code:\n```\nprint("hello")\n```',
+        );
+      } finally {
+        debugSpy.mockRestore();
+      }
     });
   });
 
@@ -1668,6 +1747,134 @@ describe('CodeExecutionResponseProcessor', () => {
         initSpy.mockRestore();
         await orm?.close();
       }
+    });
+  });
+
+  describe('InvocationContext codeExecutor override', () => {
+    it('applies BuiltInCodeExecutor override without mutating agent.codeExecutor', async () => {
+      const agent = new LlmAgent({
+        name: 'overrideBuiltInAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const ctx = createMockInvocationContext(agent, {
+        codeExecutor: new BuiltInCodeExecutor(),
+      });
+      const llmRequest = createLlmRequest({model: 'gemini-2.5-flash'});
+
+      await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+      );
+
+      expect(agent.codeExecutor).toBeUndefined();
+      expect(llmRequest.config?.tools).toEqual([{codeExecution: {}}]);
+    });
+
+    it('routes pre-processor, delimiter conversion, post-processor, and stateful executionId through the override', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'ok',
+        stderr: '',
+        outputFiles: [],
+      });
+      executor.stateful = true;
+      const agent = new LlmAgent({
+        name: 'overrideStatefulAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const ctx = createMockInvocationContext(agent, {codeExecutor: executor});
+      const llmRequest = createLlmRequest({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'text/csv',
+                  data: base64Encode(CSV_TEXT),
+                },
+              },
+            ],
+          },
+          {
+            role: 'model',
+            parts: [{executableCode: {code: 'print(1)'}}],
+          },
+        ],
+      });
+
+      const preEvents = await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+      );
+      expect(preEvents.length).toBeGreaterThan(0);
+      expect(llmRequest.contents[1].parts?.[0].text).toContain('```tool_code');
+
+      const postEvents = await collectEvents(
+        new CodeExecutionResponseProcessor().runAsync(ctx, {
+          content: {role: 'model', parts: [{text: '```python\nprint(2)\n```'}]},
+        }),
+      );
+      expect(postEvents).toHaveLength(2);
+      expect(executor.inputs).toHaveLength(2);
+      expect(executor.inputs[0].executionId).toBe('test-session');
+      expect(executor.inputs[1].executionId).toBe('test-session');
+      expect(agent.codeExecutor).toBeUndefined();
+    });
+
+    it('isolates scope across child spreads, agent reassignment, explicit clear, and rebinding', () => {
+      const overrideExecutor = new TestCodeExecutor();
+      const subAgent = new LlmAgent({
+        name: 'childAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model: 'gemini-2.5-flash',
+        subAgents: [subAgent],
+      });
+      const rootCtx = createMockInvocationContext(rootAgent, {
+        codeExecutor: overrideExecutor,
+      });
+
+      expect(rootCtx.codeExecutor).toBe(overrideExecutor);
+
+      const subCtx = new InvocationContext({...rootCtx, agent: subAgent});
+      expect(subCtx.codeExecutor).toBeUndefined();
+      expect(
+        new InvocationContext({...subCtx, agent: rootAgent}).codeExecutor,
+      ).toBe(overrideExecutor);
+
+      const reassigned = rootCtx.clone();
+      reassigned.agent = subAgent;
+      expect(reassigned.codeExecutor).toBeUndefined();
+
+      expect(
+        rootCtx.clone({codeExecutor: undefined}).codeExecutor,
+      ).toBeUndefined();
+      expect(
+        new InvocationContext({
+          ...subCtx,
+          agent: rootAgent,
+          codeExecutor: undefined,
+        }).codeExecutor,
+      ).toBeUndefined();
+      expect(
+        new InvocationContext({
+          ...subCtx,
+          agent: subAgent,
+          codeExecutor: overrideExecutor,
+        }).codeExecutor,
+      ).toBe(overrideExecutor);
+
+      const unboundCtx = new InvocationContext({
+        ...rootCtx,
+        agent: undefined,
+        codeExecutor: overrideExecutor,
+      });
+      expect(
+        new InvocationContext({...unboundCtx, agent: rootAgent}).codeExecutor,
+      ).toBe(overrideExecutor);
+      expect(
+        new InvocationContext({...unboundCtx, agent: subAgent}).codeExecutor,
+      ).toBeUndefined();
     });
   });
 });

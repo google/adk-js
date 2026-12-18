@@ -8,6 +8,7 @@ import type {Span} from '@opentelemetry/api';
 
 import type {BaseNode} from '../../../../workflow/base_node.js';
 import {GcpAttr, GenAiAttr} from '../common/attributes.js';
+import {nowHrTime} from './clock.js';
 import {getTracer} from './tracer.js';
 
 /**
@@ -44,6 +45,7 @@ export function startNodeSpan({
   sessionId,
 }: StartNodeSpanParams): Span {
   return getTracer().startSpan(`invoke_node ${nodeName}`, {
+    startTime: nowHrTime(),
     attributes: {
       [GenAiAttr.OPERATION_NAME]: 'invoke_node',
       [GenAiAttr.CONVERSATION_ID]: sessionId,

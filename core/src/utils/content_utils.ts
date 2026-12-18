@@ -6,6 +6,74 @@
 
 import type {Content, Part} from '@google/genai';
 
+const PART_KEYS = new Set([
+  'text',
+  'inlineData',
+  'fileData',
+  'functionCall',
+  'functionResponse',
+  'executableCode',
+  'codeExecutionResult',
+  'videoMetadata',
+  'thought',
+  'thoughtSignature',
+  'partMetadata',
+  'mediaResolution',
+  'mediaProcessing',
+  'speechMetadata',
+  'toolCall',
+  'toolResponse',
+  'audioTranscription',
+]);
+
+/**
+ * Returns whether `value` is a plain object (prototype is `Object.prototype`
+ * or `null`).
+ */
+export function isPlainObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isValidPartFieldValue(key: string, value: unknown): boolean {
+  if (value === undefined) {
+    return true;
+  }
+  switch (key) {
+    case 'text':
+    case 'thoughtSignature':
+    case 'mediaProcessing':
+      return typeof value === 'string';
+    case 'thought':
+      return typeof value === 'boolean';
+    default:
+      return isPlainObject(value);
+  }
+}
+
+/**
+ * Returns whether `value` is a plain object matching the `@google/genai` `Part`
+ * shape with at least one defined field.
+ */
+export function isGenAiPart(value: unknown): value is Part {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  return (
+    keys.length > 0 &&
+    keys.every(
+      (key) => PART_KEYS.has(key) && isValidPartFieldValue(key, value[key]),
+    ) &&
+    keys.some((key) => value[key] !== undefined)
+  );
+}
+
 /**
  * The path segment that marks an artifact which a live session saved for its
  * own record, such as the audio of a turn.

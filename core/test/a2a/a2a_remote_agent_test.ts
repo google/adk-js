@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {AgentCard} from '@a2a-js/sdk';
+import type {
+  AgentCard,
+  Message,
+  Task,
+  TaskStatusUpdateEvent,
+} from '@a2a-js/sdk';
 import {
   Client,
   ClientFactory,
@@ -13,7 +18,9 @@ import {
 } from '@a2a-js/sdk/client';
 import {
   type A2APartToGenAIPartConverter,
+  type A2AStreamEventData,
   AgentTool,
+  allowFileUriPrefixes,
   createEvent,
   createSession,
   Event,
@@ -25,6 +32,7 @@ import {
   toA2APart,
   toGenAIPart,
 } from '@google/adk';
+import type {Part as GenAIPart} from '@google/genai';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {
   createServer,
@@ -65,6 +73,35 @@ function clientFactoryWithFetch(fetchImpl: typeof fetch): ClientFactory {
       transports: [new JsonRpcTransportFactory({fetchImpl})],
     }),
   );
+}
+
+function clientFactoryForResponses(
+  responses: readonly A2AStreamEventData[],
+  streaming: boolean,
+): ClientFactory {
+  return clientFactoryWithFetch(async (_url, init) => {
+    const parsed: unknown = JSON.parse(String(init?.body));
+    const id =
+      typeof parsed === 'object' && parsed !== null && 'id' in parsed
+        ? parsed.id
+        : 1;
+    if (streaming) {
+      const sse = responses
+        .map(
+          (result) =>
+            `data: ${JSON.stringify({jsonrpc: '2.0', id, result})}\n\n`,
+        )
+        .join('');
+      return new Response(sse, {
+        status: 200,
+        headers: {'content-type': 'text/event-stream'},
+      });
+    }
+    return new Response(
+      JSON.stringify({jsonrpc: '2.0', id, result: responses[0]}),
+      {status: 200, headers: {'content-type': 'application/json'}},
+    );
+  });
 }
 
 async function runWithRunner(agent: RemoteA2AAgent): Promise<Event[]> {
@@ -1906,6 +1943,329 @@ describe('RemoteA2AAgent', () => {
         branch: 'root_agent.remote_peer',
         turnComplete: true,
       });
+    });
+  });
+
+  describe('in-progress task and status thought marking', () => {
+    it.each<{state: 'submitted' | 'working'; streaming: boolean}>([
+      {state: 'submitted', streaming: true},
+      {state: 'submitted', streaming: false},
+      {state: 'working', streaming: true},
+      {state: 'working', streaming: false},
+    ])(
+      'marks all parts as thought on $state Task responses (streaming=$streaming) without mutating shared parts',
+      async ({state, streaming}) => {
+        const sharedConvertedPart: GenAIPart = {text: 'converted-part'};
+        const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>(
+          () => sharedConvertedPart,
+        );
+        const taskResponse: Task = {
+          kind: 'task',
+          id: 'task-in-progress',
+          contextId: 'ctx-in-progress',
+          status: {
+            state,
+            message: {
+              kind: 'message',
+              messageId: 'msg-in-progress',
+              role: 'agent',
+              parts: [
+                {kind: 'text', text: 'step 1'},
+                {kind: 'text', text: 'step 2'},
+              ],
+            },
+          },
+        };
+
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming}}),
+          clientFactory: clientFactoryForResponses([taskResponse], streaming),
+          a2aPartConverter,
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(events).toHaveLength(1);
+        expect(events[0].content?.parts).toEqual([
+          {text: 'converted-part', thought: true},
+          {text: 'converted-part', thought: true},
+        ]);
+        expect(events[0].content?.parts?.[0]?.thoughtSignature).toBeUndefined();
+        expect(sharedConvertedPart.thought).toBeUndefined();
+        expect(events[0].customMetadata).toMatchObject({
+          'a2a:task_id': 'task-in-progress',
+          'a2a:context_id': 'ctx-in-progress',
+        });
+      },
+    );
+
+    it.each<Array<'submitted' | 'working'>[number]>(['submitted', 'working'])(
+      'marks all parts as thought on %s TaskStatusUpdateEvent responses',
+      async (state) => {
+        const statusUpdate: TaskStatusUpdateEvent = {
+          kind: 'status-update',
+          taskId: 'task-status-1',
+          contextId: 'ctx-status-1',
+          final: false,
+          status: {
+            state,
+            message: {
+              kind: 'message',
+              messageId: 'msg-status-1',
+              role: 'agent',
+              parts: [
+                {kind: 'text', text: 'progress 1'},
+                {kind: 'text', text: 'progress 2'},
+              ],
+            },
+          },
+        };
+
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming: true}}),
+          clientFactory: clientFactoryForResponses([statusUpdate], true),
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(events).toHaveLength(1);
+        expect(events[0].content?.parts).toEqual([
+          {text: 'progress 1', thought: true},
+          {text: 'progress 2', thought: true},
+        ]);
+        expect(events[0].customMetadata).toMatchObject({
+          'a2a:task_id': 'task-status-1',
+          'a2a:context_id': 'ctx-status-1',
+        });
+      },
+    );
+
+    it.each<{
+      label: string;
+      response: A2AStreamEventData;
+      expectedText: string;
+    }>([
+      {
+        label: 'completed Task',
+        response: {
+          kind: 'task',
+          id: 'task-done',
+          contextId: 'ctx-done',
+          status: {
+            state: 'completed',
+            message: {
+              kind: 'message',
+              messageId: 'msg-done-task',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'task answer'}],
+            },
+          },
+        },
+        expectedText: 'task answer',
+      },
+      {
+        label: 'completed TaskStatusUpdateEvent',
+        response: {
+          kind: 'status-update',
+          taskId: 'task-done',
+          contextId: 'ctx-done',
+          final: true,
+          status: {
+            state: 'completed',
+            message: {
+              kind: 'message',
+              messageId: 'msg-done-status',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'status answer'}],
+            },
+          },
+        },
+        expectedText: 'status answer',
+      },
+      {
+        label: 'TaskArtifactUpdateEvent',
+        response: {
+          kind: 'artifact-update',
+          taskId: 'task-done',
+          contextId: 'ctx-done',
+          append: false,
+          lastChunk: true,
+          artifact: {
+            artifactId: 'art-done',
+            parts: [{kind: 'text', text: 'artifact answer'}],
+          },
+        },
+        expectedText: 'artifact answer',
+      },
+      {
+        label: 'Message',
+        response: {
+          kind: 'message',
+          messageId: 'msg-direct',
+          role: 'agent',
+          parts: [{kind: 'text', text: 'message answer'}],
+        },
+        expectedText: 'message answer',
+      },
+    ])(
+      'keeps thought false on $label responses',
+      async ({response, expectedText}) => {
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming: true}}),
+          clientFactory: clientFactoryForResponses([response], true),
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(events).toHaveLength(1);
+        expect(events[0].content?.parts).toEqual([
+          {text: expectedText, thought: false},
+        ]);
+      },
+    );
+  });
+
+  describe('RPC redirect rejection and peer fileUriPolicy enforcement', () => {
+    function peerFileMessage(uri: string, mimeType = 'text/plain'): Message {
+      return {
+        kind: 'message',
+        messageId: 'msg-peer-file',
+        role: 'agent',
+        parts: [{kind: 'file', file: {uri, mimeType}}],
+      };
+    }
+
+    it.each([true, false])(
+      'refuses HTTP 302 redirects on RPC fetches (streaming=%s)',
+      async (streaming) => {
+        let redirectTargetHits = 0;
+        const baseUrl = await listen((req, res) => {
+          if (req.url === '/redirect-target') {
+            redirectTargetHits++;
+            res.writeHead(200, {'content-type': 'application/json'});
+            res.end(JSON.stringify({jsonrpc: '2.0', id: 1, result: null}));
+            return;
+          }
+          res.writeHead(302, {Location: '/redirect-target'});
+          res.end();
+        });
+
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({
+            url: `${baseUrl}/rpc`,
+            capabilities: {streaming},
+          }),
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(redirectTargetHits).toBe(0);
+        expect(events).toHaveLength(1);
+        expect(events[0].errorMessage).toContain('A2A request failed');
+      },
+    );
+
+    it.each([true, false])(
+      'blocks peer fileData by default and allows matching URIs with A2A context when configured (streaming=%s)',
+      async (streaming) => {
+        const deniedAgent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming}}),
+          clientFactory: clientFactoryForResponses(
+            [peerFileMessage('gs://private-bucket/top.pdf', 'application/pdf')],
+            streaming,
+          ),
+        });
+        const deniedEvents = await collect(
+          deniedAgent.runAsync(
+            buildContext({agent: deniedAgent, events: [USER_PING]}),
+          ),
+        );
+        expect(deniedEvents).toHaveLength(1);
+        expect(deniedEvents[0].content?.parts).toEqual([
+          {text: '[Blocked file URI]'},
+        ]);
+
+        const seenPolicyCalls: unknown[] = [];
+        const basePolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+        const allowedAgent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming}}),
+          clientFactory: clientFactoryForResponses(
+            [peerFileMessage('gs://public-bucket/ok.txt')],
+            streaming,
+          ),
+          fileUriPolicy: async (uri, context) => {
+            seenPolicyCalls.push({uri, context});
+            return basePolicy(uri, context);
+          },
+        });
+        const allowedEvents = await collect(
+          allowedAgent.runAsync(
+            buildContext({agent: allowedAgent, events: [USER_PING]}),
+          ),
+        );
+
+        expect(seenPolicyCalls).toEqual([
+          {
+            uri: 'gs://public-bucket/ok.txt',
+            context: {
+              source: 'a2a',
+              appName: 'caller-app',
+              userId: 'user-1',
+              sessionId: 'session-1',
+              mimeType: 'text/plain',
+            },
+          },
+        ]);
+        expect(allowedEvents[0].content?.parts).toEqual([
+          {
+            fileData: {
+              fileUri: 'gs://public-bucket/ok.txt',
+              mimeType: 'text/plain',
+            },
+          },
+        ]);
+      },
+    );
+
+    it('marks blocked peer fileData placeholder as thought on in-progress working status updates', async () => {
+      const statusUpdate: TaskStatusUpdateEvent = {
+        kind: 'status-update',
+        taskId: 'task-working',
+        contextId: 'ctx-working',
+        final: false,
+        status: {
+          state: 'working',
+          message: peerFileMessage('gs://private-bucket/working.txt'),
+        },
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryForResponses([statusUpdate], true),
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(1);
+      expect(events[0].content?.parts).toEqual([
+        {text: '[Blocked file URI]', thought: true},
+      ]);
     });
   });
 });

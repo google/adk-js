@@ -24,6 +24,7 @@ import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {toGeminiSchema} from '../utils/gemini_schema_util.js';
 import {SchemaLike, toJsonSchema} from '../utils/schema.js';
+import {evaluateToolConfirmation} from './tool_confirmation.js';
 
 /**
  * Input parameters of the function tool.
@@ -394,6 +395,11 @@ export class FunctionTool<
     return this.requireConfirmation(this.validateArgs(args), toolContext);
   }
 
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR');
+  }
+
   /** Parses `args` against the parameter schema, when one is declared. */
   private validateArgs(
     args: Record<string, unknown>,
@@ -436,23 +442,7 @@ export class FunctionTool<
         `Tool '${this.name}' requires confirmation but no tool context was provided.`,
       );
     }
-    if (!toolContext.toolConfirmation) {
-      toolContext.requestConfirmation({
-        hint:
-          `Please approve or reject the tool call ${this.name}() by ` +
-          'responding with a FunctionResponse with an expected ' +
-          'ToolConfirmation payload.',
-      });
-      toolContext.actions.skipSummarization = true;
-      return {
-        error:
-          'This tool call requires confirmation, please approve or reject.',
-      };
-    }
-    if (!toolContext.toolConfirmation.confirmed) {
-      return {error: 'This tool call is rejected.'};
-    }
-    return undefined;
+    return evaluateToolConfirmation({toolName: this.name, toolContext});
   }
 }
 

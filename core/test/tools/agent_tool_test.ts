@@ -12,6 +12,8 @@ import {
   type BaseLlmConnection,
   BasePlugin,
   type BaseSessionService,
+  type BaseTool,
+  BaseToolset,
   Context,
   createContextCacheConfig,
   createEvent,
@@ -29,6 +31,7 @@ import {
   type LlmResponse,
   PluginManager,
   Runner,
+  type RunnerConfig,
   type SingleAgentCallback,
   State,
 } from '@google/adk';
@@ -41,17 +44,30 @@ import {
 
 import {z} from 'zod/v4';
 
+function createStubRunner(
+  config: RunnerConfig | undefined,
+  overrides?: {
+    runAsync?: Runner['runAsync'];
+    sessionService?: BaseSessionService;
+  },
+): Runner {
+  // Partial Runner stub for legacy tests that mock Runner directly.
+  return {
+    appName: config?.appName,
+    sessionService: overrides?.sessionService ?? config?.sessionService,
+    pluginManager: new PluginManager(config?.plugins),
+    runAsync: overrides?.runAsync ?? vi.fn(),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as Runner;
+}
+
 vi.mock('../../src/runner/runner.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../src/runner/runner.js')>();
   return {
     ...actual,
     Runner: vi.fn(function (config) {
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: vi.fn(),
-      };
+      return createStubRunner(config);
     }),
   };
 });
@@ -113,11 +129,7 @@ describe('AgentTool', () => {
     vi.mocked(Runner).mockImplementation(function (config) {
       capturedAppName = config?.appName;
       capturedSessionService = config?.sessionService;
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     try {
@@ -184,11 +196,7 @@ describe('AgentTool', () => {
     vi.mocked(Runner).mockImplementation(function (config) {
       capturedAppName = config?.appName;
       capturedSessionService = config?.sessionService;
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     try {
@@ -251,11 +259,7 @@ describe('AgentTool', () => {
     const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
     vi.mocked(Runner).mockImplementation(function (config) {
       capturedServices.push(config?.sessionService);
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     try {
@@ -320,11 +324,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     const result = await tool.runAsync({
@@ -362,6 +362,7 @@ describe('AgentTool', () => {
       invocationContext,
     });
     controller.abort();
+    vi.mocked(Runner).mockClear();
 
     const result = await tool.runAsync({
       args: {request: 'hello'},
@@ -369,6 +370,7 @@ describe('AgentTool', () => {
     });
 
     expect(result).toBe('');
+    expect(Runner).not.toHaveBeenCalled();
   });
 
   it('does not set skipSummarization on toolContext actions when skipSummarization is true', async () => {
@@ -403,11 +405,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     await tool.runAsync({args: {request: 'hello'}, toolContext});
@@ -459,11 +457,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     const result = await tool.runAsync({
@@ -508,11 +502,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     await tool.runAsync({args: {request: 'go'}, toolContext});
@@ -556,11 +546,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     await tool.runAsync({args: {request: 'go'}, toolContext});
@@ -612,11 +598,7 @@ describe('AgentTool', () => {
 
     vi.mocked(Runner).mockImplementation(function (config) {
       capturedChildSessionService = config?.sessionService;
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     try {
@@ -679,11 +661,7 @@ describe('AgentTool', () => {
 
     vi.mocked(Runner).mockImplementation(function (config) {
       capturedCredentialService = config?.credentialService;
-      return {
-        appName: config?.appName,
-        sessionService: config?.sessionService,
-        runAsync: mockRunAsync,
-      } as unknown as Runner;
+      return createStubRunner(config, {runAsync: mockRunAsync});
     });
 
     const result = await tool.runAsync({
@@ -748,11 +726,7 @@ describe('AgentTool', () => {
       });
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: mockRunAsync,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: mockRunAsync});
       });
 
       const result = await tool.runAsync({
@@ -810,11 +784,7 @@ describe('AgentTool', () => {
       };
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: invalidOutputRunAsync,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: invalidOutputRunAsync});
       });
 
       await expect(
@@ -859,11 +829,7 @@ describe('AgentTool', () => {
       });
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: mockRunAsync,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: mockRunAsync});
       });
 
       const result = await tool.runAsync({
@@ -920,11 +886,7 @@ describe('AgentTool', () => {
 
       vi.mocked(Runner).mockImplementation(function (config) {
         capturedChildSessionService = config?.sessionService;
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: mockRunAsync,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: mockRunAsync});
       });
 
       try {
@@ -980,11 +942,7 @@ describe('AgentTool', () => {
       };
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: multiPartPlainRun,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: multiPartPlainRun});
       });
 
       const plainResult = await plainTool.runAsync({
@@ -1007,17 +965,18 @@ describe('AgentTool', () => {
           author: 'multi_part_schema_agent',
           content: {
             role: 'model',
-            parts: [{text: '{"status": "ok",'}, {text: '"count": 2}'}],
+            parts: [
+              {executableCode: {code: 'print(2)'}},
+              {codeExecutionResult: {output: '2\n'}},
+              {text: '{"status": "ok",'},
+              {text: '"count": 2}'},
+            ],
           },
         });
       };
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: multiPartSchemaRun,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: multiPartSchemaRun});
       });
 
       const schemaResult = await schemaTool.runAsync({
@@ -1356,11 +1315,7 @@ describe('AgentTool', () => {
       });
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
-          sessionService: config?.sessionService,
-          runAsync: mockRunAsync,
-        } as unknown as Runner;
+        return createStubRunner(config, {runAsync: mockRunAsync});
       });
 
       try {
@@ -1473,8 +1428,7 @@ describe('AgentTool', () => {
         | undefined;
 
       vi.mocked(Runner).mockImplementation(function (config) {
-        return {
-          appName: config?.appName,
+        return createStubRunner(config, {
           sessionService:
             config?.sessionService ?? new InMemorySessionService(),
           runAsync: () => {
@@ -1483,7 +1437,7 @@ describe('AgentTool', () => {
             }
             return currentStream.generator;
           },
-        } as unknown as Runner;
+        });
       });
 
       try {
@@ -1562,13 +1516,18 @@ describe('AgentTool', () => {
     }
   }
 
-  async function runWithRealRunner<T>(fn: () => Promise<T>): Promise<T> {
+  async function runWithRealRunner<T>(
+    fn: () => Promise<T>,
+    onCreateRunner?: (runner: Runner) => void,
+  ): Promise<T> {
     const actualRunnerModule = await vi.importActual<
       typeof import('../../src/runner/runner.js')
     >('../../src/runner/runner.js');
     const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
     vi.mocked(Runner).mockImplementation(function (config) {
-      return new actualRunnerModule.Runner(config);
+      const runner = new actualRunnerModule.Runner(config);
+      onCreateRunner?.(runner);
+      return runner;
     });
     try {
       return await fn();
@@ -1579,7 +1538,7 @@ describe('AgentTool', () => {
     }
   }
 
-  describe('trailing content-less events', () => {
+  describe('child responses', () => {
     async function createParentToolContext(
       invocationId: string,
     ): Promise<Context> {
@@ -1598,6 +1557,45 @@ describe('AgentTool', () => {
         }),
       });
     }
+
+    it.each([
+      {
+        name: 'execution output without its trailing newlines',
+        parts: [{codeExecutionResult: {output: '\n 42 \n\n'}}],
+        expected: '\n 42 ',
+      },
+      {
+        name: 'executable code verbatim',
+        parts: [{executableCode: {code: 'print(42)\n'}}],
+        expected: 'print(42)\n',
+      },
+      {
+        name: 'visible text, code and output in order',
+        parts: [
+          {text: 'Calculating.'},
+          {thought: true, executableCode: {code: 'hidden'}},
+          {executableCode: {code: 'print(42)'}},
+          {thought: true, codeExecutionResult: {output: 'hidden'}},
+          {codeExecutionResult: {output: '\n\n'}},
+          {codeExecutionResult: {output: '42\n'}},
+          {text: 'Done.'},
+        ],
+        expected: 'Calculating.\nprint(42)\n42\nDone.',
+      },
+    ])('returns $name', async ({parts, expected}) => {
+      await runWithRealRunner(async () => {
+        const agent = new LlmAgent({
+          name: 'calculator',
+          beforeAgentCallback: async () => ({role: 'model', parts}),
+        });
+        const result = await new AgentTool({agent}).runAsync({
+          args: {request: 'calculate'},
+          toolContext: await createParentToolContext('inv-code'),
+        });
+
+        expect(result).toBe(expected);
+      });
+    });
 
     it('returns the text from the last event with content when followed by a content-less event', async () => {
       await runWithRealRunner(async () => {
@@ -2234,6 +2232,139 @@ describe('AgentTool', () => {
       });
     });
   });
+
+  describe('runner cleanup', () => {
+    class TrackingToolset extends BaseToolset {
+      readonly closeSpy = vi.fn().mockResolvedValue(undefined);
+      override async getTools(): Promise<BaseTool[]> {
+        return [];
+      }
+      override async close(): Promise<void> {
+        await this.closeSpy();
+      }
+    }
+
+    async function createParentContext(
+      abortSignal?: AbortSignal,
+    ): Promise<Context> {
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'parentApp',
+        userId: 'parentUser',
+      });
+      return new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-cleanup',
+          agent: new LlmAgent({name: 'parentAgent'}),
+          session,
+          pluginManager: new PluginManager(),
+          sessionService,
+          abortSignal,
+        }),
+      });
+    }
+
+    const createDoneModel = () =>
+      new ScriptedResponseLlm([
+        {content: {role: 'model', parts: [{text: 'done'}]}},
+      ]);
+    const sessionError = new Error('session setup failed');
+
+    it.each<{
+      name: string;
+      abortMidRun?: boolean;
+      onCreateRunner?: (runner: Runner) => void;
+      expected?: unknown;
+      expectedError?: Error;
+    }>([
+      {name: 'normal completion', expected: 'done'},
+      {
+        name: 'non-closing runAsync',
+        onCreateRunner: (runner) => {
+          vi.spyOn(runner, 'runAsync').mockImplementation(async function* () {
+            yield createEvent({
+              invocationId: 'inv-non-closing',
+              author: 'cleanupChild',
+            });
+          });
+        },
+        expected: '',
+      },
+      {
+        name: 'createSession rejection',
+        onCreateRunner: (runner) => {
+          vi.spyOn(runner.sessionService, 'createSession').mockRejectedValue(
+            sessionError,
+          );
+        },
+        expectedError: sessionError,
+      },
+      {name: 'mid-run abort', abortMidRun: true, expected: undefined},
+    ])(
+      'closes child toolsets once on $name',
+      async ({abortMidRun, onCreateRunner, expected, expectedError}) => {
+        await runWithRealRunner(async () => {
+          const toolset = new TrackingToolset();
+          const controller = abortMidRun ? new AbortController() : undefined;
+          const agent = new LlmAgent({
+            name: 'cleanupChild',
+            model: createDoneModel(),
+            tools: [toolset],
+            afterModelCallback: controller
+              ? async () => {
+                  controller.abort();
+                  return undefined;
+                }
+              : undefined,
+          });
+          const run = new AgentTool({agent}).runAsync({
+            args: {request: 'run'},
+            toolContext: await createParentContext(controller?.signal),
+          });
+          if (expectedError) {
+            await expect(run).rejects.toBe(expectedError);
+          } else {
+            await expect(run).resolves.toBe(expected);
+          }
+          expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+        }, onCreateRunner);
+      },
+    );
+
+    it('sets skipClosingPlugins on the child pluginManager only when includePlugins is enabled', async () => {
+      const skipSpy = vi.spyOn(
+        PluginManager.prototype,
+        'setSkipClosingPlugins',
+      );
+      let childRunner: Runner | undefined;
+      await runWithRealRunner(
+        async () => {
+          const agent = new LlmAgent({
+            name: 'pluginCleanupChild',
+            model: createDoneModel(),
+          });
+          await new AgentTool({agent}).runAsync({
+            args: {request: 'with plugins'},
+            toolContext: await createParentContext(),
+          });
+          expect(skipSpy).toHaveBeenCalledTimes(1);
+          expect(skipSpy).toHaveBeenCalledWith(true);
+          expect(childRunner).toBeDefined();
+          expect(skipSpy.mock.instances[0]).toBe(childRunner?.pluginManager);
+
+          skipSpy.mockClear();
+          await new AgentTool({agent, includePlugins: false}).runAsync({
+            args: {request: 'without plugins'},
+            toolContext: await createParentContext(),
+          });
+          expect(skipSpy).not.toHaveBeenCalled();
+        },
+        (runner) => {
+          childRunner = runner;
+        },
+      );
+    });
+  });
 });
 
 class OneResponseModel extends BaseLlm {
@@ -2307,6 +2438,7 @@ async function runTool(
       abortSignal,
     }),
   });
+  const alreadyAborted = abortSignal?.aborted;
   const result = await new AgentTool({
     agent,
     propagateGroundingMetadata,
@@ -2314,6 +2446,10 @@ async function runTool(
     args: {request: 'go'},
     toolContext,
   });
+  if (alreadyAborted) {
+    expect(Runner).not.toHaveBeenCalled();
+    return {result, toolContext, childSession: undefined};
+  }
   // AgentTool creates a fresh session in the child runner's own store.
   const childService = vi.mocked(Runner).mock.calls[0]?.[0]?.sessionService;
   if (!childService) expect.fail('Expected a child session service');
@@ -2466,6 +2602,16 @@ describe('AgentTool response selection through the real Runner', () => {
       new EventSequenceAgent([{content: {parts: [{text: 'hello'}]}}, event]),
     );
     expect(result).toBe('hello');
+  });
+
+  it('preserves code output before a trailing error', async () => {
+    const {result} = await runTool(
+      new EventSequenceAgent([
+        {content: {parts: [{codeExecutionResult: {output: '42\n'}}]}},
+        {errorMessage: 'failed'},
+      ]),
+    );
+    expect(result).toBe('42');
   });
 
   it.each<Content | undefined>([

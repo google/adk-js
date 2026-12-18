@@ -8,6 +8,7 @@ import {cloneDeep} from 'lodash-es';
 
 import {isCompactedEvent} from '../../events/compacted_event.js';
 import {
+  AF_FUNCTION_CALL_ID_PREFIX,
   createEvent,
   Event,
   getFunctionCalls,
@@ -15,6 +16,7 @@ import {
 } from '../../events/event.js';
 import {isSegmentPrefix} from '../../utils/branch_trie.js';
 import {isLiveArtifactPart} from '../../utils/content_utils.js';
+import {logger} from '../../utils/logger.js';
 
 import {
   hasVisibleCompactedParts,
@@ -23,11 +25,10 @@ import {
   isEventVisibleInIsolationScope,
 } from '../../context/compaction_utils.js';
 import {
-  AF_FUNCTION_CALL_ID_PREFIX,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
-} from '../functions.js';
+} from '../framework_function_calls.js';
 
 /** Returned by {@link safeStringify} when a value defeats every conversion. */
 const UNSTRINGIFIABLE_VALUE = '<unstringifiable value>';
@@ -851,11 +852,12 @@ function rearrangeEventsForLatestFunctionResponse(events: Event[]): Event[] {
   }
 
   if (!match) {
-    throw new Error(
-      `No function call event found for function responses ids: ${Array.from(
-        functionResponsesIds,
-      ).join(', ')}`,
+    const missingIds = Array.from(functionResponsesIds).join(', ');
+    const errorMessage = `No function call event found for function responses ids: ${missingIds}`;
+    logger.debug(
+      `${errorMessage} (eventCount=${events.length}, eventIds=${events.map((event) => event.id).join(', ')})`,
     );
+    throw new Error(errorMessage);
   }
 
   // Collect all function response events between the function call event

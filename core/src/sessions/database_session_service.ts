@@ -14,8 +14,10 @@ import type {MikroORMOptions as MikroDBOptions} from './db/operations.js';
 
 import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
+import {createEventActions} from '../events/event_actions.js';
 import {formatError} from '../utils/error_utils.js';
 import {newId} from '../utils/id_provider.js';
+import {isJsonObject} from '../utils/json_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   AppendEventRequest,
@@ -28,18 +30,22 @@ import {
   mergeStates,
   upsertSessionEvent,
 } from './base_session_service.js';
-import {defineStateProperty, withoutInternalState} from './internal_state.js';
+import {withoutInternalState} from './internal_state.js';
+import {
+  applyPostCommitStateUpdates,
+  computePagination,
+  createEmptyStateMap,
+  extractTempDelta,
+  filterScopedDeltas,
+  isPropertyWritable,
+  prepareEventForStorage,
+  type SessionPaginationMeta,
+  withSessionAppendLock,
+} from './persistent_session_utils.js';
 import {createSession, Session} from './session.js';
 import {extractStateDelta} from './session_util.js';
 import {StaleSessionError} from './stale_session_error.js';
-import {State} from './state.js';
-import {
-  carryDeltaStamp,
-  getDeltaWriteStamp,
-  getStateWriteClock,
-  getStateWriteStamp,
-  shouldApplyDeltaWrite,
-} from './state_write_order.js';
+import {getStateWriteClock} from './state_write_order.js';
 
 type SchemaModule = typeof import('./db/schema.js');
 type OperationsModule = typeof import('./db/operations.js');
@@ -230,16 +236,8 @@ function formatDateTime(dateOrEpochMs: Date | number): string {
   return date.toISOString().replace('T', ' ').replace('Z', '');
 }
 
-function createEmptyStateMap(): Record<string, unknown> {
-  return Object.create(null);
-}
-
-function isStateRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isPlainStateRecord(value: unknown): value is Record<string, unknown> {
-  if (!isStateRecord(value)) {
+  if (!isJsonObject(value)) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
@@ -281,14 +279,6 @@ function omitUndefinedFields<T>(value: T): T {
   return result as T;
 }
 
-function isUnsafeStorageKey(key: string): boolean {
-  return (
-    key === '__proto__' ||
-    key === `${State.APP_PREFIX}__proto__` ||
-    key === `${State.USER_PREFIX}__proto__`
-  );
-}
-
 function isUniqueConstraintViolation(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -318,293 +308,15 @@ function mergeStateMaps(
   return merged;
 }
 
-function isPropertyWritable(target: object, key: string): boolean {
-  let current: object | null = target;
-  while (current !== null) {
-    const desc = Object.getOwnPropertyDescriptor(current, key);
-    if (desc) {
-      if ('writable' in desc) {
-        return (
-          Boolean(desc.writable) &&
-          (current === target || Object.isExtensible(target))
-        );
-      }
-      return desc.set !== undefined;
-    }
-    current = Object.getPrototypeOf(current);
-  }
-  return Object.isExtensible(target);
-}
-
-/**
- * Returns a shallow event copy with `temp:` and prototype-polluting delta keys
- * stripped so `event.actions.stateDelta` is not mutated before commit succeeds.
- * Returns `event` unchanged when no keys need stripping.
- */
-function prepareEventForStorage(event: Event): Event {
-  const stateDelta = event.actions?.stateDelta;
-  if (!isStateRecord(stateDelta)) {
+function storageEventToEvent(storageEvent: StorageEventEntity): Event {
+  const event = storageEvent.eventData;
+  if (!isPlainStateRecord(event)) {
     return event;
-  }
-  if (
-    !Object.keys(stateDelta).some(
-      (key) => key.startsWith(State.TEMP_PREFIX) || isUnsafeStorageKey(key),
-    )
-  ) {
-    return event;
-  }
-  const cleanedDelta = createEmptyStateMap();
-  for (const [key, value] of Object.entries(stateDelta)) {
-    if (!key.startsWith(State.TEMP_PREFIX) && !isUnsafeStorageKey(key)) {
-      cleanedDelta[key] = value;
-      carryDeltaStamp(stateDelta, cleanedDelta, key);
-    }
   }
   return {
     ...event,
-    actions: {
-      ...event.actions,
-      stateDelta: cleanedDelta,
-    },
+    actions: createEventActions(event.actions),
   };
-}
-
-/**
- * Tracks the newest write-order stamp already applied by `appendEvent`
- * (committed storage keys and applied `temp:` keys) per `(state, key)` so
- * stale-session reloads (`staleSession: 'reload'`) and queued appends can
- * distinguish committed/applied writes from newer uncommitted `State.set`
- * writes.
- */
-const committedStateStamps = new WeakMap<object, Map<string, number>>();
-
-/**
- * Tracks the highest `writeClock` value observed at `appendEvent` entry when
- * an unstamped commit preserved a newer concurrent `State.set` write on
- * `(state, key)`. Any stamped write with `written <= bound` predated that
- * committed unstamped write and is rejected by `filterScopedDelta`, while the
- * concurrent write (`written > bound`) remains uncommitted and eligible to
- * commit.
- */
-const supersededStateStamps = new WeakMap<object, Map<string, number>>();
-
-const sessionAppendLocks = new WeakMap<Session, Promise<void>>();
-
-/**
- * Serializes in-process `appendEvent` calls on the same `Session` handle so
- * revision markers and committed state stamps publish before the next append
- * reads storage.
- */
-async function withSessionAppendLock<T>(
-  session: Session,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = sessionAppendLocks.get(session);
-  let release: () => void = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  sessionAppendLocks.set(session, gate);
-
-  if (previous) {
-    await previous;
-  }
-  try {
-    return await fn();
-  } finally {
-    if (sessionAppendLocks.get(session) === gate) {
-      sessionAppendLocks.delete(session);
-    }
-    release();
-  }
-}
-
-function recordMaxStateStamp(
-  registry: WeakMap<object, Map<string, number>>,
-  state: object,
-  key: string,
-  stamp: number,
-): void {
-  let map = registry.get(state);
-  const prevStamp = map?.get(key);
-  if (prevStamp !== undefined && stamp <= prevStamp) {
-    return;
-  }
-  if (!map) {
-    map = new Map();
-    registry.set(state, map);
-  }
-  map.set(key, stamp);
-}
-
-function hasUncommittedStateWrite(state: object, key: string): boolean {
-  const liveStamp = getStateWriteStamp(state, key);
-  if (liveStamp === undefined) {
-    return false;
-  }
-  const committedStamp = committedStateStamps.get(state)?.get(key);
-  if (committedStamp !== undefined && liveStamp <= committedStamp) {
-    return false;
-  }
-  const supersededStamp = supersededStateStamps.get(state)?.get(key);
-  return supersededStamp === undefined || liveStamp > supersededStamp;
-}
-
-function hasConcurrentUncommittedWrite(
-  liveState: object,
-  key: string,
-  entryWriteClock: number,
-): boolean {
-  const currentStamp = getStateWriteStamp(liveState, key);
-  return (
-    currentStamp !== undefined &&
-    currentStamp > entryWriteClock &&
-    hasUncommittedStateWrite(liveState, key)
-  );
-}
-
-function extractTempDelta(
-  rawStateDelta: unknown,
-): Record<string, unknown> | undefined {
-  if (!isStateRecord(rawStateDelta)) {
-    return undefined;
-  }
-  let tempDelta: Record<string, unknown> | undefined;
-  for (const [key, value] of Object.entries(rawStateDelta)) {
-    if (!key.startsWith(State.TEMP_PREFIX)) {
-      continue;
-    }
-    tempDelta ??= createEmptyStateMap();
-    tempDelta[key] = value;
-    carryDeltaStamp(rawStateDelta, tempDelta, key);
-  }
-  return tempDelta;
-}
-
-function filterScopedDelta(
-  scopedDelta: Record<string, unknown>,
-  prefix: string,
-  liveState: Record<string, unknown> | undefined,
-  sourceDelta: Record<string, unknown>,
-  rejectedStorageKeys: Set<string>,
-): void {
-  if (!liveState) {
-    return;
-  }
-  for (const key of Object.keys(scopedDelta)) {
-    const fullKey = prefix + key;
-    const written = getDeltaWriteStamp(sourceDelta, fullKey);
-    if (written === undefined) {
-      continue;
-    }
-    const committedStamp = committedStateStamps.get(liveState)?.get(fullKey);
-    const supersededStamp = supersededStateStamps.get(liveState)?.get(fullKey);
-    if (
-      (committedStamp !== undefined && committedStamp > written) ||
-      (supersededStamp !== undefined && supersededStamp >= written)
-    ) {
-      delete scopedDelta[key];
-      rejectedStorageKeys.add(fullKey);
-    }
-  }
-}
-
-function applyPostCommitDeltaEntry(
-  liveState: Record<string, unknown>,
-  delta: Record<string, unknown>,
-  key: string,
-  value: unknown,
-  entryWriteClock: number,
-  isStorageKey: boolean,
-): void {
-  const written = getDeltaWriteStamp(delta, key);
-  if (written !== undefined) {
-    if (shouldApplyDeltaWrite(liveState, delta, key)) {
-      defineStateProperty(liveState, key, value);
-    }
-    recordMaxStateStamp(committedStateStamps, liveState, key, written);
-    return;
-  }
-  // Do not let an unstamped commit overwrite a concurrent State.set write or
-  // advance committedStateStamps past it while its own event is still pending.
-  // Record the entry clock bound so any stamped delta written before entry
-  // cannot roll storage back before the concurrent write commits.
-  if (hasConcurrentUncommittedWrite(liveState, key, entryWriteClock)) {
-    if (isStorageKey && entryWriteClock > 0) {
-      recordMaxStateStamp(
-        supersededStateStamps,
-        liveState,
-        key,
-        entryWriteClock,
-      );
-    }
-    return;
-  }
-  if (shouldApplyDeltaWrite(liveState, delta, key)) {
-    defineStateProperty(liveState, key, value);
-    const appliedStamp = getStateWriteStamp(liveState, key);
-    if (appliedStamp !== undefined) {
-      recordMaxStateStamp(committedStateStamps, liveState, key, appliedStamp);
-    }
-  }
-}
-
-function applyPostCommitStateUpdates(
-  session: Session,
-  tempDelta: Record<string, unknown> | undefined,
-  trimmedDelta: Record<string, unknown> | undefined,
-  entryWriteClock: number,
-  rejectedStorageKeys: ReadonlySet<string>,
-  reloadedStorageState: Record<string, unknown> | undefined,
-): void {
-  if (!isStateRecord(session.state)) {
-    return;
-  }
-  const liveState = session.state;
-
-  if (tempDelta) {
-    for (const [key, value] of Object.entries(tempDelta)) {
-      applyPostCommitDeltaEntry(
-        liveState,
-        tempDelta,
-        key,
-        value,
-        entryWriteClock,
-        false,
-      );
-    }
-  }
-  const appliedDeltaKeys = new Set<string>();
-  if (trimmedDelta) {
-    for (const [key, value] of Object.entries(trimmedDelta)) {
-      if (rejectedStorageKeys.has(key)) {
-        continue;
-      }
-      appliedDeltaKeys.add(key);
-      const nextValue =
-        reloadedStorageState && Object.hasOwn(reloadedStorageState, key)
-          ? reloadedStorageState[key]
-          : value;
-      applyPostCommitDeltaEntry(
-        liveState,
-        trimmedDelta,
-        key,
-        nextValue,
-        entryWriteClock,
-        true,
-      );
-    }
-  }
-  if (reloadedStorageState) {
-    for (const [key, value] of Object.entries(reloadedStorageState)) {
-      if (
-        !appliedDeltaKeys.has(key) &&
-        !hasUncommittedStateWrite(liveState, key)
-      ) {
-        defineStateProperty(liveState, key, value);
-      }
-    }
-  }
 }
 
 async function reloadStaleSessionEvents(
@@ -622,7 +334,7 @@ async function reloadStaleSessionEvents(
       },
       {orderBy: {timestamp: 'ASC'}},
     );
-    session.events = storageEvents.map((se) => se.eventData);
+    session.events = storageEvents.map(storageEventToEvent);
     upsertSessionEvent(session, event);
     const lastRev = getStorageRevisionMarker(session);
     if (lastRev) {
@@ -1035,7 +747,7 @@ export class DatabaseSessionService extends BaseSessionService {
       appName,
       userId,
       state: mergedState,
-      events: storageEvents.map((se) => se.eventData),
+      events: storageEvents.map(storageEventToEvent),
       lastUpdateTime: storageSession.updateTime.getTime(),
     });
     const eventsComplete =
@@ -1079,53 +791,22 @@ export class DatabaseSessionService extends BaseSessionService {
           : undefined;
 
     let storageSessions;
-    let paginationMeta: Pick<
-      ListSessionsResponse,
-      'page' | 'limit' | 'totalItems' | 'totalPages'
-    >;
+    let paginationMeta: SessionPaginationMeta;
 
-    if (limit !== undefined) {
+    if (limit !== undefined || offset) {
       const totalItems = await em.count(StorageSession, where);
-      const totalPages = limit === 0 ? 0 : Math.ceil(totalItems / limit);
-
-      let effectiveOffset: number;
-      let effectivePage: number;
-      if (page !== undefined) {
-        effectiveOffset = (page - 1) * limit;
-        effectivePage = page;
-      } else {
-        effectiveOffset = offset ?? 0;
-        effectivePage =
-          limit === 0 ? 1 : Math.floor(effectiveOffset / limit) + 1;
-      }
-
+      const pagination = computePagination({totalItems, limit, offset, page});
+      paginationMeta = pagination.meta;
       storageSessions = await em.find(StorageSession, where, {
         orderBy,
-        limit,
-        offset: effectiveOffset,
+        ...(limit !== undefined ? {limit} : {}),
+        offset: pagination.offset,
       });
-      paginationMeta = {page: effectivePage, limit, totalItems, totalPages};
-    } else if (offset) {
-      const totalItems = await em.count(StorageSession, where);
-      storageSessions = await em.find(StorageSession, where, {
-        orderBy,
-        offset,
-      });
-      paginationMeta = {
-        page: 1,
-        limit: totalItems,
-        totalItems,
-        totalPages: totalItems === 0 ? 0 : 1,
-      };
     } else {
       storageSessions = await em.find(StorageSession, where, {orderBy});
-      const totalItems = storageSessions.length;
-      paginationMeta = {
-        page: 1,
-        limit: totalItems,
-        totalItems,
-        totalPages: totalItems === 0 ? 0 : 1,
-      };
+      paginationMeta = computePagination({
+        totalItems: storageSessions.length,
+      }).meta;
     }
 
     const appStateModel = await em.findOne(StorageAppState, {appName});
@@ -1231,7 +912,7 @@ export class DatabaseSessionService extends BaseSessionService {
     const entryWriteClock = getStateWriteClock();
     const tempDelta = extractTempDelta(event.actions?.stateDelta);
     const eventForStorage = prepareEventForStorage(event);
-    const trimmedDelta = isStateRecord(eventForStorage.actions?.stateDelta)
+    const trimmedDelta = isJsonObject(eventForStorage.actions?.stateDelta)
       ? eventForStorage.actions.stateDelta
       : undefined;
 
@@ -1259,7 +940,7 @@ export class DatabaseSessionService extends BaseSessionService {
             throw new Error(`Session ${session.id} not found for appendEvent`);
           }
 
-          const liveState = isStateRecord(session.state)
+          const liveState = isJsonObject(session.state)
             ? session.state
             : undefined;
 
@@ -1339,33 +1020,18 @@ export class DatabaseSessionService extends BaseSessionService {
 
           const rejectedStorageKeys = new Set<string>();
           if (trimmedDelta) {
+            const deltas = extractStateDelta(trimmedDelta);
+            filterScopedDeltas({
+              deltas,
+              liveState,
+              sourceDelta: trimmedDelta,
+              rejectedStorageKeys,
+            });
             const {
               app: appDelta,
               user: userDelta,
               session: sessionDelta,
-            } = extractStateDelta(trimmedDelta);
-
-            filterScopedDelta(
-              appDelta,
-              State.APP_PREFIX,
-              liveState,
-              trimmedDelta,
-              rejectedStorageKeys,
-            );
-            filterScopedDelta(
-              userDelta,
-              State.USER_PREFIX,
-              liveState,
-              trimmedDelta,
-              rejectedStorageKeys,
-            );
-            filterScopedDelta(
-              sessionDelta,
-              '',
-              liveState,
-              trimmedDelta,
-              rejectedStorageKeys,
-            );
+            } = deltas;
 
             if (Object.keys(appDelta).length > 0) {
               appStateModel.state = mergeStateMaps(
@@ -1487,14 +1153,14 @@ export class DatabaseSessionService extends BaseSessionService {
         event.actions.stateDelta = eventForStorage.actions.stateDelta;
       }
 
-      applyPostCommitStateUpdates(
+      applyPostCommitStateUpdates({
         session,
         tempDelta,
         trimmedDelta,
         entryWriteClock,
-        txResult.rejectedStorageKeys,
-        txResult.reloadedStorageState,
-      );
+        rejectedStorageKeys: txResult.rejectedStorageKeys,
+        reloadedStorageState: txResult.reloadedStorageState,
+      });
 
       return committedEvent;
     });
