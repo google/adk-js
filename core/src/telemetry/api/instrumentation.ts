@@ -84,6 +84,7 @@ import {
   recordWorkflowTotals,
 } from './internal/metrics/workflow.js';
 import {buildAgentInvocationAttributes} from './internal/trace/agent.js';
+import {nowHrTime} from './internal/trace/clock.js';
 import {
   buildCompactionResultAttributes,
   startCompactionSpan,
@@ -206,7 +207,7 @@ function startWorkflowScope({
         errorType = resolveErrorType(error);
         setSpanError(span, error);
       }
-      span.end();
+      span.end(nowHrTime());
       recordWorkflowDuration({
         workflowName,
         durationSeconds: elapsedSeconds(startMillis),
@@ -280,6 +281,7 @@ export function recordAgentInvocation<T>(
     const span = getTracer().startSpan(
       `invoke_agent ${agent.name}`,
       {
+        startTime: nowHrTime(),
         attributes: buildAgentInvocationAttributes({
           agent,
           // Read defensively: telemetry must not fail a run whose context was
@@ -303,7 +305,7 @@ export function recordAgentInvocation<T>(
           errorType = resolveErrorType(error);
           setSpanError(span, error);
         }
-        span.end();
+        span.end(nowHrTime());
         recordAgentDuration({
           agentName: agent.name,
           durationSeconds: elapsedSeconds(startMillis),
@@ -390,7 +392,7 @@ function startInference({
       ...(captureContent ? details : withoutContent(details)),
     });
     setInferenceOperationDetails(span, details, config);
-    span.end();
+    span.end(nowHrTime());
   };
 
   return {
@@ -493,15 +495,19 @@ export async function recordSendData<T>(
   params: RecordSendDataParams,
   fn: () => Promise<T>,
 ): Promise<T> {
-  return getTracer().startActiveSpan('send_data', async (span) => {
-    try {
-      const result = await fn();
-      setSendDataAttributes(span, params);
-      return result;
-    } finally {
-      span.end();
-    }
-  });
+  return getTracer().startActiveSpan(
+    'send_data',
+    {startTime: nowHrTime()},
+    async (span) => {
+      try {
+        const result = await fn();
+        setSendDataAttributes(span, params);
+        return result;
+      } finally {
+        span.end(nowHrTime());
+      }
+    },
+  );
 }
 
 const TOOL_SCOPE_KEY = createContextKey('adk_tool_scope');
@@ -558,7 +564,7 @@ export async function recordToolExecution<T>(
   const toolScope: ToolScopeState = {skill: undefined};
   return getTracer().startActiveSpan(
     `execute_tool ${tool.name}`,
-    {},
+    {startTime: nowHrTime()},
     context.active().setValue(TOOL_SCOPE_KEY, toolScope),
     async (span) => {
       let outcome: ToolCallOutcome = {kind: 'response'};
@@ -622,7 +628,7 @@ export async function recordToolExecution<T>(
             });
           }
         }
-        span.end();
+        span.end(nowHrTime());
         accumulators.addToolCall();
         recordToolDuration({
           agentName: agentName ?? '',
@@ -721,11 +727,13 @@ export interface RecordMergedToolCallsParams {
 export function recordMergedToolCalls({
   responseEventId,
 }: RecordMergedToolCallsParams): void {
+  const timestamp = nowHrTime();
   getTracer()
     .startSpan('execute_tool (merged)', {
+      startTime: timestamp,
       attributes: buildMergedToolCallsAttributes(responseEventId),
     })
-    .end();
+    .end(timestamp);
 }
 
 /**
@@ -772,7 +780,7 @@ function startSyncScope(
       } else {
         setSpanError(span, error);
       }
-      span.end();
+      span.end(nowHrTime());
     },
   };
 }
@@ -890,7 +898,7 @@ export async function recordCompaction<T>(
       setSpanError(span, error);
       throw error;
     } finally {
-      span.end();
+      span.end(nowHrTime());
     }
   });
 }
@@ -902,27 +910,34 @@ export async function recordCompaction<T>(
 export async function recordContextCaching(
   fn: () => Promise<CacheMetadata | undefined>,
 ): Promise<CacheMetadata | undefined> {
-  return getTracer().startActiveSpan('handle_context_caching', async (span) => {
-    try {
-      const cacheMetadata = await fn();
-      if (cacheMetadata) {
-        if (cacheMetadata.cacheName) {
-          span.setAttributes({
-            [ContextCacheAttr.CACHE_ACTION]: 'active_cache',
-            [ContextCacheAttr.CACHE_NAME]: cacheMetadata.cacheName,
-          });
-        } else {
-          span.setAttribute(ContextCacheAttr.CACHE_ACTION, 'fingerprint_only');
+  return getTracer().startActiveSpan(
+    'handle_context_caching',
+    {startTime: nowHrTime()},
+    async (span) => {
+      try {
+        const cacheMetadata = await fn();
+        if (cacheMetadata) {
+          if (cacheMetadata.cacheName) {
+            span.setAttributes({
+              [ContextCacheAttr.CACHE_ACTION]: 'active_cache',
+              [ContextCacheAttr.CACHE_NAME]: cacheMetadata.cacheName,
+            });
+          } else {
+            span.setAttribute(
+              ContextCacheAttr.CACHE_ACTION,
+              'fingerprint_only',
+            );
+          }
         }
+        return cacheMetadata;
+      } catch (error: unknown) {
+        setSpanError(span, error);
+        throw error;
+      } finally {
+        span.end(nowHrTime());
       }
-      return cacheMetadata;
-    } catch (error: unknown) {
-      setSpanError(span, error);
-      throw error;
-    } finally {
-      span.end();
-    }
-  });
+    },
+  );
 }
 
 /** Parameters for recording a `create_cache` span with {@link recordCacheCreation}. */
@@ -946,6 +961,7 @@ export async function recordCacheCreation(
   return getTracer().startActiveSpan(
     'create_cache',
     {
+      startTime: nowHrTime(),
       attributes: {
         [ContextCacheAttr.CACHE_CONTENTS_COUNT]: cacheContentsCount,
         [ContextCacheAttr.MODEL]: model,
@@ -966,7 +982,7 @@ export async function recordCacheCreation(
         setSpanError(span, error);
         throw error;
       } finally {
-        span.end();
+        span.end(nowHrTime());
       }
     },
   );
