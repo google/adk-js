@@ -4,7 +4,7 @@ This sample demonstrates how a plugin that extends `BasePlugin` observes every a
 
 ## Overview
 
-`hello_world` is an `LlmAgent` with one tool, also named `hello_world`, that takes a `query` string. `CountInvocationPlugin` extends `BasePlugin` with the name `count_invocation`. It overrides `beforeAgentCallback`, `beforeModelCallback` and `beforeToolCallback`, counts each call, and prints the count. Each callback returns `undefined`, so the plugin does not stop the run.
+`hello_world` is an `LlmAgent` with one tool, also named `hello_world`, that takes a `query` string. `CountInvocationPlugin` extends `BasePlugin` with the name `count_invocation`. It overrides `beforeAgentCallback`, `beforeModelCallback`, `beforeToolCallback`, and `close()`, counts each call, and prints a summary when `runner.pluginManager.close()` runs in `main()`. Each callback returns `undefined`, so the plugin does not stop the run.
 
 The sample also registers four built-in plugins from `@google/adk`: `GlobalInstructionPlugin` (prepending an application-wide system instruction before each model request), `ReflectAndRetryToolPlugin` (guiding the model to reflect on tool failures and retry up to 2 times), `ContextFilterPlugin` (retaining the 5 most recent user-started invocations), and `SaveFilesAsArtifactsPlugin` (saving uploaded `inlineData` attachments as session artifacts and emitting `actions.artifactDelta`).
 
@@ -24,6 +24,7 @@ The sample registers the plugins in two ways. `main()` passes them in the `plugi
   ** Got event from hello_world
   [Plugin] LLM request count: 2
   ** Got event from hello_world
+  [Plugin] Closing after 1 agent runs, 2 LLM requests, and 1 tool calls
   ```
 
   _The counts depend on the model. A model that answers without the tool gives one model request and no tool call._

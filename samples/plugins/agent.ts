@@ -10,9 +10,10 @@
  *
  * A `hello_world` `LlmAgent` with one tool, and a `CountInvocationPlugin` that
  * counts the agent runs, the model requests and the tool calls of the runner.
- * The plugin overrides `beforeAgentCallback`, `beforeModelCallback` and
- * `beforeToolCallback`. Each callback returns `undefined`, so the plugin only
- * observes the run and does not stop it.
+ * The plugin overrides `beforeAgentCallback`, `beforeModelCallback`,
+ * `beforeToolCallback`, and `close()`. Each callback returns `undefined`, so
+ * the plugin only observes the run and does not stop it, and `close()` logs
+ * the final counts when `runner.pluginManager.close()` runs.
  *
  * A plugin belongs to the runner, not to an agent. This sample registers the
  * plugin in two ways: `main()` passes it in the `plugins` option of
@@ -88,6 +89,12 @@ export class CountInvocationPlugin extends BasePlugin {
     process.stdout.write(`[Plugin] Tool call count: ${this.toolCount}\n`);
     return undefined;
   }
+
+  override async close(): Promise<void> {
+    process.stdout.write(
+      `[Plugin] Closing after ${this.agentCount} agent runs, ${this.llmRequestCount} LLM requests, and ${this.toolCount} tool calls\n`,
+    );
+  }
 }
 
 const helloWorld = new FunctionTool({
@@ -146,12 +153,16 @@ async function main() {
   });
   const session = await runner.sessionService.createSession({appName, userId});
 
-  for await (const event of runner.runAsync({
-    userId,
-    sessionId: session.id,
-    newMessage: {role: 'user', parts: [{text: 'hello world'}]},
-  })) {
-    process.stdout.write(`** Got event from ${event.author}\n`);
+  try {
+    for await (const event of runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello world'}]},
+    })) {
+      process.stdout.write(`** Got event from ${event.author}\n`);
+    }
+  } finally {
+    await runner.pluginManager.close();
   }
 }
 
