@@ -61,11 +61,16 @@ function build({
     // `@experimental` logs `target.name`, which otherwise reads "Class oR is
     // experimental". User code that logs `constructor.name` sees the same
     // mangling, so keep the original names in the bundle.
-    keepNames: true,
+    keepNames: bundle,
     sourcemap: bundle,
     // The web target ships a self-contained bundle so a browser can load it
     // directly; bare specifiers like '@google/genai' are not resolvable there.
     packages: platform === 'browser' ? 'bundle' : 'external',
+    // Node builds target node10.4 by default, which lowers `import()` to
+    // `require()` and breaks `file://` URLs and top-level await ESM modules.
+    // Scope to Node only because the browser target includes firefox57, which
+    // does not support dynamic `import()`.
+    ...(platform === 'node' ? {supported: {'dynamic-import': true}} : {}),
     logLevel: 'info',
   };
 
