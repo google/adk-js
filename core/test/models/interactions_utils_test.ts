@@ -55,7 +55,7 @@ describe('interactions_utils', () => {
       expect(getLatestUserContents(contents)).toEqual(expected);
     });
 
-    it('should include preceding model function call when user content has function response', () => {
+    it('should not include preceding model function call when user content has function response', () => {
       const contents: Content[] = [
         {role: 'user', parts: [{text: 'Call tool'}]},
         {
@@ -84,12 +84,72 @@ describe('interactions_utils', () => {
         },
       ];
 
-      const expected: Content[] = [
-        contents[1], // model function call
-        contents[2], // user function response
+      expect(getLatestUserContents(contents)).toEqual([contents[2]]);
+    });
+
+    it('should return only trailing user contents when multiple function responses and user messages follow a model turn', () => {
+      const contents: Content[] = [
+        {role: 'user', parts: [{text: 'Search and save'}]},
+        {
+          role: 'model',
+          parts: [
+            {thought: true, thoughtSignature: 'sig-1'},
+            {
+              functionCall: {
+                name: 'tool_a',
+                args: {x: 1},
+                id: 'call-a',
+              } as FunctionCall,
+            },
+            {
+              functionCall: {
+                name: 'tool_b',
+                args: {y: 2},
+                id: 'call-b',
+              } as FunctionCall,
+            },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'tool_a',
+                response: {ok: true},
+                id: 'call-a',
+              } as FunctionResponse,
+            },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'tool_b',
+                response: {ok: true},
+                id: 'call-b',
+              } as FunctionResponse,
+            },
+            {text: 'Continue'},
+          ],
+        },
       ];
 
-      expect(getLatestUserContents(contents)).toEqual(expected);
+      expect(getLatestUserContents(contents)).toEqual([
+        contents[2],
+        contents[3],
+      ]);
+    });
+
+    it('should return empty array when all contents are model turns', () => {
+      const contents: Content[] = [
+        {role: 'model', parts: [{text: 'Model reply 1'}]},
+        {role: 'model', parts: [{text: 'Model reply 2'}]},
+      ];
+
+      expect(getLatestUserContents(contents)).toEqual([]);
     });
 
     it('should not include preceding turn if it is not a model turn with function call', () => {
@@ -1313,6 +1373,174 @@ describe('interactions_utils', () => {
         tools: undefined,
         generation_config: undefined,
         previous_interaction_id: 'int-prev',
+      });
+    });
+
+    it('should send only function_result steps without resending model function_call when previousInteractionId is set', async () => {
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield {
+            event_type: 'interaction.created',
+            interaction: {id: 'int-turn-2'},
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {type: 'text', text: 'Done'},
+          };
+          yield {event_type: 'interaction.completed'};
+        },
+      };
+
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue(mockStream),
+        },
+      };
+
+      const llmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [
+          {role: 'user', parts: [{text: 'Search and save note'}]},
+          {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'call-1',
+                  name: 'save_note',
+                  args: {note: 'hello'},
+                },
+              },
+            ],
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'call-1',
+                  name: 'save_note',
+                  response: {saved: true},
+                },
+              },
+            ],
+          },
+        ],
+        previousInteractionId: 'int-turn-1',
+      };
+
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient as any,
+        llmRequest as any,
+        true,
+      )) {
+        responses.push(res);
+      }
+
+      expect(responses.length).toBeGreaterThan(0);
+      expect(mockApiClient.interactions.create).toHaveBeenCalledWith({
+        model: 'gemini-2.5-flash',
+        input: [
+          {
+            type: 'function_result',
+            call_id: 'call-1',
+            name: 'save_note',
+            result: {saved: true},
+          },
+        ],
+        stream: true,
+        system_instruction: undefined,
+        tools: undefined,
+        generation_config: undefined,
+        previous_interaction_id: 'int-turn-1',
+      });
+    });
+
+    it('should still send full model and user steps when previousInteractionId is absent', async () => {
+      const mockInteraction = {
+        id: 'int-fresh',
+        status: 'completed',
+        steps: [
+          {
+            type: 'model_output',
+            content: [{type: 'text', text: 'Done'}],
+          },
+        ],
+      };
+
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue(mockInteraction),
+        },
+      };
+
+      const llmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [
+          {role: 'user', parts: [{text: 'Call tool'}]},
+          {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'call-1',
+                  name: 'save_note',
+                  args: {note: 'hello'},
+                },
+                thoughtSignature: 'sig-1',
+              },
+            ],
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'call-1',
+                  name: 'save_note',
+                  response: {saved: true},
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockApiClient as any,
+        llmRequest as any,
+        false,
+      )) {
+        // drain
+      }
+
+      expect(mockApiClient.interactions.create).toHaveBeenCalledWith({
+        model: 'gemini-2.5-flash',
+        input: [
+          {
+            type: 'user_input',
+            content: [{type: 'text', text: 'Call tool'}],
+          },
+          {
+            type: 'function_call',
+            id: 'call-1',
+            name: 'save_note',
+            arguments: {note: 'hello'},
+            signature: 'sig-1',
+          },
+          {
+            type: 'function_result',
+            call_id: 'call-1',
+            name: 'save_note',
+            result: {saved: true},
+          },
+        ],
+        stream: false,
+        system_instruction: undefined,
+        tools: undefined,
+        generation_config: undefined,
+        previous_interaction_id: undefined,
       });
     });
 
