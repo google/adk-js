@@ -6,16 +6,19 @@
 
 import {
   BaseAgent,
+  BaseLlm,
   BaseNode,
   BasePlugin,
   BaseTool,
   Context,
   Event,
   InvocationContext,
+  LlmAgent,
   LlmRequest,
   LlmResponse,
   NodeContext,
   PluginManager,
+  type BaseLlmConnection,
   type PluginCallbackName,
 } from '@google/adk';
 import {Content} from '@google/genai';
@@ -200,6 +203,38 @@ class TestPlugin extends BasePlugin {
   }): Promise<void> {
     await this.handleCallback('afterContextCompaction');
   }
+
+  override async resolveModelOverride(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    return (await this.handleCallback('resolveModelOverride')) as
+      BaseLlm | undefined;
+  }
+
+  override async beforeModelCall(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    await this.handleCallback('beforeModelCall');
+  }
+}
+
+class StubOverrideLlm extends BaseLlm {
+  constructor(model = 'stub-override-llm') {
+    super({model});
+  }
+
+  override async *generateContentAsync(): AsyncGenerator<
+    LlmResponse,
+    void,
+    void
+  > {}
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connect is not used in StubOverrideLlm.');
+  }
 }
 
 describe('PluginManager', () => {
@@ -230,6 +265,23 @@ describe('PluginManager', () => {
   it('should register and get a plugin', () => {
     service.registerPlugin(plugin1);
     expect(service.getPlugin('plugin1')).toBe(plugin1);
+  });
+
+  it('returns registered plugins in registration order without exposing internal storage', () => {
+    expect(service.getPlugins()).toEqual([]);
+
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    const firstSnapshot = service.getPlugins();
+    const secondSnapshot = service.getPlugins();
+    expect(firstSnapshot).toEqual([plugin1, plugin2]);
+    expect(firstSnapshot).not.toBe(secondSnapshot);
+
+    const plugin3 = new TestPlugin('plugin3');
+    service.registerPlugin(plugin3);
+    expect(firstSnapshot).toEqual([plugin1, plugin2]);
+    expect(service.getPlugins()).toEqual([plugin1, plugin2, plugin3]);
   });
 
   it('should throw an error when registering a duplicate plugin object', () => {
@@ -348,6 +400,11 @@ describe('PluginManager', () => {
   it('should support all callbacks', async () => {
     service.registerPlugin(plugin1);
 
+    const realAgent = new LlmAgent({
+      name: 'testLlmAgent',
+      model: 'gemini-flash-latest',
+    });
+
     await service.runOnUserMessageCallback({
       userMessage: mockUserMessage,
       invocationContext: mockInvocationContext,
@@ -389,6 +446,15 @@ describe('PluginManager', () => {
     });
     await service.runBeforeModelCallback({
       callbackContext: mockCallbackContext,
+      llmRequest: mockLlmRequest,
+    });
+    await service.runResolveModelOverride({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+    });
+    await service.runBeforeModelCall({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
       llmRequest: mockLlmRequest,
     });
     await service.runAfterModelCallback({
@@ -443,6 +509,8 @@ describe('PluginManager', () => {
       'afterToolCallback',
       'onToolErrorCallback',
       'beforeModelCallback',
+      'resolveModelOverride',
+      'beforeModelCall',
       'afterModelCallback',
       'onModelErrorCallback',
       'onAgentErrorCallback',
@@ -458,7 +526,209 @@ describe('PluginManager', () => {
 
   it('names only BasePlugin callback methods', () => {
     expectTypeOf<PluginCallbackName>().toEqualTypeOf<
-      Exclude<keyof BasePlugin, 'name'>
+      Exclude<keyof BasePlugin, 'name' | 'close'>
     >();
+  });
+
+  it('runs resolveModelOverride in registration order, skips unimplemented hooks, validates BaseLlm, and wraps errors with cause', async () => {
+    class MinimalPlugin extends BasePlugin {}
+    const minimal = new MinimalPlugin('minimal');
+    const overrideLlm = new StubOverrideLlm();
+    const realAgent = new LlmAgent({
+      name: 'overrideAgent',
+      model: 'gemini-flash-latest',
+    });
+
+    plugin1.returnValues['resolveModelOverride'] = overrideLlm;
+    service.registerPlugin(minimal);
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    const resolved = await service.runResolveModelOverride({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+    });
+    expect(resolved).toBe(overrideLlm);
+    expect(plugin1.callLog).toEqual(['resolveModelOverride']);
+    expect(plugin2.callLog).toEqual([]);
+
+    const badService = new PluginManager();
+    const badPlugin = new TestPlugin('badOverridePlugin');
+    badPlugin.returnValues['resolveModelOverride'] = {notALlm: true};
+    badService.registerPlugin(badPlugin);
+    await expect(
+      badService.runResolveModelOverride({
+        invocationContext: mockInvocationContext,
+        agent: realAgent,
+      }),
+    ).rejects.toThrow(TypeError);
+
+    const failingService = new PluginManager();
+    const failingPlugin = new TestPlugin('failingOverridePlugin');
+    const cause = new Error('override failure');
+    failingPlugin.exceptionsToRaise['resolveModelOverride'] = cause;
+    failingService.registerPlugin(failingPlugin);
+    const caught = await failingService
+      .runResolveModelOverride({
+        invocationContext: mockInvocationContext,
+        agent: realAgent,
+      })
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    if (caught instanceof Error) {
+      expect(caught.message).toContain(
+        "Error in plugin 'failingOverridePlugin' during 'resolveModelOverride' callback",
+      );
+      expect(caught.cause).toBe(cause);
+    }
+  });
+
+  it('runs beforeModelCall for every plugin in order and short-circuits on abortSignal', async () => {
+    class MinimalPlugin extends BasePlugin {}
+    const minimal = new MinimalPlugin('minimal');
+    const realAgent = new LlmAgent({
+      name: 'beforeCallAgent',
+      model: 'gemini-flash-latest',
+    });
+    service.registerPlugin(minimal);
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    await service.runBeforeModelCall({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
+    expect(plugin1.callLog).toEqual(['beforeModelCall']);
+    expect(plugin2.callLog).toEqual(['beforeModelCall']);
+
+    const abortController = new AbortController();
+    abortController.abort();
+    await service.runBeforeModelCall({
+      invocationContext: {
+        abortSignal: abortController.signal,
+      } as InvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
+    expect(plugin1.callLog).toEqual(['beforeModelCall']);
+    expect(plugin2.callLog).toEqual(['beforeModelCall']);
+  });
+
+  describe('close and shutdown configuration', () => {
+    const hang = () => new Promise<void>(() => {});
+
+    it('calls close on all registered plugins and clears close timers', async () => {
+      const close1 = vi.spyOn(plugin1, 'close').mockResolvedValue(undefined);
+      const close2 = vi.spyOn(plugin2, 'close').mockResolvedValue(undefined);
+      service.registerPlugin(plugin1);
+      service.registerPlugin(plugin2);
+      vi.useFakeTimers();
+      try {
+        await service.close();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(close1).toHaveBeenCalledOnce();
+      expect(close2).toHaveBeenCalledOnce();
+    });
+
+    it('closes remaining plugins, logs errors, and aggregates failures in order', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const err1 = new TypeError('Shutdown error');
+      const err3 = new RangeError('third failure');
+      vi.spyOn(plugin1, 'close').mockRejectedValue(err1);
+      const close2 = vi.spyOn(plugin2, 'close').mockResolvedValue(undefined);
+      const plugin3 = new TestPlugin('plugin3');
+      const close3 = vi.spyOn(plugin3, 'close').mockRejectedValue(err3);
+
+      service.registerPlugin(plugin1);
+      const sMsg = "Failed to close plugins: 'plugin1': TypeError";
+      const sErr = await service.close().catch((e: unknown) => e);
+      expect(sErr).toMatchObject({message: sMsg, cause: err1});
+      const multi = await new PluginManager([plugin1, plugin2, plugin3])
+        .close()
+        .catch((e: unknown) => e);
+      const mMsg =
+        "Failed to close plugins: 'plugin1': TypeError, 'plugin3': RangeError";
+      expect(close2).toHaveBeenCalledOnce();
+      expect(close3).toHaveBeenCalledOnce();
+      expect(errorSpy).toHaveBeenCalledTimes(3);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('Shutdown error');
+      expect(multi).toMatchObject({
+        message: mMsg,
+        cause: expect.any(AggregateError),
+      });
+      expect(multi).toMatchObject({cause: {errors: [err1, err3]}});
+    });
+
+    it('logs serialized details and uses value type for non-Error close rejections', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const rejection = {detail: 'boom'};
+      vi.spyOn(plugin1, 'close').mockRejectedValue(rejection);
+      service.registerPlugin(plugin1);
+
+      const caught = await service.close().catch((e: unknown) => e);
+      expect(caught).toMatchObject({
+        message: "Failed to close plugins: 'plugin1': Object",
+        cause: rejection,
+      });
+      expect(errorSpy).toHaveBeenCalledOnce();
+      const loggedMessage = errorSpy.mock.calls[0]?.[0];
+      expect(loggedMessage).toContain('{"detail":"boom"}');
+      expect(loggedMessage).not.toContain('[object Object]');
+    });
+
+    it('times out hanging plugins concurrently within one closeTimeoutMs window', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      vi.spyOn(plugin1, 'close').mockImplementation(hang);
+      vi.spyOn(plugin2, 'close').mockImplementation(hang);
+      const cfg = {plugins: [plugin1, plugin2], closeTimeoutMs: 50};
+      const manager = new PluginManager(cfg);
+      vi.useFakeTimers();
+      try {
+        const promise = manager.close().catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(50);
+        const tMsg =
+          "Failed to close plugins: 'plugin1': TimeoutError, 'plugin2': TimeoutError";
+        expect(await promise).toMatchObject({message: tMsg});
+        expect(vi.getTimerCount()).toBe(0);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('accepts options or positional arguments, rejects invalid closeTimeoutMs, and honors setSkipClosingPlugins', async () => {
+      const maxCfg = {plugins: [plugin1], closeTimeoutMs: 2_147_483_647};
+      const optMgr = new PluginManager(maxCfg);
+      const posMgr = new PluginManager([plugin2], {closeTimeoutMs: 250});
+      expect(optMgr.getPlugin('plugin1')).toBe(plugin1);
+      expect(posMgr.getPlugin('plugin2')).toBe(plugin2);
+      await expect(optMgr.close()).resolves.toBeUndefined();
+      await expect(posMgr.close()).resolves.toBeUndefined();
+      const badOpt = (ms: number) => () =>
+        new PluginManager({closeTimeoutMs: ms});
+      for (const bad of [0, -1, NaN, Infinity, 2_147_483_648]) {
+        expect(badOpt(bad)).toThrow(RangeError);
+      }
+      const badPos = () => new PluginManager([plugin1], {closeTimeoutMs: 0});
+      expect(badPos).toThrow(RangeError);
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const closeSpy = vi.spyOn(plugin1, 'close').mockImplementation(hang);
+      const skipMgr = new PluginManager([plugin1], {closeTimeoutMs: 10});
+      skipMgr.setSkipClosingPlugins(true);
+      await expect(skipMgr.close()).resolves.toBeUndefined();
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(debugSpy.mock.calls[0]?.[0]).toContain('Skipping plugin close');
+      closeSpy.mockResolvedValue(undefined);
+      skipMgr.setSkipClosingPlugins(false);
+      await expect(skipMgr.close()).resolves.toBeUndefined();
+      expect(closeSpy).toHaveBeenCalledOnce();
+    });
   });
 });

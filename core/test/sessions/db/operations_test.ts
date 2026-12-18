@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Configuration, MikroORM} from '@mikro-orm/core';
+import {Configuration, MikroORM, Utils} from '@mikro-orm/core';
 import {SqliteDriver} from '@mikro-orm/sqlite';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
@@ -57,19 +57,32 @@ describe('operations', () => {
         entities: ENTITIES,
       });
 
-      const eventProperties = orm.getMetadata().get(StorageEvent)
-        .properties as Record<string, {length?: number}>;
-      const keyProperties = ['id', 'appName', 'userId', 'sessionId'];
+      const eventMeta = orm.getMetadata().get(StorageEvent);
+      expect(eventMeta.properties.session.joinColumns).toEqual([
+        'session_id',
+        'app_name',
+        'user_id',
+      ]);
 
-      for (const keyProperty of keyProperties) {
-        expect(eventProperties[keyProperty].length).toBe(
-          STORAGE_KEY_COLUMN_LENGTH,
-        );
+      const primaryKeyColumnLengths: number[] = [];
+      for (const prop of eventMeta.getPrimaryProps()) {
+        expect(prop.persist).not.toBe(false);
+        if (prop.targetMeta) {
+          for (const targetProp of prop.targetMeta.getPrimaryProps()) {
+            expect(targetProp.length).toBe(STORAGE_KEY_COLUMN_LENGTH);
+            primaryKeyColumnLengths.push(targetProp.length ?? 0);
+          }
+        } else {
+          expect(prop.length).toBe(STORAGE_KEY_COLUMN_LENGTH);
+          primaryKeyColumnLengths.push(prop.length ?? 0);
+        }
       }
 
-      const utf8mb4KeyBytes = keyProperties.reduce((total, keyProperty) => {
-        return total + eventProperties[keyProperty].length! * 4;
-      }, 0);
+      expect(primaryKeyColumnLengths).toHaveLength(4);
+      const utf8mb4KeyBytes = primaryKeyColumnLengths.reduce(
+        (total, length) => total + length * 4,
+        0,
+      );
       expect(utf8mb4KeyBytes).toBeLessThanOrEqual(3072);
     });
 
@@ -669,6 +682,157 @@ describe('operations', () => {
         getConnectionOptionsFromUri('invalid://user:pass@localhost/db'),
       ).rejects.toThrow('Unsupported database URI');
     });
+
+    it.each([
+      {
+        label: 'postgres via URL parser',
+        uri: 'postgresql://u:p@localhost:5432/db?host=/cloudsql/proj:region:inst&__proto__=polluted&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'postgres via parseSocketUri fallback',
+        uri: 'postgresql://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'mysql via URL parser',
+        uri: 'mysql://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mysql via parseSocketUri fallback',
+        uri: 'mysql://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mariadb via URL parser',
+        uri: 'mariadb://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mariadb via parseSocketUri fallback',
+        uri: 'mariadb://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+    ])(
+      'should filter __proto__ and return plain-object driverOptions when __proto__ query param is present ($label)',
+      async ({
+        uri,
+        expectedExtraKey,
+        expectedExtraValue,
+        expectedSocketPath,
+      }) => {
+        const options = await getConnectionOptionsFromUri(uri);
+        const driverOptions = options.driverOptions;
+
+        expect(driverOptions).toBeDefined();
+        if (!driverOptions) {
+          return;
+        }
+        expect(Object.getPrototypeOf(driverOptions)).toBe(Object.prototype);
+        expect(Reflect.get(driverOptions, 'hasOwnProperty')).toBe(
+          Object.prototype.hasOwnProperty,
+        );
+        expect(String(driverOptions)).toBe('[object Object]');
+        expect(Object.hasOwn(driverOptions, '__proto__')).toBe(false);
+        expect(driverOptions[expectedExtraKey]).toBe(expectedExtraValue);
+        if (expectedSocketPath) {
+          expect(driverOptions['socketPath']).toBe(expectedSocketPath);
+        }
+        expect('polluted' in driverOptions).toBe(false);
+        expect('polluted' in Object.prototype).toBe(false);
+      },
+    );
+
+    it.each([
+      {
+        label: 'postgres via URL parser',
+        uri: 'postgresql://u:p@localhost:5432/db?host=/cloudsql/proj:region:inst&constructor=x&prototype=y&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'postgres via parseSocketUri fallback',
+        uri: 'postgresql://u:p@%2Fcloudsql%2Fproj:region:inst/db?constructor=x&prototype=y&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'mysql via URL parser',
+        uri: 'mysql://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+      {
+        label: 'mysql via parseSocketUri fallback',
+        uri: 'mysql://u:p@%2Fcloudsql%2Fproj:region:inst/db?schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+      {
+        label: 'mariadb via URL parser',
+        uri: 'mariadb://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+      {
+        label: 'mariadb via parseSocketUri fallback',
+        uri: 'mariadb://u:p@%2Fcloudsql%2Fproj:region:inst/db?schema=custom&constructor=x&prototype=y&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+        expectedSchema: 'custom',
+      },
+    ])(
+      'should filter constructor and prototype query params so MikroORM Utils.mergeConfig preserves driverOptions ($label)',
+      async ({
+        uri,
+        expectedExtraKey,
+        expectedExtraValue,
+        expectedSocketPath,
+        expectedSchema,
+      }) => {
+        const options = await getConnectionOptionsFromUri(uri);
+        const driverOptions = options.driverOptions;
+
+        expect(driverOptions).toBeDefined();
+        if (!driverOptions) {
+          return;
+        }
+        expect(Object.getPrototypeOf(driverOptions)).toBe(Object.prototype);
+        expect(Object.hasOwn(driverOptions, 'constructor')).toBe(false);
+        expect(Object.hasOwn(driverOptions, 'prototype')).toBe(false);
+        expect(Utils.isPlainObject(driverOptions)).toBe(true);
+
+        const merged = Utils.mergeConfig<Record<string, unknown>>(
+          {},
+          driverOptions,
+        );
+        expect(merged[expectedExtraKey]).toBe(expectedExtraValue);
+        if (expectedSocketPath) {
+          expect(merged['socketPath']).toBe(expectedSocketPath);
+        }
+        if (expectedSchema) {
+          expect(merged['schema']).toBe(expectedSchema);
+        }
+      },
+    );
   });
 
   describe('ensureDatabaseCreated', () => {

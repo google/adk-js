@@ -10,9 +10,10 @@
  *
  * A `hello_world` `LlmAgent` with one tool, and a `CountInvocationPlugin` that
  * counts the agent runs, the model requests and the tool calls of the runner.
- * The plugin overrides `beforeAgentCallback`, `beforeModelCallback` and
- * `beforeToolCallback`. Each callback returns `undefined`, so the plugin only
- * observes the run and does not stop it.
+ * The plugin overrides `beforeAgentCallback`, `beforeModelCallback`,
+ * `beforeToolCallback`, and `close()`. Each callback returns `undefined`, so
+ * the plugin only observes the run and does not stop it, and `close()` logs
+ * the final counts when `runner.pluginManager.close()` runs.
  *
  * A plugin belongs to the runner, not to an agent. This sample registers the
  * plugin in two ways: `main()` passes it in the `plugins` option of
@@ -36,9 +37,13 @@ import type {
 import {
   App,
   BasePlugin,
+  ContextFilterPlugin,
   FunctionTool,
+  GlobalInstructionPlugin,
   InMemoryRunner,
   LlmAgent,
+  ReflectAndRetryToolPlugin,
+  SaveFilesAsArtifactsPlugin,
 } from '@google/adk';
 import type {Content} from '@google/genai';
 import {fileURLToPath} from 'node:url';
@@ -84,6 +89,12 @@ export class CountInvocationPlugin extends BasePlugin {
     process.stdout.write(`[Plugin] Tool call count: ${this.toolCount}\n`);
     return undefined;
   }
+
+  override async close(): Promise<void> {
+    process.stdout.write(
+      `[Plugin] Closing after ${this.agentCount} agent runs, ${this.llmRequestCount} LLM requests, and ${this.toolCount} tool calls\n`,
+    );
+  }
 }
 
 const helloWorld = new FunctionTool({
@@ -107,7 +118,18 @@ export const rootAgent = new LlmAgent({
 export const app = new App({
   name: 'plugins_sample_app',
   rootAgent,
-  plugins: [new CountInvocationPlugin()],
+  plugins: [
+    new CountInvocationPlugin(),
+    new GlobalInstructionPlugin(
+      'Always answer concisely after running any requested tools.',
+    ),
+    new ReflectAndRetryToolPlugin({
+      maxRetries: 2,
+      throwExceptionIfRetryExceeded: false,
+    }),
+    new ContextFilterPlugin({numInvocationsToKeep: 5}),
+    new SaveFilesAsArtifactsPlugin(),
+  ],
 });
 
 async function main() {
@@ -116,16 +138,31 @@ async function main() {
   const runner = new InMemoryRunner({
     agent: rootAgent,
     appName,
-    plugins: [new CountInvocationPlugin()],
+    plugins: [
+      new CountInvocationPlugin(),
+      new GlobalInstructionPlugin(
+        'Always answer concisely after running any requested tools.',
+      ),
+      new ReflectAndRetryToolPlugin({
+        maxRetries: 2,
+        throwExceptionIfRetryExceeded: false,
+      }),
+      new ContextFilterPlugin({numInvocationsToKeep: 5}),
+      new SaveFilesAsArtifactsPlugin(),
+    ],
   });
   const session = await runner.sessionService.createSession({appName, userId});
 
-  for await (const event of runner.runAsync({
-    userId,
-    sessionId: session.id,
-    newMessage: {role: 'user', parts: [{text: 'hello world'}]},
-  })) {
-    process.stdout.write(`** Got event from ${event.author}\n`);
+  try {
+    for await (const event of runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello world'}]},
+    })) {
+      process.stdout.write(`** Got event from ${event.author}\n`);
+    }
+  } finally {
+    await runner.pluginManager.close();
   }
 }
 

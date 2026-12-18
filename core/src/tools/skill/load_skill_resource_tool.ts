@@ -14,10 +14,22 @@ import {
   RunAsyncToolRequest,
   ToolProcessLlmRequest,
 } from '../base_tool.js';
-import {SkillToolset} from './skill_toolset.js';
+import {safeFormatError} from './log_utils.js';
+import type {SkillToolset} from './skill_toolset.js';
 
 const BINARY_FILE_DETECTED_MSG =
   'Binary file detected. The content has been injected into the conversation history for you to analyze.';
+
+function getOwnResource<T>(
+  record: Record<string, T> | null | undefined,
+  key: string,
+): T | undefined {
+  return typeof record === 'object' &&
+    record !== null &&
+    Object.hasOwn(record, key)
+    ? record[key]
+    : undefined;
+}
 
 @experimental
 export class LoadSkillResourceTool extends BaseTool {
@@ -55,23 +67,23 @@ export class LoadSkillResourceTool extends BaseTool {
     args,
     toolContext,
   }: RunAsyncToolRequest): Promise<unknown> {
-    const skillName = args['skill_name'] as string;
-    let resourcePath = args['path'] as string;
+    const skillName = args['skill_name'];
+    const rawResourcePath = args['path'];
 
-    if (!skillName) {
+    if (typeof skillName !== 'string' || !skillName) {
       return {
         error: 'Skill name is required.',
         error_code: 'MISSING_SKILL_NAME',
       };
     }
-    if (!resourcePath) {
+    if (typeof rawResourcePath !== 'string' || !rawResourcePath) {
       return {
         error: 'Resource path is required.',
         error_code: 'MISSING_RESOURCE_PATH',
       };
     }
 
-    resourcePath = path.posix.normalize(resourcePath);
+    const resourcePath = path.posix.normalize(rawResourcePath);
 
     const skillActivity = recordSkillActivity({
       kind: 'resource',
@@ -86,7 +98,7 @@ export class LoadSkillResourceTool extends BaseTool {
       );
     } catch (e: unknown) {
       return {
-        error: `Failed to fetch skill '${skillName}' from registry: ${(e as Error).message || e}`,
+        error: `Failed to fetch skill '${skillName}' from registry: ${safeFormatError(e)}`,
         error_code: 'REGISTRY_ERROR',
       };
     }
@@ -104,13 +116,13 @@ export class LoadSkillResourceTool extends BaseTool {
 
     if (resourcePath.startsWith('references/')) {
       const refName = resourcePath.substring('references/'.length);
-      content = skillResources.references?.[refName];
+      content = getOwnResource(skillResources.references, refName);
     } else if (resourcePath.startsWith('assets/')) {
       const assetName = resourcePath.substring('assets/'.length);
-      content = skillResources.assets?.[assetName];
+      content = getOwnResource(skillResources.assets, assetName);
     } else if (resourcePath.startsWith('scripts/')) {
       const scriptName = resourcePath.substring('scripts/'.length);
-      const script = skillResources.scripts?.[scriptName];
+      const script = getOwnResource(skillResources.scripts, scriptName);
       if (script) {
         content = script.src;
       }
@@ -163,8 +175,16 @@ export class LoadSkillResourceTool extends BaseTool {
         const response =
           (part.functionResponse.response as Record<string, unknown>) || {};
         if (response['status'] === BINARY_FILE_DETECTED_MSG) {
-          const skillName = response['skill_name'] as string;
-          const resourcePath = response['path'] as string;
+          const skillName = response['skill_name'];
+          const resourcePath = response['path'];
+          if (
+            typeof skillName !== 'string' ||
+            !skillName ||
+            typeof resourcePath !== 'string' ||
+            !resourcePath
+          ) {
+            continue;
+          }
 
           let skill;
           try {
@@ -180,13 +200,15 @@ export class LoadSkillResourceTool extends BaseTool {
 
           let content: string | Buffer | undefined;
           if (resourcePath.startsWith('references/')) {
-            content =
-              skillResources.references?.[
-                resourcePath.substring('references/'.length)
-              ];
+            content = getOwnResource(
+              skillResources.references,
+              resourcePath.substring('references/'.length),
+            );
           } else if (resourcePath.startsWith('assets/')) {
-            content =
-              skillResources.assets?.[resourcePath.substring('assets/'.length)];
+            content = getOwnResource(
+              skillResources.assets,
+              resourcePath.substring('assets/'.length),
+            );
           }
 
           if (Buffer.isBuffer(content)) {

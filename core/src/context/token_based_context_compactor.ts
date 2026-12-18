@@ -6,12 +6,12 @@
 
 import {InvocationContext, requireAgent} from '../agents/invocation_context.js';
 import {getContents} from '../agents/processors/content_processor_utils.js';
-import {isCompactedEvent} from '../events/compacted_event.js';
 import {Event} from '../events/event.js';
 import {BaseContextCompactor} from './base_context_compactor.js';
 import {
+  applyCompactionRanges,
   calculateRetainStartIndex,
-  getActiveEvents,
+  isCompactionEvent,
 } from './compaction_utils.js';
 import {BaseSummarizer} from './summarizers/base_summarizer.js';
 
@@ -55,11 +55,11 @@ export class TokenBasedContextCompactor implements BaseContextCompactor {
     invocationContext: InvocationContext,
   ): boolean | Promise<boolean> {
     const events = invocationContext.session.events;
-    const activeEvents = getActiveEvents(
+    const activeEvents = applyCompactionRanges(
       events,
       invocationContext.isolationScope,
     );
-    const rawEvents = activeEvents.filter((e) => !isCompactedEvent(e));
+    const rawEvents = activeEvents.filter((e) => !isCompactionEvent(e));
 
     if (rawEvents.length <= this.eventRetentionSize) {
       return false;
@@ -86,11 +86,18 @@ export class TokenBasedContextCompactor implements BaseContextCompactor {
 
   async compact(invocationContext: InvocationContext): Promise<void> {
     const events = invocationContext.session.events;
-    const activeEvents = getActiveEvents(
+    const activeEvents = applyCompactionRanges(
       events,
       invocationContext.isolationScope,
     );
-    const rawEvents = activeEvents.filter((e) => !isCompactedEvent(e));
+    const rawEvents: Event[] = [];
+    const rawEventIndices: number[] = [];
+    for (let i = 0; i < activeEvents.length; i++) {
+      if (!isCompactionEvent(activeEvents[i])) {
+        rawEvents.push(activeEvents[i]);
+        rawEventIndices.push(i);
+      }
+    }
 
     if (rawEvents.length <= this.eventRetentionSize) {
       return;
@@ -106,12 +113,11 @@ export class TokenBasedContextCompactor implements BaseContextCompactor {
       return;
     }
 
-    const rawEventsToCompact = rawEvents.slice(0, retainStartIndex);
-    const compactedEventPresent = activeEvents.find(isCompactedEvent);
-
-    const eventsToCompact = compactedEventPresent
-      ? [compactedEventPresent, ...rawEventsToCompact]
-      : rawEventsToCompact;
+    const splitIndex =
+      retainStartIndex < rawEventIndices.length
+        ? rawEventIndices[retainStartIndex]
+        : activeEvents.length;
+    const eventsToCompact = activeEvents.slice(0, splitIndex);
 
     const compactedEvent = await this.summarizer.summarize(eventsToCompact);
 
@@ -148,6 +154,11 @@ function latestPromptTokenCount(
   invocationContext: InvocationContext,
 ): number | undefined {
   for (let i = activeEvents.length - 1; i >= 0; i--) {
+    if (isCompactionEvent(activeEvents[i])) {
+      // Usage on a compaction summary measures the summarizer prompt, and any
+      // earlier counts describe a prompt the summary already replaced.
+      break;
+    }
     const usage = activeEvents[i].usageMetadata;
     const count = usage?.initialPromptTokenCount ?? usage?.promptTokenCount;
     if (count !== undefined) {

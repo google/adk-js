@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FunctionDeclaration, Part, Type} from '@google/genai';
+import {Content, FunctionDeclaration, Part, Type} from '@google/genai';
 
 import {Context} from '../agents/context.js';
-import {appendInstructions, LlmRequest} from '../models/llm_request.js';
-import {base64Decode} from '../utils/env_aware_utils.js';
+import {
+  appendInstructions,
+  LlmRequest,
+  markTransientUserContents,
+} from '../models/llm_request.js';
+import {base64ByteLength, base64Decode} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   BaseTool,
@@ -41,13 +45,6 @@ function isInlineMimeTypeSupported(mimeType?: string): boolean {
       normalized.startsWith(prefix),
     ) || GEMINI_SUPPORTED_INLINE_MIME_TYPES.has(normalized)
   );
-}
-
-/** Returns the number of bytes that the given base64 string encodes. */
-function base64ByteLength(data: string): number {
-  // Padding and line breaks carry no data.
-  const digits = data.replace(/[=\s]/g, '').length;
-  return Math.floor((digits * 3) / 4);
 }
 
 /**
@@ -125,6 +122,12 @@ export function asSafePartForLlm(
   };
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === 'string')
+  );
+}
+
 /**
  * A tool that loads the artifacts and adds them to the session.
  */
@@ -156,9 +159,16 @@ export class LoadArtifactsTool extends BaseTool {
   }
 
   override async runAsync({args}: RunAsyncToolRequest): Promise<unknown> {
-    const artifactNames = (args['artifact_names'] as string[]) || [];
+    const rawArtifactNames =
+      args?.['artifact_names'] === undefined ? [] : args['artifact_names'];
+    if (!isStringArray(rawArtifactNames)) {
+      return {
+        error: "'artifact_names' must be an array of strings.",
+        error_code: 'INVALID_ARGUMENTS',
+      };
+    }
     return {
-      artifact_names: artifactNames,
+      artifact_names: [...rawArtifactNames],
       status:
         'artifact contents temporarily inserted and removed. to access these artifacts, call load_artifacts tool again.',
     };
@@ -227,11 +237,20 @@ export class LoadArtifactsTool extends BaseTool {
         for (const part of content.parts) {
           const functionResponse = part.functionResponse;
           if (functionResponse && functionResponse.name === this.name) {
-            const response =
-              (functionResponse.response as Record<string, unknown>) || {};
-            const artifactNames =
-              (response['artifact_names'] as string[]) || [];
-            for (const name of artifactNames) {
+            const response = functionResponse.response;
+            const rawArtifactNames =
+              response &&
+              Object.hasOwn(response, 'artifact_names') &&
+              response['artifact_names'] !== undefined
+                ? response['artifact_names']
+                : [];
+            if (!isStringArray(rawArtifactNames)) {
+              logger.warn(
+                'Ignoring invalid artifact_names in load_artifacts response.',
+              );
+              continue;
+            }
+            for (const name of rawArtifactNames) {
               if (name && !namesToLoad.includes(name)) {
                 namesToLoad.push(name);
               }
@@ -256,10 +275,12 @@ export class LoadArtifactsTool extends BaseTool {
 
       const artifactPart = asSafePartForLlm(artifact, artifactName);
 
-      llmRequest.contents.push({
+      const artifactContent: Content = {
         role: 'user',
         parts: [{text: `Artifact ${artifactName} is:`}, artifactPart],
-      });
+      };
+      llmRequest.contents.push(artifactContent);
+      markTransientUserContents(llmRequest, [artifactContent]);
     }
   }
 }

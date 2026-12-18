@@ -8,6 +8,7 @@ import type {MikroORM, Options} from '@mikro-orm/core';
 import {logger} from '../../utils/logger.js';
 import {loadOptionalPeer} from '../../utils/optional_peer.js';
 import {redactUriPassword} from '../../utils/redact_uri.js';
+import {defineStateProperty} from '../internal_state.js';
 import {
   ENTITIES,
   SCHEMA_VERSION_1_JSON,
@@ -53,14 +54,23 @@ function decodeOrRaw(raw: string): string | undefined {
   return (safeDecode(raw) ?? raw) || undefined;
 }
 
+// Filtered so query params cannot shadow `Object.prototype.constructor`
+// (which makes MikroORM's `Utils.isPlainObject` return false and discard
+// `driverOptions` in `Utils.mergeConfig`) or inject prototype keys.
+const DISALLOWED_DRIVER_OPTION_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
 function remainingParams(
   params: URLSearchParams,
   exclude: string[],
 ): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of params.entries()) {
-    if (!exclude.includes(key)) {
-      result[key] = value;
+    if (!exclude.includes(key) && !DISALLOWED_DRIVER_OPTION_KEYS.has(key)) {
+      defineStateProperty(result, key, value);
     }
   }
   return result;
@@ -243,6 +253,25 @@ function buildPostgresOptions(uri: string, driver: unknown): MikroORMOptions {
   );
 }
 
+function buildMySqlDriverOptions({
+  socketPath,
+  schema,
+  extraParams,
+}: {
+  socketPath: string;
+  schema?: string;
+  extraParams: Record<string, string>;
+}): Record<string, unknown> {
+  const driverOptions: Record<string, unknown> = {
+    socketPath,
+    ...(schema ? {schema} : {}),
+  };
+  for (const [key, value] of Object.entries(extraParams)) {
+    defineStateProperty(driverOptions, key, value);
+  }
+  return driverOptions;
+}
+
 /**
  * Builds MikroORM options for MySQL/MariaDB URIs.
  * Socket paths are passed through `driverOptions.socketPath`.
@@ -296,11 +325,11 @@ function buildMySqlFamilyOptions(
           ? decodeOrRaw(parsedUrl.password)
           : undefined,
         dbName: decodeOrRaw(parsedUrl.pathname.slice(1)),
-        driverOptions: {
+        driverOptions: buildMySqlDriverOptions({
           socketPath,
-          ...(schema ? {schema} : {}),
-          ...extraParams,
-        },
+          schema: schema ?? undefined,
+          extraParams,
+        }),
       } as MikroORMOptions;
     }
 
@@ -316,11 +345,11 @@ function buildMySqlFamilyOptions(
       user: socket.user,
       password: socket.password,
       dbName: socket.dbName,
-      driverOptions: {
+      driverOptions: buildMySqlDriverOptions({
         socketPath: socket.socketPath,
-        ...(socket.schema ? {schema: socket.schema} : {}),
-        ...socket.extraParams,
-      },
+        schema: socket.schema,
+        extraParams: socket.extraParams,
+      }),
     } as MikroORMOptions;
   }
 

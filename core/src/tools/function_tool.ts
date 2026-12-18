@@ -20,8 +20,11 @@ import {Context} from '../agents/context.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
 
 import {InvocationContext} from '../agents/invocation_context.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
+import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {toGeminiSchema} from '../utils/gemini_schema_util.js';
 import {SchemaLike, toJsonSchema} from '../utils/schema.js';
+import {evaluateToolConfirmation} from './tool_confirmation.js';
 
 /**
  * Input parameters of the function tool.
@@ -302,9 +305,12 @@ export class FunctionTool<
 
       return await this.invokeExecute(validatedArgs, req);
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-      throw new Error(`Error in tool '${this.name}': ${errorMessage}`);
+      if (isInvocationCancellation(error, req.toolContext?.abortSignal)) {
+        throw error;
+      }
+      throw new Error(`Error in tool '${this.name}': ${formatError(error)}`, {
+        cause: error,
+      });
     }
   }
 
@@ -339,7 +345,11 @@ export class FunctionTool<
     const argsToCall: Record<string, unknown> = isPlainRecord(validatedArgs)
       ? {...validatedArgs}
       : {...req.args};
-    const activeTool = req.invocationContext.activeStreamingTools?.[this.name];
+    const activeStreamingTools = req.invocationContext.activeStreamingTools;
+    const activeTool =
+      activeStreamingTools && Object.hasOwn(activeStreamingTools, this.name)
+        ? activeStreamingTools[this.name]
+        : undefined;
     if (activeTool?.stream) {
       argsToCall['inputStream'] = activeTool.stream;
     }
@@ -348,14 +358,14 @@ export class FunctionTool<
       req.toolContext,
     );
     if (isAsyncIterable(rawResult)) {
-      for await (const item of rawResult) {
+      for await (const item of toClosableAsyncIterable(rawResult)) {
         yield item;
       }
       return;
     }
     const awaited = await rawResult;
     if (isAsyncIterable(awaited)) {
-      for await (const item of awaited) {
+      for await (const item of toClosableAsyncIterable(awaited)) {
         yield item;
       }
       return;
@@ -427,23 +437,7 @@ export class FunctionTool<
         `Tool '${this.name}' requires confirmation but no tool context was provided.`,
       );
     }
-    if (!toolContext.toolConfirmation) {
-      toolContext.requestConfirmation({
-        hint:
-          `Please approve or reject the tool call ${this.name}() by ` +
-          'responding with a FunctionResponse with an expected ' +
-          'ToolConfirmation payload.',
-      });
-      toolContext.actions.skipSummarization = true;
-      return {
-        error:
-          'This tool call requires confirmation, please approve or reject.',
-      };
-    }
-    if (!toolContext.toolConfirmation.confirmed) {
-      return {error: 'This tool call is rejected.'};
-    }
-    return undefined;
+    return evaluateToolConfirmation({toolName: this.name, toolContext});
   }
 }
 
@@ -477,6 +471,12 @@ const SCHEMA_TYPE_MAP: Readonly<Record<string, Type>> = {
   undefined: Type.NULL,
   TYPE_UNSPECIFIED: Type.TYPE_UNSPECIFIED,
 };
+
+function lookupSchemaType(rawType: string): Type {
+  return Object.hasOwn(SCHEMA_TYPE_MAP, rawType)
+    ? SCHEMA_TYPE_MAP[rawType]
+    : Type.TYPE_UNSPECIFIED;
+}
 
 function annotateNullableFields(schema: Record<string, unknown>): void {
   const properties = schema['properties'];
@@ -521,7 +521,7 @@ function annotateRequiredFields(schema: Record<string, unknown>): void {
     if (
       isPlainRecord(fieldSchema) &&
       !fieldSchema['nullable'] &&
-      !('default' in fieldSchema)
+      !Object.hasOwn(fieldSchema, 'default')
     ) {
       required.push(fieldName);
     }
@@ -547,7 +547,14 @@ function removeAnyOf(schema: Record<string, unknown>): void {
           branch['type'] !== 'null' &&
           branch['type'] !== Type.NULL
         ) {
-          Object.assign(propertySchema, branch);
+          for (const [key, value] of Object.entries(branch)) {
+            Object.defineProperty(propertySchema, key, {
+              value,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
           break;
         }
       }
@@ -612,7 +619,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
     propertySchema['type'] = Type.OBJECT;
     propertySchema['nullable'] = true;
   } else if (typeof rawType === 'string') {
-    propertySchema['type'] = SCHEMA_TYPE_MAP[rawType] ?? Type.TYPE_UNSPECIFIED;
+    propertySchema['type'] = lookupSchemaType(rawType);
     if (
       propertySchema['type'] === Type.ARRAY &&
       isPlainRecord(propertySchema['items'])
@@ -630,8 +637,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
   if (Array.isArray(propertySchema['anyOf'])) {
     for (const branch of propertySchema['anyOf']) {
       if (isPlainRecord(branch) && typeof branch['type'] === 'string') {
-        branch['type'] =
-          SCHEMA_TYPE_MAP[branch['type']] ?? Type.TYPE_UNSPECIFIED;
+        branch['type'] = lookupSchemaType(branch['type']);
         propertySchema['type'] = branch['type'];
       }
     }
@@ -677,7 +683,7 @@ function resolveReturnSchema(
   }
   if (typeof returnTypeCandidate === 'string') {
     return {
-      type: SCHEMA_TYPE_MAP[returnTypeCandidate] ?? Type.TYPE_UNSPECIFIED,
+      type: lookupSchemaType(returnTypeCandidate),
     };
   }
   if (typeof func === 'function') {

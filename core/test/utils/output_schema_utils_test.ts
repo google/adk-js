@@ -90,8 +90,20 @@ const TEST_CASES: TestCase[] = [
   {
     model: 'gemini-flash-early-exp',
     vertexEnv: 'true',
+    expected: true,
+    why: 'unnumbered current Gemini names are supported on Vertex AI',
+  },
+  {
+    model: 'gemini-flash-latest',
+    vertexEnv: 'true',
+    expected: true,
+    why: 'unnumbered current Gemini aliases are supported on Vertex AI',
+  },
+  {
+    model: 'gemini-pro',
+    vertexEnv: 'true',
     expected: false,
-    why: 'Early Access Program names encode no numeric version, unlike the Python implementation',
+    why: 'legacy pre-Gemini-3 unnumbered names are excluded',
   },
 ];
 

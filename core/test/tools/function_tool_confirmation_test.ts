@@ -53,7 +53,7 @@ function makeContext(options: {
   return new Context({invocationContext, ...options});
 }
 
-describe('FunctionTool require_confirmation', () => {
+describe('FunctionTool requireConfirmation', () => {
   function makeTool() {
     let ran = false;
     const tool = new FunctionTool({
@@ -182,6 +182,55 @@ describe('FunctionTool require_confirmation', () => {
       error: 'This tool call requires confirmation, please approve or reject.',
     });
     expect(ran).toBe(false);
+  });
+
+  it('records the default confirmation hint naming the tool', async () => {
+    const {tool} = makeTool();
+    const ctx = makeContext({functionCallId: 'fc-hint'});
+
+    await tool.runAsync({
+      args: {path: '/tmp/x'},
+      toolContext: ctx,
+    });
+
+    expect(ctx.actions.requestedToolConfirmations['fc-hint']?.hint).toBe(
+      'Please approve or reject the tool call delete_file() by responding ' +
+        'with a FunctionResponse with an expected ToolConfirmation payload.',
+    );
+  });
+
+  it('supports an async predicate for requireConfirmation', async () => {
+    let ran = false;
+    const tool = new FunctionTool({
+      name: 'wireTransfer',
+      description: 'Transfers money.',
+      parameters: z.object({amount: z.number()}),
+      execute: () => {
+        ran = true;
+        return 'wired';
+      },
+      requireConfirmation: async (input) => Promise.resolve(input.amount > 500),
+    });
+
+    const lowCtx = makeContext({functionCallId: 'fc-async-low'});
+    expect(
+      await tool.runAsync({args: {amount: 100}, toolContext: lowCtx}),
+    ).toBe('wired');
+    expect(ran).toBe(true);
+
+    ran = false;
+    const highCtx = makeContext({functionCallId: 'fc-async-high'});
+    const result = await tool.runAsync({
+      args: {amount: 1000},
+      toolContext: highCtx,
+    });
+    expect(result).toEqual({
+      error: 'This tool call requires confirmation, please approve or reject.',
+    });
+    expect(ran).toBe(false);
+    expect(
+      highCtx.actions.requestedToolConfirmations['fc-async-high'],
+    ).toBeDefined();
   });
 });
 

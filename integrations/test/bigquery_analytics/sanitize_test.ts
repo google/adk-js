@@ -137,10 +137,10 @@ describe('recursiveSmartTruncate', () => {
     const {out, truncated} = truncate(
       {
         client_secret: 'super-secret-123',
-        access_token: 'ya29.blah',
-        refresh_token: '1//0g',
-        id_token: 'eyJhb',
-        api_key: 'AIza',
+        access_token: 'sample-access-token',
+        refresh_token: 'sample-refresh-token',
+        id_token: 'sample-id-token',
+        api_key: 'sample-api-key',
         password: 'my-password',
         private_key: 'private-key-material',
         token: 'generic-token',
@@ -1272,5 +1272,512 @@ describe('sanitizer bounds and fallbacks', () => {
       '{"id": 9007199254740993, "ratio": 2.0}',
     );
     expect(truncate({v: blob}, -1)).toEqual({out: {v: blob}, truncated: false});
+  });
+
+  it('redacts __adk_internal_* keys and camelCase AuthCredential secret fields', () => {
+    const {out, truncated} = truncate(
+      {
+        __adk_internal_cred_oauth: {
+          authType: 'oauth2',
+          oauth2: {accessToken: 'secret-at'},
+        },
+        'user:__adk_internal_tool_cred_x': 'secret-tool-cred',
+        'app:__adk_internal_flag': 'secret-app-flag',
+        'temp:__adk_internal_auth_k': 'secret-temp-auth',
+        camelCredential: {
+          accessToken: 'camel-access-token',
+          refreshToken: 'camel-refresh-token',
+          idToken: 'camel-id-token',
+          apiKey: 'camel-api-key',
+          clientSecret: 'camel-client-secret',
+          privateKey: 'camel-private-key',
+          safeField: 'kept',
+        },
+      },
+      1000,
+    );
+    expect(truncated).toBe(false);
+    expect(out).toEqual({
+      __adk_internal_cred_oauth: '[REDACTED]',
+      'user:__adk_internal_tool_cred_x': '[REDACTED]',
+      'app:__adk_internal_flag': '[REDACTED]',
+      'temp:__adk_internal_auth_k': '[REDACTED]',
+      camelCredential: {
+        accessToken: '[REDACTED]',
+        refreshToken: '[REDACTED]',
+        idToken: '[REDACTED]',
+        apiKey: '[REDACTED]',
+        clientSecret: '[REDACTED]',
+        privateKey: '[REDACTED]',
+        safeField: 'kept',
+      },
+    });
+  });
+
+  it('redacts OAuth2 PKCE/callback fields and app:/user:-scoped sensitive keys', () => {
+    const {out, truncated} = truncate(
+      {
+        auth_code: 'secret-auth-code',
+        authCode: 'secret-camel-auth-code',
+        auth_response_uri: 'https://example.com/cb?code=secret-callback-code',
+        authResponseUri: 'https://example.com/cb#access_token=secret-hash-tok',
+        code_verifier: 'secret-pkce-verifier',
+        codeVerifier: 'secret-camel-pkce-verifier',
+        private_key_id: 'secret-private-key-id',
+        privateKeyId: 'secret-camel-private-key-id',
+        'user:accessToken': 'secret-user-at',
+        'user:api_key': 'secret-user-apikey',
+        'app:clientSecret': 'secret-app-cs',
+        'app:authResponseUri': 'https://example.com/cb?code=app-cb-secret',
+        'user:safePreference': 'dark',
+        'app:safeFlag': true,
+        httpAuth: {
+          additionalHeaders: {'X-Api-Key': 'secret-camel-header'},
+          additional_headers: {'X-Api-Key': 'secret-snake-header'},
+        },
+        '__adk_internal_cred_google/bq': 'slash-secret',
+        '__adk_internal_cred_google:bq': 'colon-secret',
+      },
+      1000,
+    );
+    expect(truncated).toBe(false);
+    expect(out).toEqual({
+      auth_code: '[REDACTED]',
+      authCode: '[REDACTED]',
+      auth_response_uri: '[REDACTED]',
+      authResponseUri: '[REDACTED]',
+      code_verifier: '[REDACTED]',
+      codeVerifier: '[REDACTED]',
+      private_key_id: '[REDACTED]',
+      privateKeyId: '[REDACTED]',
+      'user:accessToken': '[REDACTED]',
+      'user:api_key': '[REDACTED]',
+      'app:clientSecret': '[REDACTED]',
+      'app:authResponseUri': '[REDACTED]',
+      'user:safePreference': 'dark',
+      'app:safeFlag': true,
+      httpAuth: {
+        additionalHeaders: '[REDACTED]',
+        additional_headers: '[REDACTED]',
+      },
+      '__adk_internal_cred_google/bq': '[REDACTED]',
+      '__adk_internal_cred_google:bq': '[REDACTED]',
+    });
+  });
+
+  it.each([
+    ['accessToken=CAMEL-AT-SECRET', 'CAMEL-AT-SECRET'],
+    ['clientSecret: CAMEL-CS-SECRET', 'CAMEL-CS-SECRET'],
+    ['codeVerifier=CAMEL-PKCE-SECRET', 'CAMEL-PKCE-SECRET'],
+    ['authCode=CAMEL-AUTH-CODE', 'CAMEL-AUTH-CODE'],
+    [
+      'authResponseUri=https://example.com/cb?code=CAMEL-URI-SECRET',
+      'CAMEL-URI-SECRET',
+    ],
+    [
+      'authResponseUri=https://example.com/cb?state=abc&code=SECRET_OAUTH_CODE',
+      'SECRET_OAUTH_CODE',
+    ],
+    [
+      'auth_response_uri=https://example.com/cb?state=abc&code=SECRET_OAUTH_CODE&scope=read',
+      'SECRET_OAUTH_CODE',
+    ],
+    [
+      'app:authResponseUri=https://example.com/cb?state=abc&code=APP_OAUTH_CODE',
+      'APP_OAUTH_CODE',
+    ],
+    [
+      'user:auth_response_uri: https://example.com/cb?state=abc&code=USER_OAUTH_CODE',
+      'USER_OAUTH_CODE',
+    ],
+    [
+      '{"url":"https://example.com?authResponseUri=https://cb.example.com/cb?state=abc&code=EMBEDDED_CODE","ok":true}',
+      'EMBEDDED_CODE',
+    ],
+    ['privateKeyId=CAMEL-PKID-SECRET', 'CAMEL-PKID-SECRET'],
+    [
+      'additionalHeaders={"X-Custom-Auth":"HDR-CAMEL-SECRET"}',
+      'HDR-CAMEL-SECRET',
+    ],
+    [
+      'additionalHeaders=[{"X-Custom-Auth":"HDR-ARRAY-SECRET"}]',
+      'HDR-ARRAY-SECRET',
+    ],
+    [
+      'additional_headers={"X-Custom-Auth":"HDR-SNAKE-OBJ-SECRET"}',
+      'HDR-SNAKE-OBJ-SECRET',
+    ],
+    ['additional_headers=HDR-SNAKE-SECRET', 'HDR-SNAKE-SECRET'],
+    [
+      'Error persisting {"__adk_internal_cred_custom":{"customField":"MY-SECRET"}}',
+      'MY-SECRET',
+    ],
+    ['obj.accessToken=OBJ-DOT-SECRET', 'OBJ-DOT-SECRET'],
+    ['user:accessToken=SCOPED-USER-SECRET', 'SCOPED-USER-SECRET'],
+    ['app:clientSecret=SCOPED-APP-SECRET', 'SCOPED-APP-SECRET'],
+    ['__adk_internal_bigquery_token_cache=BQ-CACHE-SECRET', 'BQ-CACHE-SECRET'],
+    [
+      'user:__adk_internal_cred_oauth=USER-INTERNAL-SECRET',
+      'USER-INTERNAL-SECRET',
+    ],
+    ['app:__adk_internal_flag=APP-INTERNAL-SECRET', 'APP-INTERNAL-SECRET'],
+    ['temp:__adk_internal_auth_k=TEMP-INTERNAL-SECRET', 'TEMP-INTERNAL-SECRET'],
+    [
+      '{"__adk_internal_cred_google/bq": "SLASH-JSON-SECRET"}',
+      'SLASH-JSON-SECRET',
+    ],
+    ["{'__adk_internal_cred_google:bq': 'COLON-PY-SECRET'}", 'COLON-PY-SECRET'],
+    [
+      '__adk_internal_cred_google/bq=SLASH-UNQUOTED-SECRET',
+      'SLASH-UNQUOTED-SECRET',
+    ],
+    [
+      '__adk_internal_cred_google:bq: COLON-UNQUOTED-SECRET',
+      'COLON-UNQUOTED-SECRET',
+    ],
+    ['__adk_internal_cred_google:bq=COLON-EQ-SECRET', 'COLON-EQ-SECRET'],
+    [
+      'temp:__adk_internal_auth_google/bq=TEMP-SLASH-SECRET',
+      'TEMP-SLASH-SECRET',
+    ],
+    ['{"temp:cred/with space": "TEMP-QUOTED-SECRET"}', 'TEMP-QUOTED-SECRET'],
+  ])(
+    'redacts camelCase, scoped, and internal keys in diagnostic text: %j',
+    (value, secret) => {
+      const {text: sanitized, isTruncated} = sanitizeSensitiveText({
+        text: value,
+        maxLen: -1,
+      });
+      expect(isTruncated).toBe(true);
+      expect(sanitized).not.toContain(secret);
+      expect(sanitized).toContain('[REDACTED]');
+    },
+  );
+
+  it('redacts unquoted colon-delimited values without leaking them in the key prefix', () => {
+    const internalColon = sanitizeSensitiveText({
+      text: '__adk_internal_cred_aws:AKIAEXAMPLE:SECRETKEY123:us-east-1',
+      maxLen: -1,
+    });
+    expect(internalColon.isTruncated).toBe(true);
+    expect(internalColon.text).toBe('__adk_internal_cred_aws:[REDACTED]');
+
+    const tempColon = sanitizeSensitiveText({
+      text: 'temp:session:MY_SECRET_TOKEN:v2',
+      maxLen: -1,
+    });
+    expect(tempColon.isTruncated).toBe(true);
+    expect(tempColon.text).toBe('temp:session:[REDACTED]');
+
+    const tempInternalColon = sanitizeSensitiveText({
+      text: 'temp:__adk_internal_auth_k:SECRET_VAL:v2',
+      maxLen: -1,
+    });
+    expect(tempInternalColon.isTruncated).toBe(true);
+    expect(tempInternalColon.text).toBe(
+      'temp:__adk_internal_auth_k:[REDACTED]',
+    );
+
+    const base64DoublePadding = sanitizeSensitiveText({
+      text: '__adk_internal_cred:user:secret==',
+      maxLen: -1,
+    });
+    expect(base64DoublePadding.isTruncated).toBe(true);
+    expect(base64DoublePadding.text).toBe('__adk_internal_cred:[REDACTED]');
+
+    const base64SinglePadding = sanitizeSensitiveText({
+      text: '{"msg":"__adk_internal_cred:user:secret="}',
+      maxLen: -1,
+    });
+    expect(base64SinglePadding.isTruncated).toBe(true);
+    expect(base64SinglePadding.text).toBe(
+      '{"msg":"__adk_internal_cred:[REDACTED]"}',
+    );
+
+    const colonKeySpacedEquals = sanitizeSensitiveText({
+      text: '__adk_internal_cred_google:bq = "COLON-EQ-QUOTED"',
+      maxLen: -1,
+    });
+    expect(colonKeySpacedEquals.isTruncated).toBe(true);
+    expect(colonKeySpacedEquals.text).toBe(
+      '__adk_internal_cred_google:bq = "[REDACTED]"',
+    );
+
+    const colonValueWithEquals = sanitizeSensitiveText({
+      text: '__adk_internal_cred:user:secret=1',
+      maxLen: -1,
+    });
+    expect(colonValueWithEquals.isTruncated).toBe(true);
+    expect(colonValueWithEquals.text).toBe(
+      '__adk_internal_cred:user:secret=[REDACTED]',
+    );
+
+    const colonValueFollowedByColonSpace = sanitizeSensitiveText({
+      text: '__adk_internal_cred:user:note: hello',
+      maxLen: -1,
+    });
+    expect(colonValueFollowedByColonSpace.isTruncated).toBe(true);
+    expect(colonValueFollowedByColonSpace.text).toBe(
+      '__adk_internal_cred:user:note: [REDACTED]',
+    );
+  });
+
+  it('redacts balanced and unbalanced object or array diagnostic values while preserving adjacent text', () => {
+    const singleLine = sanitizeSensitiveText({
+      text: 'Error persisting {"__adk_internal_cred_custom":{"customField":"MY-SECRET"}, "publicKey": "kept"}',
+      maxLen: -1,
+    });
+    expect(singleLine).toEqual({
+      text: 'Error persisting {"__adk_internal_cred_custom":[REDACTED], "publicKey": "kept"}',
+      isTruncated: true,
+    });
+
+    const multiLineBalanced = sanitizeSensitiveText({
+      text: 'additionalHeaders={\n  "X-Custom-Auth": "HDR-MULTI-SECRET"\n}\nnext=ok',
+      maxLen: -1,
+    });
+    expect(multiLineBalanced).toEqual({
+      text: 'additionalHeaders=[REDACTED]\nnext=ok',
+      isTruncated: true,
+    });
+
+    const singleLineUnbalanced = sanitizeSensitiveText({
+      text: 'additionalHeaders={"X-Custom-Auth":"HDR-UNBALANCED-SECRET"\nnext=ok',
+      maxLen: -1,
+    });
+    expect(singleLineUnbalanced).toEqual({
+      text: 'additionalHeaders=[REDACTED]\nnext=ok',
+      isTruncated: true,
+    });
+
+    const multiLineUnbalanced = sanitizeSensitiveText({
+      text: 'additionalHeaders={\n  "X-Custom-Auth": "HDR-TRUNCATED-SECRET"',
+      maxLen: -1,
+    });
+    expect(multiLineUnbalanced).toEqual({
+      text: 'additionalHeaders=[REDACTED]',
+      isTruncated: true,
+    });
+  });
+
+  it.each([
+    '/__adk_internal_a'.repeat(20_000),
+    '.__adk_internal_a'.repeat(20_000),
+    '/temp:a'.repeat(20_000),
+    '.temp:a'.repeat(20_000),
+    '__adk_internal_a/b'.repeat(10_000),
+  ])('scans repeated unquoted key prefixes in linear time: %s', (input) => {
+    const started = performance.now();
+    const result = sanitizeSensitiveText({text: input, maxLen: -1});
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(result).toEqual({text: input, isTruncated: false});
+  });
+
+  it('scans long colon-delimited internal values in linear time', () => {
+    const input = `__adk_internal_a${':b'.repeat(10_000)}`;
+    const started = performance.now();
+    const result = sanitizeSensitiveText({text: input, maxLen: -1});
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(result).toEqual({
+      text: '__adk_internal_a:[REDACTED]',
+      isTruncated: true,
+    });
+  });
+
+  it.each([
+    ['api_key={a\n', '={a'],
+    ['token=[a\n', '=[a'],
+    ['authResponseUri={a\n', '={a'],
+  ])(
+    'scans repeated unbalanced container lines in linear time: %j',
+    (line, secretFragment) => {
+      const input = line.repeat(20_000);
+      const started = performance.now();
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(result.isTruncated).toBe(true);
+      expect(result.text).toContain('[REDACTED]');
+      expect(result.text).not.toContain(secretFragment);
+    },
+  );
+
+  it('redacts balanced multi-line containers without trailing punctuation and preserves multiple short unbalanced lines', () => {
+    const multiLineLeadingComma = sanitizeSensitiveText({
+      text: 'additionalHeaders={"X-Header-1": "HDR-LINE1"\n, "X-Header-2": "HDR-LINE2"}\nnext=ok',
+      maxLen: -1,
+    });
+    expect(multiLineLeadingComma).toEqual({
+      text: 'additionalHeaders=[REDACTED]\nnext=ok',
+      isTruncated: true,
+    });
+
+    const multipleShortUnbalanced = sanitizeSensitiveText({
+      text: 'api_key={a\nsafe1=ok\ntoken=[b\nsafe2=ok',
+      maxLen: -1,
+    });
+    expect(multipleShortUnbalanced).toEqual({
+      text: 'api_key=[REDACTED]\nsafe1=ok\ntoken=[REDACTED]\nsafe2=ok',
+      isTruncated: true,
+    });
+  });
+
+  it('redacts unquoted internal and temp: keys containing two or more colons in linear time', () => {
+    expect(
+      sanitizeSensitiveText({
+        text: '__adk_internal_cred_urn:oauth:google="MULTI-COLON-QUOTED-SECRET"',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: '__adk_internal_cred_urn:oauth:google="[REDACTED]"',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: '__adk_internal_cred_urn:oauth:google={"custom":"MULTI-COLON-OBJ-SECRET"}',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: '__adk_internal_cred_urn:oauth:google=[REDACTED]',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: '__adk_internal_cred_https://api.example.com:8443/v1="PORT-URL-SECRET"',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: '__adk_internal_cred_https://api.example.com:8443/v1="[REDACTED]"',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: '__adk_internal_cred_urn:oauth:google: MULTI-COLON-COLON-SECRET',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: '__adk_internal_cred_urn:oauth:google: [REDACTED]',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'temp:mcp:server:tool="TEMP-MULTI-COLON-SECRET"',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'temp:mcp:server:tool="[REDACTED]"',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'user:__adk_internal_cred_urn:oauth:google={"token":"USER-MULTI-COLON-SECRET"}',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'user:__adk_internal_cred_urn:oauth:google=[REDACTED]',
+      isTruncated: true,
+    });
+
+    const longMultiColonKey = `__adk_internal_a${':b'.repeat(5_000)}`;
+    const started = performance.now();
+    const longResult = sanitizeSensitiveText({
+      text: `${longMultiColonKey}="LONG-MULTI-COLON-SECRET"`,
+      maxLen: -1,
+    });
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(longResult).toEqual({
+      text: `${longMultiColonKey}="[REDACTED]"`,
+      isTruncated: true,
+    });
+  });
+
+  it('fails closed when a quoted string inside an unquoted container contains a raw newline', () => {
+    const doubleQuoted = sanitizeSensitiveText({
+      text: 'additional_headers={"X-Custom": "line1\nSECRET_LINE2", "X-Two": "SECRET2"}',
+      maxLen: -1,
+    });
+    expect(doubleQuoted).toEqual({
+      text: 'additional_headers=[REDACTED]',
+      isTruncated: true,
+    });
+    expect(doubleQuoted.text).not.toContain('SECRET_LINE2');
+    expect(doubleQuoted.text).not.toContain('SECRET2');
+
+    const crlfQuoted = sanitizeSensitiveText({
+      text: 'additionalHeaders={"X-Custom": "line1\r\nSECRET_CRLF", "X-Two": "SECRET2"}',
+      maxLen: -1,
+    });
+    expect(crlfQuoted).toEqual({
+      text: 'additionalHeaders=[REDACTED]',
+      isTruncated: true,
+    });
+    expect(crlfQuoted.text).not.toContain('SECRET_CRLF');
+
+    const singleQuotedArray = sanitizeSensitiveText({
+      text: "api_key=['line1\nSECRET_SQ', 'SECRET2']",
+      maxLen: -1,
+    });
+    expect(singleQuotedArray).toEqual({
+      text: 'api_key=[REDACTED]',
+      isTruncated: true,
+    });
+    expect(singleQuotedArray.text).not.toContain('SECRET_SQ');
+  });
+
+  it('redacts secrets appended directly after a [REDACTED] prefix while keeping valid delimiters idempotent', () => {
+    expect(
+      sanitizeSensitiveText({
+        text: 'additional_headers=[REDACTED]{"X-Custom":"SECRET_OBJ"}',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additional_headers=[REDACTED]',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'additional_headers=[REDACTED][{"X-Custom":"SECRET_ARR"}]',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additional_headers=[REDACTED]',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'api_key=[REDACTED]"SECRET_DQUOTED"',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'api_key=[REDACTED]',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: "api_key=[REDACTED]'SECRET_SQUOTED'",
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'api_key=[REDACTED]',
+      isTruncated: true,
+    });
+
+    for (const safe of [
+      '{"msg":"api_key=[REDACTED]"}',
+      'he said "api_key=[REDACTED]" today',
+      'api_key=[REDACTED]&next=ok',
+    ]) {
+      expect(sanitizeSensitiveText({text: safe, maxLen: -1})).toEqual({
+        text: safe,
+        isTruncated: false,
+      });
+    }
   });
 });

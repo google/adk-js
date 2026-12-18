@@ -6,14 +6,20 @@
 
 import {
   AuthCredentialTypes,
+  Context,
+  createSession,
+  InvocationContext,
+  LlmAgent,
   OpenApiSpecParser,
   OpenAPIToolset,
+  PluginManager,
   ReadonlyContext,
   RestApiTool,
+  version,
 } from '@google/adk';
 import * as yaml from 'js-yaml';
 import {OpenAPIV3} from 'openapi-types';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {logger} from '../../../src/utils/logger.js';
 
 describe('OpenAPIToolset', () => {
@@ -255,6 +261,92 @@ describe('OpenAPIToolset', () => {
     });
 
     expect((await toolset.getTools()).length).toBe(2);
+  });
+
+  describe('operation-level security opt-out', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('should not send global credential on an operation that opts out with security: [] or [{}]', async () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Test API', version: '1.0.0'},
+        servers: [{url: 'https://api.example.com'}],
+        security: [{ApiKeyAuth: []}],
+        components: {
+          securitySchemes: {
+            ApiKeyAuth: {type: 'apiKey', in: 'header', name: 'X-API-Key'},
+          },
+        },
+        paths: {
+          '/health': {
+            get: {
+              operationId: 'health',
+              security: [],
+              responses: {'200': {description: 'ok'}},
+            },
+          },
+          '/optional': {
+            get: {
+              operationId: 'optional',
+              security: [{}],
+              responses: {'200': {description: 'ok'}},
+            },
+          },
+          '/secret': {
+            get: {
+              operationId: 'secret',
+              responses: {'200': {description: 'ok'}},
+            },
+          },
+        },
+      };
+
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockImplementation(
+          async () =>
+            new Response('{}', {headers: {'content-type': 'application/json'}}),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const toolset = new OpenAPIToolset({
+        specDict: spec,
+        authCredential: {
+          authType: AuthCredentialTypes.API_KEY,
+          apiKey: 'my-key',
+        },
+        allowPrivateNetworkAccess: true,
+      });
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'invocation-1',
+          agent: new LlmAgent({name: 'test_agent'}),
+          session: createSession({id: 'session-1', appName: 'test_app'}),
+          pluginManager: new PluginManager(),
+        }),
+      });
+
+      for (const tool of await toolset.getTools()) {
+        await tool.runAsync({args: {}, toolContext});
+      }
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      const headersByUrl = new Map(
+        fetchMock.mock.calls.map(([url, init]) => [url, init?.headers]),
+      );
+      expect(headersByUrl.get('https://api.example.com/health')).toEqual({
+        'User-Agent': `google-adk/${version} (tool: health)`,
+      });
+      expect(headersByUrl.get('https://api.example.com/optional')).toEqual({
+        'User-Agent': `google-adk/${version} (tool: optional)`,
+      });
+      expect(headersByUrl.get('https://api.example.com/secret')).toEqual({
+        'User-Agent': `google-adk/${version} (tool: secret)`,
+        'X-API-Key': 'my-key',
+      });
+    });
   });
 });
 
@@ -607,5 +699,59 @@ describe('OpenApiSpecParser', () => {
     expect(tools.length).toBe(1);
     const decl = (tools[0] as RestApiTool)._getDeclaration();
     expect(decl.parameters?.properties).toHaveProperty('body');
+  });
+});
+
+describe('OpenAPIToolset allowPrivateNetworkAccess', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('defaults allowPrivateNetworkAccess to false and forwards true to created tools', async () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: {title: 'Target API', version: '1.0.0'},
+      servers: [{url: 'http://127.0.0.1:8080'}],
+      paths: {
+        '/items': {
+          get: {
+            operationId: 'listItems',
+            responses: {'200': {description: 'OK'}},
+          },
+        },
+      },
+    };
+    const toolContext = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-openapi-ssrf',
+        agent: new LlmAgent({name: 'openApiSecurityAgent'}),
+        session: createSession({id: 'session-openapi-1', appName: 'security'}),
+        pluginManager: new PluginManager(),
+      }),
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({items: []}), {status: 200}),
+      );
+
+    const [blockedTool] = await new OpenAPIToolset({specDict: spec}).getTools();
+    const blocked = await blockedTool.runAsync({args: {}, toolContext});
+
+    expect(blocked).toEqual({
+      error:
+        'Tool list_items execution failed. Outbound URL failed safety ' +
+        'validation. Do not retry this request.',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const [allowedTool] = await new OpenAPIToolset({
+      specDict: spec,
+      allowPrivateNetworkAccess: true,
+    }).getTools();
+    const allowed = await allowedTool.runAsync({args: {}, toolContext});
+
+    expect(allowed).toEqual({items: []});
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -8,6 +8,7 @@ import {
   createEvent,
   createSession,
   getLogger,
+  InputValidationError,
   SearchMemoryResponse,
   Session,
   VertexAiRagMemoryService,
@@ -175,20 +176,13 @@ describe('VertexAiRagMemoryService constructor', () => {
     );
   });
 
-  it('treats a malformed resource name as a bare id and falls back to the environment', async () => {
+  it('rejects a malformed resource name with slashes instead of treating it as a bare id', () => {
     vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-project');
     vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'europe-west4');
     const client = fakeRagApiClient();
 
-    // `projects/my-proj` fails the resource-name shape check, so it does not
-    // throw when the environment supplies the project and the location.
-    await searchAsAlice(service(client, {ragCorpus: 'projects/my-proj'}));
-
-    expect(client.retrieveContexts.mock.calls[0]?.[0].parent).toBe(
-      'projects/env-project/locations/europe-west4',
-    );
-    expect(client.listRagFiles.mock.calls[0]?.[0].ragCorpus).toBe(
-      'projects/env-project/locations/europe-west4/ragCorpora/projects/my-proj',
+    expect(() => service(client, {ragCorpus: 'projects/my-proj'})).toThrow(
+      InputValidationError,
     );
   });
 
@@ -231,6 +225,107 @@ describe('VertexAiRagMemoryService constructor', () => {
     expect(() => service(fakeRagApiClient(), {ragCorpus: 'my-corpus'})).toThrow(
       'location is required for VertexAiRagMemoryService',
     );
+  });
+
+  it('rejects invalid projectId and location with InputValidationError', () => {
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 'my-corpus',
+        projectId: '../bad-proj',
+        location: 'us-central1',
+      }),
+    ).toThrow(InputValidationError);
+
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 'my-corpus',
+        projectId: 'valid-proj',
+        location: 'evil.example#',
+      }),
+    ).toThrow(InputValidationError);
+  });
+
+  it.each([
+    '../other',
+    'my-corpus?x=1',
+    'my-corpus#frag',
+    'my-corpus:action',
+    'my-corpus%2e%2e',
+    'corpus-1/ragFiles/456',
+    'projects/my-proj/locations/us-central1',
+    'projects/my-proj/locations/us-central1/endpoints/123',
+    'projects/my-proj/locations/us-central1/ragCorpora/1/ragFiles/2',
+    'projects/bad..proj/locations/us-central1/ragCorpora/1',
+    'projects/test-project/locations/evil.loc/ragCorpora/1',
+    'projects/test-project/locations/us-central1/ragCorpora/../other',
+    'projects/test-project/locations/us-central1/ragCorpora/1?x=1',
+    `projects/${'a'.repeat(230)}/locations/us-central1/ragCorpora/1`,
+  ])(
+    'rejects malicious ragCorpus %j with InputValidationError',
+    (badCorpus) => {
+      expect(() =>
+        service(fakeRagApiClient(), {
+          ragCorpus: badCorpus,
+          projectId: 'valid-proj',
+          location: 'us-central1',
+        }),
+      ).toThrow(InputValidationError);
+    },
+  );
+
+  it('rejects explicit projectId or location that conflicts with a full ragCorpus resource name', () => {
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 'projects/proj-b/locations/europe-west4/ragCorpora/1',
+        projectId: 'proj-a',
+        location: 'us-central1',
+      }),
+    ).toThrow(InputValidationError);
+
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 'projects/proj-b/locations/europe-west4/ragCorpora/1',
+        projectId: 'proj-a',
+      }),
+    ).toThrow(InputValidationError);
+
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 'projects/proj-b/locations/europe-west4/ragCorpora/1',
+        location: 'us-central1',
+      }),
+    ).toThrow(InputValidationError);
+
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 'projects/proj-b/locations/europe-west4/ragCorpora/1',
+        projectId: 'proj-b',
+        location: 'europe-west4',
+      }),
+    ).not.toThrow();
+  });
+
+  it('rejects explicit empty projectId or location even when environment variables are set', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'europe-west4');
+
+    expect(() =>
+      service(fakeRagApiClient(), {ragCorpus: 'my-corpus', projectId: ''}),
+    ).toThrow(InputValidationError);
+
+    expect(() =>
+      service(fakeRagApiClient(), {ragCorpus: 'my-corpus', location: ''}),
+    ).toThrow(InputValidationError);
+  });
+
+  it('rejects non-string ragCorpus with InputValidationError', () => {
+    expect(() =>
+      service(fakeRagApiClient(), {
+        ragCorpus: 123 as unknown as string,
+        projectId: 'valid-proj',
+        location: 'us-central1',
+      }),
+    ).toThrow(InputValidationError);
   });
 });
 

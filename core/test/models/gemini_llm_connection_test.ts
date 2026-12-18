@@ -13,9 +13,10 @@ import {
   LiveServerSessionResumptionUpdate,
   Session,
 } from '@google/genai';
-import {beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
 import {GeminiLlmConnection} from '../../src/models/gemini_llm_connection.js';
 import {AsyncQueue} from '../../src/utils/async_queue.js';
+import {logger, LogLevel, setLogLevel} from '../../src/utils/logger.js';
 import {liveServerMessage} from '../utils/live_server_message_test_utils.js';
 
 describe('GeminiLlmConnection', () => {
@@ -76,6 +77,136 @@ describe('GeminiLlmConnection', () => {
       );
       await connection.sendHistory([]);
       expect(mockSession.sendClientContent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sendHistory with audio and saved live artifacts', () => {
+    const savedAudioPart = {
+      fileData: {
+        fileUri:
+          'artifact://live-app/user-1/session-1/_adk_live/adk_live_audio_storage_output_audio_1700000000000.pcm#0',
+        mimeType: 'audio/pcm;rate=24000',
+      },
+    };
+    const inlineAudioPart = {
+      inlineData: {data: 'AQID', mimeType: 'audio/pcm;rate=16000'},
+    };
+    const inlineImagePart = {
+      inlineData: {data: 'AQID', mimeType: 'image/png'},
+    };
+
+    it('removes the reference to saved live audio from a content that starts with text', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            {text: 'For context:'},
+            savedAudioPart,
+            {text: '[greeterAgent] said: Welcome.'},
+          ],
+        },
+      ];
+
+      await connection.sendHistory(history);
+
+      expect(mockSession.sendClientContent).toHaveBeenCalledExactlyOnceWith({
+        turns: [
+          {
+            role: 'user',
+            parts: [
+              {text: 'For context:'},
+              {text: '[greeterAgent] said: Welcome.'},
+            ],
+          },
+        ],
+        turnComplete: true,
+      });
+      expect(history[0].parts).toHaveLength(3);
+    });
+
+    it('sends the text of a content that starts with an audio part', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+
+      await connection.sendHistory([
+        {role: 'user', parts: [inlineAudioPart, {text: 'hello'}]},
+        {role: 'model', parts: [{text: 'hi'}]},
+      ]);
+
+      expect(mockSession.sendClientContent).toHaveBeenCalledExactlyOnceWith({
+        turns: [
+          {role: 'user', parts: [{text: 'hello'}]},
+          {role: 'model', parts: [{text: 'hi'}]},
+        ],
+        turnComplete: false,
+      });
+    });
+
+    it('does not send a content that has only audio or saved live audio', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+
+      await connection.sendHistory([
+        {role: 'user', parts: [inlineAudioPart]},
+        {role: 'model', parts: [savedAudioPart]},
+      ]);
+
+      expect(mockSession.sendClientContent).not.toHaveBeenCalled();
+    });
+
+    it('replays a content that has only an inline image', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+      const history: Content[] = [
+        {role: 'user', parts: [inlineImagePart]},
+        {role: 'model', parts: [{text: 'A red square.'}]},
+      ];
+
+      await connection.sendHistory(history);
+
+      expect(mockSession.sendClientContent).toHaveBeenCalledExactlyOnceWith({
+        turns: history,
+        turnComplete: false,
+      });
+    });
+
+    it('replays a content that starts with an inline image, without its audio and saved live audio', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      );
+
+      await connection.sendHistory([
+        {
+          role: 'user',
+          parts: [
+            inlineImagePart,
+            inlineAudioPart,
+            savedAudioPart,
+            {text: 'What is in this image?'},
+          ],
+        },
+      ]);
+
+      expect(mockSession.sendClientContent).toHaveBeenCalledExactlyOnceWith({
+        turns: [
+          {
+            role: 'user',
+            parts: [inlineImagePart, {text: 'What is in this image?'}],
+          },
+        ],
+        turnComplete: true,
+      });
     });
   });
 
@@ -223,6 +354,28 @@ describe('GeminiLlmConnection', () => {
       }
     });
 
+    it.each([
+      'gemini-4-live',
+      'gemini-flash-live-preview',
+      'gemini-4-live-translate',
+      'gemini-live-translate-preview',
+    ])(
+      'should use sendRealtimeInput with audio for Gemini 4+, unnumbered, and Live Translate model %s',
+      async (model) => {
+        const connection = new GeminiLlmConnection(mockSession, model);
+        const blob: Blob = {
+          mimeType: 'audio/pcm;rate=16000',
+          data: 'base64data',
+        };
+
+        await connection.sendRealtime(blob);
+
+        expect(mockSession.sendRealtimeInput).toHaveBeenCalledWith({
+          audio: blob,
+        });
+      },
+    );
+
     it('should use sendRealtimeInput with video for Gemini 3.x image', async () => {
       const connection = new GeminiLlmConnection(
         mockSession,
@@ -261,6 +414,70 @@ describe('GeminiLlmConnection', () => {
       await connection.sendRealtime(blob);
 
       expect(mockSession.sendRealtimeInput).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('debug logging', () => {
+    const inlinePart = {
+      inlineData: {data: 'secret-bytes', mimeType: 'image/png'},
+    };
+
+    afterEach(() => {
+      setLogLevel(LogLevel.ERROR);
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      {
+        name: 'sendHistory',
+        prefix: 'Sending history to live connection:',
+        send: (c: GeminiLlmConnection) =>
+          c.sendHistory([{role: 'user', parts: [inlinePart]}]),
+      },
+      {
+        name: 'sendContent',
+        prefix: 'Sending LLM new content:',
+        send: (c: GeminiLlmConnection) =>
+          c.sendContent({role: 'user', parts: [inlinePart]}),
+      },
+      {
+        name: 'sendContent functionResponse',
+        prefix: 'Sending LLM function response:',
+        send: (c: GeminiLlmConnection) =>
+          c.sendContent({
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'call-1',
+                  name: 'readImage',
+                  response: {ok: true},
+                  parts: [inlinePart],
+                },
+              },
+            ],
+          }),
+      },
+    ])(
+      'redacts inlineData when logging $name at debug level',
+      async ({prefix, send}) => {
+        const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+        setLogLevel(LogLevel.DEBUG);
+        await send(new GeminiLlmConnection(mockSession, 'gemini-2.5-flash'));
+        expect(debugSpy).toHaveBeenCalledWith(prefix, expect.any(String));
+        expect(debugSpy.mock.calls[0]?.[1]).toContain('image/png');
+        expect(debugSpy.mock.calls[0]?.[1]).not.toContain('secret-bytes');
+      },
+    );
+
+    it('omits binary blob payload when logging sendRealtime at debug level', async () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      setLogLevel(LogLevel.DEBUG);
+      await new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+      ).sendRealtime({mimeType: 'audio/pcm', data: 'secret-audio-bytes'});
+      expect(debugSpy).toHaveBeenCalledExactlyOnceWith('Sending LLM Blob.');
     });
   });
 
@@ -335,6 +552,58 @@ describe('GeminiLlmConnection', () => {
         modelVersion: 'gemini-2.5-flash',
       });
       expect((await generator.next()).done).toBe(true);
+    });
+
+    it('remaps usage metadata and yields server content from a single live message', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-flash-latest',
+        messageQueue,
+      );
+
+      messageQueue.push(
+        liveServerMessage({
+          usageMetadata: {
+            promptTokenCount: 10,
+            responseTokenCount: 20,
+            totalTokenCount: 30,
+          },
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [{text: 'response text'}],
+            },
+            turnComplete: false,
+            interrupted: false,
+          },
+        }),
+      );
+      messageQueue.close();
+
+      const responses = [];
+      for await (const resp of connection.receive()) {
+        responses.push(resp);
+      }
+
+      expect(responses).toEqual([
+        {
+          usageMetadata: {
+            promptTokenCount: 10,
+            candidatesTokenCount: 20,
+            totalTokenCount: 30,
+          },
+          modelVersion: 'gemini-flash-latest',
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'response text'}],
+          },
+          partial: true,
+          interrupted: false,
+          modelVersion: 'gemini-flash-latest',
+        },
+      ]);
     });
 
     it('should stream text and yield full response on turnComplete', async () => {

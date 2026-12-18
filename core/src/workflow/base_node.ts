@@ -319,8 +319,16 @@ function valueToText(val: unknown): string {
   try {
     // JSON.stringify returns undefined for functions/symbols; fall back to
     // String() there (and for non-serializable values like circular refs).
-    return JSON.stringify(val) ?? String(val);
+    const json = JSON.stringify(val);
+    if (json !== undefined) {
+      return json;
+    }
   } catch {
+    // Fall through to String() / Object.prototype.toString fallback.
+  }
+  try {
     return String(val);
+  } catch {
+    return Object.prototype.toString.call(val);
   }
 }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {Content} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 
 import {
@@ -27,7 +28,7 @@ class StubToolContext {
   }
 
   // Stub property needed to supply userContent
-  userContent = {
+  userContent: Content = {
     role: 'user',
     parts: [{text: 'hello'}],
   };
@@ -74,6 +75,43 @@ describe('PreloadMemoryTool', () => {
     await tool.processLlmRequest({toolContext, llmRequest});
     // System instructions should NOT be appended.
     expect(llmRequest.config?.systemInstruction).toBeUndefined();
+  });
+
+  it.each([
+    {
+      name: 'joins all non-empty text parts in order',
+      parts: [{text: 'My dog'}, {text: ''}, {text: 'is Fido'}],
+      calls: [['My dog is Fido']],
+    },
+    {
+      name: 'uses text after an image',
+      parts: [
+        {inlineData: {mimeType: 'image/png', data: 'AA=='}},
+        {text: 'Fido'},
+      ],
+      calls: [['Fido']],
+    },
+    {
+      name: 'skips thought text',
+      parts: [{text: 'hidden', thought: true}, {text: 'Fido'}],
+      calls: [['Fido']],
+    },
+    {
+      name: 'skips memory search when there is no visible text',
+      parts: [{text: 'hidden', thought: true}, {text: ''}],
+      calls: [],
+    },
+  ])('$name', async ({parts, calls}) => {
+    const stub = new StubToolContext([]);
+    stub.userContent = {role: 'user', parts};
+    const searchMemory = vi.spyOn(stub, 'searchMemory');
+
+    await new PreloadMemoryTool().processLlmRequest({
+      toolContext: stub as unknown as Context,
+      llmRequest: {contents: [], toolsDict: {}, liveConnectConfig: {}},
+    });
+
+    expect(searchMemory.mock.calls).toEqual(calls);
   });
 
   it('does not append instruction if memory service is missing', async () => {
@@ -143,9 +181,7 @@ describe('PreloadMemoryTool', () => {
     await expect(
       tool.processLlmRequest({toolContext, llmRequest}),
     ).resolves.toBeUndefined();
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Failed to preload memory for query: hello',
-    );
+    expect(warnSpy).toHaveBeenCalledWith('Failed to preload memory');
     expect(llmRequest.config?.systemInstruction).toBeUndefined();
 
     warnSpy.mockRestore();

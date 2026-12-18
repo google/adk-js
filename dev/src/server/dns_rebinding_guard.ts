@@ -108,9 +108,14 @@ export function getAllowedRequestHosts(
 }
 
 /**
- * Returns true if *req* must be rejected as a possible DNS-rebinding
- * attempt: the server is bound to loopback, and the request's Host header
- * names neither loopback nor an operator-configured origin's host.
+ * Returns true if the request must be rejected as a possible DNS-rebinding
+ * attempt: the server is bound to loopback, and the request's `Host` header
+ * names neither loopback nor an operator-configured origin's host (or the
+ * request carries duplicate `Host` headers).
+ *
+ * When `rawHeaders` (`req.rawHeaders`) is supplied, even-indexed header names
+ * are scanned for duplicate `Host` lines that Node.js would otherwise collapse
+ * to the first value in `req.headers.host`.
  *
  * Origin cannot catch this: browsers omit it on requests they consider
  * same-origin, as a DNS-rebound page's requests are, so this must be
@@ -120,6 +125,7 @@ export function isDnsRebindingRequest(
   hostHeaderValue: string | undefined,
   bindHost: string | undefined,
   allowedRequestHosts: Set<string> | null,
+  rawHeaders?: readonly string[],
 ): boolean {
   if (allowedRequestHosts === null || bindHost === undefined) {
     return false;
@@ -127,13 +133,26 @@ export function isDnsRebindingRequest(
   if (!isLoopbackAddress(bindHost)) {
     return false;
   }
+  if (rawHeaders !== undefined) {
+    let hostHeaderCount = 0;
+    for (let i = 0; i < rawHeaders.length; i += 2) {
+      if (rawHeaders[i].toLowerCase() === 'host') {
+        hostHeaderCount++;
+        if (hostHeaderCount > 1) {
+          // Host is a singleton header; multiple Host lines in rawHeaders
+          // indicate smuggling even when req.headers.host keeps only the first.
+          return true;
+        }
+      }
+    }
+  }
   if (hostHeaderValue === undefined) {
     // Browsers always send Host, so its absence is not a rebinding vector.
     return false;
   }
   if (hostHeaderValue.includes(',')) {
-    // Node joins duplicate headers with a comma; Host is a singleton
-    // header, so more than one value is smuggling, not a client.
+    // Host is a singleton header, so comma-separated values indicate smuggling
+    // or a proxy-joined header rather than a normal client.
     return true;
   }
   if (isLoopbackAddress(hostHeaderValue)) {

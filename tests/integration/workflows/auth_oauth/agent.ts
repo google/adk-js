@@ -21,11 +21,6 @@
  *   4. The node runs, calls the GitHub API to list repos, and returns the list.
  *   5. The `display_result` node displays the repository names.
  *
- * TypeScript note: Python reads the credential via `ctx.get_auth_response(cfg)`.
- * `NodeContext` has no such helper; the framework stores the exchanged
- * credential at `temp:<credentialKey>` in state (see `AuthHandler`), which the
- * node reads instead. Same as `auth_api_key`.
- *
  * Sample queries:
  *   - "start"
  *   - "list my repos"
@@ -33,7 +28,6 @@
 
 import {
   AuthConfig,
-  AuthCredential,
   AuthCredentialTypes,
   AuthScheme,
   createEvent,
@@ -78,7 +72,7 @@ interface RepoResult {
 /** Fetches GitHub repositories for the authenticated user. */
 const listGithubRepos = node(
   async (ctx: NodeContext): Promise<RepoResult> => {
-    const cred = ctx.state.get<AuthCredential>('temp:' + CREDENTIAL_KEY);
+    const cred = ctx.getAuthResponse(authConfig);
     const accessToken = cred?.oauth2?.accessToken;
 
     if (!accessToken) {

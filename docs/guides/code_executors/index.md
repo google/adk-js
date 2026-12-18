@@ -1,4 +1,4 @@
-# Code executors (`BaseCodeExecutor`, `BuiltInCodeExecutor`, `UnsafeLocalCodeExecutor`, `ContainerCodeExecutor`, and `AgentEngineSandboxCodeExecutor`)
+# Code executors (`BaseCodeExecutor`, `BuiltInCodeExecutor`, `UnsafeLocalCodeExecutor`, `ContainerCodeExecutor`, `GkeCodeExecutor`, and `AgentEngineSandboxCodeExecutor`)
 
 A code executor lets an `LlmAgent` answer by writing code and running it. This
 guide covers the executors in `core/src/code_executors/`, the two ways they run
@@ -18,24 +18,28 @@ You give an agent a code executor through the `codeExecutor` field of
   with its own code execution tool. The code runs on Google's side, inside the
   model call, and nothing runs in your process.
 - **Client-side execution.** `UnsafeLocalCodeExecutor`,
-  `ContainerCodeExecutor` and `AgentEngineSandboxCodeExecutor` run code that
-  ADK extracts from the model response. The code runs where the executor sends
-  it: a local subprocess, a Docker container or a managed cloud sandbox.
+  `ContainerCodeExecutor`, `GkeCodeExecutor`, and
+  `AgentEngineSandboxCodeExecutor` run code that ADK extracts from the model
+  response. The code runs where the executor sends it: a local subprocess, a
+  Docker container, a gVisor-sandboxed Kubernetes Job on GKE, or a managed cloud
+  sandbox.
 
-| Executor                         | Where the code runs              | What it needs                                               | Isolation                         |
-| :------------------------------- | :------------------------------- | :---------------------------------------------------------- | :-------------------------------- |
-| `BuiltInCodeExecutor`            | Gemini, server-side              | A versioned Gemini 2 or later model name                    | Managed by Gemini                 |
-| `UnsafeLocalCodeExecutor`        | A subprocess on your host        | `python3` on `PATH`, `python` on Windows                    | None                              |
-| `ContainerCodeExecutor`          | A Docker container               | A Docker daemon, the optional `dockerode` package, an image | Container, network off by default |
-| `AgentEngineSandboxCodeExecutor` | A Vertex AI Agent Engine sandbox | A Google Cloud project, and a location or `us-central1`     | Managed remote sandbox            |
+| Executor                         | Where the code runs                      | What it needs                                                              | Isolation                                                                  |
+| :------------------------------- | :--------------------------------------- | :------------------------------------------------------------------------- | :------------------------------------------------------------------------- |
+| `BuiltInCodeExecutor`            | Gemini, server-side                      | A Gemini model name (or `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` enabled)       | Managed by Gemini                                                          |
+| `UnsafeLocalCodeExecutor`        | A subprocess on your host                | `python3` on `PATH`, `python` on Windows                                   | None                                                                       |
+| `ContainerCodeExecutor`          | A Docker container                       | A Docker daemon, the optional `dockerode` package, an image                | Container, network off by default                                          |
+| `GkeCodeExecutor`                | A gVisor-sandboxed Kubernetes Job on GKE | A GKE cluster with gVisor nodes, `@kubernetes/client-node`, and RBAC roles | Ephemeral gVisor pod, non-root, read-only rootfs, no service account token |
+| `AgentEngineSandboxCodeExecutor` | A Vertex AI Agent Engine sandbox         | A Google Cloud project, and a location or `us-central1`                    | Managed remote sandbox                                                     |
 
 ### Choosing between server-side and client-side execution
 
 Choose server-side execution when a Gemini model is acceptable and you do not
 need control over the runtime. `BuiltInCodeExecutor` needs no interpreter, no
 container and no cloud resource, and the model writes, runs and reads the code
-within one call. In exchange, Gemini decides what the runtime contains, and ADK
-receives no files from it.
+within one call. In exchange, Gemini decides what the runtime contains, and
+`CodeExecutionResponseProcessor` saves generated `image/*` inline data as
+session artifacts.
 
 Choose client-side execution when you need to control the runtime: the
 packages in it, the network access, the files it can read, or the model that
@@ -46,16 +50,16 @@ in the table above before you choose an executor.
 
 ## Get started
 
-This agent uses Gemini's built-in code execution. The model name must carry a
-Gemini version of 2 or later, for the reason in
-[BuiltInCodeExecutor](#builtincodeexecutor).
+This agent uses Gemini's built-in code execution. See
+[BuiltInCodeExecutor](#builtincodeexecutor) for supported model names and
+artifact handling.
 
 ```ts
 import {BuiltInCodeExecutor, LlmAgent} from '@google/adk';
 
 export const rootAgent = new LlmAgent({
   name: 'calculator_agent',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-flash-latest',
   instruction:
     'Answer numeric questions by writing and running Python. Print every result.',
   codeExecutor: new BuiltInCodeExecutor(),
@@ -75,19 +79,23 @@ for an agent without a `codeExecutor`.
 
 ### BuiltInCodeExecutor
 
-`BuiltInCodeExecutor` is the only executor that does its work in the request
-processor. Before each model call it adds the `codeExecution` tool to the
-request, and Gemini decides when to call it. Its `executeCode` method returns an
-empty result, and the response processor skips it, because ADK never runs the
-code itself.
+`BuiltInCodeExecutor` adds the `codeExecution` tool to each request in the
+request processor, and Gemini decides when to call it. Its `executeCode` method
+returns an empty result, because ADK never runs the code itself. When a
+non-partial model response includes `image/*` `inlineData` parts,
+`CodeExecutionResponseProcessor` saves each image as a session artifact to
+`artifactService` (using a valid session-scoped `displayName` or falling back to
+a timestamped filename, and deduplicating colliding names in the same response
+with `_1`, `_2`, ...), replaces each image part with
+`Saved as artifact: <fileName>. `, and emits an `artifactDelta` event only when
+at least one image was saved.
 
 The executor reads the model name and throws
-`Gemini code execution tool is not supported for model <name>` unless it finds
-a Gemini version of 2 or later. It parses the version from the text after
-`gemini-`, so `gemini-2.5-flash` works and an alias such as
-`gemini-flash-latest` fails. A full Vertex AI resource name such as
-`projects/<project>/locations/<location>/publishers/google/models/gemini-2.5-flash`
-also works, because the executor reads the model name after `models/`.
+`Gemini code execution tool is not supported for model <name>` unless it finds a
+`gemini-*` model name (including aliases such as `gemini-flash-latest` and full
+Vertex AI resource paths such as
+`projects/<project>/locations/<location>/publishers/google/models/gemini-2.5-flash`),
+or `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled.
 
 The code runs in Google's environment as part of the model call, not on your
 machine.
@@ -167,6 +175,72 @@ export async function shutdown(): Promise<void> {
 }
 ````
 
+### GkeCodeExecutor
+
+`GkeCodeExecutor` runs Python code inside an ephemeral Kubernetes Job on Google
+Kubernetes Engine (GKE). For each execution it creates a ConfigMap holding
+`code.py`, mounts it at `/app`, submits a `batch/v1` Job that runs
+`python3 /app/code.py`, attaches the Job as the ConfigMap's owner via
+`ownerReferences` so Kubernetes TTL garbage collection removes both resources
+after 600 seconds, watches the Job until completion or `timeoutSeconds`, and
+returns the pod logs. It defaults `codeBlockDelimiters` to `tool_code` and
+`python` fences, so non-Python blocks in model replies stay text instead of
+failing execution.
+
+`@kubernetes/client-node` is an optional peer dependency of `@google/adk` and is
+loaded lazily on the first `executeCode` call. Install it with
+`npm install @kubernetes/client-node`.
+
+The executor resolves Kubernetes credentials in this order:
+
+1. Explicit `kubeconfigPath` (and optional `kubeconfigContext`), when provided.
+2. In-cluster service account configuration, when running inside a GKE pod.
+3. Default local kubeconfig (`KUBECONFIG` or `~/.kube/config`, with optional
+   `kubeconfigContext`).
+
+Every Job pod is hardened by default: it requests the `gvisor` runtime class
+with a `sandbox.gke.io/runtime=gvisor:NoSchedule` toleration, disables
+`automountServiceAccountToken`, runs as non-root user `1001` with
+`allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, all Linux
+capabilities dropped, `backoffLimit: 0`, `activeDeadlineSeconds` set to
+`Math.ceil(timeoutSeconds) + 30`, and explicit CPU/memory requests and limits.
+Logs are read explicitly from the `code-runner` container so pods with injected
+sidecars work cleanly, and Pod/container failure status is surfaced if logs are
+unavailable or empty on Job failure. On timeout, cancellation, or watch/API
+errors, the executor issues best-effort Job deletion (and deletes the ConfigMap
+directly if `ownerReferences` could not be patched).
+
+The Kubernetes `ServiceAccount` or caller identity needs these minimal RBAC
+permissions in the target namespace:
+
+```yaml
+rules:
+  - apiGroups: ['']
+    resources: ['configmaps']
+    verbs: ['create', 'delete', 'get', 'patch']
+  - apiGroups: ['batch']
+    resources: ['jobs']
+    verbs: ['get', 'list', 'watch', 'create', 'delete']
+  - apiGroups: ['']
+    resources: ['pods', 'pods/log']
+    verbs: ['get', 'list']
+```
+
+````ts
+import {GkeCodeExecutor, LlmAgent} from '@google/adk';
+
+export const gkeAgent = new LlmAgent({
+  name: 'gkePythonAgent',
+  model: 'gemini-flash-latest',
+  instruction: 'Write Python in a ```python block to answer.',
+  codeExecutor: new GkeCodeExecutor({
+    namespace: 'agent-sandbox',
+    image: 'python:3.11-slim',
+    timeoutSeconds: 120,
+  }),
+});
+````
+
 ### AgentEngineSandboxCodeExecutor
 
 `AgentEngineSandboxCodeExecutor` sends the code to a Vertex AI Agent Engine code
@@ -179,8 +253,9 @@ You can point it at an existing sandbox with `sandboxResourceName`, or at an
 Agent Engine with `agentEngineResourceName`. The project and location in a
 resource name override the other settings. With neither, the executor creates
 an Agent Engine on first use. When there is no fixed sandbox, it creates one
-per language and stores its name in session state under
-`sandbox_name_<language>`, so later runs in the same session reuse it.
+per `(appName, userId, sessionId, language)` tuple and caches its name in a
+bounded process-local LRU map on the executor instance (up to 1024 entries), so
+later runs in the same session reuse it.
 
 The sandbox supports Python and JavaScript, and it returns files the code
 writes as output files. The code runs in Google Cloud, not on your machine.
@@ -226,11 +301,16 @@ output as ordinary text in the formats it is told to use.
 
 ### What the response processor does
 
-The response processor runs after each complete model response. For a
-client-side executor it finds the first code block in the response and runs
-it. If you pass your own `responseProcessors` to `LlmAgent`, the list replaces
-the defaults. Add a `CodeExecutionResponseProcessor` to that list to keep
-client-side execution.
+The response processor runs after each complete model response. For
+`BuiltInCodeExecutor`, it persists generated `image/*` `inlineData` parts to
+`artifactService` (throwing `Artifact service is not initialized.` if missing
+when an image is returned), replaces each image part with
+`Saved as artifact: <fileName>. `, and emits one `artifactDelta` event only when
+at least one image was saved. For a client-side executor it finds the first
+code block in the response and runs it. If you pass your own `responseProcessors`
+to `LlmAgent`, the list replaces the defaults. Add a
+`CodeExecutionResponseProcessor` to that list to keep client-side execution or
+built-in image artifact persistence.
 
 ```ts
 import {
@@ -299,11 +379,13 @@ the first time it is needed. It gives an executor a key to keep interpreter
 state, such as variables and imports, between runs in one session.
 
 None of the executors in `@google/adk` reads `executionId`. The field is there
-for a custom executor. `ContainerCodeExecutor` fixes `stateful` and
-`optimizeDataFile` at `false` and throws in strict mode if you assign either.
-`UnsafeLocalCodeExecutor` sets both to `false` but lets you assign them.
-Setting `optimizeDataFile` on it turns on the data-file step, and setting
-`stateful` changes nothing, because it does not read `executionId`.
+for a custom executor. `ContainerCodeExecutor` and `GkeCodeExecutor` fix
+`stateful` and `optimizeDataFile` at `false` and throw in strict mode if you
+assign either (`GkeCodeExecutor` also rejects `true` for either option in its
+constructor with `InputValidationError`). `UnsafeLocalCodeExecutor` sets both to
+`false` but lets you assign them. Setting `optimizeDataFile` on it turns on the
+data-file step, and setting `stateful` changes nothing, because it does not read
+`executionId`.
 
 ## Configuration options
 
@@ -323,8 +405,9 @@ find code in a response, and only the first pair is used to write code back
 into the history. Put the fence you tell the model to use first, so that the
 history shows the model the format you asked for. The default puts
 ` ```tool_code\n ` first, which matches the instruction style of the
-adk-python samples. To limit the languages that run, keep only the fences for
-those languages.
+adk-python samples. `GkeCodeExecutor` narrows its default `codeBlockDelimiters`
+to `tool_code` and `python` fences; on the other executors, keep only the fences
+for the languages you want to run.
 
 `executionResultDelimiters` wraps each result in the history. Tell the model in
 the instruction that results arrive in this fence and that it must not write
@@ -332,22 +415,33 @@ the fence itself.
 
 The executors add their own constructor options.
 
-| Executor                         | Option                    | Default                                      | Description                               |
-| :------------------------------- | :------------------------ | :------------------------------------------- | :---------------------------------------- |
-| `UnsafeLocalCodeExecutor`        | `timeoutSeconds`          | `30`                                         | Kills a run after this many seconds.      |
-| `UnsafeLocalCodeExecutor`        | `pythonCommandPath`       | `python3`, `python` on Windows               | The Python interpreter to run.            |
-| `UnsafeLocalCodeExecutor`        | `commandPath`             | The current Node.js binary                   | The JavaScript runtime.                   |
-| `UnsafeLocalCodeExecutor`        | `shellCommandPath`        | `bash`, `powershell` on Windows              | The shell for shell scripts.              |
-| `ContainerCodeExecutor`          | `image`                   | `adk-code-executor:latest` with `dockerPath` | The image tag to run.                     |
-| `ContainerCodeExecutor`          | `dockerPath`              | None                                         | A directory with a Dockerfile to build.   |
-| `ContainerCodeExecutor`          | `baseUrl`                 | The local Docker socket                      | The Docker daemon to use.                 |
-| `ContainerCodeExecutor`          | `networkEnabled`          | `false`                                      | Gives the container network access.       |
-| `ContainerCodeExecutor`          | `timeoutSeconds`          | `300`                                        | Kills a run after this many seconds.      |
-| `ContainerCodeExecutor`          | `maxContainers`           | None, and the count is unbounded             | The most session containers to keep.      |
-| `AgentEngineSandboxCodeExecutor` | `sandboxResourceName`     | None                                         | An existing sandbox to use.               |
-| `AgentEngineSandboxCodeExecutor` | `agentEngineResourceName` | None, and one is created                     | The Agent Engine that owns new sandboxes. |
-| `AgentEngineSandboxCodeExecutor` | `projectId`               | `GOOGLE_CLOUD_PROJECT`                       | The Google Cloud project.                 |
-| `AgentEngineSandboxCodeExecutor` | `location`                | `GOOGLE_CLOUD_LOCATION`, then `us-central1`  | The Google Cloud region.                  |
+| Executor                         | Option                    | Default                                      | Description                                        |
+| :------------------------------- | :------------------------ | :------------------------------------------- | :------------------------------------------------- |
+| `UnsafeLocalCodeExecutor`        | `timeoutSeconds`          | `30`                                         | Kills a run after this many seconds.               |
+| `UnsafeLocalCodeExecutor`        | `pythonCommandPath`       | `python3`, `python` on Windows               | The Python interpreter to run.                     |
+| `UnsafeLocalCodeExecutor`        | `commandPath`             | The current Node.js binary                   | The JavaScript runtime.                            |
+| `UnsafeLocalCodeExecutor`        | `shellCommandPath`        | `bash`, `powershell` on Windows              | The shell for shell scripts.                       |
+| `ContainerCodeExecutor`          | `image`                   | `adk-code-executor:latest` with `dockerPath` | The image tag to run.                              |
+| `ContainerCodeExecutor`          | `dockerPath`              | None                                         | A directory with a Dockerfile to build.            |
+| `ContainerCodeExecutor`          | `baseUrl`                 | The local Docker socket                      | The Docker daemon to use.                          |
+| `ContainerCodeExecutor`          | `networkEnabled`          | `false`                                      | Gives the container network access.                |
+| `ContainerCodeExecutor`          | `timeoutSeconds`          | `300`                                        | Kills a run after this many seconds.               |
+| `ContainerCodeExecutor`          | `maxContainers`           | None, and the count is unbounded             | The most session containers to keep.               |
+| `GkeCodeExecutor`                | `namespace`               | `'default'`                                  | Kubernetes namespace for Jobs and ConfigMaps.      |
+| `GkeCodeExecutor`                | `image`                   | `'python:3.11-slim'`                         | Container image used to run Python code.           |
+| `GkeCodeExecutor`                | `timeoutSeconds`          | `300`                                        | Maximum seconds to wait for Job completion.        |
+| `GkeCodeExecutor`                | `cpuRequested`            | `'200m'`                                     | Container CPU request.                             |
+| `GkeCodeExecutor`                | `memRequested`            | `'256Mi'`                                    | Container memory request.                          |
+| `GkeCodeExecutor`                | `cpuLimit`                | `'500m'`                                     | Container CPU limit.                               |
+| `GkeCodeExecutor`                | `memLimit`                | `'512Mi'`                                    | Container memory limit.                            |
+| `GkeCodeExecutor`                | `kubeconfigPath`          | `undefined`                                  | Explicit path to a kubeconfig file.                |
+| `GkeCodeExecutor`                | `kubeconfigContext`       | `undefined`                                  | Context name to select from kubeconfig.            |
+| `GkeCodeExecutor`                | `stateful`                | `false`                                      | Must remain `false` or `undefined`; `true` throws. |
+| `GkeCodeExecutor`                | `optimizeDataFile`        | `false`                                      | Must remain `false` or `undefined`; `true` throws. |
+| `AgentEngineSandboxCodeExecutor` | `sandboxResourceName`     | None                                         | An existing sandbox to use.                        |
+| `AgentEngineSandboxCodeExecutor` | `agentEngineResourceName` | None, and one is created                     | The Agent Engine that owns new sandboxes.          |
+| `AgentEngineSandboxCodeExecutor` | `projectId`               | `GOOGLE_CLOUD_PROJECT`                       | The Google Cloud project.                          |
+| `AgentEngineSandboxCodeExecutor` | `location`                | `GOOGLE_CLOUD_LOCATION`, then `us-central1`  | The Google Cloud region.                           |
 
 This example tells the model to use Python fences and gives it one retry.
 
@@ -463,8 +557,11 @@ Code execution in this release has these limits.
   `UnsafeLocalCodeExecutor` returns stderr for TypeScript and for an
   unspecified language. `ContainerCodeExecutor` throws for an unspecified
   language, which ends the invocation, and its TypeScript command needs `tsx`
-  in the image. `AgentEngineSandboxCodeExecutor` supports Python and JavaScript
-  only, and it throws for any other language, which ends the invocation. Set
+  in the image. `GkeCodeExecutor` supports Python only, defaults
+  `codeBlockDelimiters` to `tool_code` and `python`, and returns stderr if
+  `executeCode` is called directly with another language without creating
+  Kubernetes resources. `AgentEngineSandboxCodeExecutor` supports Python and JavaScript only, and it
+  throws for any other language, which ends the invocation. Set
   `codeBlockDelimiters` to the fences of the languages your executor runs.
 - **Code in the history is shown in the first fence.** When ADK writes earlier
   code back into the history, it uses the first pair in `codeBlockDelimiters`
@@ -475,21 +572,25 @@ Code execution in this release has these limits.
   to `LlmAgent` cannot include it. Without it, `BuiltInCodeExecutor` adds no
   tool, and earlier code and results stay as parts in the history. Leave
   `requestProcessors` unset on an agent with a code executor.
-- **`BuiltInCodeExecutor` rejects model aliases.** It needs a Gemini version
-  in the model name, so `gemini-flash-latest` and other `-latest` aliases throw.
-  Use a versioned name such as `gemini-2.5-flash`.
+- **`BuiltInCodeExecutor` requires a Gemini model and saves only image artifacts.**
+  `BuiltInCodeExecutor` throws for non-`gemini-*` model names unless
+  `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled, and persists only `image/*`
+  inline outputs via `CodeExecutionResponseProcessor`.
 - **There is no Vertex AI Code Interpreter executor.** adk-python has a
   `VertexAiCodeExecutor` that calls the Vertex AI Code Interpreter extension.
   Neither `@google-cloud/vertexai` nor `@google/genai` has a client for Vertex
   AI Extensions, and the service is a deprecated Preview offering. Use
   `AgentEngineSandboxCodeExecutor` to run code in a managed Google Cloud
   sandbox instead.
-- **`ContainerCodeExecutor` does not move files.** It copies no input files
-  into the container and returns no output files.
+- **`ContainerCodeExecutor` and `GkeCodeExecutor` do not move files or forward CLI args.**
+  Neither copies `inputFiles` into the runtime environment nor collects
+  `outputFiles`. `ContainerCodeExecutor` ignores `inputFiles` and `args`, while
+  `GkeCodeExecutor` rejects non-empty `inputFiles` or `args` with
+  `InputValidationError`.
 
 ## Related samples
 
-- [Code execution](../../../samples/code_execution/README.md) - A data science agent that answers with `BuiltInCodeExecutor` by default, or with `UnsafeLocalCodeExecutor` or `ContainerCodeExecutor`.
+- [Code execution](../../../samples/code_execution/README.md) - A data science agent that answers with `BuiltInCodeExecutor` by default, or with `UnsafeLocalCodeExecutor`, `ContainerCodeExecutor`, or `GkeCodeExecutor`.
 - [JavaScript code execution](../../../samples/code_execution/javascript/README.md) - An agent that writes JavaScript and runs it with Node.js through `UnsafeLocalCodeExecutor` or `ContainerCodeExecutor`, with `codeBlockDelimiters` limited to the JavaScript fences.
 
 ## Related guides

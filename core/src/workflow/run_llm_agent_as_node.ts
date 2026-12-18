@@ -17,6 +17,10 @@ import {
   getFunctionResponses,
 } from '../events/event.js';
 import {
+  defineStateProperty,
+  isInternalStateKey,
+} from '../sessions/internal_state.js';
+import {
   FINISH_TASK_SUCCESS_RESULT,
   FINISH_TASK_TOOL_NAME,
 } from '../tools/finish_task_tool.js';
@@ -139,8 +143,19 @@ async function* runTaskMode(
       event.output = output;
       event.nodeInfo = {...(event.nodeInfo ?? {}), messageAsOutput: true};
       if (agent.outputKey && output !== undefined) {
-        ctx.state.set(agent.outputKey, output);
-        event.actions.stateDelta[agent.outputKey] = output;
+        if (isInternalStateKey(agent.outputKey)) {
+          logger.warn(
+            `Skipping output save for agent ${agent.name}: outputKey ` +
+              `${JSON.stringify(agent.outputKey)} is an ADK-internal state key.`,
+          );
+        } else {
+          ctx.state.set(agent.outputKey, output);
+          defineStateProperty(
+            event.actions.stateDelta,
+            agent.outputKey,
+            output,
+          );
+        }
       }
       yield event;
       return;
@@ -213,7 +228,7 @@ function withWorkflowInstructionScope(
  * `@runId` suffix stripped).
  */
 function collectPredecessorOutputs(ctx: NodeContext): Record<string, unknown> {
-  const outputs: Record<string, unknown> = {};
+  const outputs: Record<string, unknown> = Object.create(null);
   for (const event of ctx.session.events) {
     if (event.invocationId !== ctx.invocationId || event.output === undefined) {
       continue;

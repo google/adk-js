@@ -48,6 +48,12 @@ const TYPE_HINTS: Readonly<Record<string, string>> = {
   object: 'Dict[str, Any]',
 };
 
+function lookupTypeHint(schemaType: string): string {
+  return Object.hasOwn(TYPE_HINTS, schemaType)
+    ? TYPE_HINTS[schemaType]
+    : ANY_TYPE_HINT;
+}
+
 /**
  * Returns the Python type hint for an OpenAPI schema.
  *
@@ -66,7 +72,7 @@ export function getTypeHint(
   if (schema.type === 'array') {
     return `List[${getArrayItemTypeHint(schema.items)}]`;
   }
-  return TYPE_HINTS[schema.type] ?? ANY_TYPE_HINT;
+  return lookupTypeHint(schema.type);
 }
 
 function getArrayItemTypeHint(
@@ -77,7 +83,7 @@ function getArrayItemTypeHint(
   if (!itemType || itemType === 'array') {
     return ANY_TYPE_HINT;
   }
-  return TYPE_HINTS[itemType] ?? ANY_TYPE_HINT;
+  return lookupTypeHint(itemType);
 }
 
 /**
@@ -144,14 +150,24 @@ type ResponseWithContent = OpenAPIV3.ResponseObject & {
   content: NonNullable<OpenAPIV3.ResponseObject['content']>;
 };
 
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isReferenceObject(value: object): value is OpenAPIV3.ReferenceObject {
+  return Object.hasOwn(value, '$ref');
+}
+
 function hasContent(
   response: OpenAPIV3.ReferenceObject | OpenAPIV3.ResponseObject,
 ): response is ResponseWithContent {
   // An empty `content` map has no media type and therefore no schema, so it
   // is not a usable response.
   return (
-    !('$ref' in response) &&
-    response.content !== undefined &&
+    isObject(response) &&
+    !isReferenceObject(response) &&
+    Object.hasOwn(response, 'content') &&
+    isObject(response.content) &&
     Object.keys(response.content).length > 0
   );
 }
@@ -159,7 +175,7 @@ function hasContent(
 function resolveSchema(
   schema: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject | undefined,
 ): OpenAPIV3.SchemaObject | undefined {
-  return schema && !('$ref' in schema) ? schema : undefined;
+  return isObject(schema) && !isReferenceObject(schema) ? schema : undefined;
 }
 
 function describeProperties(

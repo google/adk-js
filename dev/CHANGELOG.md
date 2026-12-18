@@ -1,5 +1,52 @@
 # Changelog
 
+## [2.6.0](https://github.com/google/adk-js/compare/devtools-v2.5.0...devtools-v2.6.0) (2026-12-10)
+
+
+### Features
+
+* add realtime caches, RestApiTool User-Agent, McpTool exports, and AgentTool fix ([#1471](https://github.com/google/adk-js/issues/1471)) ([f5f2d2a](https://github.com/google/adk-js/commit/f5f2d2a7f38146239d87ae9fb762b11ef1aafda0))
+* **cli:** add agent engine config file, Cloud Run label merging, and hyphenated eval routes ([#1472](https://github.com/google/adk-js/issues/1472)) ([a76dc91](https://github.com/google/adk-js/commit/a76dc912891cb50325e1f2459c2d174d64941e8b))
+* **cli:** add BaseAgentLoader, AgentChangeEventHandler, and workflow state seeding ([#1385](https://github.com/google/adk-js/issues/1385)) ([0a7a185](https://github.com/google/adk-js/commit/0a7a185fb9e82976bdfe7442ed04ab5ab806e001))
+* **cli:** add conformance RecordingsPlugin and update ReplayPlugin ([#1523](https://github.com/google/adk-js/issues/1523)) ([eb1525e](https://github.com/google/adk-js/commit/eb1525e2b89a3f74e310d25aa7f9f5cb6d65cebf))
+* **cli:** add GKE deployment command and eval metric metadata endpoints ([#1387](https://github.com/google/adk-js/issues/1387)) ([8e530a8](https://github.com/google/adk-js/commit/8e530a8d5bc106b946e267eb947da94745338a63))
+* **cli:** add PATCH memory endpoint, extra plugins, and conformance commands ([#1522](https://github.com/google/adk-js/issues/1522)) ([0486dc8](https://github.com/google/adk-js/commit/0486dc8b088c910c6e19fa8c8d9f2f6827512c43))
+* **cli:** add session patch, invocation resume, web UI logo options, and detailed eval output ([#1551](https://github.com/google/adk-js/issues/1551)) ([17bb9c3](https://github.com/google/adk-js/commit/17bb9c361ff733d4600fc5acb761c5bee68eabf9))
+* **cli:** implement conformance recording and replay test runner ([#1524](https://github.com/google/adk-js/issues/1524)) ([15899f1](https://github.com/google/adk-js/commit/15899f16272773df5af530c28bb03135345db454))
+* **cli:** reload only the changed agent with --reload_agents ([#1322](https://github.com/google/adk-js/issues/1322)) ([a662b30](https://github.com/google/adk-js/commit/a662b30976d68625a7348f3139bb41806aad7818))
+* **cli:** store eval sets and results in GCS with --eval_storage_uri ([#1314](https://github.com/google/adk-js/issues/1314)) ([077dbfb](https://github.com/google/adk-js/commit/077dbfbdb5aacd02b76f527b9fa1a4d4c20a9152))
+* **cli:** support local eval set IDs in adk eval and sessionDbOptions forwarding ([#1351](https://github.com/google/adk-js/issues/1351)) ([c5d963b](https://github.com/google/adk-js/commit/c5d963bd0125563b300c781f62b03dc3970dc5be))
+* **core:** persist cache metadata and emit cache creation token telemetry ([#1502](https://github.com/google/adk-js/issues/1502)) ([5b6fcc7](https://github.com/google/adk-js/commit/5b6fcc73029f9909ade82e9a362733fd0319bfcd))
+* **dev:** add AdkWebServerClient and preserve CLI App on replay/reload ([#1501](https://github.com/google/adk-js/issues/1501)) ([7222ea0](https://github.com/google/adk-js/commit/7222ea027b05af680783f58a208908395fb6c702))
+* **dev:** add unified server auth, IDOR checks, and dev route gating ([#1476](https://github.com/google/adk-js/issues/1476)) ([68434e7](https://github.com/google/adk-js/commit/68434e7a3f3a022e44d548bdb637981681a12e12))
+* **dev:** harden deploy auth flags, secrets, and fail-closed checks ([#1477](https://github.com/google/adk-js/issues/1477)) ([193521d](https://github.com/google/adk-js/commit/193521de3d3c499df3f7e9d2875ccb3aca6fb36a))
+* **dev:** support session event import, agentengine session URIs, and default credential service ([#1304](https://github.com/google/adk-js/issues/1304)) ([b001b63](https://github.com/google/adk-js/commit/b001b63ea93ebb20d30df8efbecf4b613221b2ed))
+* **plugins:** align LoggingPlugin with forward-compatible callback logging ([#1354](https://github.com/google/adk-js/issues/1354)) ([281670e](https://github.com/google/adk-js/commit/281670ea771ee4e9a63441039bda4e676b7c3128))
+
+
+### Bug Fixes
+
+* allow user/temp and service app state, preserve cli resume, and fix auth & deploy checks ([#1593](https://github.com/google/adk-js/issues/1593)) ([73e83cb](https://github.com/google/adk-js/commit/73e83cb58481f3fc07788684067a3b2f14fa2f91))
+* **cli:** finalize async streams with Aclosing and preserve A2A card URLs ([#1428](https://github.com/google/adk-js/issues/1428)) ([f1d64f8](https://github.com/google/adk-js/commit/f1d64f8d557385c9c368b5dce8e5723539aba969))
+* **cli:** harden deploy spawn, pass cloud run tokens via flags file, and simplify cli ([#1589](https://github.com/google/adk-js/issues/1589)) ([14cb3b7](https://github.com/google/adk-js/commit/14cb3b7b84436085119a1e4bea19a5cb96eb9615))
+* **cli:** honour explicit --log_level over --verbose and wire deploy --verbose ([#1388](https://github.com/google/adk-js/issues/1388)) ([c5593f8](https://github.com/google/adk-js/commit/c5593f8b9f0b3572b5b548f0593cf96d28305bca))
+* **cli:** set agentFramework on Agent Engine deploys and wire eval loader flags ([#1417](https://github.com/google/adk-js/issues/1417)) ([c1181e6](https://github.com/google/adk-js/commit/c1181e600bdad84d800c5aad14bbfe529ef3d304))
+* **dev:** enforce path and resource validation across server, client, and deploy ([#1468](https://github.com/google/adk-js/issues/1468)) ([b66da7a](https://github.com/google/adk-js/commit/b66da7a06290acf62125db750f542973da1a9478))
+* **dev:** harden /run_live websocket upgrade and frame parsing ([#1478](https://github.com/google/adk-js/issues/1478)) ([79a5e32](https://github.com/google/adk-js/commit/79a5e3259f0effef476b385b85a6a76ac3da2c01))
+* **dev:** harden server request guards, deploy validation, and session saving ([#1497](https://github.com/google/adk-js/issues/1497)) ([38a9de9](https://github.com/google/adk-js/commit/38a9de93257f4c425972df32e293cc22b53bfd54))
+* **dev:** use ws for /run_live, bound LiveRequestQueue, and send 1000 close ([#1577](https://github.com/google/adk-js/issues/1577)) ([551d49a](https://github.com/google/adk-js/commit/551d49abac1133a9e260edb5ebc8dff6136a526f))
+* **dev:** warn on unauthenticated non-loopback bind and clean up auth exports ([#1587](https://github.com/google/adk-js/issues/1587)) ([4e6a6c7](https://github.com/google/adk-js/commit/4e6a6c7b9ae508f94e29ded60de612b1bdcfa3d3))
+* guard dev and integrations object maps against prototype keys ([#1441](https://github.com/google/adk-js/issues/1441)) ([46feb21](https://github.com/google/adk-js/commit/46feb21b7dc708b109c117abf4494f1979153f56))
+* move replay to model hook and unify conformance yaml utilities ([#1597](https://github.com/google/adk-js/issues/1597)) ([2271c58](https://github.com/google/adk-js/commit/2271c58ef7a744bc8a41e0d912b8503bb4f2c1c9))
+* **security:** enforce caller state boundaries and isolate internal state ([#1455](https://github.com/google/adk-js/issues/1455)) ([5a3fc60](https://github.com/google/adk-js/commit/5a3fc60568133af2c0601b973a9dd5112a4b1052))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.5.0 to ^2.6.0
+
 ## [2.5.0](https://github.com/google/adk-js/compare/devtools-v2.4.0...devtools-v2.5.0) (2026-11-12)
 
 

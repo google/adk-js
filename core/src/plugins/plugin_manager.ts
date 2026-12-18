@@ -9,10 +9,17 @@ import {Content} from '@google/genai';
 import {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {LlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
+import {type BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BaseTool} from '../tools/base_tool.js';
+import {
+  describeValueType,
+  formatError,
+  formatOperationError,
+} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import type {BaseNode} from '../workflow/base_node.js';
 import type {NodeContext} from '../workflow/node_context.js';
@@ -33,6 +40,8 @@ export type PluginCallbackName =
   | 'beforeToolCallback'
   | 'afterToolCallback'
   | 'beforeModelCallback'
+  | 'resolveModelOverride'
+  | 'beforeModelCall'
   | 'afterModelCallback'
   | 'onToolErrorCallback'
   | 'onModelErrorCallback'
@@ -43,6 +52,50 @@ export type PluginCallbackName =
   | 'beforeToolSelection'
   | 'beforeContextCompaction'
   | 'afterContextCompaction';
+
+const DEFAULT_PLUGIN_CLOSE_TIMEOUT_MS = 5_000;
+
+/** Configuration options for {@link PluginManager}. */
+export interface PluginManagerOptions {
+  /** Optional plugins to register upon initialization, in registration order. */
+  plugins?: readonly BasePlugin[];
+  /** Timeout in ms for {@link PluginManager.close} (up to `2147483647`). Defaults to `5000`. */
+  closeTimeoutMs?: number;
+}
+
+function isReadonlyArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value);
+}
+
+async function closePluginWithTimeout(
+  plugin: BasePlugin,
+  closeTimeoutMs: number,
+): Promise<{reason: unknown; timedOut: boolean} | undefined> {
+  const closePromise = Promise.resolve().then(() => plugin.close());
+  void closePromise.catch(() => {});
+  let timeoutError: Error | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timeoutError = new Error(
+        `Timed out after ${closeTimeoutMs}ms while closing plugin '${plugin.name}'.`,
+      );
+      timeoutError.name = 'TimeoutError';
+      reject(timeoutError);
+    }, closeTimeoutMs);
+  });
+  try {
+    await Promise.race([closePromise, timeoutPromise]);
+    return undefined;
+  } catch (reason: unknown) {
+    return {
+      reason,
+      timedOut: timeoutError !== undefined && reason === timeoutError,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Manages the registration and execution of plugins.
@@ -60,24 +113,41 @@ export type PluginCallbackName =
  */
 export class PluginManager {
   private readonly plugins: Set<BasePlugin> = new Set();
+  private readonly closeTimeoutMs: number;
+  private skipClosingPlugins = false;
 
   /** Whether any plugin is registered. */
   get hasPlugins(): boolean {
     return this.plugins.size > 0;
   }
 
-  /**
-   * Initializes the plugin service.
-   *
-   * @param plugins An optional list of plugins to register upon
-   *     initialization.
-   */
-  constructor(plugins?: BasePlugin[]) {
-    if (plugins) {
-      for (const plugin of plugins) {
-        this.registerPlugin(plugin);
-      }
+  /** Initializes the plugin manager. */
+  constructor(
+    plugins?: readonly BasePlugin[],
+    options?: Pick<PluginManagerOptions, 'closeTimeoutMs'>,
+  );
+  constructor(options: PluginManagerOptions);
+  constructor(
+    pluginsOrOptions?: readonly BasePlugin[] | PluginManagerOptions,
+    options?: Pick<PluginManagerOptions, 'closeTimeoutMs'>,
+  ) {
+    const [plugins, resolvedOptions] = isReadonlyArray(pluginsOrOptions)
+      ? [pluginsOrOptions, options]
+      : [pluginsOrOptions?.plugins, pluginsOrOptions ?? options];
+    const timeout =
+      resolvedOptions?.closeTimeoutMs ?? DEFAULT_PLUGIN_CLOSE_TIMEOUT_MS;
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
+      throw new RangeError(
+        'PluginManagerOptions.closeTimeoutMs must be a positive finite number <= 2147483647.',
+      );
     }
+    this.closeTimeoutMs = timeout;
+    plugins?.forEach((plugin) => this.registerPlugin(plugin));
+  }
+
+  /** Skips closing plugins when owned by another component (`true`), or re-enables (`false`). */
+  setSkipClosingPlugins(value: boolean): void {
+    this.skipClosingPlugins = value;
   }
 
   /**
@@ -110,6 +180,13 @@ export class PluginManager {
   getPlugin(pluginName: string): BasePlugin | undefined {
     // Set operates on strict equality, we only want to match by name
     return Array.from(this.plugins).find((p) => p.name === pluginName);
+  }
+
+  /**
+   * Returns a shallow copy of all registered plugins in registration order.
+   */
+  getPlugins(): readonly BasePlugin[] {
+    return Array.from(this.plugins);
   }
 
   /**
@@ -446,6 +523,75 @@ export class PluginManager {
   }
 
   /**
+   * Runs `resolveModelOverride` across plugins in registration order and
+   * returns the first non-`undefined` replacement `BaseLlm`.
+   *
+   * @internal
+   */
+  async runResolveModelOverride({
+    invocationContext,
+    agent,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    for (const plugin of this.plugins) {
+      const hook = plugin.resolveModelOverride;
+      if (!hook) {
+        continue;
+      }
+      let result: BaseLlm | undefined;
+      try {
+        result = await hook.call(plugin, {invocationContext, agent});
+      } catch (e: unknown) {
+        const errorMessage = `Error in plugin '${plugin.name}' during 'resolveModelOverride' callback: ${formatError(e)}`;
+        logger.error(errorMessage);
+        throw new Error(errorMessage, {cause: e});
+      }
+      if (result !== undefined) {
+        if (!isBaseLlm(result)) {
+          throw new TypeError(
+            `Plugin '${plugin.name}' returned a non-BaseLlm value from 'resolveModelOverride'.`,
+          );
+        }
+        logger.debug(
+          `Plugin '${plugin.name}' returned a value for callback 'resolveModelOverride', exiting early.`,
+        );
+        return result;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Runs `beforeModelCall` across all registered plugins immediately before
+   * `BaseLlm.generateContentAsync`.
+   *
+   * @internal
+   */
+  async runBeforeModelCall({
+    invocationContext,
+    agent,
+    llmRequest,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    await this.runCallbacks(
+      this.plugins,
+      async (plugin: BasePlugin) => {
+        if (invocationContext.abortSignal?.aborted || !plugin.beforeModelCall) {
+          return undefined;
+        }
+        await plugin.beforeModelCall({invocationContext, agent, llmRequest});
+        return undefined;
+      },
+      'beforeModelCall',
+    );
+  }
+
+  /**
    * Runs the `beforeModelCallback` for all plugins.
    */
   async runBeforeModelCallback({
@@ -501,5 +647,48 @@ export class PluginManager {
         plugin.onToolErrorCallback({tool, toolArgs, toolContext, error}),
       'onToolErrorCallback',
     )) as Record<string, unknown> | undefined;
+  }
+
+  /** Closes all registered plugins concurrently within `closeTimeoutMs`. */
+  async close(): Promise<void> {
+    if (this.skipClosingPlugins) {
+      logger.debug(
+        'Skipping plugin close; plugins are owned by another component.',
+      );
+      return;
+    }
+    const plugins = Array.from(this.plugins);
+    const outcomes = await Promise.all(
+      plugins.map((p) => closePluginWithTimeout(p, this.closeTimeoutMs)),
+    );
+    const summaries: string[] = [];
+    const reasons: unknown[] = [];
+    for (const [i, outcome] of outcomes.entries()) {
+      if (!outcome) continue;
+      const {name} = plugins[i];
+      const {reason, timedOut} = outcome;
+      if (timedOut) {
+        logger.warn(`Timeout while closing plugin '${name}'.`);
+      } else {
+        logger.error(
+          `Error during close of plugin '${name}': ${formatOperationError(reason)}`,
+        );
+      }
+      const failureLabel =
+        reason instanceof Error
+          ? reason.name || reason.constructor?.name || 'Error'
+          : describeValueType(reason);
+      summaries.push(`'${name}': ${failureLabel}`);
+      reasons.push(reason);
+    }
+    if (reasons.length > 0) {
+      const message = `Failed to close plugins: ${summaries.join(', ')}`;
+      throw new Error(message, {
+        cause:
+          reasons.length === 1
+            ? reasons[0]
+            : new AggregateError(reasons, message),
+      });
+    }
   }
 }

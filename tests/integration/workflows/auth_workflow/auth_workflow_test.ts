@@ -12,7 +12,6 @@
 
 import {
   AuthConfig,
-  AuthCredential,
   AuthCredentialTypes,
   AuthScheme,
   FunctionNode,
@@ -39,16 +38,17 @@ function apiKeyAuthConfig(): AuthConfig {
 describe('workflow integration — auth gate (API key)', () => {
   it('requests credentials, then runs after they are supplied on resume', async () => {
     let runs = 0;
+    const authConfig = apiKeyAuthConfig();
     const secured = new FunctionNode(
       'secured',
       (ctx: NodeContext) => {
         runs++;
-        const cred = ctx.state.get<AuthCredential>('temp:' + CREDENTIAL_KEY);
+        const cred = ctx.getAuthResponse(authConfig);
         return `weather(key=${cred?.apiKey})`;
       },
       // Auth-gated nodes re-run on resume to store the credential and run their
       // body (Python's auth samples set rerun_on_resume=True).
-      {authConfig: apiKeyAuthConfig(), rerunOnResume: true},
+      {authConfig, rerunOnResume: true},
     );
     const wf = new Workflow({
       name: 'auth_api_key',

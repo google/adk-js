@@ -59,6 +59,8 @@ export function genaiSchemaToJsonSchema(
 ): Record<string, unknown> {
   const source = schema as Record<string, unknown>;
   const out: Record<string, unknown> = {};
+  let rawType: unknown;
+  let nullable = false;
 
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined || NON_JSON_SCHEMA_KEYS.has(key)) {
@@ -67,8 +69,11 @@ export function genaiSchemaToJsonSchema(
 
     switch (key) {
       case 'type':
+        // Handled together with `nullable` below, since `nullable` widens `type`.
+        rawType = value;
+        break;
       case 'nullable':
-        // Handled together below, since `nullable` widens `type`.
+        nullable = Boolean(value);
         break;
       case 'items':
         out['items'] = genaiSchemaToJsonSchema(value as Schema);
@@ -78,7 +83,12 @@ export function genaiSchemaToJsonSchema(
         for (const [name, property] of Object.entries(
           value as Record<string, Schema>,
         )) {
-          properties[name] = genaiSchemaToJsonSchema(property);
+          Object.defineProperty(properties, name, {
+            value: genaiSchemaToJsonSchema(property),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
         out['properties'] = properties;
         break;
@@ -94,18 +104,25 @@ export function genaiSchemaToJsonSchema(
         }
         break;
       default:
-        out[key] = NUMERIC_STRING_KEYS.includes(
-          key as (typeof NUMERIC_STRING_KEYS)[number],
-        )
-          ? Number(value)
-          : value;
+        Object.defineProperty(out, key, {
+          value: NUMERIC_STRING_KEYS.includes(
+            key as (typeof NUMERIC_STRING_KEYS)[number],
+          )
+            ? Number(value)
+            : value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
     }
   }
 
   const typeName =
-    typeof schema.type === 'string' ? TYPE_NAMES[schema.type] : undefined;
+    typeof rawType === 'string' && Object.hasOwn(TYPE_NAMES, rawType)
+      ? TYPE_NAMES[rawType]
+      : undefined;
   if (typeName) {
-    out['type'] = schema.nullable ? [typeName, 'null'] : typeName;
+    out['type'] = nullable ? [typeName, 'null'] : typeName;
   }
 
   // genai sends every enum member as a string, even for a numeric field

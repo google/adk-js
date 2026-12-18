@@ -22,12 +22,21 @@ import {describe, expect, it} from 'vitest';
 
 const CORE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+type ExportTarget = string | {[condition: string]: ExportTarget};
+
 interface CorePackageJson {
   dependencies: Record<string, string>;
   devDependencies: Record<string, string>;
   peerDependencies: Record<string, string>;
   peerDependenciesMeta?: Record<string, {optional?: boolean}>;
-  exports: Record<string, Record<string, string> | string>;
+  exports: Record<string, ExportTarget>;
+}
+
+function collectExportTargets(target: ExportTarget): string[] {
+  if (typeof target === 'string') {
+    return [target];
+  }
+  return Object.values(target).flatMap(collectExportTargets);
 }
 
 const pkg: CorePackageJson = JSON.parse(
@@ -45,6 +54,7 @@ const OPTIONAL_SUBSYSTEM_PEERS = [
   '@google-cloud/aiplatform',
   '@google-cloud/secret-manager',
   '@google-cloud/storage',
+  '@kubernetes/client-node',
   '@mikro-orm/mariadb',
   '@mikro-orm/mssql',
   '@mikro-orm/mysql',
@@ -54,14 +64,25 @@ const OPTIONAL_SUBSYSTEM_PEERS = [
   'express',
 ];
 
+/**
+ * Lightweight OpenTelemetry API packages declared as non-optional peers so
+ * npm 7+ hoists a single global singleton registry shared with the host app.
+ */
+const REQUIRED_SINGLETON_PEERS = new Set([
+  '@opentelemetry/api',
+  '@opentelemetry/api-logs',
+]);
+const optionalPeers = Object.keys(pkg.peerDependencies).filter(
+  (peer) => !REQUIRED_SINGLETON_PEERS.has(peer),
+);
+
+const SEMVER_RANGE_PATTERN = /^[\^~><=]|x|\*/;
+
 describe('core/package.json install weight', () => {
-  it.each(Object.keys(pkg.peerDependencies))(
-    'declares the peer dependency %s optional',
-    (peer) => {
-      // Without this, npm 7+ downloads the peer for every consumer.
-      expect(pkg.peerDependenciesMeta?.[peer]?.optional).toBe(true);
-    },
-  );
+  it.each(optionalPeers)('declares the peer dependency %s optional', (peer) => {
+    // Without this, npm 7+ downloads the peer for every consumer.
+    expect(pkg.peerDependenciesMeta?.[peer]?.optional).toBe(true);
+  });
 
   it.each(OPTIONAL_SUBSYSTEM_PEERS)(
     '%s is an optional peer, not a hard dependency',
@@ -74,6 +95,7 @@ describe('core/package.json install weight', () => {
   it.each([
     '@google-cloud/aiplatform',
     '@google-cloud/storage',
+    '@kubernetes/client-node',
     '@mikro-orm/sqlite',
     '@modelcontextprotocol/sdk',
     'express',
@@ -90,7 +112,7 @@ describe('core/package.json install weight', () => {
 
   it('has no peerDependenciesMeta entry without a matching peer', () => {
     expect(Object.keys(pkg.peerDependenciesMeta ?? {}).sort()).toEqual(
-      Object.keys(pkg.peerDependencies).sort(),
+      [...optionalPeers].sort(),
     );
   });
 
@@ -98,10 +120,23 @@ describe('core/package.json install weight', () => {
     'declares the dependency %s with a semver range (%s)',
     (_name, spec) => {
       // Exact version pins prevent npm/Yarn from deduplicating shared packages
-      // (such as `@opentelemetry/api`) across co-consumers.
-      expect(spec).toMatch(/^[\^~><=]|x|\*/);
+      // across co-consumers.
+      expect(spec).toMatch(SEMVER_RANGE_PATTERN);
     },
   );
+
+  it.each([...REQUIRED_SINGLETON_PEERS])(
+    'declares the required peer dependency %s with a semver range',
+    (name) => {
+      // Exact version pins prevent npm/Yarn from deduplicating shared singleton
+      // packages (such as `@opentelemetry/api`) across co-consumers.
+      expect(pkg.peerDependencies[name]).toMatch(SEMVER_RANGE_PATTERN);
+    },
+  );
+
+  it('does not depend on orphaned jsonpath-plus', () => {
+    expect(pkg.dependencies).not.toHaveProperty('jsonpath-plus');
+  });
 });
 
 describe('core/package.json subpath exports', () => {
@@ -111,13 +146,15 @@ describe('core/package.json subpath exports', () => {
   const subpaths = Object.entries(pkg.exports).filter(
     ([subpath, target]) =>
       subpath !== '.' && !subpath.includes('*') && typeof target === 'object',
-  ) as Array<[string, Record<string, string>]>;
+  ) as Array<[string, Record<string, ExportTarget>]>;
 
   it('exports the situational subsystems as their own entry points', () => {
     expect(subpaths.map(([subpath]) => subpath).sort()).toEqual([
       './a2a',
       './agents/agent-engine',
       './artifacts/gcs',
+      './internal',
+      './labs/classifiers',
       './sessions/database',
       './telemetry/gcp',
       './tools/mcp',
@@ -128,12 +165,12 @@ describe('core/package.json subpath exports', () => {
   it.each(subpaths)(
     '%s maps every condition onto a module that exists in src',
     (_subpath, conditions) => {
-      for (const target of Object.values(conditions)) {
-        // `./dist/<esm|cjs|types>/a/b.<js|d.ts>` is emitted from
+      for (const target of collectExportTargets(conditions)) {
+        // `./dist/<esm|cjs|types|web>/a/b.<js|d.ts>` is emitted from
         // `./src/a/b.ts`, so the source is what has to exist here: `dist` is a
         // build artifact and is absent on a clean checkout.
         const source = target
-          .replace(/^\.\/dist\/(esm|cjs|types)\//, './src/')
+          .replace(/^\.\/dist\/(esm|cjs|types|web)\//, './src/')
           .replace(/\.d\.ts$|\.js$/, '.ts');
         expect(() =>
           readFileSync(join(CORE_DIR, source), 'utf8'),

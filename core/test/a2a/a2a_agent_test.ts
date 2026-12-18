@@ -81,7 +81,9 @@ describe('A2A Agent Executor', () => {
     mockSessionService = {
       getSession: vi.fn(),
       createSession: vi.fn(),
-      getOrCreateSession: vi.fn(),
+      getOrCreateSession: vi.fn(
+        BaseSessionService.prototype.getOrCreateSession,
+      ),
       listSessions: vi.fn(),
       deleteSession: vi.fn(),
       appendEvent: vi.fn(),
@@ -921,7 +923,7 @@ describe('A2A Remote Agent', () => {
     const gotEvents = await runRemoteAgentTest(remoteEvents);
     expect(gotEvents).toHaveLength(2);
     expect(gotEvents[0].content?.parts).toEqual([
-      {text: 'hello', thought: false},
+      {text: 'hello', thought: true},
     ]);
     expect(gotEvents[1].content?.parts).toEqual([
       {text: 'world', thought: false},

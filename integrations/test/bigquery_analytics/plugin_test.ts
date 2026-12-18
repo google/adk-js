@@ -12,6 +12,7 @@ import {
   BasePlugin,
   Context,
   createEvent,
+  createEventActions,
   type Event,
   FunctionTool,
   InMemoryRunner,
@@ -21,6 +22,7 @@ import {
   type LlmResponse,
   LongRunningFunctionTool,
 } from '@google/adk';
+import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
 import {FinishReason} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';
@@ -870,6 +872,61 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
       ),
     ).toBe(true);
   });
+
+  it('gives eventDenylist precedence over eventAllowlist', async () => {
+    const {plugin} = makePlugin({
+      eventAllowlist: ['LLM_REQUEST', 'LLM_RESPONSE'],
+      eventDenylist: ['LLM_REQUEST'],
+    });
+    await run({plugin, responses: [textResponse('Hello.')]});
+    await plugin.shutdown();
+
+    expect(eventTypes()).toEqual(['LLM_RESPONSE']);
+  });
+
+  it('logs model config, system prompt, and tool declarations on LLM_REQUEST', async () => {
+    const {plugin, invocationContext} = await primedPlugin();
+    const llmRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [{role: 'user', parts: [{text: 'Prompt'}]}],
+      config: {
+        temperature: 0.5,
+        topP: 0.9,
+        topK: 40,
+        maxOutputTokens: 100,
+        systemInstruction: 'Be helpful',
+      },
+      toolsDict: {get_weather: getWeather},
+      liveConnectConfig: {},
+    };
+
+    await plugin.beforeModelCallback({
+      callbackContext: new Context({invocationContext}),
+      llmRequest,
+    });
+    await plugin.flush();
+    await plugin.shutdown();
+
+    const request = rowsOf('LLM_REQUEST')[0];
+    expect(json(request, 'content')).toMatchObject({
+      system_prompt: 'Be helpful',
+    });
+    expect(json(request, 'attributes')).toMatchObject({
+      model: 'gemini-flash-latest',
+      llm_config: {
+        temperature: 0.5,
+        top_p: 0.9,
+        top_k: 40,
+        max_output_tokens: 100,
+      },
+      tools: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'get_weather',
+          description: 'Returns the forecast for a city.',
+        }),
+      ]),
+    });
+  });
 });
 
 describe('workflow node observations', () => {
@@ -996,5 +1053,124 @@ describe('workflow node observations', () => {
     expect(() => makePlugin({maxObservationSummariesPerSegment: 0})).toThrow(
       RangeError,
     );
+  });
+
+  it('omits ADK-internal state keys from STATE_DELTA and session_metadata rows', async () => {
+    const {plugin, invocationContext} = await primedPlugin({
+      logSessionMetadata: true,
+    });
+    invocationContext.session.state = {
+      publicKey: 'ok',
+      [internalStateKey('tokenCache')]: 'secret-session',
+      [`app:${internalStateKey('app')}`]: 'secret-app',
+    };
+
+    await plugin.beforeRunCallback({invocationContext});
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'weather_agent',
+        actions: {
+          stateDelta: {
+            [internalStateKey('only')]: 'secret-delta',
+            [`user:${internalStateKey('userOnly')}`]: 'secret-user',
+          },
+          artifactDelta: {},
+          requestedAuthConfigs: {},
+          requestedToolConfirmations: {},
+        },
+      }),
+    });
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'weather_agent',
+        actions: {
+          stateDelta: {
+            [tempInternalStateKey('mixedTemp')]: 'secret-temp',
+            city: 'Bergen',
+          },
+          artifactDelta: {},
+          requestedAuthConfigs: {},
+          requestedToolConfirmations: {},
+        },
+      }),
+    });
+    await plugin.flush();
+    await plugin.shutdown();
+
+    const stateDeltaRows = rowsOf('STATE_DELTA');
+    expect(stateDeltaRows).toHaveLength(1);
+    const attrs = json(stateDeltaRows[0], 'attributes') as {
+      state_delta: Record<string, unknown>;
+      session_metadata: {state?: Record<string, unknown>};
+    };
+    expect(attrs.state_delta).toEqual({city: 'Bergen'});
+    expect(attrs.session_metadata.state).toEqual({publicKey: 'ok'});
+  });
+
+  it('strips __adk_internal_* credential keys from STATE_DELTA, session_metadata, and serialized rows', async () => {
+    const {plugin, invocationContext} = await primedPlugin();
+    invocationContext.session.state = {
+      publicKey: 'visible',
+      __adk_internal_cred_oauth: {
+        authType: 'oauth2',
+        oauth2: {
+          accessToken: 'session-secret-access-token',
+          refreshToken: 'session-secret-refresh-token',
+        },
+      },
+    };
+
+    await plugin.beforeRunCallback({invocationContext});
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({
+          stateDelta: {
+            __adk_internal_bigquery_token_cache: JSON.stringify({
+              token: 'delta-bq-secret-token',
+            }),
+            __adk_internal_cred_oauth: {
+              authType: 'oauth2',
+              oauth2: {accessToken: 'delta-secret-access-token'},
+            },
+            publicDelta: 'kept',
+          },
+        }),
+      }),
+    });
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({
+          stateDelta: {
+            __adk_internal_only: {accessToken: 'only-internal-secret'},
+          },
+        }),
+      }),
+    });
+    await plugin.afterRunCallback({invocationContext});
+    await plugin.shutdown();
+
+    const stateDeltaRows = rowsOf('STATE_DELTA');
+    expect(stateDeltaRows).toHaveLength(1);
+    const attrs = json(stateDeltaRows[0], 'attributes') as Record<
+      string,
+      unknown
+    >;
+    expect(attrs['state_delta']).toEqual({publicDelta: 'kept'});
+    expect(
+      (attrs['session_metadata'] as {state?: Record<string, unknown>})?.state,
+    ).toEqual({publicKey: 'visible'});
+
+    const allSerialized = JSON.stringify(appended);
+    expect(allSerialized).not.toContain('session-secret-access-token');
+    expect(allSerialized).not.toContain('session-secret-refresh-token');
+    expect(allSerialized).not.toContain('delta-bq-secret-token');
+    expect(allSerialized).not.toContain('delta-secret-access-token');
+    expect(allSerialized).not.toContain('only-internal-secret');
   });
 });

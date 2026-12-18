@@ -13,10 +13,6 @@
  * The node is `rerunOnResume: true` so that, on resume, it re-runs its body
  * (storing the provided credential and fetching), rather than short-circuiting.
  *
- * TypeScript note: Python reads the credential via `ctx.get_auth_response(cfg)`.
- * There is no such helper here; the framework stores the credential at
- * `temp:<credentialKey>` in state (see AuthHandler), which the node reads.
- *
  * Run:  npm run sample -- tests/integration/workflows/auth_api_key/agent.ts
  * Turn 1: any message -> the workflow requests an API key.
  * Turn 2: type any API key value; the node runs and echoes it back (masked).
@@ -24,7 +20,6 @@
 
 import {
   AuthConfig,
-  AuthCredential,
   AuthCredentialTypes,
   AuthScheme,
   createEvent,
@@ -56,8 +51,8 @@ interface Weather {
 // Fetches weather data using the authenticated API key.
 const fetchWeather = node(
   (ctx: NodeContext): Weather => {
-    // After auth completes, the credential is available in state.
-    const cred = ctx.state.get<AuthCredential>('temp:' + CREDENTIAL_KEY);
+    // After auth completes, the credential is available via getAuthResponse.
+    const cred = ctx.getAuthResponse(authConfig);
     const apiKey = cred?.apiKey ?? 'unknown';
 
     // In a real agent you would use the api_key to call an external API. For

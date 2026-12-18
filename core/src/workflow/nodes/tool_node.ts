@@ -7,6 +7,7 @@
 import type {FunctionCall} from '@google/genai';
 import {handleFunctionCallList} from '../../agents/functions.js';
 import {Event, getFunctionResponses} from '../../events/event.js';
+import {registerTool} from '../../models/llm_request.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {BaseNode, BaseNodeConfig, isContent} from '../base_node.js';
 import {NodeContext} from '../node_context.js';
@@ -70,10 +71,13 @@ export class ToolNode extends BaseNode {
       id: `${ctx.nodePath}:${ctx.runId}`,
     };
 
+    const toolsDict: Record<string, BaseTool> = Object.create(null);
+    registerTool(toolsDict, this.tool);
+
     const responseEvent = await handleFunctionCallList({
       invocationContext: ctx.invocationContext,
       functionCalls: [functionCall],
-      toolsDict: {[this.tool.name]: this.tool},
+      toolsDict,
       // Plugin callbacks still run via invocationContext.pluginManager; there is
       // no agent-level tool-callback list on a workflow node.
       beforeToolCallbacks: [],

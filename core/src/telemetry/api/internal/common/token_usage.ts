@@ -60,10 +60,15 @@ export class TokenUsage {
   input?: number;
   output?: number;
   cacheRead?: number;
+  cacheCreation?: number;
   reasoning?: number;
   toolInput?: number;
 
-  constructor(usage?: GenerateContentResponseUsageMetadata) {
+  constructor(
+    usage?: GenerateContentResponseUsageMetadata,
+    cacheCreationTokenCount?: number,
+  ) {
+    this.cacheCreation = cacheCreationTokenCount;
     if (!usage) {
       return;
     }
@@ -85,6 +90,10 @@ export class TokenUsage {
     this.input = sumOrUndefined(this.input, other.input);
     this.output = sumOrUndefined(this.output, other.output);
     this.cacheRead = sumOrUndefined(this.cacheRead, other.cacheRead);
+    this.cacheCreation = sumOrUndefined(
+      this.cacheCreation,
+      other.cacheCreation,
+    );
     this.reasoning = sumOrUndefined(this.reasoning, other.reasoning);
     this.toolInput = sumOrUndefined(this.toolInput, other.toolInput);
   }
@@ -111,6 +120,10 @@ export class TokenUsage {
     }
     if (this.cacheRead !== undefined) {
       attributes[GenAiAttr.USAGE_CACHE_READ_INPUT_TOKENS] = this.cacheRead;
+    }
+    if (this.cacheCreation !== undefined) {
+      attributes[GenAiAttr.USAGE_CACHE_CREATION_INPUT_TOKENS] =
+        this.cacheCreation;
     }
     if (this.reasoning !== undefined) {
       attributes[GenAiAttr.USAGE_REASONING_OUTPUT_TOKENS] = this.reasoning;

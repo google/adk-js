@@ -16,6 +16,7 @@ import {
   getActionOperation,
   getOperation,
   getOperationRequest,
+  InputValidationError,
   IntegrationClient,
   listOperation,
   listOperationRequest,
@@ -159,6 +160,7 @@ describe('IntegrationClient', () => {
           ],
           fileFormat: 'JSON',
         }),
+        redirect: 'error',
       });
     });
 
@@ -198,6 +200,7 @@ describe('IntegrationClient', () => {
           ],
           fileFormat: 'JSON',
         }),
+        redirect: 'error',
       });
     });
 
@@ -603,6 +606,70 @@ describe('IntegrationClient', () => {
       ).rejects.toThrow(
         `An unexpected error occurred: ${MISSING_CREDENTIALS_MESSAGE}`,
       );
+    });
+  });
+
+  describe('input validation', () => {
+    it.each(['../evil', '..', '%2e%2e', 'proj?foo=1', 'proj:action'])(
+      'rejects unsafe project %j in constructor',
+      (project) => {
+        expect(
+          () =>
+            new IntegrationClient({
+              project,
+              location: LOCATION,
+              integration: INTEGRATION,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it.each([
+      'evil.com#',
+      'us-central1.evil.com',
+      '../evil',
+      '..',
+      '%2e%2e',
+      'us-central1?foo=1',
+      'us-central1:8080',
+    ])('rejects unsafe location %j in constructor', (location) => {
+      expect(
+        () =>
+          new IntegrationClient({
+            project: PROJECT,
+            location,
+            integration: INTEGRATION,
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it.each(['', '../evil', '..', '%2e%2e', 'conn?foo=1', 'conn:action'])(
+      'rejects unsafe connection %j in constructor',
+      (connection) => {
+        expect(
+          () =>
+            new IntegrationClient({
+              project: PROJECT,
+              location: LOCATION,
+              connection,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it('accepts undefined connection in integration mode and rejects missing connection in connection mode', async () => {
+      const client = new IntegrationClient({
+        project: PROJECT,
+        location: LOCATION,
+        integration: INTEGRATION,
+        connection: undefined,
+        entityOperations: {Issues: ['LIST']},
+      });
+
+      await expect(client.getOpenApiSpecForConnection()).rejects.toThrow(
+        InputValidationError,
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 });

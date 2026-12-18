@@ -67,17 +67,16 @@ function toNotation(
     for (const key of Object.keys(source)) {
       const convertedKey = converter(key);
       const fullPath = parentKey !== '' ? parentKey + '.' + key : key;
+      const value = preserveKeys.includes(fullPath)
+        ? source[key]
+        : toNotation(source[key], converter, fullPath, preserveKeys);
 
-      if (preserveKeys.includes(fullPath)) {
-        result[convertedKey] = source[key];
-      } else {
-        result[convertedKey] = toNotation(
-          source[key],
-          converter,
-          fullPath,
-          preserveKeys,
-        );
-      }
+      Object.defineProperty(result, convertedKey, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
 
     return result;
