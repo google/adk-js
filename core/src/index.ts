@@ -253,7 +253,13 @@ export {
   RunSkillInlineScriptTool,
 } from './tools/skill/run_skill_inline_script_tool.js';
 export {RunSkillScriptTool} from './tools/skill/run_skill_script_tool.js';
-export {SkillToolset} from './tools/skill/skill_toolset.js';
+export {
+  DEFAULT_SKILL_SYSTEM_INSTRUCTION,
+  SkillToolset,
+  type SkillSystemInstructionContext,
+  type SkillSystemInstructionProvider,
+  type SkillToolsetOptions,
+} from './tools/skill/skill_toolset.js';
 export type {JsonObject} from './utils/json_utils.js';
 export {validatePathSegment} from './utils/resource_name_validation.js';
 
