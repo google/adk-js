@@ -136,14 +136,16 @@ streams are consumed through `Aclosing` so early exit, downstream `onEventCallba
 errors, or `next()` rejections await generator `return(undefined)` cleanup, while
 outer telemetry and plugin lifecycle scopes keep `yield*` delegation so errors
 injected through `generator.throw(err)` reach `onRunErrorCallback` and span
-error status. When the `runAsync` generator finishes, including when the caller
-closes it early, the runner calls `await this.close()` to close every `BaseToolset`
-reachable across the root agent, sub-agents, and workflow nodes with a
-10-second per-toolset timeout. `afterRunCallback` finishes before this cleanup.
-`Runner` also implements `AsyncDisposable` on `Runner.prototype` via
-`[Symbol.asyncDispose]()` (plus a dynamic `Symbol.for('Symbol.asyncDispose')`
-forwarder that preserves subclass overrides), so callers can manage runner
-disposal with `await using runner = new Runner(...)`.
+error status. When the `runAsync` (or `runEphemeral`) generator finishes, including when the
+caller closes it early, the runner cleans up every `BaseToolset` reachable across
+the root agent, sub-agents, and workflow nodes with a 10-second per-toolset
+timeout, without closing registered plugins so stateful plugins remain active
+across turns. `afterRunCallback` finishes before this cleanup. Calling
+`await runner.close()`, or disposing the runner via `await using runner = new
+Runner(...)` (`[Symbol.asyncDispose]()` on `Runner.prototype` plus a dynamic
+`Symbol.for('Symbol.asyncDispose')` forwarder that preserves subclass
+overrides), cleans up all reachable toolsets and then closes all registered
+plugins within `pluginCloseTimeoutMs` (default `5000` ms).
 
 ### Plugin completion and errors
 
@@ -177,7 +179,7 @@ Each method answers a different question about where the conversation lives.
 | `runEphemeral({userId, newMessage})`                         | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
 | `runLive({userId, sessionId, liveRequestQueue})`             | The conversation is bidirectional streaming audio or text. Experimental.           |
 | `rewindAsync({userId, sessionId, rewindBeforeInvocationId})` | You want to roll session state and artifacts back before a target invocation.      |
-| `close()`                                                    | You want to explicitly close all toolsets reachable from the runner's root.        |
+| `close()`                                                    | You want to clean up reachable toolsets and close registered plugins within `pluginCloseTimeoutMs`. |
 | `[Symbol.asyncDispose]()`                                    | You manage runner lifetime with `await using runner = new Runner(...)`.            |
 
 `runAsync` also takes optional `invocationId`, `stateDelta`, `runConfig`,
@@ -355,8 +357,8 @@ tolerate.
 `InMemoryRunner` is a `Runner` that constructs an `InMemoryArtifactService`, an
 `InMemorySessionService` and an `InMemoryMemoryService` for you, and defaults
 `appName` to `'InMemoryRunner'`. It takes only `app`, `agent`, `appName`,
-`plugins`, `resumabilityConfig`, `contextCacheConfig`, and
-`eventsCompactionConfig`; the services are not replaceable.
+`plugins`, `resumabilityConfig`, `contextCacheConfig`, `eventsCompactionConfig`,
+and `pluginCloseTimeoutMs`; the services are not replaceable.
 
 ```ts
 await using runner = new InMemoryRunner({agent: assistant, appName: 'travel'});
@@ -385,6 +387,7 @@ the parts separately, not an addition to them.
 | `contextCacheConfig`     | `ContextCacheConfig`                            | none     | Normalized by `createContextCacheConfig` (`RangeError` on invalid bounds) and forwarded to `InvocationContext.contextCacheConfig` in `runAsync` and `runLive`.        |
 | `eventsCompactionConfig` | `EventsCompactionConfig`                        | none     | Normalized by `createEventsCompactionConfig` and used to run sliding-window event compaction after `runAsync` invocations complete.                                   |
 | `autoCreateSession`      | `boolean`                                       | `false`  | Whether `runAsync` creates a missing session instead of throwing `SessionNotFoundError`.                                                                              |
+| `pluginCloseTimeoutMs`   | `number`                                        | `5000`   | Timeout in milliseconds for closing registered plugins in `Runner.close()`, forwarded to `PluginManagerOptions.closeTimeoutMs` (positive finite number up to `2147483647`). |
 
 When both `app` and individual fields are provided, an explicit `appName` overrides `app.name`, while `app.rootAgent`, `app.contextCacheConfig`, `app.eventsCompactionConfig`, and `app.resumabilityConfig` take precedence over `agent`, `contextCacheConfig`, `eventsCompactionConfig`, and `resumabilityConfig`. Plugins are concatenated: the runner registers `app.plugins` first, followed by `plugins` from the runner configuration. A runner built with neither `app.rootAgent` nor `agent` throws at construction. See the [Apps guide](../apps/index.md) for `App` validation, `ContextCacheConfig`, `EventsCompactionConfig`, and CLI discovery rules.
 
