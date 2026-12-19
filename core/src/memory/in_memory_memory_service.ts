@@ -52,8 +52,20 @@ export class InMemoryMemoryService implements BaseMemoryService {
       return Promise.resolve({memories: []});
     }
 
-    const wordsInQuery = extractWordsLower(req.query);
+    const asciiQueryWords = [...extractAsciiWordsLower(req.query)];
+    const unicodeQueryWords = req.query.match(/\p{L}[\p{L}\p{M}]*/gu) ?? [];
+    const substringQueryWords = [
+      ...new Set(
+        unicodeQueryWords
+          .filter((word) => !/^[A-Za-z]+$/.test(word))
+          .map((word) => word.normalize().toLowerCase()),
+      ),
+    ];
+
     const response: SearchMemoryResponse = {memories: []};
+    if (asciiQueryWords.length === 0 && substringQueryWords.length === 0) {
+      return response;
+    }
 
     for (const sessionEvents of Object.values(this.sessionEvents[userKey])) {
       for (const event of sessionEvents) {
@@ -65,19 +77,17 @@ export class InMemoryMemoryService implements BaseMemoryService {
           .map((part) => part.text)
           .filter((text) => !!text)
           .join(' ');
-        const wordsInEvent = extractWordsLower(joinedText);
-        if (!wordsInEvent.size) {
-          continue;
-        }
-
-        let matchQuery = false;
-        for (const queryWord of wordsInQuery) {
-          if (wordsInEvent.has(queryWord)) {
-            matchQuery = true;
-            break;
-          }
-        }
-        if (matchQuery) {
+        // Keep ASCII word boundaries in mixed text such as "去过Seattle".
+        const asciiWordsInEvent = asciiQueryWords.length
+          ? extractAsciiWordsLower(joinedText)
+          : undefined;
+        const normalizedText = substringQueryWords.length
+          ? joinedText.normalize().toLowerCase()
+          : '';
+        if (
+          asciiQueryWords.some((word) => asciiWordsInEvent?.has(word)) ||
+          substringQueryWords.some((word) => normalizedText.includes(word))
+        ) {
           response.memories.push({
             content: event.content,
             author: event.author,
@@ -103,12 +113,12 @@ function getUserKey(appName: string, userId: string): string {
 }
 
 /**
- * Extracts the words from the text.
+ * Extracts runs of ASCII letters from the text.
  *
  * @param text The text to extract the words from.
  * @return A set of words.
  */
-function extractWordsLower(text: string): Set<string> {
+function extractAsciiWordsLower(text: string): Set<string> {
   return new Set(
     [...text.matchAll(/[A-Za-z]+/g)].map((match) => match[0].toLowerCase()),
   );
