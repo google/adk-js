@@ -685,7 +685,11 @@ export type {
   NoCacheDataPerformanceAnalysis,
 } from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
-export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
+export {
+  EVAL_CLIENT_LABEL,
+  getClientLabels,
+  runWithClientLabel,
+} from './utils/client_labels.js';
 export {
   allowFileUriPrefixes,
   denyAllFileUris,

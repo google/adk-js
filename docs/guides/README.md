@@ -73,7 +73,7 @@ The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CA
 Third-party model and ecosystem integrations packaged in `@google/adk-integrations`.
 
 - [BigQuery toolset](integrations/bigquery/index.md) - `BigQueryToolset` (with `toolNamePrefix`), `BigQueryCredentialsConfig` (extending `BaseGoogleCredentialsConfig`), `BigQueryToolConfig` (with `maximumBytesBilled`, `applicationName`, `computeProjectId`, and `location`), `GoogleTool`, `GoogleCredentialsManager`, `@deprecated` `BigQueryTool`, `getBigQueryClient`, `getJobInfo`, `executeSql` (with `dry_run`), `forecast`, `analyzeContribution`, `detectAnomalies`, `askDataInsights`, and the first-party BigQuery metadata, SQL query, time-series forecasting, contribution analysis, anomaly detection, and data insights tools.
-- [Claude on Vertex AI](integrations/models/anthropic_llm/index.md) - `Claude`, `LLMRegistry` registration for `claude-*` models on Vertex AI, and Anthropic message and tool conversion helpers.
+- [Anthropic Claude](integrations/models/anthropic_llm/index.md) - `AnthropicLlm`, `Claude`, `LLMRegistry` registration for `claude-*` models, and Anthropic message and tool conversion helpers.
 - [CrewAI tool](integrations/crewai/index.md) - `CrewaiTool`, `isCrewaiTool`, and adapting CrewAI tools into ADK tools.
 - [LangChain tool](integrations/langchain/index.md) - `LangchainTool`, `isLangchainTool`, and adapting LangChain structured and simple tools into ADK tools.
 - [BigQuery agent analytics](integrations/plugins/bigquery_agent_analytics_plugin/index.md) - `BigQueryAgentAnalyticsPlugin` from `@google/adk-integrations/bigquery`, logging agent events to BigQuery through the Storage Write API.
