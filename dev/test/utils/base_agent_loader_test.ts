@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {LlmAgent, type RunnableRoot} from '@google/adk';
+import {
+  App,
+  BaseToolset,
+  LlmAgent,
+  logger,
+  type RunnableRoot,
+} from '@google/adk';
 import {
   type AgentFileHandle,
   AgentLoader,
@@ -14,7 +20,7 @@ import {
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 class InMemoryAgentLoader extends BaseAgentLoader {
   constructor(private readonly agents: ReadonlyMap<string, RunnableRoot>) {
@@ -44,6 +50,7 @@ describe('BaseAgentLoader', () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const dir of tempDirs.splice(0)) {
       fs.rmSync(dir, {recursive: true, force: true});
     }
@@ -103,5 +110,52 @@ describe('BaseAgentLoader', () => {
     } finally {
       await fsLoader.disposeAll();
     }
+  });
+
+  it('lists detailed app metadata, unwraps App, detects computer use, and skips failing agents', async () => {
+    const CU_SYM = Symbol.for('google.adk.computerUseToolset');
+    const cuTool = new (class extends BaseToolset {
+      readonly [CU_SYM] = true;
+      constructor() {
+        super([]);
+      }
+      override getTools = async () => [];
+      override close = async () => {};
+    })();
+    const mk = (name: string, tools: BaseToolset[] = []) =>
+      new LlmAgent({
+        name,
+        description: 'd',
+        model: 'gemini-flash-latest',
+        instruction: 'H',
+        tools,
+      });
+    const loader = new (class extends BaseAgentLoader {
+      override listAgents = async () => ['broken', 'plain', 'wrapped'];
+      override getAgentFile = async (
+        name: string,
+      ): Promise<AgentFileHandle> => ({
+        load: async () => {
+          if (name === 'broken') throw new Error('boom');
+          return name === 'plain'
+            ? mk('pRoot')
+            : new App({name: 'w', rootAgent: mk('cRoot', [cuTool])});
+        },
+        retain: () => ({[Symbol.asyncDispose]: async () => {}}),
+        ...(name === 'plain' ? {getLanguage: () => 'javascript'} : {}),
+        [Symbol.asyncDispose]: async () => {},
+      });
+    })();
+    const errSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const apps = await loader.listAgentsDetailed();
+    expect(errSpy).toHaveBeenCalledWith("Failed to load agent 'broken': boom");
+    expect(
+      apps.map(
+        (a) => `${a.name}:${a.rootAgentName}:${a.language}:${a.isComputerUse}`,
+      ),
+    ).toEqual([
+      'plain:pRoot:javascript:false',
+      'wrapped:cRoot:typescript:true',
+    ]);
   });
 });

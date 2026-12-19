@@ -10,6 +10,7 @@ import {
   allowFileUriPrefixes,
   AlreadyExistsError,
   App,
+  type ArtifactVersion,
   BaseAgent,
   BaseArtifactService,
   BaseCredentialService,
@@ -102,7 +103,9 @@ import {
   AdkApiServer,
   ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
   type ApiCreateSessionRequest,
+  type ApiSaveArtifactRequest,
   AUTH_TOKEN_ENV_VAR,
+  type ListAppsResponse,
   type ServerOptions,
   type UpdateMemoryRequest,
   type UpdateSessionRequest,
@@ -1507,6 +1510,106 @@ describe('AdkWebServer', () => {
         }),
       ).toBeUndefined();
     });
+
+    it('saves and validates artifacts via POST', async () => {
+      const url = '/apps/testApp/users/testUser/sessions/sessionId/artifacts';
+      const post = (body: ApiSaveArtifactRequest | Record<string, unknown>) =>
+        client.post<ArtifactVersion>(url, body);
+      expect(
+        (await post({filename: 'g.txt', artifact: {text: 'hi'}})).data,
+      ).toMatchObject({version: 0, mimeType: 'text/plain'});
+      const binBody = {
+        filename: 's.bin',
+        artifact: {
+          inline_data: {
+            data: 'eHl6',
+            mime_type: 'image/png',
+            display_name: 's.png',
+          },
+          part_metadata: {nested_key: 'v'},
+          video_metadata: {start_offset: '0s'},
+          thought: false,
+        },
+        custom_metadata: {s: 1},
+      };
+      expect((await post(binBody)).data).toMatchObject({
+        version: 0,
+        mimeType: 'image/png',
+        customMetadata: {s: 1},
+      });
+      const loaded = await artifactService.loadArtifact({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'sessionId',
+        filename: 's.bin',
+      });
+      expect(loaded).toEqual({
+        inlineData: {data: 'eHl6', mimeType: 'image/png', displayName: 's.png'},
+        partMetadata: {nested_key: 'v'},
+        videoMetadata: {startOffset: '0s'},
+        thought: false,
+      });
+      const b = 'artifact://apps/testApp/users/testUser';
+      const postRef = (s: string) =>
+        post({filename: 'r.txt', artifact: {fileData: {fileUri: `${b}/${s}`}}});
+      expect(
+        (await postRef('sessions/sessionId/artifacts/g.txt/versions/0')).status,
+      ).toBe(200);
+      expect((await postRef('artifacts/u.txt/versions/0')).status).toBe(200);
+
+      const postRaw = (body: unknown) =>
+        sendRawRequest(server.url, {method: 'POST', rawPath: url, body});
+      const bad = (artifact: unknown) => ({filename: 'a.txt', artifact});
+      const badUri = (fileUri: string) => bad({fileData: {fileUri}});
+      for (const body of [
+        'str',
+        {filename: '../e.txt', artifact: {text: 'x'}},
+        {
+          filename: 'c.txt',
+          artifact: {text: 'x'},
+          customMetadata: {},
+          custom_metadata: {},
+        },
+        bad({}),
+        bad({text: 123}),
+        bad({inlineData: {data: 123}}),
+        bad({inlineData: {data: 'eHl6', mimeType: 123}}),
+        bad({functionCall: {name: 't', args: {}}}),
+        bad({text: 'x', thought: true}),
+        badUri('gs://private/s.pdf'),
+        badUri('artifact://malformed'),
+        badUri(
+          'artifact://apps/other/users/testUser/sessions/s/artifacts/x/versions/0',
+        ),
+        badUri(`${b}/sessions/sessionId/artifacts/../../x/versions/0`),
+      ]) {
+        expect((await postRaw(body)).status).toBe(400);
+      }
+      const pRes = await fetch(`${server.url}${url}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{"filename":"p.txt","artifact":{"text":"ok"},"customMetadata":{"__proto__":{"x":1}}}',
+      });
+      expect(pRes.status).toBe(400);
+
+      const chkErr = async (body: unknown, status: number, err: string) =>
+        expect(await postRaw(body)).toMatchObject({
+          status,
+          body: JSON.stringify({error: err}),
+        });
+      vi.spyOn(artifactService, 'saveArtifact').mockRejectedValueOnce(
+        new InputValidationError('bad'),
+      );
+      await chkErr(bad({text: 'x'}), 400, 'bad');
+      vi.spyOn(artifactService, 'saveArtifact').mockRejectedValueOnce(
+        new Error('bucket gs://secret denied'),
+      );
+      await chkErr(bad({text: 'ok'}), 500, 'Failed to save artifact');
+      vi.spyOn(artifactService, 'getArtifactVersion').mockResolvedValueOnce(
+        undefined,
+      );
+      await chkErr(bad({text: 'ok'}), 500, 'Artifact metadata unavailable');
+    });
   });
 
   describe('run', () => {
@@ -2599,6 +2702,27 @@ describe('AdkWebServer', () => {
       } finally {
         agentLoader.listAgents = originalListAgents;
       }
+    });
+
+    it('returns detailed app metadata when detailed=true, list when detailed=false, and 400 on invalid detailed query', async () => {
+      const det = await client.get<ListAppsResponse>(
+        '/list-apps?detailed=true',
+      );
+      expect(det.data?.apps).toEqual([
+        {
+          name: 'testApp',
+          rootAgentName: 'testAgent',
+          description: 'test agent',
+          language: 'typescript',
+          isComputerUse: false,
+        },
+      ]);
+      const flat = await client.get<string[]>('/list-apps?detailed=false');
+      expect(flat.data).toEqual(['testApp']);
+      const getStatus = async (q: string) =>
+        (await fetch(`${server.url}/list-apps?${q}`)).status;
+      expect(await getStatus('detailed=invalid')).toBe(400);
+      expect(await getStatus('detailed=true&detailed=false')).toBe(400);
     });
   });
 
@@ -6019,6 +6143,16 @@ describe('AdkWebServer', () => {
       }
     });
 
+    it('closes a closable sessionService once on stop()', async () => {
+      const close = vi.fn().mockResolvedValue(undefined);
+      const closable = Object.assign(new InMemorySessionService(), {close});
+      const srv = new AdkApiServer({agentLoader, sessionService: closable});
+      await srv.start();
+      await srv.stop();
+      await srv.stop();
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
     describe('replaced Runner cleanup', () => {
       class RecordingToolset extends BaseToolset {
         constructor(private readonly onClose: () => void) {
@@ -8480,6 +8614,15 @@ describe('AdkWebServer', () => {
         }),
       });
       expect(throwRun.status).toBe(400);
+
+      const postArt = (fileUri: string) =>
+        sendRawRequest(policyServer.url, {
+          method: 'POST',
+          rawPath: '/apps/testApp/users/u1/sessions/ctx-sess/artifacts',
+          body: {filename: 'a.pdf', artifact: {fileData: {fileUri}}},
+        });
+      expect((await postArt('gs://allowed-bucket/a.pdf')).status).toBe(200);
+      expect((await postArt('gs://other/a.pdf')).status).toBe(400);
 
       expect(seenContexts.slice(0, 2)).toEqual([
         {

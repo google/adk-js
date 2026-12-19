@@ -35,6 +35,9 @@ import {
   type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
   type ConformanceRunMode,
+  createArtifactServiceFromOptions,
+  createMemoryServiceFromOptions,
+  createSessionServiceFromOptions,
   denyAllFileUris,
   FileModuleType,
   type FileUriPolicy,
@@ -354,5 +357,11 @@ describe('@google/adk-devtools entry point', () => {
     expect(sessionFactory).toBeUndefined();
     expect(artifactFactory).toBeUndefined();
     expect(memoryFactory).toBeUndefined();
+  });
+
+  it('exports service factory functions', () => {
+    expect(createSessionServiceFromOptions).toBeTypeOf('function');
+    expect(createMemoryServiceFromOptions).toBeTypeOf('function');
+    expect(createArtifactServiceFromOptions).toBeTypeOf('function');
   });
 });
