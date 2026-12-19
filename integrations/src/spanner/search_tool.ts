@@ -9,7 +9,6 @@ import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
 } from '@google/adk/internal';
-import {type EmbedContentConfig, GoogleGenAI} from '@google/genai';
 import {inspect} from 'node:util';
 import {z} from 'zod';
 
@@ -19,32 +18,32 @@ import {
   getSpannerClient,
 } from './client.js';
 import {
+  APPROXIMATE_NEAREST_NEIGHBORS,
+  EXACT_NEAREST_NEIGHBORS,
+  NEAREST_NEIGHBORS_ALGORITHMS,
+  type NearestNeighborsAlgorithm,
+  SPANNER_DISTANCE_TYPES,
+  type SimilaritySearchDistanceType,
+  type SpannerToolSettings,
+  type SpannerToolSettingsOptions,
+  isNearestNeighborsAlgorithm,
+  isSimilaritySearchDistanceType,
+  resolveSpannerVectorStoreSettings,
+} from './settings.js';
+import {
   type SpannerToolErrorResult,
   isSpannerInvocationCancellation,
-  raceWithSpannerAbort,
   throwIfSpannerAborted,
   toSpannerToolErrorResult,
 } from './tool_error.js';
-import {serializeOrInspect} from './tool_utils.js';
-
-const DISTANCE_TYPES = ['COSINE', 'EUCLIDEAN', 'DOT_PRODUCT'] as const;
-const EXACT_NEAREST_NEIGHBORS = 'EXACT_NEAREST_NEIGHBORS';
-const APPROXIMATE_NEAREST_NEIGHBORS = 'APPROXIMATE_NEAREST_NEIGHBORS';
-const NEAREST_NEIGHBORS_ALGORITHMS = [
-  EXACT_NEAREST_NEIGHBORS,
-  APPROXIMATE_NEAREST_NEIGHBORS,
-] as const;
-
-/**
- * Supported distance metrics for {@link similaritySearch}.
- */
-export type SimilaritySearchDistanceType = (typeof DISTANCE_TYPES)[number];
+import {assertValidNumericVector, serializeOrInspect} from './tool_utils.js';
+import {embedContents} from './utils.js';
 
 /**
  * Supported nearest-neighbors algorithms for {@link similaritySearch}.
  */
 export type SimilaritySearchNearestNeighborsAlgorithm =
-  (typeof NEAREST_NEIGHBORS_ALGORITHMS)[number];
+  NearestNeighborsAlgorithm;
 
 /**
  * Embedding configuration for {@link similaritySearch}. Exactly one of
@@ -276,7 +275,7 @@ export const similaritySearchParameters = z.object({
           'Number of most similar results to return. Must be a positive integer; defaults to 4.',
         ),
       distance_type: z
-        .enum(DISTANCE_TYPES)
+        .enum(SPANNER_DISTANCE_TYPES)
         .optional()
         .describe(
           'Distance metric used for similarity search: COSINE (default), EUCLIDEAN, or DOT_PRODUCT.',
@@ -327,7 +326,7 @@ type SupportedSpannerSearchDialect = 'GOOGLE_STANDARD_SQL' | 'POSTGRESQL';
 
 const INTEGER_STRING_RE = /^[+-]?\d+$/;
 const VERTEX_AI_EMBEDDING_MODEL_NAME_RE =
-  /^(?:(?:publishers\/[A-Za-z0-9_-]+\/)?models\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  /^(?:(?:publishers\/[A-Za-z0-9_-]+\/)?models\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 const POSTGRES_VERTEX_ENDPOINT_RE =
   /^projects\/([^/]+)\/locations\/([^/]+)\/publishers\/google\/models\/([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?)$/;
 
@@ -438,18 +437,6 @@ function formatErrorValue(value: unknown): string {
   } catch {
     return inspect(value, {depth: 2});
   }
-}
-
-function isSimilaritySearchDistanceType(
-  value: string,
-): value is SimilaritySearchDistanceType {
-  return (DISTANCE_TYPES as readonly string[]).includes(value);
-}
-
-function isNearestNeighborsAlgorithm(
-  value: string,
-): value is SimilaritySearchNearestNeighborsAlgorithm {
-  return (NEAREST_NEIGHBORS_ALGORITHMS as readonly string[]).includes(value);
 }
 
 function getIdentifierValidationRule(dialect?: SupportedSpannerSearchDialect): {
@@ -604,8 +591,8 @@ export function validatePostgresVertexEndpoint(endpoint: string): string {
 
 /**
  * Validates that a Vertex AI embedding model name is a safe public model
- * identifier without `projects/` routing, URL metacharacters, or `..`
- * traversal segments.
+ * identifier (including optional `@<version>` suffixes) without `projects/`
+ * routing, URL metacharacters, or `..` traversal segments.
  *
  * @internal Not re-exported from the package barrel.
  */
@@ -835,6 +822,56 @@ export interface GenerateSqlForKnnOptions {
   topK: number;
 }
 
+function validateSearchSqlIdentifiers(
+  options: {
+    tableName: string;
+    embeddingColumnToSearch: string;
+    columns: readonly string[];
+    additionalFilter?: string;
+  },
+  dialect: SupportedSpannerSearchDialect,
+) {
+  return {
+    tableName: validateIdentifier(options.tableName, 'table_name', dialect),
+    embeddingColumnToSearch: validateIdentifier(
+      options.embeddingColumnToSearch,
+      'embedding_column_to_search',
+      dialect,
+    ),
+    columns: validateColumnList(options.columns, 'columns', dialect),
+    additionalFilter: validateAdditionalFilter(
+      options.additionalFilter,
+      dialect,
+    ),
+  };
+}
+
+function buildSqlForKnn(options: GenerateSqlForKnnOptions): string {
+  const isPostgres = options.dialect === 'POSTGRESQL';
+  const distanceFunction = isPostgres
+    ? POSTGRESQL_DISTANCE_FUNCTIONS[options.distanceType]
+    : GOOGLESQL_KNN_DISTANCE_FUNCTIONS[options.distanceType];
+  const embeddingParameter = isPostgres
+    ? `$${POSTGRESQL_PARAMETER_QUERY_EMBEDDING}`
+    : `@${GOOGLESQL_PARAMETER_QUERY_EMBEDDING}`;
+
+  const selectedColumns = [
+    ...options.columns,
+    `${distanceFunction}(
+      ${options.embeddingColumnToSearch},
+      ${embeddingParameter}) AS ${DISTANCE_ALIAS}`,
+  ];
+  const whereClause = options.additionalFilter ?? '1=1';
+
+  return `
+    SELECT ${selectedColumns.join(', ')}
+    FROM ${options.tableName}
+    WHERE ${whereClause}
+    ${getDistanceOrderClause(options.distanceType)}
+    LIMIT ${options.topK}
+  `;
+}
+
 /**
  * Generates SQL for exact k-nearest-neighbors vector search.
  *
@@ -849,52 +886,13 @@ export function generateSqlForKnn(options: GenerateSqlForKnnOptions): string {
   if (!isSimilaritySearchDistanceType(options.distanceType)) {
     throw new Error(
       `Unsupported search_options['${DISTANCE_TYPE}']: ${formatErrorValue(options.distanceType)}. ` +
-        `Expected one of: ${DISTANCE_TYPES.join(', ')}.`,
+        `Expected one of: ${SPANNER_DISTANCE_TYPES.join(', ')}.`,
     );
   }
-  const tableName = validateIdentifier(
-    options.tableName,
-    'table_name',
-    options.dialect,
-  );
-  const embeddingColumnToSearch = validateIdentifier(
-    options.embeddingColumnToSearch,
-    'embedding_column_to_search',
-    options.dialect,
-  );
-  const columns = validateColumnList(
-    options.columns,
-    'columns',
-    options.dialect,
-  );
-  const additionalFilter = validateAdditionalFilter(
-    options.additionalFilter,
-    options.dialect,
-  );
-
-  const isPostgres = options.dialect === 'POSTGRESQL';
-  const distanceFunction = isPostgres
-    ? POSTGRESQL_DISTANCE_FUNCTIONS[options.distanceType]
-    : GOOGLESQL_KNN_DISTANCE_FUNCTIONS[options.distanceType];
-  const embeddingParameter = isPostgres
-    ? `$${POSTGRESQL_PARAMETER_QUERY_EMBEDDING}`
-    : `@${GOOGLESQL_PARAMETER_QUERY_EMBEDDING}`;
-
-  const selectedColumns = [
-    ...columns,
-    `${distanceFunction}(
-      ${embeddingColumnToSearch},
-      ${embeddingParameter}) AS ${DISTANCE_ALIAS}`,
-  ];
-  const whereClause = additionalFilter ?? '1=1';
-
-  return `
-    SELECT ${selectedColumns.join(', ')}
-    FROM ${tableName}
-    WHERE ${whereClause}
-    ${getDistanceOrderClause(options.distanceType)}
-    LIMIT ${options.topK}
-  `;
+  return buildSqlForKnn({
+    ...options,
+    ...validateSearchSqlIdentifiers(options, options.dialect),
+  });
 }
 
 /**
@@ -911,6 +909,33 @@ export interface GenerateSqlForAnnOptions {
   distanceType: SimilaritySearchDistanceType;
   topK: number;
   numLeavesToSearch: number;
+}
+
+function buildSqlForAnn(options: GenerateSqlForAnnOptions): string {
+  const distanceFunction =
+    GOOGLESQL_ANN_DISTANCE_FUNCTIONS[options.distanceType];
+  const selectedColumns = [
+    ...options.columns,
+    `${distanceFunction}(
+      ${options.embeddingColumnToSearch},
+      @${GOOGLESQL_PARAMETER_QUERY_EMBEDDING},
+      options => JSON '{"num_leaves_to_search": ${options.numLeavesToSearch}}'
+    ) AS ${DISTANCE_ALIAS}`,
+  ];
+
+  // Parenthesize additionalFilter so OR clauses cannot bypass IS NOT NULL.
+  const queryFilter =
+    options.additionalFilter !== undefined
+      ? `${options.embeddingColumnToSearch} IS NOT NULL AND (${options.additionalFilter})`
+      : `${options.embeddingColumnToSearch} IS NOT NULL`;
+
+  return `
+    SELECT ${selectedColumns.join(', ')}
+    FROM ${options.tableName}
+    WHERE ${queryFilter}
+    ${getDistanceOrderClause(options.distanceType)}
+    LIMIT ${options.topK}
+  `;
 }
 
 /**
@@ -940,107 +965,13 @@ export function generateSqlForAnn(options: GenerateSqlForAnnOptions): string {
   if (!isSimilaritySearchDistanceType(options.distanceType)) {
     throw new Error(
       `Unsupported search_options['${DISTANCE_TYPE}']: ${formatErrorValue(options.distanceType)}. ` +
-        `Expected one of: ${DISTANCE_TYPES.join(', ')}.`,
+        `Expected one of: ${SPANNER_DISTANCE_TYPES.join(', ')}.`,
     );
   }
-  const tableName = validateIdentifier(
-    options.tableName,
-    'table_name',
-    options.dialect,
-  );
-  const embeddingColumnToSearch = validateIdentifier(
-    options.embeddingColumnToSearch,
-    'embedding_column_to_search',
-    options.dialect,
-  );
-  const columns = validateColumnList(
-    options.columns,
-    'columns',
-    options.dialect,
-  );
-  const additionalFilter = validateAdditionalFilter(
-    options.additionalFilter,
-    options.dialect,
-  );
-
-  const distanceFunction =
-    GOOGLESQL_ANN_DISTANCE_FUNCTIONS[options.distanceType];
-  const selectedColumns = [
-    ...columns,
-    `${distanceFunction}(
-      ${embeddingColumnToSearch},
-      @${GOOGLESQL_PARAMETER_QUERY_EMBEDDING},
-      options => JSON '{"num_leaves_to_search": ${options.numLeavesToSearch}}'
-    ) AS ${DISTANCE_ALIAS}`,
-  ];
-
-  // Parenthesize additionalFilter so OR clauses cannot bypass IS NOT NULL.
-  const queryFilter =
-    additionalFilter !== undefined
-      ? `${embeddingColumnToSearch} IS NOT NULL AND (${additionalFilter})`
-      : `${embeddingColumnToSearch} IS NOT NULL`;
-
-  return `
-    SELECT ${selectedColumns.join(', ')}
-    FROM ${tableName}
-    WHERE ${queryFilter}
-    ${getDistanceOrderClause(options.distanceType)}
-    LIMIT ${options.topK}
-  `;
-}
-
-function assertValidNumericVector(
-  value: unknown,
-  sourceDescription: string,
-): number[] {
-  if (
-    !Array.isArray(value) ||
-    value.length === 0 ||
-    !value.every(
-      (element) => typeof element === 'number' && Number.isFinite(element),
-    )
-  ) {
-    throw new Error(
-      `${sourceDescription} did not return a non-empty numeric vector.`,
-    );
-  }
-  return value;
-}
-
-async function embedQueryText(
-  model: string,
-  query: string,
-  outputDimensionality?: number,
-  abortSignal?: AbortSignal,
-): Promise<number[]> {
-  throwIfSpannerAborted(abortSignal);
-  try {
-    const validatedModel = validateVertexAiEmbeddingModelName(model);
-    const genaiClient = new GoogleGenAI({});
-    const config: EmbedContentConfig = {
-      ...(outputDimensionality !== undefined ? {outputDimensionality} : {}),
-      ...(abortSignal !== undefined ? {abortSignal} : {}),
-    };
-    const response = await raceWithSpannerAbort(
-      genaiClient.models.embedContent({
-        model: validatedModel,
-        contents: [query],
-        config,
-      }),
-      abortSignal,
-    );
-    throwIfSpannerAborted(abortSignal);
-    return assertValidNumericVector(
-      response.embeddings?.[0]?.values,
-      `Embedding response from model '${validatedModel}'`,
-    );
-  } catch (error: unknown) {
-    if (isSpannerInvocationCancellation(error, abortSignal)) {
-      throw error;
-    }
-    const detail = toSpannerToolErrorResult(error).error_details;
-    throw new Error(`Failed to embed content: ${detail}`, {cause: error});
-  }
+  return buildSqlForAnn({
+    ...options,
+    ...validateSearchSqlIdentifiers(options, options.dialect),
+  });
 }
 
 async function getSpannerQueryEmbedding(
@@ -1186,7 +1117,7 @@ function parseAndValidateSearchInputs(
   if (!isSimilaritySearchDistanceType(distanceTypeCandidate)) {
     throw new Error(
       `Unsupported search_options['${DISTANCE_TYPE}']: ${distanceTypeCandidate}. ` +
-        `Expected one of: ${DISTANCE_TYPES.join(', ')}.`,
+        `Expected one of: ${SPANNER_DISTANCE_TYPES.join(', ')}.`,
     );
   }
 
@@ -1226,6 +1157,171 @@ function parseAndValidateSearchInputs(
   };
 }
 
+interface SimilaritySearchInternalRequest {
+  projectId?: string;
+  instanceId: string;
+  databaseId: string;
+  tableName: string;
+  query: string;
+  embeddingColumnToSearch: string;
+  columns: readonly string[];
+  additionalFilter?: string;
+  vertexAiModel?: string;
+  gsqlModel?: string;
+  pgEndpoint?: string;
+  outputDimensionality?: number;
+  distanceType: SimilaritySearchDistanceType;
+  topK: number;
+  algorithm: SimilaritySearchNearestNeighborsAlgorithm;
+  numLeavesToSearch?: number;
+  credentials?: GoogleCredentials;
+  abortSignal?: AbortSignal;
+  validateForDialect?: (dialect: SupportedSpannerSearchDialect) => void;
+}
+
+async function runSimilaritySearchInternal(
+  request: SimilaritySearchInternalRequest,
+): Promise<SimilaritySearchResult> {
+  const {abortSignal} = request;
+  throwIfSpannerAborted(abortSignal);
+  const spannerClient = getSpannerClient({
+    projectId: request.projectId,
+    credentials: request.credentials,
+  });
+
+  return await spannerClient.withDatabase(
+    {instanceId: request.instanceId, databaseId: request.databaseId},
+    async (db) => {
+      throwIfSpannerAborted(abortSignal);
+      const dialect = await db.getDialect({abortSignal});
+      throwIfSpannerAborted(abortSignal);
+
+      if (dialect !== 'GOOGLE_STANDARD_SQL' && dialect !== 'POSTGRESQL') {
+        return {
+          status: 'ERROR',
+          error_details: `Unsupported database dialect: ${dialect ?? 'undefined'}`,
+        };
+      }
+
+      if (
+        dialect === 'GOOGLE_STANDARD_SQL' &&
+        request.vertexAiModel === undefined &&
+        request.gsqlModel === undefined
+      ) {
+        return {
+          status: 'ERROR',
+          error_details:
+            `embedding_options['${VERTEX_AI_EMBEDDING_MODEL_NAME}'] or ` +
+            `embedding_options['${SPANNER_GSQL_EMBEDDING_MODEL_NAME}'] must be ` +
+            'specified for GoogleSQL dialect Spanner database.',
+        };
+      }
+
+      if (
+        dialect === 'POSTGRESQL' &&
+        request.vertexAiModel === undefined &&
+        request.pgEndpoint === undefined
+      ) {
+        return {
+          status: 'ERROR',
+          error_details:
+            `embedding_options['${VERTEX_AI_EMBEDDING_MODEL_NAME}'] or ` +
+            `embedding_options['${SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT}'] ` +
+            'must be specified for PostgreSQL dialect Spanner database.',
+        };
+      }
+
+      if (
+        dialect === 'POSTGRESQL' &&
+        request.algorithm === APPROXIMATE_NEAREST_NEIGHBORS
+      ) {
+        return {
+          status: 'ERROR',
+          error_details: `${APPROXIMATE_NEAREST_NEIGHBORS} is not supported for PostgreSQL dialect.`,
+        };
+      }
+
+      // Enforce dialect-specific identifier quoting before generating embeddings.
+      request.validateForDialect?.(dialect);
+
+      throwIfSpannerAborted(abortSignal);
+      const embedding =
+        request.vertexAiModel !== undefined
+          ? (
+              await embedContents({
+                vertexAiEmbeddingModelName: request.vertexAiModel,
+                contents: [request.query],
+                outputDimensionality: request.outputDimensionality,
+                abortSignal,
+              })
+            )[0]
+          : await getSpannerQueryEmbedding(db, {
+              dialect,
+              gsqlModel: request.gsqlModel,
+              pgEndpoint: request.pgEndpoint,
+              query: request.query,
+              outputDimensionality: request.outputDimensionality,
+              abortSignal,
+            });
+      throwIfSpannerAborted(abortSignal);
+
+      const sql =
+        request.algorithm === EXACT_NEAREST_NEIGHBORS
+          ? buildSqlForKnn({
+              dialect,
+              tableName: request.tableName,
+              embeddingColumnToSearch: request.embeddingColumnToSearch,
+              columns: request.columns,
+              additionalFilter: request.additionalFilter,
+              distanceType: request.distanceType,
+              topK: request.topK,
+            })
+          : buildSqlForAnn({
+              dialect,
+              tableName: request.tableName,
+              embeddingColumnToSearch: request.embeddingColumnToSearch,
+              columns: request.columns,
+              additionalFilter: request.additionalFilter,
+              distanceType: request.distanceType,
+              topK: request.topK,
+              numLeavesToSearch:
+                request.numLeavesToSearch ?? DEFAULT_NUM_LEAVES_TO_SEARCH,
+            });
+
+      const isPostgres = dialect === 'POSTGRESQL';
+      const embeddingParamName = isPostgres
+        ? `p${POSTGRESQL_PARAMETER_QUERY_EMBEDDING}`
+        : GOOGLESQL_PARAMETER_QUERY_EMBEDDING;
+      // Bind pre-encoded protobuf params without paramTypes so finite integers
+      // stay numberValue and Spanner infers ARRAY<FLOAT32> or ARRAY<FLOAT64>.
+      const params = {
+        fields: {
+          [embeddingParamName]: {
+            listValue: {
+              values: embedding.map((value) => ({numberValue: value})),
+            },
+          },
+        },
+      };
+
+      const rawRows = await db.withSnapshot(
+        (snapshot) =>
+          snapshot.runQuery({
+            sql,
+            params,
+            abortSignal,
+          }),
+        {abortSignal},
+      );
+      throwIfSpannerAborted(abortSignal);
+      return {
+        status: 'SUCCESS',
+        rows: rawRows.map((row) => serializeOrInspect(row)),
+      };
+    },
+  );
+}
+
 /**
  * Performs vector similarity search in Cloud Spanner using a text query.
  *
@@ -1244,149 +1340,106 @@ export async function similaritySearch(
   try {
     throwIfSpannerAborted(abortSignal);
     const parsed = parseAndValidateSearchInputs(args);
-
-    throwIfSpannerAborted(abortSignal);
-    const spannerClient = getSpannerClient({
+    return await runSimilaritySearchInternal({
       projectId: args.project_id,
+      instanceId: args.instance_id,
+      databaseId: args.database_id,
+      query: args.query,
+      ...parsed,
       credentials: args.credentials,
-    });
-
-    return await spannerClient.withDatabase(
-      {instanceId: args.instance_id, databaseId: args.database_id},
-      async (db) => {
-        throwIfSpannerAborted(abortSignal);
-        const dialect = await db.getDialect({abortSignal});
-        throwIfSpannerAborted(abortSignal);
-
-        if (dialect !== 'GOOGLE_STANDARD_SQL' && dialect !== 'POSTGRESQL') {
-          return {
-            status: 'ERROR',
-            error_details: `Unsupported database dialect: ${String(dialect)}`,
-          };
-        }
-
-        if (
-          dialect === 'GOOGLE_STANDARD_SQL' &&
-          parsed.vertexAiModel === undefined &&
-          parsed.gsqlModel === undefined
-        ) {
-          return {
-            status: 'ERROR',
-            error_details:
-              `embedding_options['${VERTEX_AI_EMBEDDING_MODEL_NAME}'] or ` +
-              `embedding_options['${SPANNER_GSQL_EMBEDDING_MODEL_NAME}'] must be ` +
-              'specified for GoogleSQL dialect Spanner database.',
-          };
-        }
-
-        if (
-          dialect === 'POSTGRESQL' &&
-          parsed.vertexAiModel === undefined &&
-          parsed.pgEndpoint === undefined
-        ) {
-          return {
-            status: 'ERROR',
-            error_details:
-              `embedding_options['${VERTEX_AI_EMBEDDING_MODEL_NAME}'] or ` +
-              `embedding_options['${SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT}'] ` +
-              'must be specified for PostgreSQL dialect Spanner database.',
-          };
-        }
-
-        if (
-          dialect === 'POSTGRESQL' &&
-          parsed.algorithm === APPROXIMATE_NEAREST_NEIGHBORS
-        ) {
-          return {
-            status: 'ERROR',
-            error_details: `${APPROXIMATE_NEAREST_NEIGHBORS} is not supported for PostgreSQL dialect.`,
-          };
-        }
-
-        // Enforce dialect-specific identifier quoting before generating embeddings.
-        validateIdentifier(parsed.tableName, 'table_name', dialect);
-        validateIdentifier(
-          parsed.embeddingColumnToSearch,
-          'embedding_column_to_search',
-          dialect,
-        );
-        validateColumnList(parsed.columns, 'columns', dialect);
-        validateAdditionalFilter(parsed.additionalFilter, dialect);
-
-        throwIfSpannerAborted(abortSignal);
-        const embedding =
-          parsed.vertexAiModel !== undefined
-            ? await embedQueryText(
-                parsed.vertexAiModel,
-                args.query,
-                parsed.outputDimensionality,
-                abortSignal,
-              )
-            : await getSpannerQueryEmbedding(db, {
-                dialect,
-                gsqlModel: parsed.gsqlModel,
-                pgEndpoint: parsed.pgEndpoint,
-                query: args.query,
-                outputDimensionality: parsed.outputDimensionality,
-                abortSignal,
-              });
-        throwIfSpannerAborted(abortSignal);
-
-        const sql =
-          parsed.algorithm === EXACT_NEAREST_NEIGHBORS
-            ? generateSqlForKnn({
-                dialect,
-                tableName: parsed.tableName,
-                embeddingColumnToSearch: parsed.embeddingColumnToSearch,
-                columns: parsed.columns,
-                additionalFilter: parsed.additionalFilter,
-                distanceType: parsed.distanceType,
-                topK: parsed.topK,
-              })
-            : generateSqlForAnn({
-                dialect,
-                tableName: parsed.tableName,
-                embeddingColumnToSearch: parsed.embeddingColumnToSearch,
-                columns: parsed.columns,
-                additionalFilter: parsed.additionalFilter,
-                distanceType: parsed.distanceType,
-                topK: parsed.topK,
-                numLeavesToSearch:
-                  parsed.numLeavesToSearch ?? DEFAULT_NUM_LEAVES_TO_SEARCH,
-              });
-
-        const isPostgres = dialect === 'POSTGRESQL';
-        const embeddingParamName = isPostgres
-          ? `p${POSTGRESQL_PARAMETER_QUERY_EMBEDDING}`
-          : GOOGLESQL_PARAMETER_QUERY_EMBEDDING;
-        // Bind pre-encoded protobuf params without paramTypes so finite integers
-        // stay numberValue and Spanner infers ARRAY<FLOAT32> or ARRAY<FLOAT64>.
-        const params = {
-          fields: {
-            [embeddingParamName]: {
-              listValue: {
-                values: embedding.map((value) => ({numberValue: value})),
-              },
-            },
-          },
-        };
-
-        const rawRows = await db.withSnapshot(
-          (snapshot) =>
-            snapshot.runQuery({
-              sql,
-              params,
-              abortSignal,
-            }),
-          {abortSignal},
-        );
-        throwIfSpannerAborted(abortSignal);
-        return {
-          status: 'SUCCESS',
-          rows: rawRows.map((row) => serializeOrInspect(row)),
-        };
+      abortSignal,
+      validateForDialect: (dialect) => {
+        validateSearchSqlIdentifiers(parsed, dialect);
       },
+    });
+  } catch (error: unknown) {
+    if (isSpannerInvocationCancellation(error, abortSignal)) {
+      throw error;
+    }
+    return toSpannerToolErrorResult(error);
+  }
+}
+
+/**
+ * Zod parameter schema for {@link vectorStoreSimilaritySearch}.
+ */
+export const vectorStoreSimilaritySearchParameters = z.object({
+  query: z.string().describe("The search string based on the user's question."),
+});
+
+/**
+ * Arguments accepted by {@link vectorStoreSimilaritySearch}.
+ */
+export interface VectorStoreSimilaritySearchArgs {
+  /**
+   * Search text query to embed and match against the configured vector store.
+   */
+  query: string;
+
+  /**
+   * Credentials injected by `GoogleTool`.
+   */
+  credentials?: GoogleCredentials;
+
+  /**
+   * Spanner tool settings carrying `vectorStoreSettings`.
+   */
+  settings?: SpannerToolSettings | SpannerToolSettingsOptions;
+
+  /**
+   * Optional tool context used for cooperative `AbortSignal` cancellation.
+   */
+  toolContext?: Context;
+}
+
+/**
+ * Performs semantic similarity search against a configured Cloud Spanner vector
+ * store table using {@link SpannerToolSettings.vectorStoreSettings}.
+ *
+ * Embeds `args.query` via `embedContents` using `vertexAiEmbeddingModelName`
+ * and `vectorLength`, executes kNN or ANN search against the configured table
+ * and columns, and returns `{status: 'SUCCESS', rows}` or
+ * `{status: 'ERROR', error_details}` on failure.
+ */
+export async function vectorStoreSimilaritySearch(
+  args: VectorStoreSimilaritySearchArgs,
+  toolContext?: Context,
+): Promise<SimilaritySearchResult> {
+  const abortSignal = toolContext?.abortSignal ?? args.toolContext?.abortSignal;
+  try {
+    throwIfSpannerAborted(abortSignal);
+    const vectorStoreSettings = resolveSpannerVectorStoreSettings(
+      args.settings?.vectorStoreSettings,
     );
+    if (!vectorStoreSettings) {
+      return {
+        status: 'ERROR',
+        error_details: 'Spanner vector store settings are not set.',
+      };
+    }
+
+    return await runSimilaritySearchInternal({
+      projectId: vectorStoreSettings.projectId,
+      instanceId: vectorStoreSettings.instanceId,
+      databaseId: vectorStoreSettings.databaseId,
+      tableName: vectorStoreSettings.tableName,
+      query: args.query,
+      embeddingColumnToSearch: vectorStoreSettings.embeddingColumn,
+      columns: vectorStoreSettings.selectedColumns,
+      additionalFilter: vectorStoreSettings.additionalFilter,
+      vertexAiModel: vectorStoreSettings.vertexAiEmbeddingModelName,
+      outputDimensionality: vectorStoreSettings.vectorLength,
+      distanceType: vectorStoreSettings.distanceType,
+      topK: vectorStoreSettings.topK,
+      algorithm: vectorStoreSettings.nearestNeighborsAlgorithm,
+      numLeavesToSearch:
+        vectorStoreSettings.nearestNeighborsAlgorithm ===
+        APPROXIMATE_NEAREST_NEIGHBORS
+          ? vectorStoreSettings.numLeavesToSearch
+          : undefined,
+      credentials: args.credentials,
+      abortSignal,
+    });
   } catch (error: unknown) {
     if (isSpannerInvocationCancellation(error, abortSignal)) {
       throw error;

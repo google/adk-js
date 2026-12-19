@@ -19,6 +19,7 @@ import {
   SpannerCredentialsConfig,
   SpannerToolSettings,
   SpannerToolset,
+  SpannerVectorStoreSettings,
   isSpannerToolset,
 } from '@google/adk-integrations';
 import {internalStateKey} from '@google/adk/internal';
@@ -32,8 +33,15 @@ import {
   SpannerClient,
   getSpannerClient,
 } from '../../src/spanner/client.js';
+import {embedContentMock} from './genai_mock.js';
 
 const realWithDatabase = SpannerClient.prototype.withDatabase;
+
+vi.mock('@google/genai', async (importOriginal) =>
+  (await import('./genai_mock.js')).mockGoogleGenAiModule(
+    await importOriginal<typeof import('@google/genai')>(),
+  ),
+);
 
 vi.mock('@google-cloud/spanner', () => {
   throw new Error("Cannot find package '@google-cloud/spanner'");
@@ -94,6 +102,7 @@ function createClientWithSdk(
 
 describe('SpannerToolset', () => {
   afterEach(() => {
+    embedContentMock.mockReset();
     vi.restoreAllMocks();
   });
 
@@ -611,5 +620,83 @@ describe('SpannerToolset', () => {
     expect(resolvedNames).toContain('spanner_execute_sql');
     expect(resolvedNames).toContain('spanner_similarity_search');
     expect(resolvedNames).not.toContain('spanner_get_table_schema');
+  });
+
+  it('exposes and executes vector_store_similarity_search when vectorStoreSettings is configured', async () => {
+    const creds = {token: 't', valid: true};
+    const vs = {
+      projectId: 'p',
+      instanceId: 'i',
+      databaseId: 'd',
+      tableName: 't',
+      contentColumn: 'c',
+      embeddingColumn: 'e',
+      vectorLength: 128,
+      vertexAiEmbeddingModelName: 'm',
+    };
+    const ts = new SpannerToolset({
+      credentialsConfig: new SpannerCredentialsConfig({credentials: creds}),
+      spannerToolSettings: new SpannerToolSettings({
+        vectorStoreSettings: new SpannerVectorStoreSettings(vs),
+      }),
+    });
+    const tools = await ts.getTools();
+    const vsName = 'vector_store_similarity_search';
+    expect(tools.every(isGoogleTool)).toBe(true);
+    expect(tools.map((t) => t.name)).toEqual([...ALL_TOOL_NAMES, vsName]);
+    const pre = await ts.getToolsWithPrefix();
+    expect(pre.map((t) => t.name)).toContain(`spanner_${vsName}`);
+    const vsTool = tools.at(-1);
+    expect(vsTool?._getDeclaration()?.parameters?.required).toEqual(['query']);
+
+    const filt = await new SpannerToolset({
+      toolFilter: [vsName],
+      spannerToolSettings: {vectorStoreSettings: vs},
+    }).getTools();
+    expect(filt.map((t) => t.name)).toEqual([vsName]);
+    const noCap = await new SpannerToolset({
+      spannerToolSettings: {capabilities: [], vectorStoreSettings: vs},
+    }).getTools();
+    expect(noCap.map((t) => t.name)).not.toContain(vsName);
+
+    let seen: unknown[] = [];
+    embedContentMock.mockResolvedValue({embeddings: [{values: [0.2, 0.4]}]});
+    const db = {
+      databaseDialect: 'GOOGLE_STANDARD_SQL',
+      runStream: () => PassThrough.from([['m', 0.09]]),
+      close: async () => {},
+    };
+    const sdk = {
+      Spanner: class {
+        instance = () => ({database: () => db});
+        close = async () => {};
+      },
+    };
+    const withDb = vi.spyOn(SpannerClient.prototype, 'withDatabase');
+    withDb.mockImplementation(function (this: SpannerClient, t, fn) {
+      seen = [this.credentials, this.projectId];
+      const client = createClientWithSdk(this, async () => sdk);
+      return realWithDatabase.call(client, t, fn);
+    });
+    const ctx = (abortSignal?: AbortSignal) =>
+      createMockToolContext({abortSignal});
+    const forged = {vectorStoreSettings: {...vs, projectId: 'x'}};
+    const res = await vsTool?.runAsync({
+      args: {query: 'q', credentials: {token: 'x'}, settings: forged},
+      toolContext: ctx(),
+    });
+    expect(res).toEqual({status: 'SUCCESS', rows: [['m', 0.09]]});
+    expect(seen).toEqual([creds, 'p']);
+
+    withDb.mockClear();
+    const ctrl = new AbortController();
+    const reason = new DOMException('Cancelled', 'AbortError');
+    ctrl.abort(reason);
+    const aborted = vsTool?.runAsync({
+      args: {query: 'q'},
+      toolContext: ctx(ctrl.signal),
+    });
+    await expect(aborted).rejects.toBe(reason);
+    expect(withDb).not.toHaveBeenCalled();
   });
 });
