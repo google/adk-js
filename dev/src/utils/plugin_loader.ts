@@ -15,7 +15,7 @@ import {createRequire} from 'node:module';
 import * as path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-import {getErrorMessage} from './error_utils.js';
+import {getErrnoCode, getErrorMessage} from './error_utils.js';
 
 /**
  * Options for {@link loadExtraPlugins}.
@@ -41,21 +41,20 @@ export interface LoadExtraPluginsOptions {
 
 type PluginConstructor = new (...args: unknown[]) => unknown;
 
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') && value !== null
+  );
+}
+
 function getOwnProperty(
   target: unknown,
   key: string,
 ): {found: true; value: unknown} | {found: false} {
-  if (
-    (typeof target !== 'object' && typeof target !== 'function') ||
-    target === null ||
-    !Object.hasOwn(target, key)
-  ) {
+  if (!isRecordLike(target) || !Object.hasOwn(target, key)) {
     return {found: false};
   }
-  return {
-    found: true,
-    value: Reflect.get(target, key),
-  };
+  return {found: true, value: target[key]};
 }
 
 function isPluginConstructor(
@@ -80,50 +79,28 @@ function isValidPluginInstance(value: unknown): value is BasePlugin {
   );
 }
 
-function parsePluginSpecifier(specifier: string): {
+/** Parses a `<moduleSpecifier>#<exportName>` or bare `<moduleSpecifier>` string. */
+export function parseExportSpecifier(
+  specifier: string,
+  label = 'module',
+): {
   moduleSpecifier: string;
   exportName?: string;
 } {
   const hashIndex = specifier.lastIndexOf('#');
   if (hashIndex === -1) {
-    return {moduleSpecifier: specifier};
+    return {moduleSpecifier: specifier.trim()};
   }
 
   const moduleSpecifier = specifier.slice(0, hashIndex).trim();
   const exportName = specifier.slice(hashIndex + 1).trim();
   if (!moduleSpecifier || !exportName) {
     throw new Error(
-      `Invalid plugin specifier '${specifier}': expected '<moduleSpecifier>#<exportName>' or '<moduleSpecifier>'.`,
+      `Invalid ${label} specifier '${specifier}': expected '<moduleSpecifier>#<exportName>' or '<moduleSpecifier>'.`,
     );
   }
 
   return {moduleSpecifier, exportName};
-}
-
-function resolveImportTarget(moduleSpecifier: string, baseDir: string): string {
-  if (
-    moduleSpecifier.startsWith('.') ||
-    moduleSpecifier.startsWith('/') ||
-    path.isAbsolute(moduleSpecifier)
-  ) {
-    const resolvedPath = path.isAbsolute(moduleSpecifier)
-      ? moduleSpecifier
-      : path.resolve(baseDir, moduleSpecifier);
-    return pathToFileURL(resolvedPath).href;
-  }
-  return moduleSpecifier;
-}
-
-function getErrorCode(error: unknown): string | undefined {
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    typeof error.code === 'string'
-  ) {
-    return error.code;
-  }
-  return undefined;
 }
 
 const SUPPORTED_EXPORT_CONDITIONS = new Set(['node', 'import', 'default']);
@@ -245,7 +222,7 @@ function resolveEsmPackageFromBaseDir(
         fs.existsSync(resolvedTarget) &&
         fs.statSync(resolvedTarget).isFile()
       ) {
-        return pathToFileURL(resolvedTarget).href;
+        return resolvedTarget;
       }
       return undefined;
     }
@@ -258,39 +235,61 @@ function resolveEsmPackageFromBaseDir(
   }
 }
 
-async function importPluginModule(
+/** Options for {@link importDynamicModule}. */
+export interface ImportDynamicModuleOptions {
+  readonly baseDir: string;
+  readonly importLocalFile?: (filePath: string) => Promise<unknown>;
+}
+
+/**
+ * Dynamically imports a module specifier relative to `baseDir`, falling back
+ * to `baseDir`'s `node_modules` (preferring ESM `exports` over CommonJS) for
+ * bare packages.
+ */
+export async function importDynamicModule(
   moduleSpecifier: string,
-  baseDir: string,
+  options: ImportDynamicModuleOptions,
 ): Promise<unknown> {
-  const importTarget = resolveImportTarget(moduleSpecifier, baseDir);
+  const {
+    baseDir,
+    importLocalFile = (filePath: string) =>
+      import(pathToFileURL(filePath).href),
+  } = options;
+
+  if (
+    moduleSpecifier.startsWith('.') ||
+    moduleSpecifier.startsWith('/') ||
+    path.isAbsolute(moduleSpecifier)
+  ) {
+    const resolvedPath = path.isAbsolute(moduleSpecifier)
+      ? moduleSpecifier
+      : path.resolve(baseDir, moduleSpecifier);
+    return importLocalFile(resolvedPath);
+  }
+
   try {
-    return await import(importTarget);
+    return await import(moduleSpecifier);
   } catch (error: unknown) {
-    const code = getErrorCode(error);
-    const isBarePackage =
-      importTarget === moduleSpecifier &&
-      !/^(?:file|node|data):/i.test(moduleSpecifier);
+    const code = getErrnoCode(error);
     if (
-      !isBarePackage ||
+      /^(?:file|node|data):/i.test(moduleSpecifier) ||
       (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'MODULE_NOT_FOUND')
     ) {
       throw error;
     }
 
-    let fallbackTarget = resolveEsmPackageFromBaseDir(moduleSpecifier, baseDir);
-    if (fallbackTarget === undefined) {
+    let resolvedPath = resolveEsmPackageFromBaseDir(moduleSpecifier, baseDir);
+    if (resolvedPath === undefined) {
       const baseRequire = createRequire(
-        path.join(path.resolve(baseDir), '__adk_plugin_resolve__.js'),
+        path.join(path.resolve(baseDir), '__adk_module_resolve__.js'),
       );
       try {
-        fallbackTarget = pathToFileURL(
-          baseRequire.resolve(moduleSpecifier),
-        ).href;
+        resolvedPath = baseRequire.resolve(moduleSpecifier);
       } catch {
         throw error;
       }
     }
-    return await import(fallbackTarget);
+    return importLocalFile(resolvedPath);
   }
 }
 
@@ -344,6 +343,57 @@ function resolveDefaultPluginExport(value: unknown): unknown | undefined {
   return undefined;
 }
 
+/** Options for {@link resolveModuleExport}. */
+export interface ResolveModuleExportOptions {
+  readonly mod: unknown;
+  readonly exportName: string;
+  readonly specifier: string;
+  readonly isPreferredDefault?: (value: unknown) => boolean;
+}
+
+/**
+ * Resolves a named or default export from a dynamically imported module,
+ * unwrapping CommonJS `default` interop containers when needed.
+ */
+export function resolveModuleExport({
+  mod,
+  exportName,
+  specifier,
+  isPreferredDefault,
+}: ResolveModuleExportOptions): unknown {
+  if (typeof mod !== 'object' || mod === null) {
+    throw new Error(`Module '${specifier}' did not return an export object.`);
+  }
+
+  const direct = getOwnProperty(mod, exportName);
+  if (direct.found) {
+    if (exportName === 'default') {
+      if (!isPreferredDefault || isPreferredDefault(direct.value)) {
+        return direct.value;
+      }
+      const nestedDefault = getOwnProperty(direct.value, 'default');
+      if (nestedDefault.found && isPreferredDefault(nestedDefault.value)) {
+        return nestedDefault.value;
+      }
+    }
+    return direct.value;
+  }
+
+  if (exportName !== 'default') {
+    const defaultExport = getOwnProperty(mod, 'default');
+    if (defaultExport.found) {
+      const cjsNamed = getOwnProperty(defaultExport.value, exportName);
+      if (cjsNamed.found) {
+        return cjsNamed.value;
+      }
+    }
+  }
+
+  throw new Error(
+    `Export '${exportName}' was not found in module '${specifier}'.`,
+  );
+}
+
 function resolvePluginExport(
   mod: unknown,
   exportName: string | undefined,
@@ -354,25 +404,12 @@ function resolvePluginExport(
   }
 
   if (exportName !== undefined) {
-    const direct = getOwnProperty(mod, exportName);
-    if (direct.found) {
-      if (exportName === 'default') {
-        return resolveDefaultPluginExport(direct.value) ?? direct.value;
-      }
-      return direct.value;
-    }
-
-    const defaultExport = getOwnProperty(mod, 'default');
-    if (defaultExport.found) {
-      const cjsNamed = getOwnProperty(defaultExport.value, exportName);
-      if (cjsNamed.found) {
-        return cjsNamed.value;
-      }
-    }
-
-    throw new Error(
-      `Export '${exportName}' was not found in plugin module '${specifier}'.`,
-    );
+    return resolveModuleExport({
+      mod,
+      exportName,
+      specifier,
+      isPreferredDefault: isPluginExport,
+    });
   }
 
   const defaultExport = getOwnProperty(mod, 'default');
@@ -489,8 +526,11 @@ export async function loadExtraPlugins(
     }
 
     try {
-      const {moduleSpecifier, exportName} = parsePluginSpecifier(specifier);
-      const mod = await importPluginModule(moduleSpecifier, baseDir);
+      const {moduleSpecifier, exportName} = parseExportSpecifier(
+        specifier,
+        'plugin',
+      );
+      const mod = await importDynamicModule(moduleSpecifier, {baseDir});
       const candidate = resolvePluginExport(mod, exportName, specifier);
 
       if (isValidPluginInstance(candidate)) {
