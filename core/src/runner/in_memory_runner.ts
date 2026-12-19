@@ -49,6 +49,9 @@ export class InMemoryRunner extends Runner {
    * @param params.contextCacheConfig An optional context cache configuration.
    * @param params.eventsCompactionConfig An optional sliding-window event
    *     compaction configuration.
+   * @param params.pluginCloseTimeoutMs Timeout in milliseconds for closing
+   *     registered plugins in {@link Runner.close} (defaults to `5000`,
+   *     maximum `2147483647`).
    */
   constructor(params: {
     app?: App;
@@ -58,6 +61,7 @@ export class InMemoryRunner extends Runner {
     resumabilityConfig?: ResumabilityConfig;
     contextCacheConfig?: ContextCacheConfig;
     eventsCompactionConfig?: EventsCompactionConfig;
+    pluginCloseTimeoutMs?: number;
   }) {
     const {
       agent,
@@ -67,6 +71,7 @@ export class InMemoryRunner extends Runner {
       resumabilityConfig,
       contextCacheConfig,
       eventsCompactionConfig,
+      pluginCloseTimeoutMs,
     } = params;
 
     super({
@@ -81,6 +86,7 @@ export class InMemoryRunner extends Runner {
       contextCacheConfig: app?.contextCacheConfig ?? contextCacheConfig,
       eventsCompactionConfig:
         app?.eventsCompactionConfig ?? eventsCompactionConfig,
+      pluginCloseTimeoutMs,
     });
   }
 }
