@@ -901,7 +901,8 @@ export class AgentLoader extends BaseAgentLoader {
   }
 
   private async runPreload(generation: number): Promise<void> {
-    const files = (await isFile(this.agentsDirPath))
+    const isSingleFile = await isFile(this.agentsDirPath);
+    const files = isSingleFile
       ? [await getFileMetadata(this.agentsDirPath)]
       : await getDirFiles(this.agentsDirPath);
 
@@ -910,6 +911,9 @@ export class AgentLoader extends BaseAgentLoader {
         return;
       }
       if (fileOrDir.isFile && isJsFile(fileOrDir.ext)) {
+        if (!isSingleFile && fileOrDir.name === 'services') {
+          continue;
+        }
         // A pass that follows the removal of one agent loads only what is
         // missing. Loading a cached file again would replace its entry and
         // leave the previous bundle on disk.
@@ -1111,7 +1115,10 @@ async function getFileMetadata(filePath: string): Promise<FileMetadata> {
   };
 }
 
-async function getFileModuleType(filePath: string): Promise<FileModuleType> {
+/** Detects the module format for a JS/TS file from its extension or nearest `package.json`. */
+export async function getFileModuleType(
+  filePath: string,
+): Promise<FileModuleType> {
   const {ext} = path.parse(filePath);
 
   if (['.cjs', '.cts'].includes(ext)) {
@@ -1153,7 +1160,8 @@ async function getTypeFromPackageJson(dir: string): Promise<FileModuleType> {
   return getTypeFromPackageJson(parentDir);
 }
 
-async function linkProjectNodeModules(
+/** Symlinks the nearest `package.json`'s `node_modules` directory into `outputDir`. */
+export async function linkProjectNodeModules(
   outputDir: string,
   sourceDir: string,
 ): Promise<void> {
