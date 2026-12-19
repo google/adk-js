@@ -7,10 +7,9 @@
 
 import {
   allowFileUriPrefixes,
-  BaseArtifactService,
-  BaseMemoryService,
-  BaseSessionService,
-  type DatabaseSessionServiceOptions,
+  type BaseArtifactService,
+  type BaseMemoryService,
+  type BaseSessionService,
   EvalCase,
   EvalMetric,
   EvalResult,
@@ -19,7 +18,6 @@ import {
   EvalStatus,
   type FileUriPolicy,
   getEvaluationCriteriaOrDefault,
-  getSessionServiceFromUri,
   InputValidationError,
   isApp,
   isBaseAgent,
@@ -60,7 +58,12 @@ import {AgentFile, FileModuleType} from '../utils/agent_loader.js';
 import {getErrnoCode, getErrorMessage} from '../utils/error_utils.js';
 import {getAbsolutePath, isFile} from '../utils/file_utils.js';
 import {AdkLogger} from '../utils/logger.js';
-import {redactUriPassword} from '../utils/redact_uri.js';
+import {
+  closeClosableService,
+  createArtifactServiceFromOptions,
+  createMemoryServiceFromOptions,
+  createSessionServiceFromOptions,
+} from '../utils/service_factory.js';
 import {version} from '../version.js';
 import {createAgent} from './cli_create.js';
 import {addEvalCase, createEvalSet} from './cli_eval_set.js';
@@ -73,7 +76,6 @@ import {
   type GkeServiceType,
 } from './deploy/cli_deploy_gke.js';
 import {
-  getServiceRegistry,
   loadDotenvFromDirectory,
   loadServicesModule,
 } from './service_registry.js';
@@ -119,108 +121,6 @@ function getLogLevelFromOptions(
   return Object.hasOwn(LOG_LEVEL_MAP, normalizedLevel)
     ? LOG_LEVEL_MAP[normalizedLevel]
     : LogLevel.INFO;
-}
-
-/** Options that select the session service the CLI commands use. */
-export interface SessionServiceOptions {
-  sessionServiceUri?: string;
-  sessionDbOptions?: DatabaseSessionServiceOptions;
-  baseDir?: string;
-}
-
-/**
- * Resolves a session service instance from command options or URI.
- * @param optionsOrUri Command options containing `sessionServiceUri` or a URI string.
- * @param baseDir Optional directory to load `.env` from before resolving GCP-backed services.
- * @returns An instance of {@link BaseSessionService}.
- */
-export function getSessionServiceFromOptions(
-  optionsOrUri?: SessionServiceOptions | string,
-  baseDir?: string,
-): BaseSessionService {
-  let uri: string | undefined;
-  let sessionDbOptions: DatabaseSessionServiceOptions | undefined;
-  let dir = baseDir;
-
-  if (typeof optionsOrUri === 'string') {
-    uri = optionsOrUri;
-  } else if (optionsOrUri) {
-    uri = optionsOrUri.sessionServiceUri;
-    sessionDbOptions = optionsOrUri.sessionDbOptions;
-    dir = optionsOrUri.baseDir ?? dir;
-  }
-
-  if (dir) {
-    loadDotenvFromDirectory(dir);
-  }
-
-  const effectiveUri = uri || process.env['DATABASE_URL'] || 'memory://';
-  const service = getServiceRegistry().createSessionService(effectiveUri, {
-    ...(dir ? {agentsDir: dir} : {}),
-    ...(sessionDbOptions ? {sessionDbOptions} : {}),
-  });
-  return service ?? getSessionServiceFromUri(effectiveUri, sessionDbOptions);
-}
-
-function getArtifactServiceFromOptions(
-  options: {
-    artifact_service_uri?: string;
-  },
-  baseDir?: string,
-): BaseArtifactService {
-  const uri = options['artifact_service_uri'] || 'memory://';
-  const service = getServiceRegistry().createArtifactService(
-    uri,
-    baseDir ? {agentsDir: baseDir} : undefined,
-  );
-  if (!service) {
-    throw new Error(
-      `Unsupported artifact service URI: ${redactUriPassword(uri)}`,
-    );
-  }
-  return service;
-}
-
-export interface MemoryServiceOptions {
-  memoryServiceUri?: string;
-  baseDir?: string;
-}
-
-/**
- * Resolves a memory service instance from command options or URI.
- * @param optionsOrUri Command options containing `memoryServiceUri` or a URI string.
- * @param baseDir Optional directory to load `.env` from before resolving GCP-backed services.
- * @returns An instance of {@link BaseMemoryService}.
- */
-export function getMemoryServiceFromOptions(
-  optionsOrUri?: MemoryServiceOptions | string,
-  baseDir?: string,
-): BaseMemoryService {
-  let uri: string | undefined;
-  let dir = baseDir;
-
-  if (typeof optionsOrUri === 'string') {
-    uri = optionsOrUri;
-  } else if (optionsOrUri) {
-    uri = optionsOrUri.memoryServiceUri;
-    dir = optionsOrUri.baseDir ?? dir;
-  }
-
-  if (dir) {
-    loadDotenvFromDirectory(dir);
-  }
-
-  const effectiveUri = uri || 'memory://';
-  const service = getServiceRegistry().createMemoryService(
-    effectiveUri,
-    dir ? {agentsDir: dir} : undefined,
-  );
-  if (!service) {
-    throw new Error(
-      `Unsupported memory service URI: ${redactUriPassword(effectiveUri)}`,
-    );
-  }
-  return service;
 }
 
 /**
@@ -278,13 +178,54 @@ function isExistingFile(filePath: string): boolean {
 
 async function loadLocalEnvironmentAndServices(
   targetPath: string,
-): Promise<string> {
-  const servicesDir = (await isFile(targetPath))
-    ? path.dirname(targetPath)
-    : targetPath;
+): Promise<{readonly servicesDir: string; readonly isSingleFile: boolean}> {
+  const isSingleFile = await isFile(targetPath);
+  const servicesDir = isSingleFile ? path.dirname(targetPath) : targetPath;
   loadDotenvFromDirectory(servicesDir);
   await loadServicesModule(servicesDir);
-  return servicesDir;
+  return {servicesDir, isSingleFile};
+}
+
+async function createCliServices(
+  options: {
+    readonly session_service_uri?: string;
+    readonly artifact_service_uri?: string;
+    readonly memory_service_uri?: string;
+  },
+  cfg: {
+    readonly baseDir: string;
+    readonly useLocalStorage: boolean;
+    readonly perAgent: boolean;
+  },
+): Promise<{
+  sessionService: BaseSessionService;
+  artifactService: BaseArtifactService;
+  memoryService: BaseMemoryService;
+}> {
+  const sessionService = createSessionServiceFromOptions({
+    baseDir: cfg.baseDir,
+    sessionServiceUri:
+      options.session_service_uri || process.env['DATABASE_URL'] || undefined,
+    useLocalStorage: cfg.useLocalStorage,
+    perAgent: cfg.perAgent,
+  });
+  try {
+    const artifactService = createArtifactServiceFromOptions({
+      baseDir: cfg.baseDir,
+      artifactServiceUri: options.artifact_service_uri,
+      strictUri: true,
+      useLocalStorage: cfg.useLocalStorage,
+      perAgent: cfg.perAgent,
+    });
+    const memoryService = createMemoryServiceFromOptions({
+      baseDir: cfg.baseDir,
+      memoryServiceUri: options.memory_service_uri,
+    });
+    return {sessionService, artifactService, memoryService};
+  } catch (error: unknown) {
+    await closeClosableService(sessionService);
+    throw error;
+  }
 }
 
 function resolveEvalAgentFilePath(absAgentPath: string): string {
@@ -677,7 +618,9 @@ const LOG_LEVEL_OPTION = new Option(
 ).default('info');
 const SESSION_SERVICE_URI_OPTION = new Option(
   '--session-service-uri, --session_service_uri <string>',
-  'Optional. The URI of the session service. Supported URIs: ' +
+  'Optional. The URI of the session service. Defaults to local .adk/session.db ' +
+    'storage in the agent directory for `adk run` and in-memory storage for ' +
+    '`adk web` / `adk api_server` when omitted. Supported URIs: ' +
     'memory:// for in-memory session service, ' +
     'sqlite://<path_to_sqlite_file> for local SqliteSessionService ' +
     '(falls back to DatabaseSessionService when node:sqlite is unavailable), ' +
@@ -687,7 +630,10 @@ const SESSION_SERVICE_URI_OPTION = new Option(
 );
 const ARTIFACT_SERVICE_URI_OPTION = new Option(
   '--artifact-service-uri, --artifact_service_uri <string>',
-  'Optional. The URI of the artifact service. Supported URIs: memory:// for in-memory artifact service, gs://<bucket name> for GCS artifact service, file://<path> for local filesystem artifact service.',
+  'Optional. The URI of the artifact service. Defaults to local .adk/artifacts ' +
+    'storage in the agent directory for `adk run` and in-memory storage for ' +
+    '`adk web` / `adk api_server` when omitted. Supported URIs: ' +
+    'memory:// for in-memory artifact service, gs://<bucket name> for GCS artifact service, file://<path> for local filesystem artifact service.',
 );
 const MEMORY_SERVICE_URI_OPTION = new Option(
   '--memory-service-uri, --memory_service_uri <string>',
@@ -921,13 +867,20 @@ export function createProgram(): Command {
         const logLevel = getLogLevelFromOptions(options, command);
         setupAdkLogger(logLevel);
 
+        let sessionService: BaseSessionService | undefined;
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
-          const servicesDir =
+          const {servicesDir, isSingleFile} =
             await loadLocalEnvironmentAndServices(absAgentsDir);
           const fileUriPolicy = getFileUriPolicyFromOption(
             options.allowed_file_uri_prefixes,
           );
+          const services = await createCliServices(options, {
+            baseDir: servicesDir,
+            useLocalStorage: false,
+            perAgent: !isSingleFile,
+          });
+          sessionService = services.sessionService;
 
           const server = new AdkApiServer({
             logLevel,
@@ -938,18 +891,7 @@ export function createProgram(): Command {
             allowOrigins: options.allow_origins,
             allowedHosts: getAllowedHosts(options.allowed_hosts),
             ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
-            sessionService: getSessionServiceFromOptions(
-              {sessionServiceUri: options.session_service_uri},
-              servicesDir,
-            ),
-            artifactService: getArtifactServiceFromOptions(
-              options,
-              servicesDir,
-            ),
-            memoryService: getMemoryServiceFromOptions(
-              {memoryServiceUri: options.memory_service_uri},
-              servicesDir,
-            ),
+            ...services,
             ...(await getEvalManagersFromOptions(options, absAgentsDir)),
             otelToCloud: getBoolean(options.otel_to_cloud),
             agentFileLoadOptions: getAgentFileOptions(options),
@@ -973,6 +915,7 @@ export function createProgram(): Command {
 
           await server.start();
         } catch (error) {
+          await closeClosableService(sessionService);
           logger.error('Error starting web server:', getErrorMessage(error));
           process.exit(1);
         }
@@ -1013,13 +956,20 @@ export function createProgram(): Command {
         const logLevel = getLogLevelFromOptions(options, command);
         setupAdkLogger(logLevel);
 
+        let sessionService: BaseSessionService | undefined;
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
-          const servicesDir =
+          const {servicesDir, isSingleFile} =
             await loadLocalEnvironmentAndServices(absAgentsDir);
           const fileUriPolicy = getFileUriPolicyFromOption(
             options.allowed_file_uri_prefixes,
           );
+          const services = await createCliServices(options, {
+            baseDir: servicesDir,
+            useLocalStorage: false,
+            perAgent: !isSingleFile,
+          });
+          sessionService = services.sessionService;
 
           const server = new AdkApiServer({
             logLevel,
@@ -1030,18 +980,7 @@ export function createProgram(): Command {
             allowOrigins: options.allow_origins,
             allowedHosts: getAllowedHosts(options.allowed_hosts),
             ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
-            sessionService: getSessionServiceFromOptions(
-              {sessionServiceUri: options.session_service_uri},
-              servicesDir,
-            ),
-            artifactService: getArtifactServiceFromOptions(
-              options,
-              servicesDir,
-            ),
-            memoryService: getMemoryServiceFromOptions(
-              {memoryServiceUri: options.memory_service_uri},
-              servicesDir,
-            ),
+            ...services,
             ...(await getEvalManagersFromOptions(options, absAgentsDir)),
             otelToCloud: getBoolean(options.otel_to_cloud),
             agentFileLoadOptions: getAgentFileOptions(options),
@@ -1059,6 +998,7 @@ export function createProgram(): Command {
           });
           await server.start();
         } catch (error) {
+          await closeClosableService(sessionService);
           logger.error('Error starting API server:', getErrorMessage(error));
           process.exit(1);
         }
@@ -1141,11 +1081,19 @@ export function createProgram(): Command {
       ) => {
         const logLevel = getLogLevelFromOptions(options, command);
 
+        let sessionService: BaseSessionService | undefined;
         try {
           logToTmpFolder({level: logLevel});
           const absAgentPath = path.resolve(getAbsolutePath(agentPath));
-          const servicesDir =
+          const {servicesDir} =
             await loadLocalEnvironmentAndServices(absAgentPath);
+
+          const services = await createCliServices(options, {
+            baseDir: servicesDir,
+            useLocalStorage: true,
+            perAgent: false,
+          });
+          sessionService = services.sessionService;
 
           await runAgent({
             agentPath,
@@ -1153,25 +1101,16 @@ export function createProgram(): Command {
             savedSessionFile: options['resume'],
             saveSession: getBoolean(options['save_session']),
             sessionId: options['session_id'],
-            sessionService: getSessionServiceFromOptions(
-              {sessionServiceUri: options['session_service_uri']},
-              servicesDir,
-            ),
-            artifactService: getArtifactServiceFromOptions(
-              options,
-              servicesDir,
-            ),
-            memoryService: getMemoryServiceFromOptions(
-              {memoryServiceUri: options['memory_service_uri']},
-              servicesDir,
-            ),
+            ...services,
             otelToCloud: getBoolean(options['otel_to_cloud']),
             agentFileLoadOptions: getAgentFileOptions(options),
             reloadAgents: getBoolean(options['reload_agents']),
           });
-        } catch (error) {
-          logger.error('Error running agent:', (error as Error).message);
+        } catch (error: unknown) {
+          logger.error('Error running agent:', getErrorMessage(error));
           process.exitCode = 1;
+        } finally {
+          await closeClosableService(sessionService);
         }
       },
     );

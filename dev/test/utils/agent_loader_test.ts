@@ -26,6 +26,7 @@ import {App, isApp} from '@google/adk';
 import {
   AgentFile,
   AgentLoader,
+  normalizeAgentsDirPath,
   replaceDirnamePlugin,
 } from '../../src/utils/agent_loader.js';
 import * as fileUtils from '../../src/utils/file_utils.js';
@@ -2735,6 +2736,56 @@ describe('AgentLoader', () => {
       );
 
       await first.dispose();
+    });
+  });
+
+  describe('listAgentsDetailed and cross-platform path handling', () => {
+    it('reports source language from entry extensions and uses path.sep in not-found hints', async () => {
+      await fs.writeFile(path.join(tempAgentsDir, 'tsLangAgent.ts'), '');
+      await fs.writeFile(path.join(tempAgentsDir, 'jsLangAgent.js'), '');
+      mockCompiledOutput(agent1JsContent);
+
+      const loader = new AgentLoader(`${tempAgentsDir}${path.sep}`);
+      try {
+        expect(await loader.listAgentsDetailed()).toEqual([
+          expect.objectContaining({
+            name: 'jsLangAgent',
+            language: 'javascript',
+          }),
+          expect.objectContaining({
+            name: 'tsLangAgent',
+            language: 'typescript',
+          }),
+        ]);
+        const msg = await loader
+          .getAgentFile('missingAgent')
+          .catch((e: unknown) => (e instanceof Error ? e.message : ''));
+        expect(msg).toContain(
+          `Agent 'missingAgent' not found in ${tempAgentsDir}.`,
+        );
+        expect(msg).toContain(`<agents_dir>${path.sep}`);
+        expect(msg).toContain(`missingAgent${path.sep}`);
+        expect(msg).toContain(`<agents_dir>${path.sep}missingAgent.ts`);
+      } finally {
+        await loader.disposeAll();
+      }
+      expect(new AgentFile('/tmp/a.mts').getLanguage()).toBe('typescript');
+      expect(new AgentFile('/tmp/a.cts').getLanguage()).toBe('typescript');
+      expect(new AgentFile('/tmp/a.mjs').getLanguage()).toBe('javascript');
+      expect(new AgentFile('/tmp/a.cjs').getLanguage()).toBe('javascript');
+    });
+
+    it('normalizes trailing separators for POSIX and Windows paths while preserving roots', () => {
+      for (const [input, pathMod, expected] of [
+        ['/tmp/dev/agents/', path.posix, '/tmp/dev/agents'],
+        ['/', path.posix, '/'],
+        ['C:\\Users\\dev\\agents\\', path.win32, 'C:\\Users\\dev\\agents'],
+        ['C:\\Users\\dev\\agents/', path.win32, 'C:\\Users\\dev\\agents'],
+        ['C:\\', path.win32, 'C:\\'],
+        ['\\\\server\\share\\', path.win32, '\\\\server\\share\\'],
+      ] as const) {
+        expect(normalizeAgentsDirPath(input, pathMod)).toBe(expected);
+      }
     });
   });
 });

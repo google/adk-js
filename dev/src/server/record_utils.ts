@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
+
 /**
  * Property keys that must never be copied onto plain objects from untrusted
  * JSON payloads to prevent prototype pollution or prototype-chain tampering.
@@ -13,6 +15,32 @@ export const DISALLOWED_OBJECT_KEYS: ReadonlySet<string> = new Set([
   'constructor',
   'prototype',
 ]);
+
+/**
+ * Rejects own prototype-tampering keys recursively across untrusted JSON values.
+ */
+export function assertNoDisallowedObjectKeys(
+  root: unknown,
+  fieldName: string,
+): void {
+  if (Array.isArray(root)) {
+    for (const item of root) {
+      assertNoDisallowedObjectKeys(item, fieldName);
+    }
+    return;
+  }
+  if (!isPlainRecord(root)) {
+    return;
+  }
+  for (const key of Object.getOwnPropertyNames(root)) {
+    if (DISALLOWED_OBJECT_KEYS.has(key)) {
+      throw new InputValidationError(
+        `${fieldName} must not contain disallowed key '${key}'.`,
+      );
+    }
+    assertNoDisallowedObjectKeys(root[key], fieldName);
+  }
+}
 
 /**
  * Reports whether `value` is a non-null plain object (`Object.prototype` or
@@ -66,16 +94,42 @@ export function camelCaseEntries(
  * Recursively converts the keys of every plain object in `value` to
  * `camelCase`, skipping disallowed prototype keys at every level.
  */
-export function camelCaseKeysDeep(value: unknown): unknown {
+export function camelCaseKeysDeep(
+  value: unknown,
+  preserveNestedKeys?: ReadonlySet<string>,
+): unknown {
   if (Array.isArray(value)) {
-    return value.map(camelCaseKeysDeep);
+    return value.map((item) => camelCaseKeysDeep(item));
   }
   if (!isPlainRecord(value)) {
     return value;
   }
   const result: Record<string, unknown> = {};
   for (const [key, nested] of camelCaseEntries(value)) {
-    result[key] = camelCaseKeysDeep(nested);
+    result[key] =
+      preserveNestedKeys?.has(key) === true
+        ? nested
+        : camelCaseKeysDeep(nested);
   }
   return result;
+}
+
+/** Parses an optional boolean query parameter, throwing on non-boolean values. */
+export function parseBooleanQueryParam(
+  value: unknown,
+  fieldName: string,
+): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== 'string') {
+    throw new InputValidationError(
+      `Invalid ${fieldName}: expected boolean query parameter.`,
+    );
+  }
+  const match = /^(?:(true|1|yes|on)|(false|0|no|off))$/i.exec(value.trim());
+  if (!match) {
+    throw new InputValidationError(
+      `Invalid ${fieldName}: expected a boolean value.`,
+    );
+  }
+  return match[1] !== undefined;
 }
