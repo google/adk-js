@@ -36,7 +36,16 @@ import {
   validateAgentName,
 } from '@google/adk';
 import {Content} from '@google/genai';
-import {describe, expect, it, vi} from 'vitest';
+import {
+  type MockInstance,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import {logger} from '../../src/utils/logger.js';
 
 class MockAgent extends BaseAgent {
   constructor(config: BaseAgentConfig) {
@@ -67,6 +76,20 @@ class MockAgent extends BaseAgent {
       },
     });
   }
+}
+
+function mockAgent(name: string, subAgents?: BaseAgent[]): MockAgent {
+  return new MockAgent({name, subAgents});
+}
+
+function expectDuplicateNameWarning(
+  warnSpy: MockInstance<typeof logger.warn>,
+  names: string,
+): void {
+  expect(warnSpy).toHaveBeenCalledTimes(1);
+  expect(warnSpy).toHaveBeenCalledWith(
+    `Found duplicate agent names: ${names}. All agents in the tree must have unique names. findAgent() returns the first match in a depth-first walk.`,
+  );
 }
 
 describe('BaseAgent', () => {
@@ -2000,6 +2023,140 @@ describe('BaseAgent', () => {
       expect(events[0]?.actions.artifactDelta).toEqual({'before.txt': 0});
       expect(events[1]?.content?.parts?.[0]?.text).toBe('body');
       expect(events[2]?.actions.artifactDelta).toEqual({'after.txt': 1});
+    });
+  });
+
+  describe('duplicate agent name warnings', () => {
+    let warnSpy: MockInstance<typeof logger.warn>;
+
+    beforeEach(() => {
+      warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('warns on a single duplicate direct sub-agent name while keeping first depth-first match', () => {
+      const sub1 = mockAgent('dupAgent');
+      const parent = mockAgent('parentAgent', [sub1, mockAgent('dupAgent')]);
+
+      expectDuplicateNameWarning(warnSpy, '`dupAgent`');
+      expect(parent.findAgent('dupAgent')).toBe(sub1);
+    });
+
+    it('reports multiple duplicate direct sub-agent names once each in sorted order', () => {
+      mockAgent('parentAgent', [
+        mockAgent('dupBeta'),
+        mockAgent('uniqueAgent'),
+        mockAgent('dupBeta'),
+        mockAgent('dupAlpha'),
+        mockAgent('dupAlpha'),
+      ]);
+
+      expectDuplicateNameWarning(warnSpy, '`dupAlpha`, `dupBeta`');
+    });
+
+    it('reports a triplicated sub-agent name once', () => {
+      mockAgent('parentAgent', [
+        mockAgent('tripleDup'),
+        mockAgent('uniqueAgent'),
+        mockAgent('tripleDup'),
+        mockAgent('tripleDup'),
+      ]);
+
+      expectDuplicateNameWarning(warnSpy, '`tripleDup`');
+    });
+
+    it('does not warn when all direct sub-agent names are unique', () => {
+      mockAgent('parentAgent', [
+        mockAgent('subOne'),
+        mockAgent('subTwo'),
+        mockAgent('subThree'),
+      ]);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not warn when subAgents is empty', () => {
+      mockAgent('parentAgent', []);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('warns when cousins under different parents share a name and findAgent returns first match', () => {
+      const leftLeaf = mockAgent('sharedLeaf');
+      const root = mockAgent('rootAgent', [
+        mockAgent('leftBranch', [leftLeaf]),
+        mockAgent('rightBranch', [mockAgent('sharedLeaf')]),
+      ]);
+
+      expectDuplicateNameWarning(warnSpy, '`sharedLeaf`');
+      expect(root.findAgent('sharedLeaf')).toBe(leftLeaf);
+    });
+
+    it('warns when a parent shares a name with a descendant and findAgent returns the parent', () => {
+      const root = mockAgent('sharedName', [
+        mockAgent('middleAgent', [mockAgent('sharedName')]),
+      ]);
+
+      expectDuplicateNameWarning(warnSpy, '`sharedName`');
+      expect(root.findAgent('sharedName')).toBe(root);
+    });
+
+    it('warns once when a parent shares a name with multiple sibling branches', () => {
+      mockAgent('sharedName', [
+        mockAgent('sharedName'),
+        mockAgent('sharedName'),
+      ]);
+
+      expectDuplicateNameWarning(warnSpy, '`sharedName`');
+    });
+
+    it('warns only for cousin collisions when a subtree also has internal duplicates', () => {
+      const left = mockAgent('leftBranch', [
+        mockAgent('innerDup'),
+        mockAgent('innerDup'),
+        mockAgent('cousinShared'),
+      ]);
+      const right = mockAgent('rightBranch', [mockAgent('cousinShared')]);
+      warnSpy.mockClear();
+
+      mockAgent('rootAgent', [left, right]);
+
+      expectDuplicateNameWarning(warnSpy, '`cousinShared`');
+      expect(warnSpy.mock.calls[0]?.[0]).not.toContain('innerDup');
+    });
+
+    it('does not re-warn when an ancestor wraps a child with internal duplicates', () => {
+      const child = mockAgent('childBranch', [
+        mockAgent('innerDup'),
+        mockAgent('innerDup'),
+      ]);
+      warnSpy.mockClear();
+
+      mockAgent('rootAgent', [child]);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('warns before throwing when the same sub-agent instance is passed twice to constructor', () => {
+      const reused = mockAgent('reusedAgent');
+
+      expect(() => mockAgent('parentAgent', [reused, reused])).toThrow(
+        'already has a parent agent',
+      );
+      expectDuplicateNameWarning(warnSpy, '`reusedAgent`');
+    });
+
+    it('tolerates partial mock sub-agents that omit subAgents', () => {
+      // Simulate a partial mock sub-agent omitting subAgents at the public BaseAgent boundary.
+      const partialMock = {name: 'partialMockChild'} as unknown as BaseAgent;
+
+      const parent = mockAgent('parentAgent', [partialMock]);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(parent.subAgents).toEqual([partialMock]);
     });
   });
 });
