@@ -210,22 +210,22 @@ describe('MCPToolset', () => {
 
     it('closes the session and leaves activeSessions empty even if listTools throws an error', async () => {
       const toolset = new MCPToolset(stdioParams);
-
-      const {Client} =
-        await import('@modelcontextprotocol/sdk/client/index.js');
-      const mockClientInstance = {
-        connect: vi.fn().mockResolvedValue(undefined),
-        close: vi.fn().mockResolvedValue(undefined),
-        listTools: vi.fn().mockRejectedValue(new Error('List tools failed')),
-      };
-      vi.mocked(Client).mockImplementationOnce(function () {
-        return mockClientInstance as unknown as Client;
-      });
+      const failingClient = new Client({name: 'test', version: '1.0.0'});
+      vi.spyOn(failingClient, 'listTools').mockRejectedValue(
+        new Error('List tools failed'),
+      );
+      vi.mocked(Client)
+        .mockImplementationOnce(function () {
+          return failingClient;
+        })
+        .mockImplementationOnce(function () {
+          return failingClient;
+        });
 
       const spy = vi.spyOn(toolset['mcpSessionManager'], 'closeSession');
 
       await expect(toolset.getTools()).rejects.toThrow('List tools failed');
-      expect(spy).toHaveBeenCalledOnce();
+      expect(spy).toHaveBeenCalledTimes(2);
       expect(toolset['mcpSessionManager'].getActiveSessions()).toHaveLength(0);
     });
   });
@@ -919,7 +919,10 @@ describe('MCPToolset', () => {
     });
   });
 
-  function createInvocationContext(id = 'toolset'): InvocationContext {
+  function createInvocationContext(
+    id = 'toolset',
+    abortSignal?: AbortSignal,
+  ): InvocationContext {
     return new InvocationContext({
       invocationId: `inv-${id}`,
       agent: new LlmAgent({name: 'mcpAgent'}),
@@ -929,6 +932,7 @@ describe('MCPToolset', () => {
         userId: 'user-1',
       }),
       pluginManager: new PluginManager(),
+      abortSignal,
     });
   }
 
@@ -1164,6 +1168,56 @@ describe('MCPToolset', () => {
       expect(
         excludedDecl ? Object.hasOwn(excludedDecl, 'responseJsonSchema') : true,
       ).toBe(false);
+    });
+  });
+
+  describe('retry behavior', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('retries getTools once on transient createSession or listTools failure', async () => {
+      const createSpy = vi
+        .spyOn(MCPSessionManager.prototype, 'createSession')
+        .mockRejectedValueOnce(new Error('connect failed'));
+      const toolset = new McpToolset(stdioParams);
+      expect(await toolset.getTools()).toHaveLength(2);
+      expect(createSpy).toHaveBeenCalledTimes(2);
+
+      const closeSpy = vi.spyOn(MCPSessionManager.prototype, 'closeSession');
+      const failingClient = new Client({name: 'test', version: '1.0.0'});
+      vi.spyOn(failingClient, 'listTools').mockRejectedValueOnce(
+        new Error('list failed'),
+      );
+      createSpy.mockResolvedValueOnce(failingClient);
+      expect(await toolset.getTools()).toHaveLength(2);
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not retry getTools and forwards abortSignal when context signal aborts', async () => {
+      const controller = new AbortController();
+      const closeSpy = vi.spyOn(MCPSessionManager.prototype, 'closeSession');
+      const client = new Client({name: 'test', version: '1.0.0'});
+      const listTools = vi
+        .spyOn(client, 'listTools')
+        .mockImplementationOnce(async () => {
+          controller.abort();
+          throw new Error('stream aborted');
+        });
+      vi.spyOn(MCPSessionManager.prototype, 'createSession').mockResolvedValue(
+        client,
+      );
+      const context = new ReadonlyContext(
+        createInvocationContext('abort', controller.signal),
+      );
+      await expect(
+        new McpToolset(stdioParams).getTools(context),
+      ).rejects.toThrow('stream aborted');
+      expect(listTools).toHaveBeenCalledTimes(1);
+      expect(listTools).toHaveBeenCalledWith(undefined, {
+        signal: controller.signal,
+      });
+      expect(closeSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

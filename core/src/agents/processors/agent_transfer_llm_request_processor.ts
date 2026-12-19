@@ -4,13 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {z} from 'zod';
 import {Event} from '../../events/event.js';
 import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
-import type {BaseTool} from '../../tools/base_tool.js';
 import {EnterpriseWebSearchTool} from '../../tools/enterprise_web_search_tool.js';
-import {FunctionTool} from '../../tools/function_tool.js';
 import {isGoogleSearchTool} from '../../tools/google_search_tool.js';
+import {TransferToAgentTool} from '../../tools/transfer_to_agent_tool.js';
 import {isVertexAiSearchTool} from '../../tools/vertex_ai_search_tool.js';
 import {supportsBuiltinToolsWithFunctionCalling} from '../../utils/model_name.js';
 import {BaseAgent} from '../base_agent.js';
@@ -70,46 +68,14 @@ export function hasTransferTargets(agent: LlmAgent): boolean {
   return getTransferTargets(agent).length > 0;
 }
 
-const TRANSFER_TOOL_NAME = 'transfer_to_agent';
-
-/**
- * Builds the `transfer_to_agent` tool for one invocation.
- *
- * Built per call rather than shared, because the parameter is an enum of the
- * agents actually reachable from here. An unknown target name fails argument
- * validation and comes back to the model as a tool error it can retry, instead
- * of silently setting `transferToAgent` to an agent that does not exist.
- *
- * The parameter is `agent_name`, not `agentName`, because it is wire format in
- * the model declaration and persisted events shared across ADK runtimes.
- */
 export function buildTransferTool(
   transferTargets: readonly BaseAgent[],
-): BaseTool {
+): TransferToAgentTool {
   if (transferTargets.length === 0) {
     throw new Error('transferTargets must contain at least one agent.');
   }
-  const [firstTarget, ...restTargets] = transferTargets;
-  const targetNames: [string, ...string[]] = [
-    firstTarget.name,
-    ...restTargets.map((target) => target.name),
-  ];
-  return new FunctionTool({
-    name: TRANSFER_TOOL_NAME,
-    description:
-      'Transfer the question to another agent. This tool hands off control to another agent when it is more suitable to answer the user question according to the agent description.',
-    parameters: z.object({
-      agent_name: z
-        .enum(targetNames)
-        .describe('the agent name to transfer to.'),
-    }),
-    execute: (args: {agent_name: string}, toolContext?: Context) => {
-      if (!toolContext) {
-        throw new Error('toolContext is required.');
-      }
-      toolContext.actions.transferToAgent = args.agent_name;
-      return 'Transfer queued';
-    },
+  return new TransferToAgentTool({
+    agentNames: transferTargets.map((target) => target.name),
   });
 }
 
@@ -206,12 +172,18 @@ export class AgentTransferLlmRequestProcessor extends BaseLlmRequestProcessor {
       return;
     }
 
+    const transferTool = buildTransferTool(transferTargets);
+
     appendInstructions(llmRequest, [
-      this.buildTargetAgentsInstructions(agent, transferTargets),
+      this.buildTargetAgentsInstructions(
+        transferTool.name,
+        agent,
+        transferTargets,
+      ),
     ]);
 
     const toolContext = new Context({invocationContext});
-    await buildTransferTool(transferTargets).processLlmRequest({
+    await transferTool.processLlmRequest({
       toolContext,
       llmRequest,
     });
@@ -225,6 +197,7 @@ Agent description: ${targetAgent.description}
   }
 
   private buildTargetAgentsInstructions(
+    toolName: string,
     agent: LlmAgent,
     targetAgents: BaseAgent[],
   ): string {
@@ -243,11 +216,11 @@ If you are the best to answer the question according to your description, you
 can answer it.
 
 If another agent is better for answering the question according to its
-description, call \`${TRANSFER_TOOL_NAME}\` function to transfer the
+description, call \`${toolName}\` function to transfer the
 question to that agent. When transferring, do not generate any text other than
 the function call.
 
-**NOTE**: the only available agents for \`${TRANSFER_TOOL_NAME}\` function are
+**NOTE**: the only available agents for \`${toolName}\` function are
 ${formattedAgentNames}.
 `;
 

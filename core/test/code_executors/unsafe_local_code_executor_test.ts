@@ -256,6 +256,19 @@ describe('UnsafeLocalCodeExecutor', () => {
     expect(result.stderr).toBe('');
   });
 
+  it('should execute python code with nested top-level function calls', async () => {
+    const result = await executor.executeCode({
+      invocationContext,
+      codeExecutionInput: {
+        code: "def helper(name):\n    return f'hi {name}'\ndef run():\n    print(helper('ada'))\nrun()",
+        language: CodeExecutionLanguage.PYTHON,
+        inputFiles: [],
+      },
+    });
+    expect(result.stderr).toBe('');
+    expect(result.stdout.replace(/\r\n/g, '\n')).toBe('hi ada\n');
+  });
+
   it('should execute shell code and return stdout', async () => {
     const params: ExecuteCodeParams = {
       invocationContext,

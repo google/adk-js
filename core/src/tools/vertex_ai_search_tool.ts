@@ -243,7 +243,7 @@ export class VertexAiSearchTool extends BuiltInTool {
 
     // Format dataStoreSpecs concisely for logging
     let specsInfo: string | undefined;
-    if (vertexAiSearchConfig.dataStoreSpecs) {
+    if (vertexAiSearchConfig.dataStoreSpecs?.length) {
       const specIds = vertexAiSearchConfig.dataStoreSpecs.map((spec) =>
         spec.dataStore ? spec.dataStore.split('/').pop() : 'unnamed',
       );

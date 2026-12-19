@@ -9,6 +9,7 @@ import {
   BaseTool,
   LlmAgent,
   RemoteA2AAgent,
+  TransferToAgentTool,
   WebMCPTool,
 } from '@google/adk';
 import {type FunctionDeclaration, type Schema, Type} from '@google/genai';
@@ -60,6 +61,38 @@ describe('getToolOrigin', () => {
     Object.defineProperty(a2a, 'agent', {value: remoteAgent('remote')});
     const derived = Object.create(a2a) as AgentTool;
     expect(getToolOrigin({tool: derived})).toBe('A2A');
+  });
+
+  it('classifies TransferToAgentTool and subclasses by target agent', () => {
+    class CustomTransferTool extends TransferToAgentTool {
+      override readonly name = 'customTransfer';
+    }
+    const toolContext = {
+      invocationContext: {
+        agent: new LlmAgent({
+          name: 'rootAgent',
+          model: 'gemini-flash-latest',
+          subAgents: [
+            new LlmAgent({name: 'localAgent', model: 'gemini-flash-latest'}),
+            remoteAgent('remoteAgent'),
+          ],
+        }),
+      },
+    };
+    const tool = new TransferToAgentTool({
+      agentNames: ['localAgent', 'remoteAgent'],
+    });
+    const customTool = new CustomTransferTool({agentNames: ['remoteAgent']});
+    const originFor = (candidate: BaseTool, agentName: string) =>
+      getToolOrigin({
+        tool: candidate,
+        toolArgs: {agent_name: agentName},
+        toolContext,
+      });
+
+    expect(originFor(tool, 'localAgent')).toBe('TRANSFER_AGENT');
+    expect(originFor(tool, 'remoteAgent')).toBe('TRANSFER_A2A');
+    expect(originFor(customTool, 'remoteAgent')).toBe('TRANSFER_A2A');
   });
 });
 
