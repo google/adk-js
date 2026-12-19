@@ -136,6 +136,9 @@ and the properties of an object body one level deeper — and a model needs one
 list. `OperationParser` flattens them. An object body contributes one parameter
 per property, so the model fills in named fields rather than a nested JSON
 blob; an array or primitive body contributes a single parameter named `body`.
+Combinator (`oneOf`, `anyOf`, `allOf`) and untyped or schema-less request bodies
+receive `originalName: 'body'` and `name: 'body'`, while typed scalar bodies
+retain `originalName: ''` with `name: 'body'`.
 An object body with no properties contributes no parameters, unless
 `unconstrainedObjectBodyAsParameter` is `true`; then it contributes one `body`
 parameter that holds the whole payload.
@@ -181,7 +184,10 @@ property both become `user_id` — are disambiguated with `_1`, `_2` and so on,
 because a function declaration cannot carry the same argument twice. A name
 that is in Python's reserved keyword set (`PYTHON_KEYWORDS`) is prefixed with
 `param_` for cross-SDK schema parity with `adk-python`, so an OpenAPI parameter
-named `in` reaches the model as `param_in`.
+named `in` reaches the model as `param_in`. When `originalName` normalizes to an
+empty string, `OperationParser` and `createApiParameter` fall back to a
+location-based default (`body`, `query_param`, `path_param`, `header_param`,
+`cookie_param`, or `value` for unknown or empty locations).
 
 The snake-case pass follows adk-python exactly, including the results that look
 wrong in isolation: `XMLHTTPRequest` becomes `xmlhttp_request` and `fromAtoB`
@@ -656,10 +662,12 @@ under a possibly different policy.
 
 `createApiParameter`, `generateParamDoc`, `generateReturnDoc`, and `getTypeHint`
 in `common/common.ts` are the same rendering as free functions, for a caller
-assembling a tool description by hand. `OperationParser.getPydocString()` and
-`OperationParser.getReturnTypeHint()` delegate to them to produce Python-style
-docstrings and type hints. `RestApiTool` uses `OperationParser.getDescription()`
-and `OperationParser.getJsonSchema()` for model declarations.
+assembling a tool description by hand (`createApiParameter` applies the same
+location-based default name fallback when `originalName` normalizes to empty).
+`OperationParser.getPydocString()` and `OperationParser.getReturnTypeHint()`
+delegate to them to produce Python-style docstrings and type hints.
+`RestApiTool` uses `OperationParser.getDescription()` and
+`OperationParser.getJsonSchema()` for model declarations.
 
 ### Substituting the exchanger in a test
 

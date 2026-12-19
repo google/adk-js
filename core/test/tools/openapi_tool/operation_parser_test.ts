@@ -181,7 +181,7 @@ describe('OperationParser', () => {
 
     expect(params.length).toBe(1);
     expect(params[0].name).toBe('body');
-    expect(params[0].originalName).toBe('');
+    expect(params[0].originalName).toBe('body');
     expect(params[0].paramLocation).toBe('body');
     expect(params[0].paramSchema).toEqual({});
     expect(params[0].description).toBe('Arbitrary JSON payload.');
@@ -986,6 +986,48 @@ describe('OperationParser', () => {
         expect(returnValue).toBeDefined();
         expect(returnValue?.paramSchema).toEqual({});
         expect(parser.getReturnTypeHint()).toBe('Any');
+      },
+    );
+  });
+
+  describe('combinator request body naming', () => {
+    it.each<[string, OpenAPIV3.SchemaObject]>([
+      [
+        'oneOf',
+        {
+          oneOf: [
+            {
+              type: 'object',
+              properties: {type: {type: 'string'}, stage: {type: 'string'}},
+            },
+          ],
+          discriminator: {propertyName: 'type'},
+        },
+      ],
+      [
+        'anyOf',
+        {
+          anyOf: [
+            {type: 'object', properties: {a: {type: 'string'}}},
+            {type: 'string'},
+          ],
+        },
+      ],
+      ['allOf', {allOf: [{type: 'object', properties: {a: {type: 'string'}}}]}],
+    ])(
+      'assigns body as originalName and name for %s request bodies',
+      (combinator, schema) => {
+        const parser = new OperationParser({
+          operationId: `${combinator}Request`,
+          requestBody: {content: {'application/json': {schema}}},
+          responses: {},
+        });
+        expect(parser.getParameters()).toMatchObject([
+          {originalName: 'body', name: 'body', paramLocation: 'body'},
+        ]);
+        const {properties} = parser.getJsonSchema();
+        expect(properties).toHaveProperty('body');
+        expect(properties).toEqual({body: schema});
       },
     );
   });

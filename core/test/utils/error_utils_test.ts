@@ -10,6 +10,7 @@ import {
   formatOperationError,
   formatUntrustedValueForError,
   getErrorMessage,
+  isCancellationError,
   isInvocationCancellation,
   toError,
 } from '../../src/utils/error_utils.js';
@@ -369,6 +370,23 @@ describe('isInvocationCancellation', () => {
       expect(isInvocationCancellation(error, controller.signal)).toBe(false);
     },
   );
+});
+
+describe('isCancellationError', () => {
+  it('detects aborted signals and AbortError or InvocationAbortedError causes', () => {
+    const controller = new AbortController();
+    controller.abort();
+    expect(isCancellationError(new Error('reset'), controller.signal)).toBe(
+      true,
+    );
+    for (const name of ['AbortError', 'InvocationAbortedError']) {
+      const cause = Object.assign(new Error('cancelled'), {name});
+      expect(isCancellationError(cause)).toBe(true);
+      expect(isCancellationError(new Error('outer', {cause}))).toBe(true);
+    }
+    expect(isCancellationError(new Error('unrelated'))).toBe(false);
+    expect(isCancellationError(null)).toBe(false);
+  });
 });
 
 describe('formatUntrustedValueForError', () => {

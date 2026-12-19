@@ -665,3 +665,39 @@ describe('adk-js behaviour beyond the reference', () => {
     });
   });
 });
+
+describe('createApiParameter location defaults', () => {
+  const paramSchema: OpenAPIV3.SchemaObject = {type: 'string'};
+
+  it.each([
+    ['body', 'body'],
+    ['query', 'query_param'],
+    ['path', 'path_param'],
+    ['header', 'header_param'],
+    ['cookie', 'cookie_param'],
+    ['', 'value'],
+    ['custom', 'value'],
+    ['constructor', 'value'],
+    ['toString', 'value'],
+    ['__proto__', 'value'],
+  ])('maps location %j to %s when empty', (paramLocation, expected) => {
+    for (const originalName of ['', '---']) {
+      const param = createApiParameter({
+        originalName,
+        paramLocation,
+        paramSchema,
+      });
+      expect(param.name).toBe(expected);
+    }
+  });
+
+  it('prefers an explicit name over location defaults', () => {
+    const param = createApiParameter({
+      originalName: '',
+      paramLocation: 'query',
+      paramSchema,
+      name: 'explicitName',
+    });
+    expect(param.name).toBe('explicitName');
+  });
+});
