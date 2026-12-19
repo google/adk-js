@@ -101,6 +101,7 @@ class MockPlugin extends BasePlugin {
   enableEventCallback = false;
   enableBeforeRunCallback = false;
   afterRunCallbackCalled = false;
+  beforeRunUserContent: Content | undefined;
 
   constructor() {
     super('mock_plugin');
@@ -142,9 +143,12 @@ class MockPlugin extends BasePlugin {
     });
   }
 
-  override async beforeRunCallback(_params: {
+  override async beforeRunCallback({
+    invocationContext,
+  }: {
     invocationContext: InvocationContext;
   }): Promise<Content | undefined> {
+    this.beforeRunUserContent = invocationContext.userContent;
     if (!this.enableBeforeRunCallback) {
       return undefined;
     }
@@ -1220,6 +1224,9 @@ describe('Runner with plugins', () => {
     const modifiedUserMessage = generatedEvent.content!.parts![0].text;
 
     expect(modifiedUserMessage).toEqual(MockPlugin.ON_USER_CALLBACK_MSG);
+    expect(plugin.beforeRunUserContent?.parts?.[0]?.text).toEqual(
+      MockPlugin.ON_USER_CALLBACK_MSG,
+    );
   });
 
   it('should modify event after execution', async () => {
@@ -3085,6 +3092,21 @@ class MockCleanupToolset extends BaseToolset {
   }
 }
 
+function createClosePlugin(
+  name: string,
+  onClose: () => Promise<void> | void,
+): BasePlugin {
+  return new (class extends BasePlugin {
+    constructor() {
+      super(name);
+    }
+
+    override async close(): Promise<void> {
+      await onClose();
+    }
+  })();
+}
+
 describe('Runner.close', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -3233,6 +3255,173 @@ describe('Runner.close', () => {
     expect(warnSpy).toHaveBeenCalledWith(
       'Toolset MockCleanupToolset cleanup timed out',
     );
+  });
+
+  it('cleans up toolsets before closing plugins on close() even when a toolset rejects', async () => {
+    const order: string[] = [];
+    const failingToolset = new MockCleanupToolset();
+    failingToolset.closeSpy.mockImplementation(async () => {
+      order.push('failing-toolset-close');
+      throw new Error('toolset boom');
+    });
+    const healthyToolset = new MockCleanupToolset();
+    healthyToolset.closeSpy.mockImplementation(async () => {
+      order.push('healthy-toolset-close');
+    });
+    const plugin = createClosePlugin('orderedPlugin', () => {
+      order.push('plugin-close');
+    });
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+
+    const runner = new InMemoryRunner({
+      appName: 'closeOrderApp',
+      agent: new LlmAgent({
+        name: 'closeOrderAgent',
+        model: 'gemini-flash-latest',
+        tools: [failingToolset, healthyToolset],
+      }),
+      plugins: [plugin],
+    });
+
+    await runner.close();
+
+    expect(order).toEqual([
+      'failing-toolset-close',
+      'healthy-toolset-close',
+      'plugin-close',
+    ]);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(debugSpy).toHaveBeenCalledWith('Closing runner...');
+    expect(debugSpy).toHaveBeenCalledWith('Runner closed.');
+  });
+
+  it('propagates plugin close errors after toolset cleanup finishes', async () => {
+    const order: string[] = [];
+    const toolset = new MockCleanupToolset();
+    toolset.closeSpy.mockImplementation(async () => {
+      order.push('toolset-close');
+    });
+    const failure = new Error('plugin shutdown boom');
+    const plugin = createClosePlugin('failingClosePlugin', () => {
+      order.push('plugin-close');
+      throw failure;
+    });
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+    const runner = new InMemoryRunner({
+      appName: 'pluginErrorApp',
+      agent: new LlmAgent({
+        name: 'pluginErrorAgent',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+      }),
+      plugins: [plugin],
+    });
+
+    const caught: unknown = await runner.close().catch((err: unknown) => err);
+
+    expect(order).toEqual(['toolset-close', 'plugin-close']);
+    expect(caught).toBeInstanceOf(Error);
+    if (caught instanceof Error) {
+      expect(caught.cause).toBe(failure);
+    }
+    expect(debugSpy).toHaveBeenCalledWith('Closing runner...');
+    expect(debugSpy).not.toHaveBeenCalledWith('Runner closed.');
+  });
+
+  it('cleans up toolsets per runAsync turn while keeping plugins open until close()', async () => {
+    const toolset = new MockCleanupToolset();
+    const pluginCloseSpy = vi.fn<() => Promise<void>>().mockResolvedValue();
+    const runner = new InMemoryRunner({
+      appName: 'multiTurnApp',
+      agent: new LlmAgent({
+        name: 'multiTurnRoot',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+        beforeAgentCallback: async () => ({
+          role: 'model',
+          parts: [{text: 'short-circuit reply'}],
+        }),
+      }),
+      plugins: [createClosePlugin('multiTurnPlugin', pluginCloseSpy)],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'multiTurnApp',
+      userId: 'user-1',
+    });
+
+    for (const turn of [1, 2]) {
+      for await (const _ of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: `turn ${turn}`}]},
+      })) {
+        // consume events
+      }
+      expect(toolset.closeSpy).toHaveBeenCalledTimes(turn);
+      expect(pluginCloseSpy).not.toHaveBeenCalled();
+    }
+
+    await runner.close();
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(3);
+    expect(pluginCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces pluginCloseTimeoutMs when closing a hanging plugin', async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const runner = new InMemoryRunner({
+      appName: 'timeoutApp',
+      agent: new MockLlmAgent('timeoutAgent'),
+      plugins: [
+        createClosePlugin('hangingPlugin', () => new Promise(() => {})),
+      ],
+      pluginCloseTimeoutMs: 250,
+    });
+
+    let settled = false;
+    const closeOutcome = runner.close().then(
+      () => {
+        settled = true;
+        return undefined;
+      },
+      (error: unknown) => {
+        settled = true;
+        return error;
+      },
+    );
+
+    await vi.advanceTimersByTimeAsync(249);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await closeOutcome;
+    expect(settled).toBe(true);
+    expect(error).toBeInstanceOf(Error);
+    if (error instanceof Error) {
+      expect(error.message).toContain('TimeoutError');
+      expect(error.cause).toBeInstanceOf(Error);
+      if (error.cause instanceof Error) {
+        expect(error.cause.name).toBe('TimeoutError');
+        expect(error.cause.message).toContain('250ms');
+      }
+    }
+    expect(warnSpy).toHaveBeenCalledWith(
+      "Timeout while closing plugin 'hangingPlugin'.",
+    );
+  });
+
+  it('forwards falsy defined pluginCloseTimeoutMs (0) to PluginManager validation', () => {
+    expect(
+      () =>
+        new Runner({
+          appName: 'invalidTimeoutApp',
+          agent: new MockLlmAgent('invalidTimeoutAgent'),
+          sessionService: new InMemorySessionService(),
+          pluginCloseTimeoutMs: 0,
+        }),
+    ).toThrow(RangeError);
   });
 });
 
@@ -4292,8 +4481,10 @@ describe('Runner saveInputBlobsAsArtifacts deprecation warning', () => {
 });
 
 describe('Runner AsyncDisposable cleanup', () => {
-  it('closes reachable toolsets when disposed with await using and Symbol.asyncDispose', async () => {
+  it('closes reachable toolsets and plugins when disposed with await using and Symbol.asyncDispose', async () => {
     const toolset = new MockCleanupToolset();
+    const pluginCloseSpy = vi.fn<() => Promise<void>>().mockResolvedValue();
+    const plugin = createClosePlugin('disposablePlugin', pluginCloseSpy);
     const sessionService = new InMemorySessionService();
     const agent = new LlmAgent({
       name: 'disposableAgent',
@@ -4306,21 +4497,26 @@ describe('Runner AsyncDisposable cleanup', () => {
         appName: TEST_APP_ID,
         agent,
         sessionService,
+        plugins: [plugin],
       });
       const disposable: AsyncDisposable = runner;
       expect(disposable).toBe(runner);
       expect(toolset.closeSpy).not.toHaveBeenCalled();
+      expect(pluginCloseSpy).not.toHaveBeenCalled();
     }
 
     expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+    expect(pluginCloseSpy).toHaveBeenCalledTimes(1);
 
     const directRunner = new Runner({
       appName: TEST_APP_ID,
       agent,
       sessionService,
+      plugins: [plugin],
     });
     await directRunner[Symbol.asyncDispose]();
     expect(toolset.closeSpy).toHaveBeenCalledTimes(2);
+    expect(pluginCloseSpy).toHaveBeenCalledTimes(2);
   });
 
   it('closes reachable toolsets when disposed via Symbol.for("Symbol.asyncDispose")', async () => {
@@ -4633,5 +4829,53 @@ describe('Runner supportCfc codeExecutor isolation', () => {
     await expect(runTurn(legacyRunner, true)).rejects.toThrow(
       'CFC is not supported for model: gemini-pro',
     );
+  });
+});
+
+describe('Runner non-live media persistence', () => {
+  it('persists non-live model audio inlineData events to the session', async () => {
+    const runner = new InMemoryRunner({
+      appName: 'nonLiveAudioApp',
+      agent: new LlmAgent({
+        name: 'audioAgent',
+        model: 'gemini-flash-latest',
+        beforeAgentCallback: async () => ({
+          role: 'model',
+          parts: [{inlineData: {data: 'AAA=', mimeType: 'audio/pcm'}}],
+        }),
+      }),
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'nonLiveAudioApp',
+      userId: 'user-1',
+      sessionId: 'session-audio',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'speak'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(events[0].content?.parts?.[0]?.inlineData?.mimeType).toBe(
+      'audio/pcm',
+    );
+
+    const persistedSession = await runner.sessionService.getSession({
+      appName: 'nonLiveAudioApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(
+      persistedSession?.events.some((event) =>
+        event.content?.parts?.some(
+          (part) => part.inlineData?.mimeType === 'audio/pcm',
+        ),
+      ),
+    ).toBe(true);
   });
 });

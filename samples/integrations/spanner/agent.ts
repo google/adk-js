@@ -5,19 +5,21 @@
  */
 
 /**
- * Spanner Toolset (`SpannerToolset`, `GoogleTool`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `executeSpannerQuery`)
+ * Spanner Toolset (`SpannerToolset`, `GoogleTool`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerVectorStoreSettings`, `executeSpannerQuery`)
  * ../../../docs/guides/integrations/spanner/index.md
  *
- * An `LlmAgent` equipped with `SpannerToolset` and custom `GoogleTool` queries
- * using `executeSpannerQuery` from `@google/adk-integrations` for inspecting
- * Cloud Spanner database schemas, running read-only template and parameterized
- * SQL queries, and performing vector similarity search.
+ * An `LlmAgent` equipped with `SpannerToolset` (including `SpannerVectorStoreSettings`
+ * for `vector_store_similarity_search`) and custom `GoogleTool` queries using
+ * `executeSpannerQuery` from `@google/adk-integrations` for inspecting Cloud Spanner
+ * database schemas, running read-only template and parameterized SQL queries, and
+ * performing vector similarity search.
  *
  * Prerequisites:
  *   npm install @google-cloud/spanner
  *   export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
  *   export SPANNER_INSTANCE_ID="your-spanner-instance-id"
  *   export SPANNER_DATABASE_ID="your-spanner-database-id"
+ *   export SPANNER_VECTOR_STORE_TABLE="Documents"
  *   export GOOGLE_OAUTH_CLIENT_ID="your-oauth-client-id"
  *   export GOOGLE_OAUTH_CLIENT_SECRET="your-oauth-client-secret"
  *
@@ -32,6 +34,7 @@ import {
   SpannerCredentialsConfig,
   SpannerToolSettings,
   SpannerToolset,
+  SpannerVectorStoreSettings,
   executeSpannerQuery,
 } from '@google/adk-integrations';
 import {z} from 'zod';
@@ -42,6 +45,8 @@ const spannerInstanceId =
   process.env['SPANNER_INSTANCE_ID'] ?? 'sample-instance-id';
 const spannerDatabaseId =
   process.env['SPANNER_DATABASE_ID'] ?? 'sample-database-id';
+const spannerVectorStoreTable =
+  process.env['SPANNER_VECTOR_STORE_TABLE'] ?? 'Documents';
 
 const ALLOWED_TABLES = new Set(['Singers', 'Albums', 'Hotels']);
 
@@ -51,9 +56,22 @@ export const credentialsConfig = new SpannerCredentialsConfig({
     process.env['GOOGLE_OAUTH_CLIENT_SECRET'] ?? 'sample-client-secret',
 });
 
+export const spannerVectorStoreSettings = new SpannerVectorStoreSettings({
+  projectId: spannerProjectId,
+  instanceId: spannerInstanceId,
+  databaseId: spannerDatabaseId,
+  tableName: spannerVectorStoreTable,
+  contentColumn: 'content',
+  embeddingColumn: 'embedding',
+  vectorLength: 768,
+  vertexAiEmbeddingModelName: 'text-embedding-005',
+  // Defaults to EXACT_NEAREST_NEIGHBORS; pass APPROXIMATE_NEAREST_NEIGHBORS for ANN.
+});
+
 export const spannerToolSettings = new SpannerToolSettings({
   capabilities: [SpannerCapabilities.DATA_READ],
   maxExecutedQueryResultRows: 50,
+  vectorStoreSettings: spannerVectorStoreSettings,
 });
 
 export const spannerToolset = new SpannerToolset({
@@ -129,7 +147,7 @@ export const rootAgent = new LlmAgent({
     'Explores Cloud Spanner schemas, indexes, and tables, runs read-only template and parameterized SQL queries, and performs vector similarity search using SpannerToolset and custom GoogleTool queries.',
   instruction:
     'You are a Cloud Spanner data assistant. Inspect table schemas and ' +
-    'indexes before executing read-only SQL queries or similarity searches, ' +
-    'and use countRowsInTable or searchHotels when applicable.',
+    'indexes before executing read-only SQL queries, vector store searches, ' +
+    'or similarity searches, and use countRowsInTable or searchHotels when applicable.',
   tools: [spannerToolset, countRowsInTableTool, searchHotelsTool],
 });
