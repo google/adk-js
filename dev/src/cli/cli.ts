@@ -58,7 +58,7 @@ import {
 } from '../server/adk_api_server.js';
 import {AgentFile, FileModuleType} from '../utils/agent_loader.js';
 import {getErrnoCode, getErrorMessage} from '../utils/error_utils.js';
-import {getAbsolutePath} from '../utils/file_utils.js';
+import {getAbsolutePath, isFile} from '../utils/file_utils.js';
 import {AdkLogger} from '../utils/logger.js';
 import {redactUriPassword} from '../utils/redact_uri.js';
 import {version} from '../version.js';
@@ -75,6 +75,7 @@ import {
 import {
   getServiceRegistry,
   loadDotenvFromDirectory,
+  loadServicesModule,
 } from './service_registry.js';
 
 if (!isEnvEnabled(ADK_DISABLE_LOAD_DOTENV_ENV_VAR)) {
@@ -273,6 +274,17 @@ const EVAL_AGENT_ENTRY_EXTENSIONS = [
 
 function isExistingFile(filePath: string): boolean {
   return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+}
+
+async function loadLocalEnvironmentAndServices(
+  targetPath: string,
+): Promise<string> {
+  const servicesDir = (await isFile(targetPath))
+    ? path.dirname(targetPath)
+    : targetPath;
+  loadDotenvFromDirectory(servicesDir);
+  await loadServicesModule(servicesDir);
+  return servicesDir;
 }
 
 function resolveEvalAgentFilePath(absAgentPath: string): string {
@@ -665,7 +677,13 @@ const LOG_LEVEL_OPTION = new Option(
 ).default('info');
 const SESSION_SERVICE_URI_OPTION = new Option(
   '--session-service-uri, --session_service_uri <string>',
-  'Optional. The URI of the session service. Supported URIs: agentengine://<agent_engine> for Agent Engine session service, memory:// for in-memory session service.',
+  'Optional. The URI of the session service. Supported URIs: ' +
+    'memory:// for in-memory session service, ' +
+    'sqlite://<path_to_sqlite_file> for local SqliteSessionService ' +
+    '(falls back to DatabaseSessionService when node:sqlite is unavailable), ' +
+    'database URIs (postgresql://, mysql://, mariadb://, mssql://) for DatabaseSessionService, ' +
+    'vertexai:// for Vertex AI session service, and ' +
+    'agentengine://<agent_engine> for Agent Engine session service.',
 );
 const ARTIFACT_SERVICE_URI_OPTION = new Option(
   '--artifact-service-uri, --artifact_service_uri <string>',
@@ -905,7 +923,8 @@ export function createProgram(): Command {
 
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
-          loadDotenvFromDirectory(absAgentsDir);
+          const servicesDir =
+            await loadLocalEnvironmentAndServices(absAgentsDir);
           const fileUriPolicy = getFileUriPolicyFromOption(
             options.allowed_file_uri_prefixes,
           );
@@ -921,15 +940,15 @@ export function createProgram(): Command {
             ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options.session_service_uri},
-              absAgentsDir,
+              servicesDir,
             ),
             artifactService: getArtifactServiceFromOptions(
               options,
-              absAgentsDir,
+              servicesDir,
             ),
             memoryService: getMemoryServiceFromOptions(
               {memoryServiceUri: options.memory_service_uri},
-              absAgentsDir,
+              servicesDir,
             ),
             ...(await getEvalManagersFromOptions(options, absAgentsDir)),
             otelToCloud: getBoolean(options.otel_to_cloud),
@@ -996,7 +1015,8 @@ export function createProgram(): Command {
 
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
-          loadDotenvFromDirectory(absAgentsDir);
+          const servicesDir =
+            await loadLocalEnvironmentAndServices(absAgentsDir);
           const fileUriPolicy = getFileUriPolicyFromOption(
             options.allowed_file_uri_prefixes,
           );
@@ -1012,15 +1032,15 @@ export function createProgram(): Command {
             ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options.session_service_uri},
-              absAgentsDir,
+              servicesDir,
             ),
             artifactService: getArtifactServiceFromOptions(
               options,
-              absAgentsDir,
+              servicesDir,
             ),
             memoryService: getMemoryServiceFromOptions(
               {memoryServiceUri: options.memory_service_uri},
-              absAgentsDir,
+              servicesDir,
             ),
             ...(await getEvalManagersFromOptions(options, absAgentsDir)),
             otelToCloud: getBoolean(options.otel_to_cloud),
@@ -1124,6 +1144,8 @@ export function createProgram(): Command {
         try {
           logToTmpFolder({level: logLevel});
           const absAgentPath = path.resolve(getAbsolutePath(agentPath));
+          const servicesDir =
+            await loadLocalEnvironmentAndServices(absAgentPath);
 
           await runAgent({
             agentPath,
@@ -1133,15 +1155,15 @@ export function createProgram(): Command {
             sessionId: options['session_id'],
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options['session_service_uri']},
-              path.dirname(absAgentPath),
+              servicesDir,
             ),
             artifactService: getArtifactServiceFromOptions(
               options,
-              path.dirname(absAgentPath),
+              servicesDir,
             ),
             memoryService: getMemoryServiceFromOptions(
               {memoryServiceUri: options['memory_service_uri']},
-              path.dirname(absAgentPath),
+              servicesDir,
             ),
             otelToCloud: getBoolean(options['otel_to_cloud']),
             agentFileLoadOptions: getAgentFileOptions(options),
