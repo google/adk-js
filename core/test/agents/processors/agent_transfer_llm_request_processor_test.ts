@@ -13,6 +13,7 @@ import {
   EnterpriseWebSearchTool,
   GoogleSearchTool,
   InvocationContext,
+  isTransferToAgentTool,
   LlmAgent,
   LlmRequest,
   PluginManager,
@@ -136,6 +137,9 @@ describe('AgentTransferLlmRequestProcessor', () => {
 
     // Verify tool registered
     expect(llmRequest.toolsDict['transfer_to_agent']).toBeDefined();
+    expect(
+      isTransferToAgentTool(llmRequest.toolsDict['transfer_to_agent']),
+    ).toBe(true);
   });
 
   it('should respect disallowTransferToParent', async () => {
@@ -615,6 +619,7 @@ If neither you nor the other agents are best for the question, transfer to your 
     const toolContext = new Context({invocationContext});
     const tool = buildTransferTool([alphaAgent, betaAgent]);
 
+    expect(isTransferToAgentTool(tool)).toBe(true);
     expect(tool.name).toBe('transfer_to_agent');
     expect(
       await tool.runAsync({args: {agent_name: 'betaAgent'}, toolContext}),

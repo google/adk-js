@@ -5,7 +5,7 @@
  */
 
 /**
- * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `LongRunningFunctionTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
+ * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `LongRunningFunctionTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool`, `TransferToAgentTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
  * ../../docs/guides/tools/index.md
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
@@ -24,6 +24,8 @@
  * - `DiscoveryEngineSearchTool` using an injectable offline `searchClient`
  * - `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`) attaching the
  *   `{googleMaps: {}}` grounding config to a Gemini `LlmRequest`
+ * - `TransferToAgentTool` (`isTransferToAgentTool`) exposing enum-constrained
+ *   agent handoff targets and queuing `toolContext.actions.transferToAgent`
  * - `ExitLoopTool` (`EXIT_LOOP`) setting `escalate` and `skipSummarization`
  * - `CrewaiTool`, `LangchainTool`, and `ToolboxToolset` ecosystem adapters
  * - `ToolContext` state updates and session-bound `ctx.artifactService`
@@ -69,6 +71,7 @@ import {
   InMemoryRunner,
   InvocationContext,
   isFinalResponse,
+  isTransferToAgentTool,
   LiveRequestQueue,
   LlmAgent,
   LlmRequest,
@@ -78,6 +81,7 @@ import {
   stringifyContent,
   ToolboxToolset,
   ToolContext,
+  TransferToAgentTool,
 } from '@google/adk';
 import {CrewaiTool, LangchainTool} from '@google/adk-integrations';
 import {FunctionDeclaration, Type} from '@google/genai';
@@ -470,12 +474,16 @@ class SampleBillingToolset extends BaseToolset {
 
 const billingToolset = new SampleBillingToolset();
 
+const transferTool = new TransferToAgentTool({
+  agentNames: ['billingSpecialist', 'shippingSpecialist'],
+});
+
 class ToolsShowcaseAgent extends BaseAgent {
   constructor() {
     super({
       name: 'tools_showcase_agent',
       description:
-        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, LongRunningFunctionTool, AgentTool, GoogleSearchAgentTool, createGoogleSearchAgent, DiscoveryEngineSearchTool, GoogleMapsGroundingTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
+        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, LongRunningFunctionTool, AgentTool, GoogleSearchAgentTool, createGoogleSearchAgent, DiscoveryEngineSearchTool, GoogleMapsGroundingTool, TransferToAgentTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
     });
   }
 
@@ -621,6 +629,15 @@ class ToolsShowcaseAgent extends BaseAgent {
     });
     await EXIT_LOOP.runAsync({args: {}, toolContext: exitLoopContext});
 
+    const transferContext = new Context({
+      invocationContext: ctx,
+      functionCallId: 'call-transfer-agent',
+    });
+    const transferResult = await transferTool.runAsync({
+      args: {agent_name: 'billingSpecialist'},
+      toolContext: transferContext,
+    });
+
     const digestPayload = {
       appName: ctx.appName,
       hasResponseSchema: Boolean(
@@ -645,6 +662,12 @@ class ToolsShowcaseAgent extends BaseAgent {
       prefixedBillingToolName: prefixedBillingTool.name,
       billingResult,
       googleMapsGroundingTools: mapsRequest.config?.tools ?? [],
+      transferToAgent: {
+        isTransferToAgentTool: isTransferToAgentTool(transferTool),
+        allowedAgentNames: transferTool.agentNames,
+        result: transferResult,
+        queuedTarget: transferContext.actions.transferToAgent,
+      },
       exitLoopActions: {
         escalate: exitLoopContext.actions.escalate,
         skipSummarization: exitLoopContext.actions.skipSummarization,

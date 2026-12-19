@@ -4,9 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {isVertexAiSearchTool as isVertexAiSearchToolPublic} from '@google/adk';
+import {
+  createSession,
+  InvocationContext,
+  isVertexAiSearchTool as isVertexAiSearchToolPublic,
+  PluginManager,
+} from '@google/adk';
 import {GenerateContentConfig} from '@google/genai';
-import {afterEach, describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {Context} from '../../src/agents/context.js';
 import {LlmRequest} from '../../src/models/llm_request.js';
 import {
@@ -14,6 +19,7 @@ import {
   VertexAiSearchTool,
   VertexAiSearchToolParams,
 } from '../../src/tools/vertex_ai_search_tool.js';
+import {logger} from '../../src/utils/logger.js';
 
 interface TestTool {
   retrieval?: {
@@ -53,6 +59,10 @@ function makeLlmRequest(
 }
 
 describe('VertexAiSearchTool', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('should throw error if neither dataStoreId nor searchEngineId is specified', () => {
     expect(() => new VertexAiSearchTool(invalidParams({}))).toThrowError(
       'Either dataStoreId or searchEngineId must be specified.',
@@ -89,15 +99,18 @@ describe('VertexAiSearchTool', () => {
     const tool = new VertexAiSearchTool({dataStoreId: 'ds'});
     expect(tool.dataStoreId).toBe('ds');
     expect(tool.searchEngineId).toBeUndefined();
+    expect(tool.dataStoreSpecs).toBeUndefined();
   });
 
   it('should initialize correctly with searchEngineId', () => {
     const tool = new VertexAiSearchTool({searchEngineId: 'se'});
     expect(tool.searchEngineId).toBe('se');
     expect(tool.dataStoreId).toBeUndefined();
+    expect(tool.dataStoreSpecs).toBeUndefined();
   });
 
   it('should add vertexAiSearch config to llmRequest for Gemini model', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
     const tool = new VertexAiSearchTool({
       dataStoreId: 'ds',
       filter: 'f',
@@ -119,9 +132,14 @@ describe('VertexAiSearchTool', () => {
       filter: 'f',
       maxResults: 10,
     });
+    expect(debugSpy).toHaveBeenCalledWith(
+      'Adding Vertex AI Search tool config to LLM request: ' +
+        'datastore=ds, engine=undefined, filter=f, maxResults=10, dataStoreSpecs=undefined',
+    );
   });
 
   it('should add vertexAiSearch config with dataStoreSpecs for path-based Gemini model', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
     const dataStoreSpecs = [
       {
         dataStore:
@@ -142,6 +160,7 @@ describe('VertexAiSearchTool', () => {
 
     await tool.processLlmRequest({toolContext, llmRequest});
 
+    expect(tool.dataStoreSpecs).toEqual(dataStoreSpecs);
     expect(llmRequest.config?.tools).toHaveLength(1);
     expect(
       (llmRequest.config?.tools?.[0] as unknown as TestTool).retrieval
@@ -154,6 +173,11 @@ describe('VertexAiSearchTool', () => {
       filter: 'status = "ACTIVE"',
       maxResults: 5,
     });
+    expect(debugSpy).toHaveBeenCalledWith(
+      'Adding Vertex AI Search tool config to LLM request: ' +
+        'datastore=undefined, engine=projects/my-project/locations/global/collections/default_collection/engines/se-1, ' +
+        'filter=status = "ACTIVE", maxResults=5, dataStoreSpecs=1 spec(s): [ds-1]',
+    );
   });
 
   it('should throw error for Gemini 1.x if other tools are present and bypass is false', async () => {
@@ -331,5 +355,30 @@ describe('VertexAiSearchTool', () => {
       'Searches product documentation.',
     );
     expect(customTool.bypassMultiToolsLimit).toBe(true);
+  });
+
+  it('logs dataStoreSpecs as undefined when dataStoreSpecs is empty', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const engineId = 'projects/p/locations/l/collections/c/engines/test-engine';
+    const tool = new VertexAiSearchTool({
+      searchEngineId: engineId,
+      dataStoreSpecs: [],
+    });
+    const toolContext = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-empty-specs',
+        session: createSession({id: 'sess-1', appName: 'vertexSearchApp'}),
+        pluginManager: new PluginManager(),
+      }),
+    });
+
+    await tool.processLlmRequest({
+      toolContext,
+      llmRequest: makeLlmRequest('gemini-2.5-flash'),
+    });
+
+    expect(debugSpy).toHaveBeenCalledWith(
+      `Adding Vertex AI Search tool config to LLM request: datastore=undefined, engine=${engineId}, filter=undefined, maxResults=undefined, dataStoreSpecs=undefined`,
+    );
   });
 });

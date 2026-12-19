@@ -78,7 +78,7 @@
               "gen_ai.tool.call.id": "PRESENT",
               "gen_ai.tool.description": "Transfer the question to another agent. This tool hands off control to another agent when it is more suitable to answer the user question according to the agent description.",
               "gen_ai.tool.name": "transfer_to_agent",
-              "gen_ai.tool.type": "FunctionTool"
+              "gen_ai.tool.type": "TransferToAgentTool"
             },
             "status": "UNSET",
             "children": [],
@@ -160,7 +160,7 @@
         "attributes": {
           "gen_ai.agent.name": "some_root_agent",
           "gen_ai.tool.name": "transfer_to_agent",
-          "gen_ai.tool.type": "FunctionTool"
+          "gen_ai.tool.type": "TransferToAgentTool"
         },
         "value": "PRESENT"
       }
