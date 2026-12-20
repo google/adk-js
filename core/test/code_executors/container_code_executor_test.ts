@@ -320,6 +320,26 @@ describe('ContainerCodeExecutor', () => {
     await executor.close();
   });
 
+  it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+    'rejects prototype-property language %j before starting a container',
+    async (language) => {
+      const {docker} = createMockDocker();
+      const executor = new ContainerCodeExecutor({
+        image: 'test-image',
+        docker: asDocker(docker),
+      });
+
+      await expect(
+        executor.executeCode(
+          makeParams('print(1)', language as CodeExecutionLanguage),
+        ),
+      ).rejects.toThrow(/Unsupported language for ContainerCodeExecutor/);
+
+      expect(docker.createContainer).not.toHaveBeenCalled();
+      await executor.close();
+    },
+  );
+
   it('builds the image from dockerPath and defaults the image tag', async () => {
     const {docker} = createMockDocker();
     const dockerPath = createDockerContext();

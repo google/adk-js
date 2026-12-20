@@ -10,18 +10,22 @@ import {
   BaseLlmConnection,
   BaseTool,
   BuiltInTool,
+  Context,
   ENTERPRISE_WEB_SEARCH,
   Event,
   FunctionTool,
   GOOGLE_MAPS_GROUNDING,
   GOOGLE_SEARCH,
   InMemoryRunner,
+  InvocationContext,
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  PluginManager,
   URL_CONTEXT,
   VertexAiSearchTool,
   VertexRagRetrievalTool,
+  createSession,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod';
@@ -210,6 +214,49 @@ describe('BuiltInTool', () => {
 
       expect(llmRequest.toolsDict['toString']).toBe(local);
     });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'registers %s as an own property without mutating the prototype',
+      async (name) => {
+        class PrototypeNamedBuiltIn extends BuiltInTool {
+          constructor() {
+            super({name, description: `Built-in named ${name}.`});
+          }
+
+          protected override async applyBuiltInConfig(): Promise<void> {}
+        }
+
+        const llmRequest = requestFor('gemini-2.5-flash');
+        const tool = new PrototypeNamedBuiltIn();
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-proto',
+            agent: new LlmAgent({
+              name: 'protoAgent',
+              model: 'gemini-2.5-flash',
+            }),
+            session: createSession({
+              id: 'session-proto',
+              appName: 'test-app',
+              userId: 'test-user',
+            }),
+            pluginManager: new PluginManager(),
+          }),
+        });
+
+        await tool.processLlmRequest({
+          llmRequest,
+          toolContext,
+        });
+
+        expect(Object.getPrototypeOf(llmRequest.toolsDict)).toBe(
+          Object.prototype,
+        );
+        expect(Object.hasOwn(llmRequest.toolsDict, name)).toBe(true);
+        expect(Object.keys(llmRequest.toolsDict)).toContain(name);
+        expect(llmRequest.toolsDict[name]).toBe(tool);
+      },
+    );
   });
 
   // `BuiltInTool.processLlmRequest` never forwards a declaration, so a

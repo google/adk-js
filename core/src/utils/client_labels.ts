@@ -45,10 +45,16 @@ export function parseUserAgent(userAgent: string): string {
   return 'Browser';
 }
 
-function _getDefaultLabels(): string[] {
+function getDefaultLabels(options?: {
+  readonly excludeRuntimeTag?: boolean;
+}): string[] {
   let frameworkLabel = `${ADK_LABEL}/${version}`;
 
-  if (!isBrowser() && process.env[AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME]) {
+  if (
+    !options?.excludeRuntimeTag &&
+    !isBrowser() &&
+    process.env[AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME]
+  ) {
     frameworkLabel = `${frameworkLabel}+${AGENT_ENGINE_TELEMETRY_TAG}`;
   }
 
@@ -59,6 +65,16 @@ function _getDefaultLabels(): string[] {
 
   const languageLabel = `${LANGUAGE_LABEL}/${languageLabelDetail}`;
   return [frameworkLabel, languageLabel];
+}
+
+/**
+ * Returns the client label for calls made by a classifier, such as `'llm'`.
+ *
+ * @param kind Identifier for the classifier implementation.
+ * @return The formatted classifier client label token.
+ */
+export function classifierClientLabel(kind: string): string {
+  return `google-adk-classifier/${version}+${kind}`;
 }
 
 /**
@@ -81,10 +97,34 @@ export function runWithClientLabel<R>(
 }
 
 /**
- * Returns the current list of client labels that can be added to HTTP Headers.
+ * Runs `callback` with `clientLabel` unless an outer client label is already
+ * active in the current async context.
+ *
+ * @param clientLabel The fallback client label to apply when none is active.
+ * @param callback The callback function to execute.
+ * @return The result of the callback.
  */
-export function getClientLabels(): string[] {
-  const labels = _getDefaultLabels();
+export function runWithDefaultClientLabel<R>(
+  clientLabel: string,
+  callback: () => R,
+): R {
+  if (clientLabelLocalStorage.getStore() !== undefined) {
+    return callback();
+  }
+  return runWithClientLabel(clientLabel, callback);
+}
+
+/**
+ * Returns the current list of client labels that can be added to HTTP Headers.
+ *
+ * @param options Optional settings controlling which labels are included.
+ * @param options.excludeRuntimeTag Whether to omit the hosting runtime suffix.
+ *     Pass `true` for requests that do not target a Google API endpoint.
+ */
+export function getClientLabels(options?: {
+  readonly excludeRuntimeTag?: boolean;
+}): string[] {
+  const labels = getDefaultLabels(options);
   const contextLabel = clientLabelLocalStorage.getStore();
   if (contextLabel) {
     labels.push(contextLabel);
@@ -97,9 +137,15 @@ export function getClientLabels(): string[] {
  *
  * Both headers carry the current client labels, including a label set with
  * {@link runWithClientLabel} when called inside that context.
+ *
+ * @param options Optional settings controlling which labels are included.
+ * @param options.excludeRuntimeTag Whether to omit the hosting runtime suffix.
+ *     Pass `true` for requests that do not target a Google API endpoint.
  */
-export function getTrackingHeaders(): Record<string, string> {
-  const headerValue = getClientLabels().join(' ');
+export function getTrackingHeaders(options?: {
+  readonly excludeRuntimeTag?: boolean;
+}): Record<string, string> {
+  const headerValue = getClientLabels(options).join(' ');
   return {
     'x-goog-api-client': headerValue,
     'user-agent': headerValue,

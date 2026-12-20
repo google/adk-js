@@ -78,7 +78,7 @@ function decodeSkillFileContent(data: Buffer): string | Buffer {
 async function loadDir(
   directoryPath: string,
 ): Promise<Record<string, string | Buffer>> {
-  const files: Record<string, string | Buffer> = {};
+  const files: Record<string, string | Buffer> = Object.create(null);
 
   async function walk(dir: string) {
     const entries = await fs.readdir(dir, {withFileTypes: true});
@@ -240,7 +240,14 @@ function isDangerousZipEntryName(entryName: string): boolean {
  * bare-segment test alone would accept them.
  */
 function isBareSkillName(name: string): boolean {
-  return name !== '.' && name !== '..' && path.basename(name) === name;
+  return (
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    path.basename(name) === name
+  );
 }
 
 /**
@@ -263,7 +270,7 @@ export async function loadSkillFromDir(skillDir: string): Promise<Skill> {
     loadDir(scriptsDir),
   ]);
 
-  const scripts: Record<string, Script> = {};
+  const scripts: Record<string, Script> = Object.create(null);
   for (const [name, src] of Object.entries(rawScripts)) {
     if (typeof src === 'string') {
       scripts[name] = {src};
@@ -390,7 +397,7 @@ export async function loadAllSkillsInDir(
   skillsBasePath: string,
 ): Promise<Record<string, Skill>> {
   const resolvedPath = path.resolve(skillsBasePath);
-  const skills: Record<string, Skill> = {};
+  const skills: Record<string, Skill> = Object.create(null);
 
   async function scanDir(currentDir: string) {
     let entries;
@@ -488,12 +495,12 @@ export function loadSkillFromZipBuffer(zipBuffer: Buffer): Skill {
   }
   const frontmatter = validateFrontmatter(raw);
 
-  const references: Record<string, string | Buffer> = {};
-  const assets: Record<string, string | Buffer> = {};
-  const scripts: Record<string, Script> = {};
+  const references: Record<string, string | Buffer> = Object.create(null);
+  const assets: Record<string, string | Buffer> = Object.create(null);
+  const scripts: Record<string, Script> = Object.create(null);
 
   function loadZipDir(prefix: string): Record<string, string | Buffer> {
-    const res: Record<string, string | Buffer> = {};
+    const res: Record<string, string | Buffer> = Object.create(null);
     const normPrefix = prefix.endsWith('/') ? prefix : `${prefix}/`;
     for (const entry of entries) {
       if (entry.isDirectory) continue;

@@ -1502,13 +1502,76 @@ describe('AgentLoader', () => {
         await loader.disposeAll();
       });
 
-      it('reports available agents when the name is simply unknown', async () => {
+      async function getNotFoundErrorMessage(
+        loader: AgentLoader,
+        agentName: string,
+      ): Promise<string> {
+        let caught: unknown;
+        try {
+          await loader.getAgentFile(agentName);
+        } catch (err: unknown) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        return caught instanceof Error ? caught.message : '';
+      }
+
+      it('reports available agents and expected directory structure without wrong-directory hint for a normal directory', async () => {
         const loader = new AgentLoader(tempAgentsDir);
 
-        await expect(loader.getAgentFile('nope')).rejects.toThrow(
+        const message = await getNotFoundErrorMessage(loader, 'nope');
+        expect(message).toMatch(
           /Agent 'nope' not found[\s\S]*Available agents: agent1, agent2, agent3/,
         );
+        expect(message).toContain('Expected directory structure:');
+        expect(message).toContain('Then run: adk web <agents_dir>');
+        expect(message).not.toContain('HINT:');
         await loader.disposeAll();
+      });
+
+      it.each(['agent.js', 'app.ts'])(
+        'appends wrong-directory HINT when agentsDir directly contains %s',
+        async (entryFilename) => {
+          const singleAgentDir = await fs.mkdtemp(
+            path.join(os.tmpdir(), 'adk-wrong-dir-'),
+          );
+          await fs.writeFile(
+            path.join(singleAgentDir, entryFilename),
+            agent1JsContent,
+          );
+
+          const loader = new AgentLoader(singleAgentDir);
+          try {
+            const message = await getNotFoundErrorMessage(
+              loader,
+              'missingAgent',
+            );
+            expect(message).toContain(
+              `Agent 'missingAgent' not found in ${singleAgentDir}.`,
+            );
+            expect(message).toContain('Expected directory structure:');
+            expect(message).toContain(
+              'HINT: It looks like this command might be running from inside an agent directory.',
+            );
+          } finally {
+            await loader.disposeAll();
+            await fs.rm(singleAgentDir, {recursive: true, force: true});
+          }
+        },
+      );
+
+      it('omits wrong-directory HINT when agentsDir is a single agent file path', async () => {
+        const singleFilePath = path.join(tempAgentsDir, 'agent1.js');
+        const loader = new AgentLoader(singleFilePath);
+        try {
+          const message = await getNotFoundErrorMessage(loader, 'missingAgent');
+          expect(message).toContain(
+            `Agent 'missingAgent' not found in ${singleFilePath}.`,
+          );
+          expect(message).not.toContain('HINT:');
+        } finally {
+          await loader.disposeAll();
+        }
       });
 
       it.each(['constructor', 'toString', 'hasOwnProperty', 'valueOf'])(
@@ -1522,6 +1585,69 @@ describe('AgentLoader', () => {
           await loader.disposeAll();
         },
       );
+    });
+
+    describe('when an agent is named __proto__', () => {
+      it('lists, loads, removes, and disposes a healthy __proto__.js agent file', async () => {
+        const protoFilePath = path.join(tempAgentsDir, '__proto__.js');
+        await fs.writeFile(protoFilePath, namedAgentJsContent('protoAgent'));
+
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          const agents = await loader.listAgents();
+          expect(agents).toContain('__proto__');
+
+          const agentFile = await loader.getAgentFile('__proto__');
+          const loaded = await agentFile.load();
+          expect(loaded.name).toBe('protoAgent');
+
+          const compiledProtoPath = agentFile.getFilePath();
+          await fs.access(compiledProtoPath);
+
+          loader.removeAgentFromCache('__proto__');
+          await fs.rm(protoFilePath, {force: true});
+          expect(await loader.listAgents()).not.toContain('__proto__');
+
+          await loader.disposeAll();
+          await expect(fs.access(compiledProtoPath)).rejects.toThrow();
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+
+      it('records and rethrows load failures for a broken __proto__/agent.js directory', async () => {
+        const protoDir = path.join(tempAgentsDir, '__proto__');
+        await fs.mkdir(protoDir, {recursive: true});
+        await fs.writeFile(
+          path.join(protoDir, 'agent.js'),
+          `throw new Error('boom from proto dir');`,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          const failures = await loader.listLoadFailures();
+          expect(failures).toHaveLength(1);
+          expect(failures[0].name).toBe('__proto__');
+          expect(failures[0].error.message).toContain('boom from proto dir');
+
+          await expect(loader.getAgentFile('__proto__')).rejects.toThrow(
+            /Agent '__proto__' failed to load[\s\S]*boom from proto dir/,
+          );
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+
+      it('rejects absent __proto__ as not found', async () => {
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          await expect(loader.getAgentFile('__proto__')).rejects.toThrow(
+            "Agent '__proto__' not found",
+          );
+        } finally {
+          await loader.disposeAll();
+        }
+      });
     });
 
     it('disposes all agent files', async () => {

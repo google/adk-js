@@ -6,6 +6,7 @@
 
 import {Part} from '@google/genai';
 
+import type {ArtifactVersion} from '../artifacts/base_artifact_service.js';
 import {AuthCredential} from '../auth/auth_credential.js';
 import {AuthHandler} from '../auth/auth_handler.js';
 import {AuthConfig} from '../auth/auth_tool.js';
@@ -18,6 +19,37 @@ import {ToolConfirmation} from '../tools/tool_confirmation.js';
 
 import {InvocationContext} from './invocation_context.js';
 import {ReadonlyContext} from './readonly_context.js';
+
+/**
+ * Defines `key` as an own enumerable data property on `record`, avoiding
+ * `Object.prototype` mutation when `key` is `'__proto__'`.
+ */
+function defineOwnProperty<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Normalizes a resume-inputs record onto a null-prototype object while
+ * preserving reference identity when it already has a null prototype.
+ */
+function toNullProtoRecord(record: ResumeInputs | undefined): ResumeInputs {
+  if (!record) {
+    return Object.create(null);
+  }
+  if (Object.getPrototypeOf(record) === null) {
+    return record;
+  }
+  return Object.assign(Object.create(null), record);
+}
 
 /**
  * The context of various callbacks within an agent run.
@@ -69,7 +101,7 @@ export class Context extends ReadonlyContext {
     );
     this.functionCallId = options.functionCallId;
     this.toolConfirmation = options.toolConfirmation;
-    this.resumeInputs = options.resumeInputs ?? {};
+    this.resumeInputs = toNullProtoRecord(options.resumeInputs);
     this.abortSignal = options.invocationContext.abortSignal;
   }
 
@@ -108,9 +140,15 @@ export class Context extends ReadonlyContext {
    *
    * @param filename The filename of the artifact.
    * @param artifact The artifact to save.
+   * @param customMetadata Optional custom metadata to associate with the
+   *     artifact.
    * @return A promise that resolves to the version of the saved artifact.
    */
-  async saveArtifact(filename: string, artifact: Part): Promise<number> {
+  async saveArtifact(
+    filename: string,
+    artifact: Part,
+    customMetadata?: Record<string, unknown>,
+  ): Promise<number> {
     if (!this.invocationContext.artifactService) {
       throw new Error('Artifact service is not initialized.');
     }
@@ -118,10 +156,35 @@ export class Context extends ReadonlyContext {
     const version = await this.invocationContext.artifactService.saveArtifact({
       filename,
       artifact,
+      customMetadata,
     });
-    this.eventActions.artifactDelta[filename] = version;
+    defineOwnProperty(this.eventActions.artifactDelta, filename, version);
 
     return version;
+  }
+
+  /**
+   * Gets artifact version metadata for an artifact attached to the current
+   * session.
+   *
+   * @param filename The filename of the artifact.
+   * @param version The version of the artifact. If not provided, the latest
+   *     version is returned.
+   * @return A promise that resolves to the artifact version metadata, or
+   *     `undefined` if not found.
+   */
+  async getArtifactVersion(
+    filename: string,
+    version?: number,
+  ): Promise<ArtifactVersion | undefined> {
+    if (!this.invocationContext.artifactService) {
+      throw new Error('Artifact service is not initialized.');
+    }
+
+    return this.invocationContext.artifactService.getArtifactVersion({
+      filename,
+      version,
+    });
   }
 
   private requireCredentialService(): BaseCredentialService {
@@ -163,8 +226,11 @@ export class Context extends ReadonlyContext {
     }
 
     const authHandler = new AuthHandler(authConfig);
-    this.eventActions.requestedAuthConfigs[this.functionCallId] =
-      authHandler.generateAuthRequest();
+    defineOwnProperty(
+      this.eventActions.requestedAuthConfigs,
+      this.functionCallId,
+      authHandler.generateAuthRequest(),
+    );
   }
 
   /**
@@ -214,15 +280,21 @@ export class Context extends ReadonlyContext {
   /**
    * Requests confirmation for the current tool call.
    */
-  requestConfirmation({hint, payload}: {hint?: string; payload?: unknown}) {
+  requestConfirmation({
+    hint,
+    payload,
+  }: {hint?: string; payload?: unknown} = {}) {
     if (!this.functionCallId) {
       throw new Error('functionCallId is not set.');
     }
-    this.eventActions.requestedToolConfirmations[this.functionCallId] =
+    defineOwnProperty(
+      this.eventActions.requestedToolConfirmations,
+      this.functionCallId,
       new ToolConfirmation({
         hint: hint,
         confirmed: false,
         payload: payload,
-      });
+      }),
+    );
   }
 }

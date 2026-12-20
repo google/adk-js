@@ -45,12 +45,14 @@ export class PreloadMemoryTool extends BaseTool {
   ): Promise<void> {
     await super.processLlmRequest(request);
 
-    const userContent = request.toolContext.userContent;
-    if (!userContent || !userContent.parts || !userContent.parts[0]?.text) {
+    const userQuery = request.toolContext.userContent?.parts
+      ?.filter((part) => !part.thought && part.text)
+      .map((part) => part.text)
+      .join(' ');
+    if (!userQuery) {
       return;
     }
 
-    const userQuery = userContent.parts[0].text;
     let response;
     try {
       if (!request.toolContext.invocationContext.memoryService) {
@@ -58,7 +60,7 @@ export class PreloadMemoryTool extends BaseTool {
       }
       response = await request.toolContext.searchMemory(userQuery);
     } catch (_) {
-      logger.warn(`Failed to preload memory for query: ${userQuery}`);
+      logger.warn('Failed to preload memory');
       return;
     }
 

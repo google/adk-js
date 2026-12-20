@@ -232,4 +232,108 @@ describe('ToolFilterRequestProcessor', () => {
       'Function tool1 is not found in the toolsDict.',
     );
   });
+
+  it('passes a null-prototype tools record and preserves prototype-named tools', async () => {
+    const protoTool = new MockTool('__proto__');
+    const constructorTool = new MockTool('constructor');
+    const toStringTool = new MockTool('toString');
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model: 'gemini-2.5-flash',
+      tools: [protoTool, constructorTool, toStringTool],
+    });
+
+    let seenTools: Readonly<Record<string, BaseTool>> | undefined;
+    class ObservingPlugin extends BasePlugin {
+      constructor() {
+        super('observing_plugin');
+      }
+      override async beforeToolSelection(params: {
+        callbackContext: Context;
+        tools: Readonly<Record<string, BaseTool>>;
+      }) {
+        seenTools = params.tools;
+        return params.tools;
+      }
+    }
+
+    const invocationContext = createMockInvocationContext(agent, [
+      new ObservingPlugin(),
+    ]);
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    for await (const _ of TOOL_FILTER_REQUEST_PROCESSOR.runAsync(
+      invocationContext,
+      llmRequest,
+    )) {
+      // intentionally empty
+    }
+
+    if (!seenTools) {
+      expect.unreachable('Expected plugin to observe tools record');
+    }
+    expect(Object.getPrototypeOf(seenTools)).toBeNull();
+    expect(Object.hasOwn(seenTools, '__proto__')).toBe(true);
+    expect(Object.hasOwn(seenTools, 'constructor')).toBe(true);
+    expect(Object.hasOwn(seenTools, 'toString')).toBe(true);
+    expect(seenTools['__proto__']).toBe(protoTool);
+    expect(seenTools['constructor']).toBe(constructorTool);
+    expect(seenTools['toString']).toBe(toStringTool);
+    expect(llmRequest.allowedTools).toEqual([
+      '__proto__',
+      'constructor',
+      'toString',
+    ]);
+  });
+
+  it('does not inherit Object.prototype keys in the tools record passed to plugins', async () => {
+    const regularTool = new MockTool('regularTool');
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model: 'gemini-2.5-flash',
+      tools: [regularTool],
+    });
+
+    let seenTools: Readonly<Record<string, BaseTool>> | undefined;
+    class ObservingPlugin extends BasePlugin {
+      constructor() {
+        super('observing_plugin');
+      }
+      override async beforeToolSelection(params: {
+        callbackContext: Context;
+        tools: Readonly<Record<string, BaseTool>>;
+      }) {
+        seenTools = params.tools;
+        return undefined;
+      }
+    }
+
+    const invocationContext = createMockInvocationContext(agent, [
+      new ObservingPlugin(),
+    ]);
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    for await (const _ of TOOL_FILTER_REQUEST_PROCESSOR.runAsync(
+      invocationContext,
+      llmRequest,
+    )) {
+      // intentionally empty
+    }
+
+    if (!seenTools) {
+      expect.unreachable('Expected plugin to observe tools record');
+    }
+    expect(Object.getPrototypeOf(seenTools)).toBeNull();
+    expect('__proto__' in seenTools).toBe(false);
+    expect('constructor' in seenTools).toBe(false);
+    expect('toString' in seenTools).toBe(false);
+  });
 });

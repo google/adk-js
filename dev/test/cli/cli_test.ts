@@ -8,50 +8,71 @@ import {
   createEvent,
   DatabaseSessionService,
   type DatabaseSessionServiceOptions,
+  type EvalResult,
   GcsArtifactService,
+  InMemoryArtifactService,
   InMemoryMemoryService,
   InMemorySessionService,
+  InputValidationError,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
   logger,
   LogLevel,
   logToTmpFolder,
+  NotFoundError,
   setLogLevel,
   setupAdkLogger,
+  StreamingMode,
   VertexAiMemoryBankService,
   VertexAiRagMemoryService,
   VertexAiSessionService,
 } from '@google/adk';
+import {
+  ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
+  ADK_EVAL_STORAGE_URI_ENV,
+} from '@google/adk/internal';
 import {Command, CommanderError} from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {
   adkServicesOptions,
   createProgram,
+  evalOptions,
   getMemoryServiceFromOptions,
   getSessionServiceFromOptions,
+  webOptions,
 } from '../../src/cli/cli.js';
 import {createAgent} from '../../src/cli/cli_create.js';
+import {addEvalCase, createEvalSet} from '../../src/cli/cli_eval_set.js';
 import {runAgent} from '../../src/cli/cli_run.js';
 import {deployToAgentEngine} from '../../src/cli/deploy/cli_deploy_agent_engine.js';
 import {deployToCloudRun} from '../../src/cli/deploy/cli_deploy_cloud_run.js';
 import {deployToGke} from '../../src/cli/deploy/cli_deploy_gke.js';
+import {getServiceRegistry} from '../../src/cli/service_registry.js';
+import {runConformanceRecord} from '../../src/conformance/cli_record.js';
+import {runConformanceTest} from '../../src/conformance/cli_test.js';
 import {runIntegrationTests} from '../../src/integration/run_integration_tests.js';
-import {AdkApiServer} from '../../src/server/adk_api_server.js';
+import {
+  AdkApiServer,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+  type ServerOptions,
+} from '../../src/server/adk_api_server.js';
 import {AdkLogger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
-vi.mock('../../src/server/adk_api_server', () => {
-  return {
-    AdkApiServer: vi.fn(function () {
-      return {
-        start: vi.fn(),
-      };
-    }),
-  };
-});
+vi.mock('../../src/server/adk_api_server', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../src/server/adk_api_server.js')
+  >()),
+  AdkApiServer: vi.fn(function () {
+    return {
+      start: vi.fn(),
+    };
+  }),
+}));
 
 vi.mock('../../src/cli/cli_create', () => ({
   createAgent: vi.fn(),
@@ -91,22 +112,117 @@ vi.mock('../../src/version', () => ({
 const {
   vertexAiSessionServiceOptions,
   vertexAiMemoryBankServiceOptions,
-  createGcsEvalManagersFromUriMock,
+  createEvalManagersCalls,
+  createEvalManagersOverride,
+  getEvalSetsManagerCalls,
+  getEvalSetsManagerOverride,
   getSessionServiceFromUriCalls,
   getEvaluationCriteriaOrDefaultCalls,
   runEvalsCalls,
+  runEvalsOverride,
+  conformanceRecordCalls,
+  conformanceRecordOverride,
+  conformanceTestCalls,
+  conformanceTestOverride,
   agentFileCalls,
   agentFileDisposeCalls,
 } = vi.hoisted(() => ({
   vertexAiSessionServiceOptions: vi.fn(),
   vertexAiMemoryBankServiceOptions: vi.fn(),
-  createGcsEvalManagersFromUriMock: vi.fn(),
+  createEvalManagersCalls: vi.fn(),
+  createEvalManagersOverride: {
+    current: undefined as
+      | ((
+          options: Parameters<
+            typeof import('@google/adk/internal').createEvalManagers
+          >[0],
+          actualCreate: typeof import('@google/adk/internal').createEvalManagers,
+        ) => ReturnType<
+          typeof import('@google/adk/internal').createEvalManagers
+        >)
+      | undefined,
+  },
+  getEvalSetsManagerCalls: vi.fn(),
+  getEvalSetsManagerOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<typeof import('@google/adk').getEvalSetsManager>
+        ) => ReturnType<typeof import('@google/adk').getEvalSetsManager>)
+      | undefined,
+  },
   getSessionServiceFromUriCalls: vi.fn(),
   getEvaluationCriteriaOrDefaultCalls: vi.fn(),
   runEvalsCalls: vi.fn(),
+  runEvalsOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<typeof import('@google/adk').runEvals>
+        ) => ReturnType<typeof import('@google/adk').runEvals>)
+      | undefined,
+  },
+  conformanceRecordCalls: vi.fn(),
+  conformanceRecordOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<
+            typeof import('../../src/conformance/cli_record.js').runConformanceRecord
+          >
+        ) => ReturnType<
+          typeof import('../../src/conformance/cli_record.js').runConformanceRecord
+        >)
+      | undefined,
+  },
+  conformanceTestCalls: vi.fn(),
+  conformanceTestOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<
+            typeof import('../../src/conformance/cli_test.js').runConformanceTest
+          >
+        ) => ReturnType<
+          typeof import('../../src/conformance/cli_test.js').runConformanceTest
+        >)
+      | undefined,
+  },
   agentFileCalls: vi.fn(),
   agentFileDisposeCalls: vi.fn(),
 }));
+
+vi.mock('../../src/conformance/cli_record.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../../src/conformance/cli_record.js')
+    >();
+  return {
+    ...actual,
+    runConformanceRecord: (
+      ...args: Parameters<typeof actual.runConformanceRecord>
+    ) => {
+      conformanceRecordCalls(...args);
+      if (conformanceRecordOverride.current) {
+        return conformanceRecordOverride.current(...args);
+      }
+      return actual.runConformanceRecord(...args);
+    },
+  };
+});
+
+vi.mock('../../src/conformance/cli_test.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/conformance/cli_test.js')>();
+  return {
+    ...actual,
+    runConformanceTest: (
+      ...args: Parameters<typeof actual.runConformanceTest>
+    ) => {
+      conformanceTestCalls(...args);
+      if (conformanceTestOverride.current) {
+        return conformanceTestOverride.current(...args);
+      }
+      return actual.runConformanceTest(...args);
+    },
+  };
+});
 
 vi.mock('../../src/utils/agent_loader.js', async (importOriginal) => {
   const actual =
@@ -164,7 +280,15 @@ vi.mock('@google/adk', async (importOriginal) => {
     ...actual,
     VertexAiSessionService: RecordingVertexAiSessionService,
     VertexAiMemoryBankService: RecordingVertexAiMemoryBankService,
-    createGcsEvalManagersFromUri: createGcsEvalManagersFromUriMock,
+    getEvalSetsManager: (
+      ...args: Parameters<typeof actual.getEvalSetsManager>
+    ) => {
+      getEvalSetsManagerCalls(...args);
+      if (getEvalSetsManagerOverride.current) {
+        return getEvalSetsManagerOverride.current(...args);
+      }
+      return actual.getEvalSetsManager(...args);
+    },
     getSessionServiceFromUri: (
       ...args: Parameters<typeof actual.getSessionServiceFromUri>
     ) => {
@@ -177,12 +301,34 @@ vi.mock('@google/adk', async (importOriginal) => {
       getEvaluationCriteriaOrDefaultCalls(...args);
       return actual.getEvaluationCriteriaOrDefault(...args);
     },
-    runEvals: async function* (...args: Parameters<typeof actual.runEvals>) {
+    runEvals: (...args: Parameters<typeof actual.runEvals>) => {
       runEvalsCalls(...args);
-      yield* actual.runEvals(...args);
+      if (runEvalsOverride.current) {
+        return runEvalsOverride.current(...args);
+      }
+      return actual.runEvals(...args);
     },
     setupAdkLogger: vi.fn(),
     logToTmpFolder: vi.fn(),
+  };
+});
+
+vi.mock('@google/adk/internal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@google/adk/internal')>();
+  return {
+    ...actual,
+    createEvalManagers: (
+      ...args: Parameters<typeof actual.createEvalManagers>
+    ) => {
+      createEvalManagersCalls(...args);
+      if (createEvalManagersOverride.current) {
+        return createEvalManagersOverride.current(
+          args[0],
+          actual.createEvalManagers,
+        );
+      }
+      return actual.createEvalManagers(...args);
+    },
   };
 });
 
@@ -207,6 +353,12 @@ describe('CLI Entrypoint', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, undefined);
+    createEvalManagersOverride.current = undefined;
+    getEvalSetsManagerOverride.current = undefined;
+    runEvalsOverride.current = undefined;
+    conformanceRecordOverride.current = undefined;
+    conformanceTestOverride.current = undefined;
     originalExitCode = process.exitCode;
     program = createProgram();
     program.exitOverride();
@@ -227,6 +379,34 @@ describe('CLI Entrypoint', () => {
         throw e;
       }
     }
+  };
+
+  const parseWithCapturedErrors = async (
+    args: string[],
+  ): Promise<{stderr: string; error: CommanderError | undefined}> => {
+    let stderr = '';
+    const capture = (cmd: Command) => {
+      cmd.configureOutput({
+        writeOut: () => {},
+        writeErr: (str) => {
+          stderr += str;
+        },
+      });
+      cmd.exitOverride();
+      cmd.commands.forEach(capture);
+    };
+    capture(program);
+
+    let error: CommanderError | undefined;
+    try {
+      await parse(args);
+    } catch (e: unknown) {
+      if (!(e instanceof CommanderError)) {
+        throw e;
+      }
+      error = e;
+    }
+    return {stderr, error};
   };
 
   describe('command: version', () => {
@@ -293,6 +473,14 @@ describe('CLI Entrypoint', () => {
       await parse(['web', '--log_level', 'not-a-level']);
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.INFO);
     });
+
+    it.each(['constructor', '__proto__', 'toString'])(
+      'falls back to INFO for Object.prototype property --log_level %s',
+      async (levelName) => {
+        await parse(['web', '--log_level', levelName]);
+        expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.INFO);
+      },
+    );
 
     it('should pass options to AdkApiServer', async () => {
       await parse([
@@ -398,6 +586,66 @@ describe('CLI Entrypoint', () => {
         .calls[0]?.[0];
       expect(serverOptions.reloadAgents).toBe(expected);
     });
+
+    it('forwards single, comma-separated, and repeated --extra_plugins without consuming agents_dir', async () => {
+      const webCommand = program.commands.find((c) => c.name() === 'web');
+      const extraPluginsOpt = webCommand?.options.find(
+        (opt) => opt.attributeName() === 'extra_plugins',
+      );
+      expect(extraPluginsOpt?.description).toContain('agents_dir');
+
+      await parse([
+        'web',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin, ./local_plugin.mjs#CustomPlugin',
+        '--extra-plugins',
+        './third_plugin.mjs',
+        './my-web-agents',
+      ]);
+
+      const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(args.agentsDir).toBe(path.resolve('my-web-agents'));
+      expect(args.extraPlugins).toEqual([
+        '@google/adk#LoggingPlugin',
+        './local_plugin.mjs#CustomPlugin',
+        './third_plugin.mjs',
+      ]);
+    });
+
+    it('forwards kebab-case --logo-text and --logo-image-url to AdkApiServer', async () => {
+      await parse([
+        'web',
+        '--logo-text',
+        'Custom ADK',
+        '--logo-image-url',
+        'https://example.com/logo.png',
+      ]);
+
+      const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(args).toMatchObject({
+        serveDebugUI: true,
+        logoText: 'Custom ADK',
+        logoImageUrl: 'https://example.com/logo.png',
+      });
+    });
+
+    it('attaches logo options via webOptions helper without exposing them on api_server', () => {
+      const customCmd = new Command('custom-web');
+      webOptions(customCmd);
+      expect(customCmd.options.map((opt) => opt.attributeName())).toEqual([
+        'logo_text',
+        'logo_image_url',
+      ]);
+
+      const apiServerCommand = program.commands.find(
+        (c) => c.name() === 'api_server',
+      );
+      const apiServerAttrs = apiServerCommand?.options.map((opt) =>
+        opt.attributeName(),
+      );
+      expect(apiServerAttrs).not.toContain('logo_text');
+      expect(apiServerAttrs).not.toContain('logo_image_url');
+    });
   });
 
   describe('command: api_server', () => {
@@ -437,6 +685,39 @@ describe('CLI Entrypoint', () => {
 
       const args = (AdkApiServer as unknown as Mock).mock.calls[0][0];
       expect(args.memoryService).toBeInstanceOf(InMemoryMemoryService);
+    });
+
+    it('forwards --otel_to_cloud true and false on api_server', async () => {
+      await parse(['api_server', '--otel_to_cloud']);
+      expect(vi.mocked(AdkApiServer).mock.calls[0]?.[0]?.otelToCloud).toBe(
+        true,
+      );
+
+      vi.mocked(AdkApiServer).mockClear();
+
+      await parse(['api_server', '--otel_to_cloud', 'false']);
+      expect(vi.mocked(AdkApiServer).mock.calls[0]?.[0]?.otelToCloud).toBe(
+        false,
+      );
+    });
+
+    it('forwards single, comma-separated, and repeated --extra_plugins on api_server without consuming agents_dir', async () => {
+      await parse([
+        'api_server',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin',
+        '--extra-plugins',
+        './plugin_a.mjs, ./plugin_b.mjs#PluginB',
+        './my-api-agents',
+      ]);
+
+      const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(args.agentsDir).toBe(path.resolve('my-api-agents'));
+      expect(args.extraPlugins).toEqual([
+        '@google/adk#LoggingPlugin',
+        './plugin_a.mjs',
+        './plugin_b.mjs#PluginB',
+      ]);
     });
 
     it.each([
@@ -655,7 +936,7 @@ describe('CLI Entrypoint', () => {
       ).toBeUndefined();
     });
 
-    it('should pass args to deployToCloudRun including unknowns', async () => {
+    it('should pass args to deployToCloudRun including args after --', async () => {
       const args = [
         'deploy',
         'cloud_run',
@@ -666,14 +947,11 @@ describe('CLI Entrypoint', () => {
         '--service_name=my-service',
         '--with_ui',
         '--adk_version=1.0.0',
+        '--',
         '--extra-arg=foo',
       ];
 
-      try {
-        await parse(args);
-      } catch (e) {
-        console.log(e);
-      }
+      await parse(args);
 
       expect((deployToCloudRun as Mock).mock.calls[0][0]).toMatchObject({
         agentPath: expect.stringContaining('my-agent-path'),
@@ -724,6 +1002,293 @@ describe('CLI Entrypoint', () => {
       expect((deployToCloudRun as Mock).mock.calls[0][0]).toMatchObject({
         memoryServiceUri: 'rag://my-corpus',
       });
+    });
+
+    it.each(['--allow-unauthenticated', '--no-allow-unauthenticated'])(
+      'passes %s after -- through to extraGcloudArgs while consuming ADK auth flags',
+      async (gcloudIamFlag) => {
+        await parse([
+          'deploy',
+          'cloud_run',
+          './my-agent-path',
+          '--auth_token=api-tok',
+          '--auth_token_secret=my-sec:1',
+          '--',
+          gcloudIamFlag,
+        ]);
+
+        const args = (deployToCloudRun as Mock).mock.calls[0][0];
+        expect(args).toMatchObject({
+          authToken: 'api-tok',
+          authTokenSecret: 'my-sec:1',
+          extraGcloudArgs: [gcloudIamFlag],
+        });
+      },
+    );
+
+    it('forwards extra gcloud arguments passed after -- separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+        '--labels=test-label=test',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        project: 'test-project',
+        region: 'us-central1',
+        extraGcloudArgs: [
+          '--labels=test-label=test',
+          '--memory=1Gi',
+          '--cpu=1',
+        ],
+      });
+    });
+
+    it('forwards empty extraGcloudArgs when -- has no trailing arguments', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        extraGcloudArgs: [],
+      });
+    });
+
+    it('defaults agentPath to cwd when agents_dir is omitted before --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=test-project',
+        '--',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: 'test-project',
+        extraGcloudArgs: ['--memory=1Gi', '--cpu=1'],
+      });
+    });
+
+    it('keeps conflicting flags after -- in extraGcloudArgs without overriding CLI options', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+        '--project=conflict-project',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        project: 'test-project',
+        region: 'us-central1',
+        extraGcloudArgs: ['--project=conflict-project'],
+      });
+    });
+
+    it.each(['--min-instances=2', '--allow-unauthenticated'])(
+      'rejects unknown option %s before -- on deploy cloud_run',
+      async (unknownFlag) => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'cloud_run',
+          unknownFlag,
+          './agent',
+        ]);
+
+        expect(error?.code).toBe('commander.unknownOption');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToCloudRun).not.toHaveBeenCalled();
+      },
+    );
+
+    it('treats -- as an option value rather than the gcloud separator when preceded by a value-taking option', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--session_service_uri',
+        '--',
+        './agent',
+        '--',
+        '--labels',
+        'a=b',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        sessionServiceUri: '--',
+        extraGcloudArgs: ['--labels', 'a=b'],
+      });
+    });
+
+    it('handles combined short-option clusters before -- on deploy cloud_run', async () => {
+      await parse(['deploy', 'cloud_run', '-vp8081', '--', '--labels', 'a=b']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        port: 8081,
+        logLevel: 'debug',
+        extraGcloudArgs: ['--labels', 'a=b'],
+      });
+
+      (deployToCloudRun as Mock).mockClear();
+
+      await parse([
+        'deploy',
+        'cloud_run',
+        '-vp',
+        '--',
+        './agent',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        logLevel: 'debug',
+        extraGcloudArgs: ['--foo'],
+      });
+
+      (deployToCloudRun as Mock).mockClear();
+
+      await parse(['deploy', 'cloud_run', '--project', '--', '--labels=a=b']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: true,
+        extraGcloudArgs: ['--labels=a=b'],
+      });
+    });
+
+    it('forwards non-flag tokens after -- verbatim to extraGcloudArgs', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        './agent',
+        '--',
+        'positional-token',
+        '--labels=a=b',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        extraGcloudArgs: ['positional-token', '--labels=a=b'],
+      });
+    });
+
+    it('defaults agentPath to cwd when space-separated gcloud flags follow --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=test-project',
+        '--',
+        '--labels',
+        'env=prod',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: 'test-project',
+        extraGcloudArgs: ['--labels', 'env=prod'],
+      });
+    });
+
+    it('preserves a second -- inside extra gcloud arguments after the ADK separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        './my-agent',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent'),
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('defaults agentPath to cwd when a second -- follows the ADK separator without agents_dir', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('preserves a second -- when options precede the first separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=my-proj',
+        './my-agent',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent'),
+        project: 'my-proj',
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('rejects multiple positional arguments before -- on deploy cloud_run', async () => {
+      const originalExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await parse([
+          'deploy',
+          'cloud_run',
+          './agent-one',
+          './agent-two',
+          '--',
+          '--labels=a=b',
+        ]);
+
+        expect(deployToCloudRun).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = originalExitCode;
+      }
     });
   });
 
@@ -816,6 +1381,51 @@ describe('CLI Entrypoint', () => {
       });
     });
 
+    it.each([
+      {flag: '--min_instances', raw: '1.5'},
+      {flag: '--min_instances', raw: '2abc'},
+      {flag: '--min_instances', raw: '0x5'},
+      {flag: '--min_instances', raw: '1e1'},
+      {flag: '--min_instances', raw: '-1'},
+      {flag: '--min_instances', raw: ''},
+      {flag: '--min_instances', raw: '99999999999999999999'},
+      {flag: '--max_instances', raw: '2.5'},
+      {flag: '--max_instances', raw: '3xyz'},
+      {flag: '--max_instances', raw: '0x10'},
+      {flag: '--max_instances', raw: '1e2'},
+      {flag: '--max_instances', raw: '   '},
+      {flag: '--max_instances', raw: '99999999999999999999'},
+    ])(
+      'rejects invalid integer $flag=$raw as commander.invalidArgument',
+      async ({flag, raw}) => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'agent_engine',
+          flag,
+          raw,
+        ]);
+
+        expect(error?.code).toBe('commander.invalidArgument');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToAgentEngine).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([{flag: '--min_instances'}, {flag: '--max_instances'}])(
+      'rejects bare $flag without an argument as commander.optionMissingArgument',
+      async ({flag}) => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'agent_engine',
+          flag,
+        ]);
+
+        expect(error?.code).toBe('commander.optionMissingArgument');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToAgentEngine).not.toHaveBeenCalled();
+      },
+    );
+
     it('should pass staging_bucket to deployToAgentEngine when --staging_bucket is set', async () => {
       await parse(['deploy', 'agent_engine', '--staging_bucket', 'my-bucket']);
 
@@ -890,6 +1500,148 @@ describe('CLI Entrypoint', () => {
         memoryServiceUri: 'rag://my-corpus',
       });
     });
+
+    it.each([
+      {
+        label: 'agent_engine with --auth_token=<secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          "--auth_token=super-secret-ae'token\r\nFAKE=1",
+        ],
+        expectedStderrFragment: "error: unknown option '--auth_token=<value>'",
+        leakedFragments: ['super-secret-ae', 'FAKE=1'],
+      },
+      {
+        label: 'agent_engine with --auth-token <secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth-token',
+          'super-secret-ae-token',
+        ],
+        expectedStderrFragment: "error: unknown option '--auth-token'",
+        leakedFragments: ['super-secret-ae-token'],
+      },
+      {
+        label: 'agent_engine with --a2a_auth_token=<secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--a2a_auth_token=super-secret-ae-token',
+        ],
+        expectedStderrFragment:
+          "error: unknown option '--a2a_auth_token=<value>'",
+        leakedFragments: ['super-secret-ae-token'],
+      },
+      {
+        label: 'agent_engine with --auth_token_secret',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth_token_secret=my-secret:1',
+        ],
+        expectedStderrFragment:
+          "error: unknown option '--auth_token_secret=<value>'",
+        leakedFragments: ['my-secret:1'],
+      },
+      {
+        label: 'agent_engine with --allow_unauthenticated_api',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--allow_unauthenticated_api',
+        ],
+        expectedStderrFragment:
+          "error: unknown option '--allow_unauthenticated_api'",
+        leakedFragments: [],
+      },
+      {
+        label: 'reasoning_engine with --auth_token=<secret>',
+        args: [
+          'deploy',
+          'reasoning_engine',
+          './my-agent-path',
+          '--auth_token=super-secret-ae-token',
+        ],
+        expectedStderrFragment: "error: unknown option '--auth_token=<value>'",
+        leakedFragments: ['super-secret-ae-token'],
+      },
+    ])(
+      'rejects unsupported option on $label with redacted value and auth help',
+      async ({args, expectedStderrFragment, leakedFragments}) => {
+        const {stderr, error} = await parseWithCapturedErrors(args);
+
+        expect(deployToAgentEngine).not.toHaveBeenCalled();
+        expect(error?.code).toBe('commander.unknownOption');
+        expect(error?.exitCode).toBe(1);
+        expect(stderr).toContain(expectedStderrFragment);
+        expect(stderr).toContain('ADK_AUTH_TOKEN');
+        expect(stderr).toContain('ADK_A2A_AUTH_TOKEN');
+        expect(stderr).toContain('.env');
+        expect(stderr).toContain('.agent_engine_config.json');
+        for (const secretFragment of leakedFragments) {
+          expect(stderr).not.toContain(secretFragment);
+        }
+      },
+    );
+
+    it('rejects unknown deploy subcommand instead of allowing unknown options or excess args', async () => {
+      const {error} = await parseWithCapturedErrors(['deploy', './extra']);
+
+      expect(error?.code).toBe('commander.unknownCommand');
+      expect(error?.exitCode).toBe(1);
+    });
+
+    it.each([
+      ['deploy agent_engine', ['deploy', 'agent_engine', './a', './b']],
+      ['deploy reasoning_engine', ['deploy', 'reasoning_engine', './a', './b']],
+      ['deploy gke', ['deploy', 'gke', './a', './b']],
+    ])('rejects excess positional arguments on %s', async (_label, cmdArgs) => {
+      const {error} = await parseWithCapturedErrors(cmdArgs);
+
+      expect(error?.code).toBe('commander.excessArguments');
+      expect(error?.exitCode).toBe(1);
+    });
+
+    it.each([
+      {
+        subcommand: 'agent_engine',
+        flag: '--agent_engine_config_file',
+      },
+      {
+        subcommand: 'agent_engine',
+        flag: '--agent-engine-config-file',
+      },
+      {
+        subcommand: 'reasoning_engine',
+        flag: '--agent_engine_config_file',
+      },
+      {
+        subcommand: 'reasoning_engine',
+        flag: '--agent-engine-config-file',
+      },
+    ])(
+      'forwards $flag to deployToAgentEngine on deploy $subcommand',
+      async ({subcommand, flag}) => {
+        await parse([
+          'deploy',
+          subcommand,
+          './my-agent-path',
+          flag,
+          './custom-config.json',
+        ]);
+
+        expect((deployToAgentEngine as Mock).mock.calls[0]?.[0]).toMatchObject({
+          agentEngineConfigFile: './custom-config.json',
+        });
+      },
+    );
   });
 
   describe('command: deploy gke', () => {
@@ -1277,6 +2029,91 @@ describe('CLI Entrypoint', () => {
         expect(storedResult.evalSetId).toBe('sample_set');
         expect(storedResult.evalCaseResults).toHaveLength(2);
         expect(storedResult.evalCaseResults[0].sessionDetails).toBeDefined();
+      } finally {
+        stdoutSpy.mockRestore();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('prints detailed per-invocation results after Eval Run Summary when --print_detailed_results is passed', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-cli-eval-detailed-'),
+      );
+      const agentDir = path.join(tempDir, 'detailedEvalApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+
+      const agentFile = path.join(agentDir, 'agent.js');
+      fs.writeFileSync(
+        agentFile,
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class DetailedEvalAgent extends BaseAgent {`,
+          `  constructor() { super({name: 'detailedEvalAgent'}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    const text = ctx.userContent?.parts?.[0]?.text ?? '';`,
+          `    yield createEvent({invocationId: ctx.invocationId, author: this.name, content: {role: 'model', parts: [{text: 'Echo: ' + text}]}});`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new DetailedEvalAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+
+      const evalSetFile = path.join(tempDir, 'detailedSet.evalset.json');
+      fs.writeFileSync(
+        evalSetFile,
+        JSON.stringify([
+          {
+            name: 'detailedCase',
+            data: [
+              {
+                query: 'ping',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'Echo: ping',
+              },
+            ],
+          },
+        ]),
+        'utf-8',
+      );
+
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        await parse([
+          'eval',
+          agentDir,
+          evalSetFile,
+          '--print_detailed_results',
+        ]);
+
+        const output = stdoutChunks.join('');
+        const summaryIndex = output.indexOf('Eval Run Summary');
+        const separatorIndex = output.indexOf(
+          '********************************************************************\n',
+          summaryIndex,
+        );
+        const evalIdIndex = output.indexOf('Eval Id: detailedCase');
+        expect(summaryIndex).toBeGreaterThan(-1);
+        expect(separatorIndex).toBeGreaterThan(summaryIndex);
+        expect(evalIdIndex).toBeGreaterThan(separatorIndex);
+        expect(output).toContain('Overall Eval Status: PASSED');
+        expect(output).toContain('Invocation Details:');
+        expect(output).toContain('prompt:');
+        expect(output).toContain('actual_response:');
+        expect(output).toContain('Echo: ping');
       } finally {
         stdoutSpy.mockRestore();
         fs.rmSync(tempDir, {recursive: true, force: true});
@@ -1860,12 +2697,25 @@ describe('CLI Entrypoint', () => {
       listEvalSetResults: vi.fn(),
     };
 
+    const gcsEvalManagersMock = vi.fn();
+
     beforeEach(() => {
       process.exitCode = undefined;
-      createGcsEvalManagersFromUriMock.mockResolvedValue({
+      gcsEvalManagersMock.mockReset();
+      gcsEvalManagersMock.mockResolvedValue({
         evalSetsManager,
         evalSetResultsManager,
       });
+      createEvalManagersOverride.current = (options, actualCreate) => {
+        const effectiveUri =
+          options.evalStorageUri?.trim() ||
+          process.env[ADK_EVAL_STORAGE_URI_ENV]?.trim() ||
+          '';
+        if (effectiveUri.toLowerCase().startsWith('gs:')) {
+          return gcsEvalManagersMock(options);
+        }
+        return actualCreate(options);
+      };
     });
 
     it.each([['web'], ['api_server']])(
@@ -1873,9 +2723,10 @@ describe('CLI Entrypoint', () => {
       async (command) => {
         await parse([command, '--eval_storage_uri', 'gs://eval-bucket']);
 
-        expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-          'gs://eval-bucket',
-        );
+        expect(gcsEvalManagersMock).toHaveBeenCalledWith({
+          evalStorageUri: 'gs://eval-bucket',
+          agentsDir: process.cwd(),
+        });
         const args = (AdkApiServer as unknown as Mock).mock.calls[0][0];
         expect(args.evalSetsManager).toBe(evalSetsManager);
         expect(args.evalSetResultsManager).toBe(evalSetResultsManager);
@@ -1885,11 +2736,65 @@ describe('CLI Entrypoint', () => {
     it('passes no eval managers to AdkApiServer when the option is absent', async () => {
       await parse(['web']);
 
-      expect(createGcsEvalManagersFromUriMock).not.toHaveBeenCalled();
+      expect(createEvalManagersCalls).not.toHaveBeenCalled();
       const args = (AdkApiServer as unknown as Mock).mock.calls[0][0];
       expect(args.evalSetsManager).toBeUndefined();
       expect(args.evalSetResultsManager).toBeUndefined();
     });
+
+    it.each([['web'], ['api_server']])(
+      '%s resolves file:// --eval_storage_uri and ADK_EVAL_STORAGE_URI into local managers',
+      async (command) => {
+        const tempDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'adk-cli-server-file-eval-'),
+        );
+        const agentsDir = path.join(tempDir, 'agents');
+        const storeDir = path.join(tempDir, 'eval-store');
+        fs.mkdirSync(agentsDir, {recursive: true});
+
+        try {
+          await parse([
+            command,
+            agentsDir,
+            '--eval_storage_uri',
+            pathToFileURL(storeDir).href,
+          ]);
+
+          expect(gcsEvalManagersMock).not.toHaveBeenCalled();
+          const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+          expect(args?.evalSetsManager).toBeInstanceOf(LocalEvalSetsManager);
+          expect(args?.evalSetResultsManager).toBeInstanceOf(
+            LocalEvalSetResultsManager,
+          );
+          await args?.evalSetsManager?.createEvalSet('appOne', 'setOne');
+          expect(
+            fs.existsSync(path.join(storeDir, 'appOne', 'setOne.evalset.json')),
+          ).toBe(true);
+          expect(fs.existsSync(path.join(agentsDir, 'appOne'))).toBe(false);
+
+          vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, 'gs://env-eval-bucket');
+          await parse([command, agentsDir]);
+          expect(gcsEvalManagersMock).toHaveBeenCalledWith({
+            evalStorageUri: 'gs://env-eval-bucket',
+            agentsDir,
+          });
+
+          const envFileDir = path.join(tempDir, 'env-file-store');
+          vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, pathToFileURL(envFileDir).href);
+          await parse([command, agentsDir]);
+          const envArgs = vi.mocked(AdkApiServer).mock.calls[2]?.[0];
+          expect(envArgs?.evalSetsManager).toBeInstanceOf(LocalEvalSetsManager);
+          await envArgs?.evalSetsManager?.createEvalSet('appOne', 'envSet');
+          expect(
+            fs.existsSync(
+              path.join(envFileDir, 'appOne', 'envSet.evalset.json'),
+            ),
+          ).toBe(true);
+        } finally {
+          fs.rmSync(tempDir, {recursive: true, force: true});
+        }
+      },
+    );
 
     describe('command: eval', () => {
       let tempDir: string;
@@ -2040,7 +2945,7 @@ describe('CLI Entrypoint', () => {
       });
 
       it('fails when the eval managers cannot be created', async () => {
-        createGcsEvalManagersFromUriMock.mockRejectedValueOnce(
+        gcsEvalManagersMock.mockRejectedValueOnce(
           new Error('Unsupported eval storage URI scheme'),
         );
 
@@ -2049,11 +2954,144 @@ describe('CLI Entrypoint', () => {
           agentDir,
           'remote_set',
           '--eval_storage_uri',
-          's3://eval-bucket',
+          'gs://eval-bucket',
         ]);
 
         expect(process.exitCode).toBe(1);
         expect(evalSetsManager.getEvalSet).not.toHaveBeenCalled();
+      });
+
+      it('supports file:// --eval_storage_uri and ADK_EVAL_STORAGE_URI for eval command', async () => {
+        const fileStoreDir = path.join(tempDir, 'file-eval-store');
+        const fileStoreUri = pathToFileURL(fileStoreDir).href;
+        const seededSets = new LocalEvalSetsManager(fileStoreDir);
+        fs.mkdirSync(fileStoreDir, {recursive: true});
+        seededSets.createEvalSet('my_eval_app', 'file_set');
+        seededSets.addEvalCase('my_eval_app', 'file_set', {
+          evalId: 'case_1',
+          conversation: [
+            {
+              invocationId: 'inv-1',
+              userContent: {role: 'user', parts: [{text: 'ping'}]},
+              finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+              creationTimestamp: 1,
+            },
+          ],
+        });
+
+        await parse([
+          'eval',
+          agentDir,
+          'file_set:case_1',
+          '--eval_storage_uri',
+          fileStoreUri,
+        ]);
+
+        expect(process.exitCode).toBeUndefined();
+        const fileResultsManager = new LocalEvalSetResultsManager(fileStoreDir);
+        expect(
+          fileResultsManager.listEvalSetResults('my_eval_app'),
+        ).toHaveLength(1);
+        expect(fs.existsSync(path.join(agentDir, '.adk'))).toBe(false);
+
+        const envStoreDir = path.join(tempDir, 'env-file-eval-store');
+        fs.mkdirSync(envStoreDir, {recursive: true});
+        const envSeededSets = new LocalEvalSetsManager(envStoreDir);
+        envSeededSets.createEvalSet('my_eval_app', 'env_file_set');
+        envSeededSets.addEvalCase('my_eval_app', 'env_file_set', {
+          evalId: 'case_env',
+          conversation: [
+            {
+              invocationId: 'inv-env',
+              userContent: {role: 'user', parts: [{text: 'ping'}]},
+              finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+              creationTimestamp: 1,
+            },
+          ],
+        });
+        vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, pathToFileURL(envStoreDir).href);
+
+        await parse(['eval', agentDir, 'env_file_set:case_env']);
+        expect(process.exitCode).toBeUndefined();
+        expect(
+          new LocalEvalSetResultsManager(envStoreDir).listEvalSetResults(
+            'my_eval_app',
+          ),
+        ).toHaveLength(1);
+
+        evalSetsManager.getEvalSet.mockResolvedValue({
+          evalSetId: 'env_gs_set',
+          evalCases: [
+            {
+              evalId: 'case_gs',
+              conversation: [
+                {
+                  invocationId: 'inv-gs',
+                  userContent: {role: 'user', parts: [{text: 'ping'}]},
+                  finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+                  creationTimestamp: 1,
+                },
+              ],
+            },
+          ],
+        });
+        vi.stubEnv(ADK_EVAL_STORAGE_URI_ENV, 'gs://env-gs-bucket');
+        await parse(['eval', agentDir, 'env_gs_set:case_gs']);
+        expect(gcsEvalManagersMock).toHaveBeenCalledWith({
+          evalStorageUri: undefined,
+          agentsDir: tempDir,
+        });
+
+        await parse([
+          'eval',
+          agentDir,
+          'file_set:case_1',
+          '--eval_storage_uri',
+          fileStoreUri,
+        ]);
+        expect(gcsEvalManagersMock).toHaveBeenCalledTimes(1);
+      });
+
+      it('closes the runEvals generator via return when evaluation rejects', async () => {
+        evalSetsManager.getEvalSet.mockResolvedValue({
+          evalSetId: 'remoteSet',
+          evalCases: [],
+        });
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<EvalResult, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<EvalResult, void, void> = {
+          next: async () => {
+            throw new Error('eval stream failure');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        runEvalsOverride.current = () => customGenerator;
+
+        try {
+          await parse([
+            'eval',
+            agentDir,
+            'remoteSet',
+            '--eval_storage_uri',
+            'gs://eval-bucket',
+          ]);
+        } finally {
+          runEvalsOverride.current = undefined;
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(process.exitCode).toBe(1);
       });
     });
   });
@@ -2504,7 +3542,7 @@ describe('CLI Entrypoint', () => {
         );
       });
 
-      it('filters recognized kebab-case flags at index >= 5 out of extraGcloudArgs', async () => {
+      it('filters recognized kebab-case flags out of extraGcloudArgs and forwards flags after --', async () => {
         await parse([
           'deploy',
           'cloud-run',
@@ -2515,6 +3553,7 @@ describe('CLI Entrypoint', () => {
           '--app-name=my-app',
           '--a2a-auth-token=tok',
           '--with-cloud-trace',
+          '--',
           '--extra-flag=passthrough',
         ]);
 
@@ -2530,6 +3569,19 @@ describe('CLI Entrypoint', () => {
         expect(args.extraGcloudArgs).not.toContain('--app-name=my-app');
         expect(args.extraGcloudArgs).not.toContain('--a2a-auth-token=tok');
         expect(args.extraGcloudArgs).not.toContain('--with-cloud-trace');
+      });
+
+      it('rejects unknown flags before -- on deploy cloud-run', async () => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'cloud-run',
+          './my-agent-path',
+          '--extra-flag=passthrough',
+        ]);
+
+        expect(error?.code).toBe('commander.unknownOption');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToCloudRun).not.toHaveBeenCalled();
       });
     });
 
@@ -2925,6 +3977,7 @@ describe('CLI Entrypoint', () => {
           '-v',
           '-p',
           '8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -2943,6 +3996,7 @@ describe('CLI Entrypoint', () => {
           '--region=us-west1',
           '-v',
           '-p8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -2960,6 +4014,7 @@ describe('CLI Entrypoint', () => {
           '--project=my-proj',
           '--region=us-west1',
           '-vp8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -2980,6 +4035,7 @@ describe('CLI Entrypoint', () => {
           'us-west1',
           '-vp',
           '8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -2997,6 +4053,7 @@ describe('CLI Entrypoint', () => {
           '-v',
           '--log_level',
           'error',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -3256,7 +4313,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -3298,9 +4355,10 @@ describe('CLI Entrypoint', () => {
         expect(getEvaluationCriteriaOrDefaultCalls).toHaveBeenCalledWith(
           configFile,
         );
-        expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-          'gs://eval-align-bucket',
-        );
+        expect(createEvalManagersCalls).toHaveBeenCalledWith({
+          evalStorageUri: 'gs://eval-align-bucket',
+          agentsDir: tempDir,
+        });
         expect(setLogLevelSpy).toHaveBeenCalledWith(LogLevel.WARN);
         expect(runEvalsCalls).toHaveBeenCalledWith(
           expect.objectContaining({remoteSet: expect.any(Array)}),
@@ -3323,19 +4381,25 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
+        'auth_token',
         'bundle',
         'compile',
         'eval_storage_uri',
+        'extra_plugins',
         'file_type',
         'host',
         'log_level',
+        'logo_image_url',
+        'logo_text',
         'memory_service_uri',
         'otel_to_cloud',
         'port',
         'reload_agents',
         'session_service_uri',
+        'url_prefix',
         'verbose',
       ]);
 
@@ -3353,7 +4417,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -3367,6 +4431,8 @@ describe('CLI Entrypoint', () => {
         '9001',
         '--allow_origins',
         'https://web.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://web-bucket/public/',
         '--allowed_hosts',
         'proxy.example.com',
         '--verbose',
@@ -3381,6 +4447,8 @@ describe('CLI Entrypoint', () => {
         '--eval_storage_uri',
         'gs://web-evals',
         '--otel_to_cloud',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin',
         '--compile=false',
         '--bundle=false',
         '--file_type',
@@ -3388,13 +4456,22 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'web-token',
+        '--auth_token',
+        'web-auth-token',
         '--reload_agents',
+        '--logo_text',
+        'ACME',
+        '--logo_image_url',
+        'https://example.com/logo.png',
+        '--url_prefix',
+        '/adk',
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.WARN);
-      expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-        'gs://web-evals',
-      );
+      expect(createEvalManagersCalls).toHaveBeenCalledWith({
+        evalStorageUri: 'gs://web-evals',
+        agentsDir: path.resolve('agents-web'),
+      });
       expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith({
         logLevel: LogLevel.WARN,
         agentsDir: path.resolve('agents-web'),
@@ -3403,6 +4480,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: true,
         allowOrigins: 'https://web.example.com',
         allowedHosts: ['proxy.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -3417,7 +4495,12 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'web-token',
+        authToken: 'web-auth-token',
         reloadAgents: true,
+        extraPlugins: ['@google/adk#LoggingPlugin'],
+        logoText: 'ACME',
+        logoImageUrl: 'https://example.com/logo.png',
+        urlPrefix: '/adk',
       });
     });
 
@@ -3429,11 +4512,15 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
+        'auth_token',
         'bundle',
         'compile',
+        'enable_dev_routes',
         'eval_storage_uri',
+        'extra_plugins',
         'file_type',
         'host',
         'log_level',
@@ -3442,6 +4529,7 @@ describe('CLI Entrypoint', () => {
         'port',
         'reload_agents',
         'session_service_uri',
+        'url_prefix',
         'verbose',
       ]);
 
@@ -3459,7 +4547,7 @@ describe('CLI Entrypoint', () => {
         getEvalSetResult: vi.fn(),
         listEvalSetResults: vi.fn(),
       };
-      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+      createEvalManagersOverride.current = async () => ({
         evalSetsManager,
         evalSetResultsManager,
       });
@@ -3473,6 +4561,8 @@ describe('CLI Entrypoint', () => {
         '9002',
         '--allow_origins',
         'https://api.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://api-bucket/public/',
         '--allowed_hosts',
         'gateway.example.com',
         '--verbose',
@@ -3487,6 +4577,8 @@ describe('CLI Entrypoint', () => {
         '--eval_storage_uri',
         'gs://api-evals',
         '--otel_to_cloud',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin',
         '--compile=false',
         '--bundle=false',
         '--file_type',
@@ -3494,13 +4586,19 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'api-token',
+        '--auth_token',
+        'api-auth-token',
+        '--enable_dev_routes',
         '--reload_agents',
+        '--url_prefix',
+        '/api-adk',
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.ERROR);
-      expect(createGcsEvalManagersFromUriMock).toHaveBeenCalledWith(
-        'gs://api-evals',
-      );
+      expect(createEvalManagersCalls).toHaveBeenCalledWith({
+        evalStorageUri: 'gs://api-evals',
+        agentsDir: path.resolve('agents-api'),
+      });
       expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith({
         logLevel: LogLevel.ERROR,
         agentsDir: path.resolve('agents-api'),
@@ -3509,6 +4607,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: false,
         allowOrigins: 'https://api.example.com',
         allowedHosts: ['gateway.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -3523,9 +4622,137 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'api-token',
+        authToken: 'api-auth-token',
+        enableDevRoutes: true,
         reloadAgents: true,
+        extraPlugins: ['@google/adk#LoggingPlugin'],
+        urlPrefix: '/api-adk',
       });
     });
+
+    it('parses kebab-case auth, url-prefix, and dev-route flags without consuming positional agents_dir', async () => {
+      await parse([
+        'api_server',
+        '--enable-dev-routes',
+        '--auth-token=kebab-api-token',
+        '--url-prefix',
+        '/api-prefix',
+        './my-api-agents',
+      ]);
+
+      expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentsDir: path.resolve('my-api-agents'),
+          serveDebugUI: false,
+          authToken: 'kebab-api-token',
+          enableDevRoutes: true,
+          urlPrefix: '/api-prefix',
+        }),
+      );
+
+      vi.mocked(AdkApiServer).mockClear();
+
+      await parse([
+        'web',
+        '--auth-token',
+        'kebab-web-token',
+        '--url-prefix',
+        '/web-prefix',
+        './my-web-agents',
+      ]);
+
+      expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentsDir: path.resolve('my-web-agents'),
+          serveDebugUI: true,
+          authToken: 'kebab-web-token',
+          urlPrefix: '/web-prefix',
+        }),
+      );
+    });
+
+    it.each(['web', 'api_server'])(
+      'forwards trimmed --allowed-file-uri-prefixes policy and omits fileUriPolicy when unset for %s',
+      async (commandName) => {
+        await parse([
+          commandName,
+          '--allowed-file-uri-prefixes',
+          ' gs://bucket-a/public/ , https://files.example.com/shared/ ',
+          './agents',
+        ]);
+
+        const firstCallOpts = vi.mocked(AdkApiServer).mock
+          .calls[0]?.[0] as ServerOptions;
+        expect(firstCallOpts.fileUriPolicy).toBeTypeOf('function');
+        expect(
+          firstCallOpts.fileUriPolicy?.('gs://bucket-a/public/doc.pdf'),
+        ).toBe(true);
+        expect(
+          firstCallOpts.fileUriPolicy?.(
+            'https://files.example.com/shared/img.png',
+          ),
+        ).toBe(true);
+        expect(
+          firstCallOpts.fileUriPolicy?.('gs://bucket-a/private/doc.pdf'),
+        ).toBe(false);
+
+        vi.mocked(AdkApiServer).mockClear();
+        vi.stubEnv(
+          ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+          'gs://env-bucket/public/',
+        );
+
+        await parse([commandName, './agents']);
+
+        const secondCallOpts = vi.mocked(AdkApiServer).mock
+          .calls[0]?.[0] as ServerOptions;
+        expect(Object.hasOwn(secondCallOpts, 'fileUriPolicy')).toBe(false);
+      },
+    );
+
+    it.each([
+      ['web', 'empty string', ''],
+      ['web', 'whitespace only', '   '],
+      ['web', 'trailing comma', 'gs://bucket-a/public/,'],
+      ['web', 'double comma', 'gs://bucket-a/public/,,gs://bucket-b/public/'],
+      ['web', 'dangerous scheme', 'file:///etc/passwd'],
+      ['api_server', 'empty string', ''],
+      ['api_server', 'whitespace only', '   '],
+      ['api_server', 'trailing comma', 'gs://bucket-a/public/,'],
+      [
+        'api_server',
+        'double comma',
+        'gs://bucket-a/public/,,gs://bucket-b/public/',
+      ],
+      ['api_server', 'dangerous scheme', 'file:///etc/passwd'],
+    ])(
+      'exits with code 1 when %s receives invalid --allowed_file_uri_prefixes (%s)',
+      async (commandName, _label, invalidValue) => {
+        const errorSpy = vi
+          .spyOn(AdkLogger.prototype, 'error')
+          .mockImplementation(() => {});
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw new Error('process.exit called');
+        });
+        try {
+          await expect(
+            parse([
+              commandName,
+              '--allowed_file_uri_prefixes',
+              invalidValue,
+              './agents',
+            ]),
+          ).rejects.toThrow('process.exit called');
+
+          expect(exitSpy).toHaveBeenCalledWith(1);
+          expect(AdkApiServer).not.toHaveBeenCalled();
+          expect(errorSpy).toHaveBeenCalled();
+        } finally {
+          exitSpy.mockRestore();
+          errorSpy.mockRestore();
+        }
+      },
+    );
 
     it('aligns registered options and forwarded parameters for deploy cloud_run', async () => {
       const deployCmd = program.commands.find((c) => c.name() === 'deploy');
@@ -3539,6 +4766,8 @@ describe('CLI Entrypoint', () => {
         'allow_origins',
         'app_name',
         'artifact_service_uri',
+        'auth_token',
+        'auth_token_secret',
         'bundle',
         'compile',
         'file_type',
@@ -3594,6 +4823,10 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'cr-token',
+        '--auth_token',
+        'cr-api-token',
+        '--auth_token_secret',
+        'cr-secret:1',
       ]);
 
       expect(vi.mocked(deployToCloudRun)).toHaveBeenCalledWith({
@@ -3620,6 +4853,8 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'cr-token',
+        authToken: 'cr-api-token',
+        authTokenSecret: 'cr-secret:1',
         extraGcloudArgs: [],
       });
     });
@@ -3635,6 +4870,7 @@ describe('CLI Entrypoint', () => {
       const expectedOptions = [
         'a2a',
         'adk_version',
+        'agent_engine_config_file',
         'agent_engine_id',
         'allow_origins',
         'artifact_service_uri',
@@ -3700,6 +4936,8 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--agent_engine_id',
         '98765',
+        '--agent_engine_config_file',
+        './agent_engine_config.json',
         '--min_instances',
         '2',
         '--max_instances',
@@ -3732,6 +4970,7 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         agentEngineId: '98765',
+        agentEngineConfigFile: './agent_engine_config.json',
         minInstances: 2,
         maxInstances: 6,
       });
@@ -3742,10 +4981,13 @@ describe('CLI Entrypoint', () => {
       const gkeCmd = deployCmd?.commands.find((c) => c.name() === 'gke');
       expect(getOptionAttributes(gkeCmd)).toEqual([
         'a2a',
+        'a2a_auth_token',
         'adk_version',
         'allow_origins',
         'app_name',
         'artifact_service_uri',
+        'auth_token',
+        'auth_token_secret_name',
         'bundle',
         'cluster_name',
         'compile',
@@ -3805,6 +5047,12 @@ describe('CLI Entrypoint', () => {
         '--file_type',
         'cjs',
         '--a2a',
+        '--a2a_auth_token',
+        'gke-a2a-token',
+        '--auth_token',
+        'gke-api-token',
+        '--auth_token_secret_name',
+        'gke-existing-secret',
       ]);
 
       expect(vi.mocked(deployToGke)).toHaveBeenCalledWith({
@@ -3832,7 +5080,691 @@ describe('CLI Entrypoint', () => {
           moduleType: 'cjs',
         },
         a2a: true,
+        a2aAuthToken: 'gke-a2a-token',
+        authToken: 'gke-api-token',
+        authTokenSecretName: 'gke-existing-secret',
       });
+    });
+
+    it('keeps evalCasesByEvalSetId null-prototype when an eval set has evalSetId __proto__', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-cli-eval-proto-'),
+      );
+      const agentDir = path.join(tempDir, 'evalApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, 'agent.js'),
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class EvalAgent extends BaseAgent {`,
+          `  constructor() { super({name: 'evalAgent'}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    yield createEvent({invocationId: ctx.invocationId, author: this.name, content: {role: 'model', parts: [{text: 'pong'}]}});`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new EvalAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+
+      const evalSetsManager = {
+        getEvalSet: vi.fn().mockResolvedValue({
+          evalSetId: '__proto__',
+          evalCases: [
+            {
+              evalId: 'case1',
+              conversation: [
+                {
+                  invocationId: 'inv-1',
+                  userContent: {role: 'user', parts: [{text: 'ping'}]},
+                  finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+                  creationTimestamp: 1,
+                },
+              ],
+            },
+          ],
+        }),
+        createEvalSet: vi.fn(),
+        listEvalSets: vi.fn(),
+        getEvalCase: vi.fn(),
+        addEvalCase: vi.fn(),
+        updateEvalCase: vi.fn(),
+        deleteEvalCase: vi.fn(),
+      };
+      const evalSetResultsManager = {
+        saveEvalSetResult: vi.fn(),
+        getEvalSetResult: vi.fn(),
+        listEvalSetResults: vi.fn(),
+      };
+      createEvalManagersOverride.current = async () => ({
+        evalSetsManager,
+        evalSetResultsManager,
+      });
+
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation(() => true);
+
+      try {
+        await parse([
+          'eval',
+          agentDir,
+          'protoSet',
+          '--eval_storage_uri',
+          'gs://eval-proto-bucket',
+        ]);
+
+        expect(process.exitCode).toBeUndefined();
+        expect(runEvalsCalls).toHaveBeenCalledTimes(1);
+        const passedMap = runEvalsCalls.mock.calls[0]?.[0];
+        expect(Object.getPrototypeOf(passedMap)).toBeNull();
+        expect(Object.hasOwn(passedMap, '__proto__')).toBe(true);
+      } finally {
+        stdoutSpy.mockRestore();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('aligns registered options for eval_set create and add_eval_case', () => {
+      const evalSetCmd = program.commands.find((c) => c.name() === 'eval_set');
+      expect(evalSetCmd?.aliases()).toContain('eval-set');
+
+      const createCmd = evalSetCmd?.commands.find((c) => c.name() === 'create');
+      expect(getOptionAttributes(createCmd)).toEqual([
+        'eval_storage_uri',
+        'log_level',
+        'verbose',
+      ]);
+
+      const addCaseCmd = evalSetCmd?.commands.find(
+        (c) => c.name() === 'add_eval_case',
+      );
+      expect(addCaseCmd?.aliases()).toContain('add-eval-case');
+      expect(getOptionAttributes(addCaseCmd)).toEqual([
+        'eval_storage_uri',
+        'log_level',
+        'scenarios_file',
+        'session_input_file',
+        'verbose',
+      ]);
+    });
+  });
+
+  describe('command: eval_set', () => {
+    let tempDir: string;
+    let agentDir: string;
+    let stdoutChunks: string[];
+    let stdoutSpy: ReturnType<typeof vi.spyOn>;
+
+    function writeJsonFixture(filename: string, payload: unknown): string {
+      const filePath = path.join(tempDir, filename);
+      fs.writeFileSync(filePath, JSON.stringify(payload), 'utf-8');
+      return filePath;
+    }
+
+    function readStoredEvalSet(evalSetId: string, baseDir = tempDir) {
+      return new LocalEvalSetsManager(baseDir).getEvalSet('testApp', evalSetId);
+    }
+
+    beforeEach(() => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-eval-set-'));
+      agentDir = path.join(tempDir, 'testApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+      stdoutChunks = [];
+      stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+      vi.stubEnv('ADK_EVAL_STORAGE_URI', undefined);
+    });
+
+    afterEach(() => {
+      stdoutSpy.mockRestore();
+      vi.unstubAllEnvs();
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    });
+
+    it('creates an empty eval set file via eval_set create and eval-set alias', async () => {
+      await parse(['eval_set', 'create', agentDir, 'testEvalSet']);
+      expect(process.exitCode).toBeUndefined();
+
+      const evalSetFile = path.join(agentDir, 'testEvalSet.evalset.json');
+      expect(fs.existsSync(evalSetFile)).toBe(true);
+      const parsed = readStoredEvalSet('testEvalSet');
+      expect(parsed?.evalSetId).toBe('testEvalSet');
+      expect(parsed?.evalCases).toEqual([]);
+      expect(stdoutChunks.join('')).toContain(
+        "Eval set 'testEvalSet' created for app 'testApp'.",
+      );
+
+      await parse(['eval-set', 'create', agentDir, 'aliasEvalSet']);
+      expect(process.exitCode).toBeUndefined();
+      expect(
+        fs.existsSync(path.join(agentDir, 'aliasEvalSet.evalset.json')),
+      ).toBe(true);
+    });
+
+    it('forwards --eval_storage_uri from eval_set create to getEvalSetsManager', async () => {
+      const gcsEvalSetsManager = {
+        getEvalSet: vi.fn(),
+        createEvalSet: vi.fn().mockResolvedValue({
+          evalSetId: 'remoteSet',
+          evalCases: [],
+        }),
+        listEvalSets: vi.fn(),
+        getEvalCase: vi.fn(),
+        addEvalCase: vi.fn(),
+        updateEvalCase: vi.fn(),
+        deleteEvalCase: vi.fn(),
+      };
+      getEvalSetsManagerOverride.current = vi
+        .fn()
+        .mockResolvedValueOnce(gcsEvalSetsManager);
+
+      await parse([
+        'eval_set',
+        'create',
+        agentDir,
+        'remoteSet',
+        '--eval_storage_uri',
+        'gs://cli-eval-bucket',
+      ]);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(getEvalSetsManagerCalls).toHaveBeenCalledWith({
+        evalStorageUri: 'gs://cli-eval-bucket',
+        agentsDir: tempDir,
+      });
+      expect(gcsEvalSetsManager.createEvalSet).toHaveBeenCalledWith(
+        'testApp',
+        'remoteSet',
+      );
+    });
+
+    it('sets exitCode 1 when agent_module_file_path is missing, is a file, or eval set already exists', async () => {
+      await parse([
+        'eval_set',
+        'create',
+        path.join(tempDir, 'missingDir'),
+        'testEvalSet',
+      ]);
+      expect(process.exitCode).toBe(1);
+
+      process.exitCode = undefined;
+      const filePath = path.join(tempDir, 'notADir.ts');
+      fs.writeFileSync(filePath, 'export const x = 1;', 'utf-8');
+      await parse(['eval_set', 'create', filePath, 'testEvalSet']);
+      expect(process.exitCode).toBe(1);
+
+      process.exitCode = undefined;
+      await parse(['eval_set', 'create', agentDir, 'dupEvalSet']);
+      expect(process.exitCode).toBeUndefined();
+
+      await parse(['eval_set', 'create', agentDir, 'dupEvalSet']);
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('adds a scenario-based eval case with sessionInput via add_eval_case and kebab-case flags', async () => {
+      const scenariosFile = writeJsonFixture('scenarios.json', {
+        scenarios: [{starting_prompt: 'hello', conversation_plan: 'world'}],
+      });
+      const sessionFile = writeJsonFixture('session.json', {
+        app_name: 'testApp',
+        user_id: 'testUser',
+        state: {locale: 'en-US'},
+      });
+
+      await parse(['eval_set', 'create', agentDir, 'scenarioSet']);
+      await parse([
+        'eval-set',
+        'add-eval-case',
+        agentDir,
+        'scenarioSet',
+        '--scenarios-file',
+        scenariosFile,
+        '--session-input-file',
+        sessionFile,
+      ]);
+
+      expect(process.exitCode).toBeUndefined();
+      const rawJson = fs.readFileSync(
+        path.join(agentDir, 'scenarioSet.evalset.json'),
+        'utf-8',
+      );
+      expect(rawJson).not.toContain('"conversation"');
+      const evalSetData = readStoredEvalSet('scenarioSet');
+      expect(evalSetData?.evalCases).toHaveLength(1);
+      const evalCase = evalSetData?.evalCases[0];
+      expect(evalCase?.evalId).toBe('0a1a5048');
+      expect('conversation' in (evalCase ?? {})).toBe(false);
+      expect(evalCase?.conversationScenario).toEqual({
+        startingPrompt: 'hello',
+        conversationPlan: 'world',
+      });
+      expect(evalCase?.sessionInput).toEqual({
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {locale: 'en-US'},
+      });
+    });
+
+    it('skips adding duplicate scenario eval cases when invoked twice', async () => {
+      const scenariosFile = writeJsonFixture('scenariosDup.json', {
+        scenarios: [{startingPrompt: 'hello', conversationPlan: 'world'}],
+      });
+      const sessionFile = writeJsonFixture('sessionDup.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      await parse(['eval_set', 'create', agentDir, 'dupCaseSet']);
+      await parse([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'dupCaseSet',
+        '--scenarios_file',
+        scenariosFile,
+        '--session_input_file',
+        sessionFile,
+      ]);
+      const firstRead = readStoredEvalSet('dupCaseSet');
+
+      await parse([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'dupCaseSet',
+        '--scenarios_file',
+        scenariosFile,
+        '--session_input_file',
+        sessionFile,
+      ]);
+      const secondRead = readStoredEvalSet('dupCaseSet');
+
+      expect(firstRead?.evalCases).toHaveLength(1);
+      expect(secondRead?.evalCases).toHaveLength(1);
+      expect(stdoutChunks.join('')).toContain('skipped adding.');
+    });
+
+    it('requires --session_input_file both via Commander and direct addEvalCase call', async () => {
+      const scenariosFile = writeJsonFixture('scenariosNoSession.json', {
+        scenarios: [{startingPrompt: 'hello', conversationPlan: 'world'}],
+      });
+
+      const {stderr, error} = await parseWithCapturedErrors([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'missingSessionSet',
+        '--scenarios_file',
+        scenariosFile,
+      ]);
+      expect(error).toBeInstanceOf(CommanderError);
+      expect(stderr).toContain('--session-input-file');
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'missingSessionSet',
+          scenariosFile,
+        }),
+      ).rejects.toThrow(
+        new InputValidationError('--session_input_file is required.'),
+      );
+    });
+
+    it('loads ADK_EVAL_STORAGE_URI from agent .env for create and add_eval_case', async () => {
+      const storageDir = path.join(tempDir, 'env-storage');
+      const otherCwd = path.join(tempDir, 'unrelated-cwd');
+      fs.mkdirSync(otherCwd, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, '.env'),
+        `ADK_EVAL_STORAGE_URI=${pathToFileURL(storageDir).href}\n`,
+        'utf-8',
+      );
+
+      const scenariosFile = writeJsonFixture('envScenarios.json', {
+        scenarios: [{startingPrompt: 'hello', conversationPlan: 'world'}],
+      });
+      const sessionFile = writeJsonFixture('envSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      const originalCwd = process.cwd();
+      try {
+        process.chdir(otherCwd);
+        await parse(['eval_set', 'create', agentDir, 'envEvalSet']);
+        expect(process.exitCode).toBeUndefined();
+
+        await parse([
+          'eval_set',
+          'add_eval_case',
+          agentDir,
+          'envEvalSet',
+          '--scenarios_file',
+          scenariosFile,
+          '--session_input_file',
+          sessionFile,
+        ]);
+        expect(process.exitCode).toBeUndefined();
+      } finally {
+        process.chdir(originalCwd);
+      }
+
+      const storedSetPath = path.join(
+        storageDir,
+        'testApp',
+        'envEvalSet.evalset.json',
+      );
+      expect(fs.existsSync(storedSetPath)).toBe(true);
+      expect(
+        fs.existsSync(path.join(agentDir, 'envEvalSet.evalset.json')),
+      ).toBe(false);
+      expect(
+        readStoredEvalSet('envEvalSet', storageDir)?.evalCases,
+      ).toHaveLength(1);
+    });
+
+    it('validates evalSetId existence and format even when scenariosFile has no scenarios', async () => {
+      const emptyScenariosFile = writeJsonFixture('emptyScenarios.json', {
+        scenarios: [],
+      });
+      const sessionFile = writeJsonFixture('emptySession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'nonexistentSet',
+          scenariosFile: emptyScenariosFile,
+          sessionInputFile: sessionFile,
+        }),
+      ).rejects.toThrow(NotFoundError);
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'bad-eval-set',
+          scenariosFile: emptyScenariosFile,
+          sessionInputFile: sessionFile,
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      await parse([
+        'eval_set',
+        'add_eval_case',
+        agentDir,
+        'nonexistentSet',
+        '--scenarios_file',
+        emptyScenariosFile,
+        '--session_input_file',
+        sessionFile,
+      ]);
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('rejects empty or whitespace-only paths in createEvalSet and addEvalCase instead of resolving cwd', async () => {
+      const workDir = path.join(tempDir, 'empty-path-cwd');
+      fs.mkdirSync(workDir, {recursive: true});
+      const scenariosFile = writeJsonFixture('emptyPathScenarios.json', {
+        scenarios: [],
+      });
+      const sessionFile = writeJsonFixture('emptyPathSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      const originalCwd = process.cwd();
+      process.chdir(workDir);
+      try {
+        await expect(
+          createEvalSet({agentModuleFilePath: '', evalSetId: 'cwdSet'}),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          createEvalSet({agentModuleFilePath: '   ', evalSetId: 'cwdSet'}),
+        ).rejects.toThrow(InputValidationError);
+
+        await parse(['eval_set', 'create', '', 'cwdSet']);
+        expect(process.exitCode).toBe(1);
+        expect(fs.existsSync(path.join(workDir, 'cwdSet.evalset.json'))).toBe(
+          false,
+        );
+        expect(
+          fs.existsSync(
+            path.join(tempDir, 'empty-path-cwd', 'cwdSet.evalset.json'),
+          ),
+        ).toBe(false);
+
+        await expect(
+          addEvalCase({
+            agentModuleFilePath: '',
+            evalSetId: 'cwdSet',
+            scenariosFile,
+            sessionInputFile: sessionFile,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          addEvalCase({
+            agentModuleFilePath: agentDir,
+            evalSetId: 'cwdSet',
+            scenariosFile: '   ',
+            sessionInputFile: sessionFile,
+          }),
+        ).rejects.toThrow(InputValidationError);
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+
+    it('computes cross-CLI canonical ASCII-escaped scenario evalIds', async () => {
+      const scenariosFile = writeJsonFixture('canonicalScenarios.json', {
+        scenarios: [
+          {
+            startingPrompt: 'I need help with my order.',
+            conversationPlan: 'Ask for order status.',
+          },
+          {
+            startingPrompt: 'caf\u00e9 \u{1f600} \u007f \u0080 \u2028 \u2029',
+            conversationPlan: 'line1\nline2\t"q"\\b\x08\x0c\r\x00\x1f',
+          },
+        ],
+      });
+      const sessionFile = writeJsonFixture('canonicalSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+
+      await createEvalSet({
+        agentModuleFilePath: agentDir,
+        evalSetId: 'canonicalSet',
+      });
+      await addEvalCase({
+        agentModuleFilePath: agentDir,
+        evalSetId: 'canonicalSet',
+        scenariosFile,
+        sessionInputFile: sessionFile,
+      });
+
+      const evalSetData = readStoredEvalSet('canonicalSet');
+      expect(evalSetData?.evalCases.map((c) => c.evalId)).toEqual([
+        '92ec0f26',
+        'cac2cf03',
+      ]);
+    });
+
+    it('validates local scenarios and session JSON before calling getEvalSetsManager or creating storage dirs', async () => {
+      const nonExistentStoreDir = path.join(tempDir, 'uncreated-eval-store');
+      const storeUri = pathToFileURL(nonExistentStoreDir).href;
+
+      const validScenariosFile = writeJsonFixture('validScenarios.json', {
+        scenarios: [],
+      });
+      const badSessionFile = path.join(tempDir, 'badSession.json');
+      fs.writeFileSync(badSessionFile, '{not-valid-json', 'utf-8');
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'anySet',
+          scenariosFile: validScenariosFile,
+          sessionInputFile: badSessionFile,
+          evalStorageUri: storeUri,
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(getEvalSetsManagerCalls).not.toHaveBeenCalled();
+      expect(fs.existsSync(nonExistentStoreDir)).toBe(false);
+
+      const validSessionFile = writeJsonFixture('validSession.json', {
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {},
+      });
+      const badScenariosFile = path.join(tempDir, 'badScenarios.json');
+      fs.writeFileSync(badScenariosFile, '{not-valid-json', 'utf-8');
+
+      await expect(
+        addEvalCase({
+          agentModuleFilePath: agentDir,
+          evalSetId: 'anySet',
+          scenariosFile: badScenariosFile,
+          sessionInputFile: validSessionFile,
+          evalStorageUri: storeUri,
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(getEvalSetsManagerCalls).not.toHaveBeenCalled();
+      expect(fs.existsSync(nonExistentStoreDir)).toBe(false);
+    });
+  });
+
+  describe('custom ServiceRegistry wiring across CLI commands', () => {
+    afterEach(() => {
+      Reflect.deleteProperty(
+        globalThis,
+        Symbol.for('google.adk.globalServiceRegistry'),
+      );
+    });
+
+    it('routes web, api_server, and run through custom ServiceRegistry schemes', async () => {
+      const customSession = new InMemorySessionService();
+      const customArtifact = new InMemoryArtifactService();
+      const customMemory = new InMemoryMemoryService();
+      const sessionSpy = vi.fn(() => customSession);
+      const artifactSpy = vi.fn(() => customArtifact);
+      const memorySpy = vi.fn(() => customMemory);
+
+      const registry = getServiceRegistry();
+      registry.registerSessionService('custom-cli-sess', sessionSpy);
+      registry.registerArtifactService('custom-cli-art', artifactSpy);
+      registry.registerMemoryService('custom-cli-mem', memorySpy);
+
+      await parse([
+        'web',
+        './agents-dir',
+        '--session_service_uri',
+        'custom-cli-sess://host/db',
+        '--artifact_service_uri',
+        'custom-cli-art://bucket',
+        '--memory_service_uri',
+        'custom-cli-mem://corpus',
+      ]);
+
+      expect(sessionSpy).toHaveBeenCalledWith('custom-cli-sess://host/db', {
+        agentsDir: path.resolve('./agents-dir'),
+      });
+      expect(artifactSpy).toHaveBeenCalledWith('custom-cli-art://bucket', {
+        agentsDir: path.resolve('./agents-dir'),
+      });
+      expect(memorySpy).toHaveBeenCalledWith('custom-cli-mem://corpus', {
+        agentsDir: path.resolve('./agents-dir'),
+      });
+      const webServerArgs = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(webServerArgs?.sessionService).toBe(customSession);
+      expect(webServerArgs?.artifactService).toBe(customArtifact);
+      expect(webServerArgs?.memoryService).toBe(customMemory);
+
+      sessionSpy.mockClear();
+      artifactSpy.mockClear();
+      memorySpy.mockClear();
+
+      await parse([
+        'api_server',
+        './api-agents-dir',
+        '--session_service_uri',
+        'custom-cli-sess://host/db2',
+        '--artifact_service_uri',
+        'custom-cli-art://bucket2',
+        '--memory_service_uri',
+        'custom-cli-mem://corpus2',
+      ]);
+
+      const apiServerArgs = vi.mocked(AdkApiServer).mock.calls[1]?.[0];
+      expect(apiServerArgs?.sessionService).toBe(customSession);
+      expect(apiServerArgs?.artifactService).toBe(customArtifact);
+      expect(apiServerArgs?.memoryService).toBe(customMemory);
+
+      sessionSpy.mockClear();
+      artifactSpy.mockClear();
+      memorySpy.mockClear();
+
+      await parse([
+        'run',
+        'agents/myAgent.ts',
+        '--session_service_uri',
+        'custom-cli-sess://host/run',
+        '--artifact_service_uri',
+        'custom-cli-art://run',
+        '--memory_service_uri',
+        'custom-cli-mem://run',
+      ]);
+
+      expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionService: customSession,
+          artifactService: customArtifact,
+          memoryService: customMemory,
+        }),
+      );
+    });
+
+    it('surfaces InputValidationError for malformed gs:// artifact_service_uri on run', async () => {
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation(() => {});
+
+      try {
+        process.exitCode = undefined;
+        await parse([
+          'run',
+          'agents/myAgent.ts',
+          '--artifact_service_uri',
+          'gs://my bucket',
+        ]);
+
+        expect(process.exitCode).toBe(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Error running agent:',
+          expect.stringContaining('GCS bucket name'),
+        );
+      } finally {
+        process.exitCode = undefined;
+        errorSpy.mockRestore();
+      }
     });
   });
 });
@@ -3859,7 +5791,13 @@ describe('usage errors', () => {
       command.exitOverride();
     };
     capture(program);
-    program.commands.forEach(capture);
+    const captureSubcommands = (cmd: Command) => {
+      for (const sub of cmd.commands) {
+        capture(sub);
+        captureSubcommands(sub);
+      }
+    };
+    captureSubcommands(program);
 
     let error: CommanderError | undefined;
     try {
@@ -3915,6 +5853,422 @@ describe('usage errors', () => {
     expect(stderr).toContain('unknown option');
     expect(stderr).toContain('Usage: ADK CLI run');
   });
+
+  it('rejects an invalid --mode value on conformance test', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-conformance-invalid-mode-'),
+    );
+    try {
+      const {stderr, error} = await runWithUsageError([
+        'conformance',
+        'test',
+        tempDir,
+        '--mode',
+        'fast',
+      ]);
+
+      expect(error?.exitCode).toBe(1);
+      expect(stderr).toContain("Invalid conformance test mode 'fast'");
+      expect(conformanceTestCalls).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    }
+  });
+
+  it('rejects an invalid --streaming-mode value on conformance test', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-conformance-invalid-stream-'),
+    );
+    try {
+      const {stderr, error} = await runWithUsageError([
+        'conformance',
+        'test',
+        tempDir,
+        '--streaming-mode',
+        'eventstream',
+      ]);
+
+      expect(error?.exitCode).toBe(1);
+      expect(stderr).toContain("Unknown streaming mode 'eventstream'");
+      expect(conformanceTestCalls).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    }
+  });
+
+  it('rejects missing streaming mode argument on conformance record', async () => {
+    const {stderr, error} = await runWithUsageError(['conformance', 'record']);
+
+    expect(error?.exitCode).toBe(1);
+    expect(error?.code).toBe('commander.missingArgument');
+    expect(stderr).toContain(
+      "missing required argument 'paths_and_streaming_mode'",
+    );
+    expect(conformanceRecordCalls).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['web --allow_unauthenticated_api', ['web', '--allow_unauthenticated_api']],
+    ['web --allow-unauthenticated-api', ['web', '--allow-unauthenticated-api']],
+    [
+      'api_server --allow_unauthenticated_api',
+      ['api_server', '--allow_unauthenticated_api'],
+    ],
+    [
+      'api_server --allow-unauthenticated-api',
+      ['api_server', '--allow-unauthenticated-api'],
+    ],
+    [
+      'deploy cloud_run --allow_unauthenticated_api',
+      ['deploy', 'cloud_run', '--allow_unauthenticated_api'],
+    ],
+    [
+      'deploy cloud_run --allow-unauthenticated-api',
+      ['deploy', 'cloud_run', '--allow-unauthenticated-api'],
+    ],
+    [
+      'deploy gke --allow_unauthenticated_api',
+      ['deploy', 'gke', '--allow_unauthenticated_api'],
+    ],
+    [
+      'deploy gke --allow-unauthenticated-api',
+      ['deploy', 'gke', '--allow-unauthenticated-api'],
+    ],
+  ])('rejects removed flag on %s', async (_label, args) => {
+    const {stderr, error} = await runWithUsageError(args);
+
+    expect(error?.exitCode).toBe(1);
+    expect(error?.code).toBe('commander.unknownOption');
+    expect(stderr).toContain('unknown option');
+  });
+
+  it('redacts unknown-option values containing quotes or newlines in stderr', async () => {
+    const {stderr, error} = await runWithUsageError([
+      'web',
+      "--unknown-flag=raw'secret\nMORE=1",
+    ]);
+
+    expect(error?.code).toBe('commander.unknownOption');
+    expect(stderr).toContain("error: unknown option '--unknown-flag=<value>'");
+    expect(stderr).not.toContain('secret');
+    expect(stderr).not.toContain('MORE=1');
+  });
+});
+
+describe('command: conformance', () => {
+  let program: ReturnType<typeof createProgram>;
+  let tempDir: string;
+  let originalExitCode: typeof process.exitCode;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    conformanceRecordOverride.current = async () => {};
+    conformanceTestOverride.current = async () => {};
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+    program = createProgram();
+    program.exitOverride();
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-conformance-'));
+  });
+
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+    fs.rmSync(tempDir, {recursive: true, force: true});
+    vi.restoreAllMocks();
+  });
+
+  const parse = async (args: string[]) => {
+    await program.parseAsync(['node', 'cli_entrypoint.js', ...args]);
+  };
+
+  it('defaults conformance record paths to ./tests when no path is given', async () => {
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      await parse(['conformance', 'record', 'sse']);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(conformanceRecordCalls).toHaveBeenCalledWith({
+        paths: [path.join(fs.realpathSync(tempDir), 'tests')],
+        streamingMode: StreamingMode.SSE,
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  it.each([
+    {input: 'none', expected: StreamingMode.NONE},
+    {input: 'sse', expected: StreamingMode.SSE},
+    {input: 'BIDI', expected: StreamingMode.BIDI},
+    {input: 'NoNe', expected: StreamingMode.NONE},
+  ])(
+    'parses conformance record streaming mode $input case-insensitively to $expected',
+    async ({input, expected}) => {
+      const casesDir = path.join(tempDir, 'cases');
+      fs.mkdirSync(casesDir);
+
+      await parse(['conformance', 'record', casesDir, input]);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(conformanceRecordCalls).toHaveBeenCalledWith({
+        paths: [path.resolve(casesDir)],
+        streamingMode: expected,
+      });
+    },
+  );
+
+  it('forwards multiple directories to runConformanceRecord', async () => {
+    const dirOne = path.join(tempDir, 'suiteOne');
+    const dirTwo = path.join(tempDir, 'suiteTwo');
+    fs.mkdirSync(dirOne);
+    fs.mkdirSync(dirTwo);
+
+    await parse(['conformance', 'record', dirOne, dirTwo, 'none']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(conformanceRecordCalls).toHaveBeenCalledWith({
+      paths: [path.resolve(dirOne), path.resolve(dirTwo)],
+      streamingMode: StreamingMode.NONE,
+    });
+  });
+
+  it('rejects invalid streaming mode, missing directory, and regular files on conformance record', async () => {
+    const errorSpy = vi
+      .spyOn(AdkLogger.prototype, 'error')
+      .mockImplementation(() => {});
+    const casesDir = path.join(tempDir, 'cases');
+    const regularFile = path.join(tempDir, 'notADir.yaml');
+    fs.mkdirSync(casesDir);
+    fs.writeFileSync(regularFile, 'name: sample\n');
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'record', casesDir, 'invalidMode']);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse([
+      'conformance',
+      'record',
+      path.join(tempDir, 'missing'),
+      'sse',
+    ]);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'record', regularFile, 'sse']);
+    expect(process.exitCode).toBe(1);
+
+    expect(conformanceRecordCalls).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('aligns registered options and documented defaults on conformance test', async () => {
+    const conformanceCmd = program.commands.find(
+      (c) => c.name() === 'conformance',
+    );
+    const testCmd = conformanceCmd?.commands.find((c) => c.name() === 'test');
+    expect(
+      (testCmd?.options.map((opt) => opt.attributeName()) ?? []).sort(),
+    ).toEqual(['generate_report', 'mode', 'report_dir', 'streaming_mode']);
+    expect(testCmd?.options.map((opt) => opt.flags)).toEqual([
+      '--mode <mode>',
+      '--generate-report, --generate_report',
+      '--report-dir, --report_dir <string>',
+      '--streaming-mode, --streaming_mode <string>',
+    ]);
+
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      await parse(['conformance', 'test']);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(conformanceTestCalls).toHaveBeenCalledWith({
+        testPaths: [path.join(fs.realpathSync(tempDir), 'tests')],
+        mode: 'replay',
+        generateReport: false,
+        reportDir: undefined,
+        streamingMode: undefined,
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  it('forwards mode, report options, streaming mode, and multiple directories to runConformanceTest', async () => {
+    const firstDir = path.join(tempDir, 'casesOne');
+    const secondDir = path.join(tempDir, 'casesTwo');
+    const reportDir = path.join(tempDir, 'reports');
+    fs.mkdirSync(firstDir);
+    fs.mkdirSync(secondDir);
+
+    await parse([
+      'conformance',
+      'test',
+      firstDir,
+      secondDir,
+      '--mode',
+      'REPLAY',
+      '--generate_report',
+      '--report_dir',
+      reportDir,
+      '--streaming-mode',
+      'sse',
+    ]);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(conformanceTestCalls).toHaveBeenCalledWith({
+      testPaths: [path.resolve(firstDir), path.resolve(secondDir)],
+      mode: 'replay',
+      generateReport: true,
+      reportDir: path.resolve(reportDir),
+      streamingMode: StreamingMode.SSE,
+    });
+
+    conformanceTestCalls.mockClear();
+    await parse([
+      'conformance',
+      'test',
+      '--generate_report',
+      firstDir,
+      '--mode',
+      'live',
+      '--streaming_mode',
+      'bidi',
+    ]);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(conformanceTestCalls).toHaveBeenCalledWith({
+      testPaths: [path.resolve(firstDir)],
+      mode: 'live',
+      generateReport: true,
+      reportDir: undefined,
+      streamingMode: StreamingMode.BIDI,
+    });
+  });
+
+  it('rejects missing directories, regular files, and file report dirs on conformance test', async () => {
+    const errorSpy = vi
+      .spyOn(AdkLogger.prototype, 'error')
+      .mockImplementation(() => {});
+    const casesDir = path.join(tempDir, 'cases');
+    const regularFile = path.join(tempDir, 'spec.yaml');
+    fs.mkdirSync(casesDir);
+    fs.writeFileSync(regularFile, 'agent: test\n');
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'test', path.join(tempDir, 'missing')]);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'test', regularFile]);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'test', casesDir, '--report_dir', regularFile]);
+    expect(process.exitCode).toBe(1);
+
+    expect(conformanceTestCalls).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('executes real conformance runners on an empty directory and rejects report generation', async () => {
+    conformanceRecordOverride.current = undefined;
+    conformanceTestOverride.current = undefined;
+
+    await expect(
+      runConformanceRecord({
+        paths: [tempDir],
+        streamingMode: StreamingMode.SSE,
+      }),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      runConformanceTest({
+        testPaths: [tempDir],
+        mode: 'replay',
+        streamingMode: StreamingMode.NONE,
+      }),
+    ).rejects.toThrow('No test cases were found for streaming mode none');
+
+    await expect(
+      runConformanceTest({
+        testPaths: [tempDir],
+        mode: 'replay',
+        generateReport: true,
+      }),
+    ).rejects.toThrow(
+      'Conformance markdown report generation is not implemented yet.',
+    );
+  });
+
+  it('preserves adk integration conformance command', async () => {
+    await parse([
+      'integration',
+      'conformance',
+      '--agents_dir',
+      tempDir,
+      '--tests_dir',
+      tempDir,
+    ]);
+
+    expect(runIntegrationTests).toHaveBeenCalledWith({
+      agentsDir: tempDir,
+      testsDir: tempDir,
+      forceRunAll: false,
+    });
+  });
+
+  it('hides conformance from top-level help while keeping WIP descriptions on conformance --help', () => {
+    const conformanceCmd = program.commands.find(
+      (c) => c.name() === 'conformance',
+    );
+    const recordCmd = conformanceCmd?.commands.find(
+      (c) => c.name() === 'record',
+    );
+    const testCmd = conformanceCmd?.commands.find((c) => c.name() === 'test');
+
+    expect(
+      program
+        .createHelp()
+        .visibleCommands(program)
+        .some((c) => c.name() === 'conformance'),
+    ).toBe(false);
+    expect(program.helpInformation()).not.toMatch(/^\s+conformance\b/m);
+    expect(conformanceCmd?.description()).toContain('Work in progress');
+    expect(recordCmd?.usage()).toContain('<paths_and_streaming_mode...>');
+    expect(recordCmd?.description()).toContain('Work in progress');
+    expect(recordCmd?.description()).toContain('adk integration conformance');
+    expect(testCmd?.description()).toContain('Work in progress');
+    expect(testCmd?.description()).toContain('adk integration conformance');
+    expect(conformanceCmd?.description()).not.toContain('not yet implemented');
+    expect(recordCmd?.description()).not.toContain('not yet implemented');
+    expect(testCmd?.description()).not.toContain('not yet implemented');
+  });
+
+  it('documents --extra_plugins conformance plugin specifiers on conformance help', () => {
+    const conformanceCmd = program.commands.find(
+      (c) => c.name() === 'conformance',
+    );
+    const recordCmd = conformanceCmd?.commands.find(
+      (c) => c.name() === 'record',
+    );
+    const testCmd = conformanceCmd?.commands.find((c) => c.name() === 'test');
+
+    expect(conformanceCmd?.description()).toContain(
+      '--extra_plugins @google/adk-devtools#RecordingsPlugin',
+    );
+    expect(conformanceCmd?.description()).toContain(
+      '@google/adk-devtools#ReplayPlugin',
+    );
+    expect(recordCmd?.description()).toContain(
+      '--extra_plugins @google/adk-devtools#RecordingsPlugin',
+    );
+    expect(testCmd?.description()).toContain(
+      '--extra_plugins @google/adk-devtools#ReplayPlugin',
+    );
+  });
 });
 
 describe('adkServicesOptions', () => {
@@ -3935,12 +6289,30 @@ describe('adkServicesOptions', () => {
   });
 });
 
+describe('evalOptions', () => {
+  it('attaches eval_storage_uri, verbose, and log_level options to a command', () => {
+    const cmd = new Command('test');
+    evalOptions(cmd);
+
+    const optionFlags = cmd.options.map((opt) => opt.flags);
+    expect(optionFlags).toContain(
+      '--eval-storage-uri, --eval_storage_uri <string>',
+    );
+    expect(optionFlags).toContain('-v, --verbose');
+    expect(optionFlags).toContain('--log-level, --log_level <string>');
+  });
+});
+
 describe('getMemoryServiceFromOptions', () => {
   beforeEach(() => {
     vertexAiMemoryBankServiceOptions.mockClear();
   });
 
   afterEach(() => {
+    Reflect.deleteProperty(
+      globalThis,
+      Symbol.for('google.adk.globalServiceRegistry'),
+    );
     vi.unstubAllEnvs();
   });
 
@@ -4080,6 +6452,19 @@ describe('getMemoryServiceFromOptions', () => {
       'Unsupported memory service URI: unsupported://host/db?access_token=***',
     );
   });
+
+  it('resolves custom memory schemes registered on getServiceRegistry()', () => {
+    const customMemory = new InMemoryMemoryService();
+    getServiceRegistry().registerMemoryService(
+      'custom-opt-mem',
+      () => customMemory,
+    );
+    expect(
+      getMemoryServiceFromOptions({
+        memoryServiceUri: 'custom-opt-mem://store',
+      }),
+    ).toBe(customMemory);
+  });
 });
 
 describe('getSessionServiceFromOptions', () => {
@@ -4089,6 +6474,10 @@ describe('getSessionServiceFromOptions', () => {
   });
 
   afterEach(() => {
+    Reflect.deleteProperty(
+      globalThis,
+      Symbol.for('google.adk.globalServiceRegistry'),
+    );
     vi.unstubAllEnvs();
   });
 
@@ -4230,5 +6619,54 @@ describe('getSessionServiceFromOptions', () => {
         event: createEvent({timestamp: Date.now() + 20}),
       }),
     ).resolves.toBeDefined();
+  });
+
+  it('resolves custom session schemes registered on getServiceRegistry()', () => {
+    const customSession = new InMemorySessionService();
+    getServiceRegistry().registerSessionService(
+      'custom-opt-sess',
+      () => customSession,
+    );
+    expect(
+      getSessionServiceFromOptions({
+        sessionServiceUri: 'custom-opt-sess://store',
+      }),
+    ).toBe(customSession);
+  });
+});
+
+describe('ADK_DISABLE_LOAD_DOTENV top-level dotenv loading', () => {
+  it('skips top-level dotenv loading when ADK_DISABLE_LOAD_DOTENV is enabled and loads when unset', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-cli-top-dotenv-'),
+    );
+    fs.writeFileSync(
+      path.join(tempDir, '.env'),
+      'ADK_CLI_TOP_LEVEL_DOTENV_TEST=loaded\n',
+      'utf-8',
+    );
+    const originalCwd = process.cwd();
+
+    try {
+      process.chdir(tempDir);
+
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, '1');
+      vi.stubEnv('ADK_CLI_TOP_LEVEL_DOTENV_TEST', undefined);
+      vi.resetModules();
+      await import('../../src/cli/cli.js');
+      expect(process.env['ADK_CLI_TOP_LEVEL_DOTENV_TEST']).toBeUndefined();
+
+      vi.stubEnv(ADK_DISABLE_LOAD_DOTENV_ENV_VAR, undefined);
+      vi.stubEnv('ADK_CLI_TOP_LEVEL_DOTENV_TEST', undefined);
+      vi.resetModules();
+      await import('../../src/cli/cli.js');
+      expect(process.env['ADK_CLI_TOP_LEVEL_DOTENV_TEST']).toBe('loaded');
+    } finally {
+      process.chdir(originalCwd);
+      delete process.env['ADK_CLI_TOP_LEVEL_DOTENV_TEST'];
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    }
   });
 });

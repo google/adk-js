@@ -26,11 +26,24 @@ import {BaseAgent, BaseAgentConfig} from '../agents/base_agent.js';
 import {InvocationContext} from '../agents/invocation_context.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {QUOTED_CONTENT_ELIDED} from '../utils/fencing_utils.js';
 import {fetchWithTimeout} from '../utils/fetch_utils.js';
+import {
+  type FileUriPolicy,
+  resolveFileUriPolicy,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
-import {MessageRole} from './a2a_event.js';
+import {
+  getEventMetadata,
+  isTask,
+  isTaskArtifactUpdateEvent,
+  isTaskStatusUpdateEvent,
+  MessageRole,
+  TaskState,
+} from './a2a_event.js';
 import {A2ARemoteAgentRunProcessor} from './a2a_remote_agent_run_processor.js';
 import {
   getUserFunctionCallAt,
@@ -39,12 +52,21 @@ import {
   toMissingRemoteSessionParts,
 } from './a2a_remote_agent_utils.js';
 import {resolveAgentCard, ResolveAgentCardOptions} from './agent_card.js';
-import {toAdkEvent} from './event_converter_utils.js';
+import {
+  enforceFileUriPolicyOnAdkEvent,
+  toAdkEvent,
+} from './event_converter_utils.js';
 import {buildA2ARequestLog, buildA2AResponseLog} from './log_utils.js';
 import {
   A2A_METADATA_KEY_PREFIX,
+  A2AMetadataKeys,
+  AdkMetadataKeys,
   getA2ASessionMetadata,
 } from './metadata_converter_utils.js';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+} from './part_converter_utils.js';
 
 export {AGENT_CARD_PATH};
 
@@ -150,6 +172,26 @@ export interface RemoteA2AAgentConfig extends BaseAgentConfig {
    * configured, so the timeout does not apply to its message requests.
    */
   timeoutMs?: number;
+  /**
+   * Optional custom converter from a GenAI `Part` to one or more A2A `Part`
+   * values for outgoing requests.
+   */
+  genAIPartConverter?: GenAIPartToA2APartConverter;
+  /**
+   * Optional custom converter from an A2A `Part` to one or more GenAI `Part`
+   * values for incoming responses.
+   */
+  a2aPartConverter?: A2APartToGenAIPartConverter;
+  /**
+   * Policy deciding whether peer-supplied `fileData.fileUri` references on
+   * incoming A2A responses may reach event content passed to models and tools.
+   * Also filters parts produced by a custom
+   * {@link RemoteA2AAgentConfig.a2aPartConverter}, replacing disallowed URIs
+   * with `{text: '[Blocked file URI]'}` unless allowed by this policy. Raw
+   * peer response metadata under `event.customMetadata` is kept unchanged.
+   * Defaults to `denyAllFileUris`.
+   */
+  fileUriPolicy?: FileUriPolicy;
 }
 
 /** Default of {@link RemoteA2AAgentConfig.timeoutMs}. */
@@ -159,7 +201,6 @@ const MAX_CARD_DESCRIPTION_CHARS = 1024;
 const CARD_DESCRIPTION_TRUNCATION_SUFFIX = '... [truncated]';
 const QUOTED_CONTENT_BEGIN = '<<<BEGIN_QUOTED_AGENT_CONTENT>>>';
 const QUOTED_CONTENT_END = '<<<END_QUOTED_AGENT_CONTENT>>>';
-const QUOTED_CONTENT_ELIDED = '<<<ELIDED_MARKER>>>';
 
 /**
  * Quotes a fetched remote agent card description so it is treated as
@@ -188,11 +229,18 @@ function adoptCardDescription(
 
 /**
  * Creates the default client factory, whose JSON-RPC and REST transports send
- * the active trace context with each request, streaming ones included, and
- * abort a request whose response headers do not arrive within `timeoutMs`.
+ * the active trace context with each request, streaming ones included, refuse
+ * HTTP redirects, and abort a request whose response headers do not arrive
+ * within `timeoutMs`.
  */
 function createTracePropagatingClientFactory(timeoutMs: number): ClientFactory {
-  const fetchImpl = propagateTraceContext(fetchWithTimeout({timeoutMs}));
+  const fetchImpl = propagateTraceContext(
+    fetchWithTimeout({
+      timeoutMs,
+      fetchImpl: (input, init) =>
+        globalThis.fetch(input, {...init, redirect: 'error'}),
+    }),
+  );
   return new ClientFactory(
     ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
       transports: [
@@ -201,6 +249,35 @@ function createTracePropagatingClientFactory(timeoutMs: number): ClientFactory {
       ],
     }),
   );
+}
+
+function isInProgressTaskState(state: string | undefined): boolean {
+  return state === TaskState.SUBMITTED || state === TaskState.WORKING;
+}
+
+/**
+ * Marks all parts on in-progress (`submitted` or `working`) `Task` and
+ * `TaskStatusUpdateEvent` responses as thoughts using shallow copies so shared
+ * converter part instances are never mutated.
+ */
+function markInProgressPartsAsThought(
+  adkEvent: AdkEvent,
+  a2aEvent: A2AStreamEventData,
+): void {
+  if (
+    (!isTask(a2aEvent) && !isTaskStatusUpdateEvent(a2aEvent)) ||
+    !isInProgressTaskState(a2aEvent.status?.state)
+  ) {
+    return;
+  }
+  const parts = adkEvent.content?.parts;
+  if (!parts?.length) {
+    return;
+  }
+  adkEvent.content = {
+    ...adkEvent.content,
+    parts: parts.map((part) => ({...part, thought: true})),
+  };
 }
 
 /**
@@ -221,9 +298,14 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
   private readonly agentCardSource?: string;
   private isInitialized = false;
   private readonly timeoutMs: number;
+  private readonly fileUriPolicy: FileUriPolicy;
 
   constructor(private readonly a2aConfig: RemoteA2AAgentConfig) {
     super(a2aConfig);
+    this.fileUriPolicy = resolveFileUriPolicy(
+      a2aConfig.fileUriPolicy,
+      'RemoteA2AAgent fileUriPolicy',
+    );
     let description = a2aConfig.description ?? '';
     if (typeof a2aConfig.agentCard === 'string') {
       const trimmed = a2aConfig.agentCard.trim();
@@ -337,13 +419,42 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           event.content,
           event.longRunningToolIds,
           peerRequestedIds,
+          this.a2aConfig.genAIPartConverter,
         );
         taskId = userFnCall.taskId;
         contextId = userFnCall.contextId;
       } else {
-        const missing = toMissingRemoteSessionParts(context, context.session);
+        const missing = toMissingRemoteSessionParts(
+          context,
+          context.session,
+          this.a2aConfig.genAIPartConverter,
+        );
         parts = missing.parts;
         contextId = missing.contextId;
+      }
+
+      if (parts.length === 0) {
+        logger.warn(
+          'No parts to send to remote A2A agent. Emitting empty event.',
+        );
+        // Preserve the last known remote context/task IDs on the empty turn
+        // marker so subsequent turns stay in the remote conversation instead
+        // of resetting contextId to undefined.
+        const customMetadata: Record<string, unknown> = {};
+        if (contextId) {
+          customMetadata[AdkMetadataKeys.CONTEXT_ID] = contextId;
+        }
+        if (taskId) {
+          customMetadata[AdkMetadataKeys.TASK_ID] = taskId;
+        }
+        yield createEvent({
+          author: this.name,
+          invocationId: context.invocationId,
+          branch: context.branch,
+          turnComplete: true,
+          ...(Object.keys(customMetadata).length > 0 ? {customMetadata} : {}),
+        });
+        return;
       }
 
       const message: Message = {
@@ -377,11 +488,20 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
 
       logger.debug(buildA2ARequestLog(params));
 
+      const client = this.client;
+      if (!client) {
+        throw new Error(
+          `A2A client is not initialized for agent ${this.name}.`,
+        );
+      }
+
       const useStreaming = this.card
         ? this.card.capabilities?.streaming !== false
         : true;
       if (useStreaming) {
-        for await (const chunk of this.client!.sendMessageStream(params)) {
+        for await (const chunk of toClosableAsyncIterable(
+          client.sendMessageStream(params),
+        )) {
           logger.debug(buildA2AResponseLog(chunk));
 
           if (this.a2aConfig.afterRequestCallbacks) {
@@ -390,16 +510,35 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
             }
           }
 
-          const adkEvent = toAdkEvent(
+          const rawAdkEvent = toAdkEvent(
             chunk,
             context.invocationId,
             this.name,
             context.branch,
+            this.a2aConfig.a2aPartConverter,
           );
-          if (!adkEvent) {
+          if (!rawAdkEvent) {
+            if (
+              isTaskArtifactUpdateEvent(chunk) &&
+              !chunk.append &&
+              !getEventMetadata(chunk)[A2AMetadataKeys.PARTIAL] &&
+              chunk.artifact?.artifactId !== undefined
+            ) {
+              processor.removeAggregation(chunk.artifact.artifactId);
+            }
             continue;
           }
 
+          const adkEvent = await enforceFileUriPolicyOnAdkEvent(rawAdkEvent, {
+            policy: this.fileUriPolicy,
+            context: {
+              source: 'a2a',
+              appName: context.session.appName,
+              userId: context.session.userId,
+              sessionId: context.session.id,
+            },
+          });
+          markInProgressPartsAsThought(adkEvent, chunk);
           processor.updateCustomMetadata(adkEvent, chunk);
 
           const eventsToEmit = processor.aggregatePartial(
@@ -412,7 +551,7 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           }
         }
       } else {
-        const result = await this.client!.sendMessage(params);
+        const result = await client.sendMessage(params);
         logger.debug(buildA2AResponseLog(result));
 
         if (this.a2aConfig.afterRequestCallbacks) {
@@ -420,13 +559,24 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
             await callback(context, result);
           }
         }
-        const adkEvent = toAdkEvent(
+        const rawAdkEvent = toAdkEvent(
           result,
           context.invocationId,
           this.name,
           context.branch,
+          this.a2aConfig.a2aPartConverter,
         );
-        if (adkEvent) {
+        if (rawAdkEvent) {
+          const adkEvent = await enforceFileUriPolicyOnAdkEvent(rawAdkEvent, {
+            policy: this.fileUriPolicy,
+            context: {
+              source: 'a2a',
+              appName: context.session.appName,
+              userId: context.session.userId,
+              sessionId: context.session.id,
+            },
+          });
+          markInProgressPartsAsThought(adkEvent, result);
           processor.updateCustomMetadata(adkEvent, result);
           yield adkEvent;
         }

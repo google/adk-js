@@ -4,13 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {getErrorMessage} from '../../utils/error_utils.js';
+import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
+import {assertSafeOutboundUrl} from '../../utils/resource_name_validation.js';
 import {AuthCredential} from '../auth_credential.js';
 import {
   AuthScheme,
   getOAuthGrantTypeFromFlow,
+  isOpenIdConnectWithConfig,
   OAuthGrantType,
-  OpenIdConnectWithConfig,
 } from '../auth_schemes.js';
 import {
   BaseCredentialExchanger,
@@ -69,19 +72,33 @@ export class OAuth2CredentialExchanger implements BaseCredentialExchanger {
 export function determineGrantType(
   authScheme: AuthScheme,
 ): OAuthGrantType | undefined {
-  if ('flows' in authScheme && authScheme.flows) {
+  if (!isJsonObject(authScheme)) {
+    return undefined;
+  }
+
+  if (
+    Object.hasOwn(authScheme, 'flows') &&
+    'flows' in authScheme &&
+    authScheme.flows
+  ) {
     return getOAuthGrantTypeFromFlow(authScheme.flows);
   }
 
-  if ((authScheme as OpenIdConnectWithConfig).grantTypesSupported) {
-    const oidcScheme = authScheme as OpenIdConnectWithConfig;
-
-    if (oidcScheme.grantTypesSupported?.includes('client_credentials')) {
-      return OAuthGrantType.CLIENT_CREDENTIALS;
-    }
-
-    return OAuthGrantType.AUTHORIZATION_CODE;
+  const grantTypesSupported =
+    Object.hasOwn(authScheme, 'grantTypesSupported') &&
+    'grantTypesSupported' in authScheme &&
+    Array.isArray(authScheme.grantTypesSupported)
+      ? authScheme.grantTypesSupported
+      : undefined;
+  if (
+    isOpenIdConnectWithConfig(authScheme) ||
+    grantTypesSupported !== undefined
+  ) {
+    return grantTypesSupported?.includes(OAuthGrantType.CLIENT_CREDENTIALS)
+      ? OAuthGrantType.CLIENT_CREDENTIALS
+      : OAuthGrantType.AUTHORIZATION_CODE;
   }
+
   return undefined;
 }
 
@@ -108,14 +125,19 @@ export async function exchangeClientCredentials({
     );
   }
 
-  const body = createOAuth2TokenRequestBody({
-    grantType: 'client_credentials',
-    clientId: authCredential.oauth2.clientId,
-    clientSecret: authCredential.oauth2.clientSecret,
-  });
-
   try {
-    const oauth2Auth = await fetchOAuth2Tokens(tokenEndpoint, body);
+    const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
+      requireHttps: true,
+      allowUnresolvedInBrowser: true,
+    });
+
+    const body = createOAuth2TokenRequestBody({
+      grantType: 'client_credentials',
+      clientId: authCredential.oauth2.clientId,
+      clientSecret: authCredential.oauth2.clientSecret,
+    });
+
+    const oauth2Auth = await fetchOAuth2Tokens(validatedEndpoint.href, body);
 
     return {
       credential: {
@@ -127,9 +149,10 @@ export async function exchangeClientCredentials({
       },
       wasExchanged: true,
     };
-  } catch (error) {
+  } catch (error: unknown) {
     throw new CredentialExchangeError(
-      `Failed to exchange tokens: ${error instanceof Error ? error.message : String(error)}`,
+      `Failed to exchange tokens: ${getErrorMessage(error)}`,
+      {cause: error},
     );
   }
 }
@@ -159,24 +182,35 @@ export async function exchangeAuthorizationCode({
     );
   }
 
-  let code = authCredential.oauth2.authCode;
-  if (!code && authCredential.oauth2.authResponseUri) {
-    code = parseAuthorizationCode(authCredential.oauth2.authResponseUri);
-  }
-
-  if (authCredential.oauth2.authResponseUri && authCredential.oauth2.state) {
-    try {
-      const url = new URL(authCredential.oauth2.authResponseUri);
-      const receivedState = url.searchParams.get('state') || undefined;
-      if (authCredential.oauth2.state !== receivedState) {
-        throw new CredentialExchangeError(
-          'State mismatch detected. Potential CSRF attack.',
-        );
-      }
-    } catch (e) {
+  let code: string | undefined;
+  if (authCredential.oauth2.state) {
+    if (!authCredential.oauth2.authResponseUri) {
       throw new CredentialExchangeError(
-        `Failed to parse authResponseUri for state validation: ${e instanceof Error ? e.message : String(e)}`,
+        'authResponseUri is required for state validation when state is set.',
       );
+    }
+    let url: URL;
+    try {
+      url = new URL(authCredential.oauth2.authResponseUri);
+    } catch {
+      // Omit `{cause: e}` and the runtime's error message because JS engines
+      // (e.g. Node's `ERR_INVALID_URL` `.input` or SpiderMonkey's `TypeError`)
+      // can embed the raw `authResponseUri` (including `?code=...`).
+      throw new CredentialExchangeError(
+        'Failed to parse authResponseUri for state validation: Invalid URL.',
+      );
+    }
+    const receivedState = url.searchParams.get('state') || undefined;
+    if (authCredential.oauth2.state !== receivedState) {
+      throw new CredentialExchangeError(
+        'State mismatch detected. Potential CSRF attack.',
+      );
+    }
+    code = parseAuthorizationCode(authCredential.oauth2.authResponseUri);
+  } else {
+    code = authCredential.oauth2.authCode;
+    if (!code && authCredential.oauth2.authResponseUri) {
+      code = parseAuthorizationCode(authCredential.oauth2.authResponseUri);
     }
   }
 
@@ -186,17 +220,22 @@ export async function exchangeAuthorizationCode({
     );
   }
 
-  const body = createOAuth2TokenRequestBody({
-    grantType: 'authorization_code',
-    clientId: authCredential.oauth2.clientId,
-    clientSecret: authCredential.oauth2.clientSecret,
-    code,
-    redirectUri: authCredential.oauth2.redirectUri,
-    codeVerifier: authCredential.oauth2.codeVerifier,
-  });
-
   try {
-    const oauth2Auth = await fetchOAuth2Tokens(tokenEndpoint, body);
+    const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
+      requireHttps: true,
+      allowUnresolvedInBrowser: true,
+    });
+
+    const body = createOAuth2TokenRequestBody({
+      grantType: 'authorization_code',
+      clientId: authCredential.oauth2.clientId,
+      clientSecret: authCredential.oauth2.clientSecret,
+      code,
+      redirectUri: authCredential.oauth2.redirectUri,
+      codeVerifier: authCredential.oauth2.codeVerifier,
+    });
+
+    const oauth2Auth = await fetchOAuth2Tokens(validatedEndpoint.href, body);
 
     return {
       credential: {
@@ -210,7 +249,8 @@ export async function exchangeAuthorizationCode({
     };
   } catch (error: unknown) {
     throw new CredentialExchangeError(
-      `Failed to exchange tokens: ${error instanceof Error ? error.message : String(error)}`,
+      `Failed to exchange tokens: ${getErrorMessage(error)}`,
+      {cause: error},
     );
   }
 }

@@ -20,7 +20,20 @@ import {
 } from '../../utils/file_extension_utils.js';
 import {materializeFiles} from '../../utils/file_utils.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
-import {SkillToolset} from './skill_toolset.js';
+import {detectSkillScriptErrorInResponse} from './error_detection.js';
+import {safeFormatError} from './log_utils.js';
+import type {SkillToolset} from './skill_toolset.js';
+
+function getOwnScript(
+  scripts: Record<string, Script> | null | undefined,
+  key: string,
+): Script | undefined {
+  return typeof scripts === 'object' &&
+    scripts !== null &&
+    Object.hasOwn(scripts, key)
+    ? scripts[key]
+    : undefined;
+}
 
 @experimental
 export class RunSkillScriptTool extends BaseTool {
@@ -62,18 +75,18 @@ export class RunSkillScriptTool extends BaseTool {
     args,
     toolContext,
   }: RunAsyncToolRequest): Promise<unknown> {
-    const skillName = args['skill_name'] as string;
-    const scriptPath = args['script_path'] as string;
+    const skillName = args['skill_name'];
+    const scriptPath = args['script_path'];
     const scriptArgs =
       (args['args'] as Record<string, string | number | boolean>) || {};
 
-    if (!skillName) {
+    if (typeof skillName !== 'string' || !skillName) {
       return {
         error: 'Skill name is required.',
         errorCode: 'MISSING_SKILL_NAME',
       };
     }
-    if (!scriptPath) {
+    if (typeof scriptPath !== 'string' || !scriptPath) {
       return {
         error: 'Script path is required.',
         errorCode: 'MISSING_SCRIPT_PATH',
@@ -93,7 +106,7 @@ export class RunSkillScriptTool extends BaseTool {
       );
     } catch (e: unknown) {
       return {
-        error: `Failed to fetch skill '${skillName}' from registry: ${(e as Error).message || e}`,
+        error: `Failed to fetch skill '${skillName}' from registry: ${safeFormatError(e)}`,
         errorCode: 'REGISTRY_ERROR',
       };
     }
@@ -106,13 +119,14 @@ export class RunSkillScriptTool extends BaseTool {
     }
     skillActivity.recordSkill(skill);
 
+    const scripts = skill.resources?.scripts;
     let relScriptPath = scriptPath.startsWith('scripts/')
       ? scriptPath.substring('scripts/'.length)
       : scriptPath;
-    let script = skill.resources?.scripts?.[relScriptPath];
+    let script = getOwnScript(scripts, relScriptPath);
     if (!script) {
       relScriptPath = scriptPath;
-      script = skill.resources?.scripts?.[scriptPath];
+      script = getOwnScript(scripts, scriptPath);
     }
 
     if (!script) {
@@ -164,10 +178,18 @@ export class RunSkillScriptTool extends BaseTool {
       return {...result, outputDirectory: outputDir};
     } catch (e: unknown) {
       return {
-        error: `Failed to execute script '${scriptPath}': ${(e as Error).message}`,
+        error: `Failed to execute script '${scriptPath}': ${safeFormatError(e)}`,
         errorCode: 'EXECUTION_ERROR',
       };
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return (
+      BaseTool.detectTruthyErrorField(response, 'TOOL_ERROR') ??
+      detectSkillScriptErrorInResponse(response)
+    );
   }
 }
 

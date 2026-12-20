@@ -6,6 +6,8 @@
 
 import {Content} from '@google/genai';
 
+import {isJsonObject} from '../utils/json_utils.js';
+
 /**
  * The function call the framework emits to ask a human to approve a pending
  * tool call.
@@ -18,6 +20,48 @@ export const REQUEST_CREDENTIAL_FUNCTION_CALL_NAME = 'adk_request_credential';
 
 /** The function call the framework emits to ask a client for input. */
 export const REQUEST_INPUT_FUNCTION_CALL_NAME = 'adk_request_input';
+
+/**
+ * Words interpreted as an explicit denial when a user confirms by plain text.
+ */
+export const NEGATIVE_CONFIRMATION_WORDS: ReadonlySet<string> = new Set([
+  'no',
+  'n',
+  'false',
+  'reject',
+  'rejected',
+  'deny',
+  'denied',
+  'cancel',
+  'cancelled',
+]);
+
+/**
+ * Extracts structured confirmation fields from a `ToolConfirmation` function
+ * response payload, unwrapping JSON-encoded `{response: "..."}` wrappers.
+ */
+export function extractConfirmationResponseFields(
+  response: Record<string, unknown>,
+  options?: {ignoreInvalidJson?: boolean},
+): Record<string, unknown> {
+  if (
+    Object.keys(response).length === 1 &&
+    Object.hasOwn(response, 'response') &&
+    typeof response['response'] === 'string'
+  ) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(response['response']);
+    } catch (error) {
+      if (options?.ignoreInvalidJson) {
+        return Object.create(null);
+      }
+      throw error;
+    }
+    return isJsonObject(parsed) ? parsed : Object.create(null);
+  }
+  return response;
+}
 
 /**
  * Names reserved for the framework's own control-plane calls.

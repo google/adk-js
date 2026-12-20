@@ -17,6 +17,9 @@ import {
   Language,
   Outcome,
   Part,
+  SafetyPolicy,
+  Schema,
+  Type,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
 import {
@@ -716,9 +719,153 @@ describe('interactions_utils', () => {
       };
 
       expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+        {type: 'computer_use', environment: 'browser'},
+      ]);
+    });
+
+    it('forwards all supported computerUse fields to interactions format', () => {
+      const config: GenerateContentConfig = {
+        tools: [
+          {
+            computerUse: {
+              environment: Environment.ENVIRONMENT_MOBILE,
+              excludedPredefinedFunctions: ['drag_and_drop', 'wait'],
+              enablePromptInjectionDetection: true,
+              disabledSafetyPolicies: [
+                SafetyPolicy.FINANCIAL_TRANSACTIONS,
+                SafetyPolicy.DATA_MODIFICATION,
+                SafetyPolicy.SAFETY_POLICY_UNSPECIFIED,
+              ],
+            },
+          },
+        ],
+      };
+
+      expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+        {
+          type: 'computer_use',
+          environment: 'mobile',
+          excluded_predefined_functions: ['drag_and_drop', 'wait'],
+          enable_prompt_injection_detection: true,
+          disabled_safety_policies: [
+            'financial_transactions',
+            'data_modification',
+          ],
+        },
+      ]);
+    });
+
+    it('omits ENVIRONMENT_UNSPECIFIED when converting computerUse tool', () => {
+      const config: GenerateContentConfig = {
+        tools: [
+          {computerUse: {environment: Environment.ENVIRONMENT_UNSPECIFIED}},
+        ],
+      };
+
+      expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
         {type: 'computer_use'},
       ]);
     });
+
+    it.each([
+      {name: 'empty array', policies: []},
+      {
+        name: 'only SAFETY_POLICY_UNSPECIFIED',
+        policies: [SafetyPolicy.SAFETY_POLICY_UNSPECIFIED],
+      },
+    ])(
+      'preserves empty disabled_safety_policies when input is $name',
+      ({policies}) => {
+        const config: GenerateContentConfig = {
+          tools: [{computerUse: {disabledSafetyPolicies: policies}}],
+        };
+
+        expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+          {type: 'computer_use', disabled_safety_policies: []},
+        ]);
+      },
+    );
+
+    it('defines prototype-named schema properties as own properties without mutating prototypes', () => {
+      const inputProperties: Record<string, Schema> = {};
+      Object.defineProperty(inputProperties, '__proto__', {
+        value: {type: Type.STRING},
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      inputProperties['constructor'] = {type: Type.INTEGER};
+      inputProperties['toString'] = {type: Type.BOOLEAN};
+
+      const config: GenerateContentConfig = {
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'schemaTool',
+                description: 'Tool with prototype-named properties.',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: inputProperties,
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      const result = convertToolsConfigToInteractionsFormat(config);
+      expect(result).toHaveLength(1);
+      const funcTool = result[0];
+      if (funcTool.type !== 'function') {
+        expect.unreachable('Expected converted tool to be a function tool');
+      }
+      const params: unknown = funcTool.parameters;
+      if (typeof params !== 'object' || params === null) {
+        expect.unreachable('Expected function tool parameters to be an object');
+      }
+      const properties: unknown = Reflect.get(params, 'properties');
+      if (typeof properties !== 'object' || properties === null) {
+        expect.unreachable('Expected parameters.properties to be an object');
+      }
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(Object.hasOwn(properties, 'constructor')).toBe(true);
+      expect(Object.hasOwn(properties, 'toString')).toBe(true);
+      expect(Reflect.get(properties, 'type')).toBeUndefined();
+      expect(Reflect.get(properties, '__proto__')).toEqual({type: 'STRING'});
+      expect(Reflect.get(properties, 'constructor')).toEqual({type: 'INTEGER'});
+      expect(Reflect.get(properties, 'toString')).toEqual({type: 'BOOLEAN'});
+    });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'ignores prototype key %s in computerUse environment and disabledSafetyPolicies',
+      (prototypeKey) => {
+        const config: GenerateContentConfig = JSON.parse(
+          JSON.stringify({
+            tools: [
+              {
+                computerUse: {
+                  environment: prototypeKey,
+                  disabledSafetyPolicies: [
+                    prototypeKey,
+                    SafetyPolicy.FINANCIAL_TRANSACTIONS,
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+
+        expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+          {
+            type: 'computer_use',
+            disabled_safety_policies: ['financial_transactions'],
+          },
+        ]);
+      },
+    );
   });
 
   describe('convertInteractionToLlmResponse', () => {

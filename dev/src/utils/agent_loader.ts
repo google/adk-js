@@ -613,9 +613,11 @@ export class AgentLoader extends BaseAgentLoader {
   private agentsAlreadyPreloaded = false;
   private preloadInFlight?: Promise<void>;
   private invalidationGeneration = 0;
-  private readonly preloadedAgents: Record<string, AgentFile> = {};
+  private readonly preloadedAgents: Record<string, AgentFile> =
+    Object.create(null);
   private readonly retiredAgents = new Set<AgentFile>();
-  private readonly loadFailures: Record<string, AgentLoadFailure> = {};
+  private readonly loadFailures: Record<string, AgentLoadFailure> =
+    Object.create(null);
   /**
    * Agents dropped one at a time since the last completed preload pass. One
    * save reaches the watcher as several events, and only the first finds the
@@ -841,9 +843,25 @@ export class AgentLoader extends BaseAgentLoader {
       );
     }
 
+    const available = Object.keys(this.preloadedAgents).sort().join(', ');
+    const hint = (await hasDirectAgentEntryFile(this.agentsDirPath))
+      ? '\n\nHINT: It looks like this command might be running from inside an ' +
+        'agent directory. Run it from the parent directory that contains ' +
+        'your agent folder (for example the project root) so the loader can ' +
+        'locate your agents.'
+      : '';
+
     throw new Error(
       `Agent '${agentName}' not found in ${this.agentsDirPath}. ` +
-        `Available agents: ${Object.keys(this.preloadedAgents).sort().join(', ') || '(none)'}`,
+        `Available agents: ${available || '(none)'}\n\n` +
+        `Expected directory structure:\n` +
+        `  <agents_dir>/\n` +
+        `    ${agentName}/\n` +
+        `      agent.ts (with rootAgent) OR\n` +
+        `      app.ts (with app)\n` +
+        `  OR\n` +
+        `  <agents_dir>/${agentName}.ts\n\n` +
+        `Then run: adk web <agents_dir>${hint}`,
     );
   }
 
@@ -913,14 +931,8 @@ export class AgentLoader extends BaseAgentLoader {
         if (
           fileOrDir.name === 'node_modules' ||
           fileOrDir.name.startsWith('.') ||
-          Object.prototype.hasOwnProperty.call(
-            this.preloadedAgents,
-            fileOrDir.name,
-          ) ||
-          Object.prototype.hasOwnProperty.call(
-            this.loadFailures,
-            fileOrDir.name,
-          )
+          Object.hasOwn(this.preloadedAgents, fileOrDir.name) ||
+          Object.hasOwn(this.loadFailures, fileOrDir.name)
         ) {
           continue;
         }
@@ -1007,6 +1019,32 @@ export class AgentLoader extends BaseAgentLoader {
       `Failed to load agent '${name}' from ${filePath}: ${error.message}. ` +
         `Skipping it; the other agents are unaffected.`,
     );
+  }
+}
+
+async function hasDirectAgentEntryFile(dirPath: string): Promise<boolean> {
+  try {
+    const dirStat = await fsPromises.stat(dirPath);
+    if (!dirStat.isDirectory()) {
+      return false;
+    }
+    for (const stem of ['agent', 'app']) {
+      for (const ext of JS_FILES_EXTENSIONS) {
+        try {
+          const stat = await fsPromises.stat(
+            path.join(dirPath, `${stem}${ext}`),
+          );
+          if (stat.isFile()) {
+            return true;
+          }
+        } catch {
+          // Ignore missing candidate file.
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 

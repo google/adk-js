@@ -31,6 +31,7 @@ export enum GenAiAttr {
   USAGE_INPUT_TOKENS = 'gen_ai.usage.input_tokens',
   USAGE_OUTPUT_TOKENS = 'gen_ai.usage.output_tokens',
   USAGE_CACHE_READ_INPUT_TOKENS = 'gen_ai.usage.cache_read.input_tokens',
+  USAGE_CACHE_CREATION_INPUT_TOKENS = 'gen_ai.usage.cache_creation.input_tokens',
   USAGE_REASONING_OUTPUT_TOKENS = 'gen_ai.usage.reasoning.output_tokens',
   SKILL_NAME = 'gen_ai.skill.name',
   SKILL_DESCRIPTION = 'gen_ai.skill.description',
@@ -79,6 +80,15 @@ export enum HttpAttr {
 export enum McpAttr {
   SESSION_ID = 'mcp.session.id',
   PROTOCOL_VERSION = 'mcp.protocol.version',
+}
+
+/** Context-caching span attribute keys. */
+export enum ContextCacheAttr {
+  CACHE_ACTION = 'cache_action',
+  CACHE_NAME = 'cache_name',
+  CACHE_CONTENTS_COUNT = 'cache_contents_count',
+  MODEL = 'model',
+  TTL_SECONDS = 'ttl_seconds',
 }
 
 /** Standard OpenTelemetry error classification attribute key. */

@@ -5,6 +5,8 @@
  */
 
 import {
+  type CacheMetadata,
+  createCacheMetadata,
   createEvent,
   createEventActions,
   CreateEventParams,
@@ -16,7 +18,21 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from '@google/adk';
+import {
+  assertAllowedInboundUserParts,
+  assertCallerAllowedStateKeys,
+} from '@google/adk/internal';
 import {Content, Part} from '@google/genai';
+import {hasControlChar} from './path_validation_utils.js';
+import {
+  camelCaseEntries,
+  camelCaseKeysDeep,
+  DISALLOWED_OBJECT_KEYS,
+  isPlainRecord,
+  toCamelCase,
+} from './record_utils.js';
+
+export {assertCallerAllowedStateKeys};
 
 /**
  * Function names that only ADK emits. A client may not import events that use
@@ -46,9 +62,26 @@ const STRING_EVENT_FIELDS: ReadonlySet<string> = new Set([
   'errorMessage',
   'finishReason',
   'modelVersion',
-  'interactionId',
   'liveSessionId',
   'isolationScope',
+]);
+
+/**
+ * Raw event keys silently dropped on session import so exported Interactions
+ * API sessions round-trip without re-enabling server-side interaction chaining.
+ */
+const IGNORED_RAW_EVENT_FIELDS: ReadonlySet<string> = new Set([
+  'interactionId',
+  'interaction_id',
+]);
+
+/**
+ * Privileged actor or role names that callers may never forge in imported
+ * session events.
+ */
+const DISALLOWED_EVENT_ROLES: ReadonlySet<string> = new Set([
+  'system',
+  'developer',
 ]);
 
 /** Top-level event fields that must be booleans when present. */
@@ -71,6 +104,7 @@ const SDK_OBJECT_EVENT_FIELDS: ReadonlySet<string> = new Set([
   'outputTranscription',
   'liveSessionResumptionUpdate',
   'goAway',
+  'cacheMetadata',
 ]);
 
 /**
@@ -85,6 +119,12 @@ const USER_VALUE_EVENT_FIELDS: ReadonlySet<string> = new Set([
 /** Part fields that hold user-defined values. */
 const USER_VALUE_PART_FIELDS: ReadonlySet<string> = new Set(['partMetadata']);
 
+/** Options controlling caller-supplied state key validation. */
+export interface CallerStateKeyOptions {
+  /** Whether `app:`-scoped state keys are permitted for this caller. */
+  readonly allowAppState?: boolean;
+}
+
 /** The parsed body of a create-session request. */
 export interface CreateSessionBody {
   /** The initial session state. Empty when the request has none. */
@@ -95,58 +135,54 @@ export interface CreateSessionBody {
   events: Event[];
 }
 
-/**
- * Reports whether `value` is a non-null object that is not an array.
- */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function toCamelCase(key: string): string {
-  return key.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
-}
-
-/**
- * Converts the keys of every plain object in `value` to camelCase.
- */
-function camelCaseKeysDeep(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(camelCaseKeysDeep);
-  }
-  if (!isPlainRecord(value)) {
-    return value;
-  }
-  const result: Record<string, unknown> = {};
-  for (const [key, nested] of camelCaseEntries(value)) {
-    result[key] = camelCaseKeysDeep(nested);
-  }
-  return result;
-}
-
-/**
- * Returns the entries of `record` with camelCase keys. When a record has both
- * spellings of one key, the camelCase spelling wins.
- */
-function camelCaseEntries(
-  record: Record<string, unknown>,
-): Array<[string, unknown]> {
-  const entries: Array<[string, unknown]> = [];
-  for (const [key, value] of Object.entries(record)) {
-    // Assigning `__proto__` would replace the prototype of the new object.
-    if (key === '__proto__') {
-      continue;
-    }
-    const camelKey = toCamelCase(key);
-    if (camelKey !== key && Object.hasOwn(record, camelKey)) {
-      continue;
-    }
-    entries.push([camelKey, value]);
-  }
-  return entries;
-}
-
 function isAbsent(value: unknown): value is undefined | null {
   return value === undefined || value === null;
+}
+
+function omitAbsentEntries(
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (DISALLOWED_OBJECT_KEYS.has(key)) {
+      continue;
+    }
+    if (!isAbsent(value)) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
+}
+
+function validateEventActorField({
+  value,
+  fieldName,
+  eventIndex,
+}: {
+  readonly value: unknown;
+  readonly fieldName: string;
+  readonly eventIndex: number;
+}): string {
+  if (typeof value !== 'string') {
+    throw invalidEventError(eventIndex, `${fieldName} must be a string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw invalidEventError(eventIndex, `${fieldName} must not be empty`);
+  }
+  if (hasControlChar(value)) {
+    throw invalidEventError(
+      eventIndex,
+      `${fieldName} must not contain control characters`,
+    );
+  }
+  if (DISALLOWED_EVENT_ROLES.has(trimmed.toLowerCase())) {
+    throw invalidEventError(
+      eventIndex,
+      `${fieldName} cannot be '${trimmed.toLowerCase()}'`,
+    );
+  }
+  return value;
 }
 
 /**
@@ -157,7 +193,10 @@ function isAbsent(value: unknown): value is undefined | null {
  * @throws InputValidationError if the body, `state`, `sessionId`, or `events`
  *     has the wrong shape, or an event claims to be generated by ADK.
  */
-export function parseCreateSessionBody(body: unknown): CreateSessionBody {
+export function parseCreateSessionBody(
+  body: unknown,
+  options?: CallerStateKeyOptions,
+): CreateSessionBody {
   if (isAbsent(body)) {
     return {state: {}, events: []};
   }
@@ -168,10 +207,13 @@ export function parseCreateSessionBody(body: unknown): CreateSessionBody {
   }
 
   const rawState = body['state'];
-  if (!isAbsent(rawState) && !isPlainRecord(rawState)) {
-    throw new InputValidationError(
-      'Invalid create session request: state must be an object.',
-    );
+  if (!isAbsent(rawState)) {
+    if (!isPlainRecord(rawState)) {
+      throw new InputValidationError(
+        'Invalid create session request: state must be an object.',
+      );
+    }
+    assertCallerAllowedStateKeys(rawState, 'state', options);
   }
 
   const sessionId =
@@ -245,11 +287,20 @@ function normalizeSessionEvent(rawEvent: unknown, eventIndex: number): Event {
   }
 
   const params: Record<string, unknown> = {};
-  for (const [key, value] of camelCaseEntries(rawEvent)) {
+  for (const [key, value] of camelCaseEntries(
+    rawEvent,
+    IGNORED_RAW_EVENT_FIELDS,
+  )) {
     if (isAbsent(value)) {
       continue;
     }
-    if (STRING_EVENT_FIELDS.has(key)) {
+    if (key === 'author') {
+      params[key] = validateEventActorField({
+        value,
+        fieldName: 'author',
+        eventIndex,
+      });
+    } else if (STRING_EVENT_FIELDS.has(key)) {
       if (typeof value !== 'string') {
         throw invalidEventError(eventIndex, `${key} must be a string`);
       }
@@ -275,7 +326,29 @@ function normalizeSessionEvent(rawEvent: unknown, eventIndex: number): Event {
       if (!isPlainRecord(value)) {
         throw invalidEventError(eventIndex, `${key} must be an object`);
       }
-      params[key] = camelCaseKeysDeep(value);
+      if (key === 'cacheMetadata') {
+        const normalized = camelCaseKeysDeep(omitAbsentEntries(value));
+        try {
+          // Validated at runtime immediately below since HTTP payloads are untyped.
+          params[key] = createCacheMetadata(normalized as CacheMetadata);
+        } catch (err: unknown) {
+          throw invalidEventError(
+            eventIndex,
+            err instanceof Error ? err.message : 'invalid cacheMetadata',
+            {cause: err},
+          );
+        }
+      } else {
+        params[key] = camelCaseKeysDeep(value);
+      }
+    } else if (key === 'cacheCreationTokenCount') {
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        throw invalidEventError(
+          eventIndex,
+          'cacheCreationTokenCount must be a non-negative integer',
+        );
+      }
+      params[key] = value;
     } else if (USER_VALUE_EVENT_FIELDS.has(key)) {
       params[key] = value;
     }
@@ -288,6 +361,24 @@ function normalizeSessionEvent(rawEvent: unknown, eventIndex: number): Event {
     actions: createEventActions(),
     longRunningToolIds: [],
   });
+
+  if (event.content !== undefined) {
+    const isUserAuthor = event.author?.trim().toLowerCase() === 'user';
+    const isUserRole = event.content.role?.trim().toLowerCase() === 'user';
+    if (
+      isUserAuthor &&
+      event.content.role !== undefined &&
+      event.content.role !== 'user'
+    ) {
+      throw invalidEventError(
+        eventIndex,
+        "content.role must be 'user' when author is 'user'",
+      );
+    }
+    if (isUserAuthor || isUserRole) {
+      assertAllowedInboundUserParts(rawEvent['content']);
+    }
+  }
 
   const functionNames = [
     ...getFunctionCalls(event).map((call) => call.name),
@@ -348,10 +439,11 @@ function normalizeContent(rawContent: unknown, eventIndex: number): Content {
   const content: Content = {};
   const role = rawContent['role'];
   if (!isAbsent(role)) {
-    if (typeof role !== 'string') {
-      throw invalidEventError(eventIndex, 'content.role must be a string');
-    }
-    content.role = role;
+    content.role = validateEventActorField({
+      value: role,
+      fieldName: 'content.role',
+      eventIndex,
+    });
   }
   const rawParts = rawContent['parts'];
   if (!isAbsent(rawParts)) {
@@ -423,8 +515,11 @@ function normalizeFunctionPayload(
 function invalidEventError(
   eventIndex: number,
   reason: string,
+  options?: ErrorOptions,
 ): InputValidationError {
+  const trimmedReason = reason.replace(/\.+$/, '');
   return new InputValidationError(
-    `Invalid session initialization event ${eventIndex}: ${reason}.`,
+    `Invalid session initialization event ${eventIndex}: ${trimmedReason}.`,
+    options,
   );
 }

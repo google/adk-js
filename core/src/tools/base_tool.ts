@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FunctionDeclaration, Tool} from '@google/genai';
+import {FunctionDeclaration} from '@google/genai';
 
-import {LlmRequest} from '../models/llm_request.js';
+import {
+  type LlmRequest,
+  registerToolDeclaration,
+} from '../models/llm_request.js';
+import {isPlainObject} from '../utils/content_utils.js';
 import {getGoogleLlmVariant} from '../utils/variant_utils.js';
 
 import {Context} from '../agents/context.js';
+import {IN_MODEL_TOOL_SYMBOL, isInModelTool} from './in_model_tool.js';
+
+export {IN_MODEL_TOOL_SYMBOL, isInModelTool};
 
 /**
  * The parameters for `runAsync`.
@@ -43,25 +50,6 @@ export interface BaseToolParams {
  * Defined once and shared by all BaseTool instances.
  */
 const BASE_TOOL_SIGNATURE_SYMBOL = Symbol.for('google.adk.baseTool');
-
-/**
- * Marks a tool the model runs itself rather than the framework — see
- * `BuiltInTool`. Such a tool claims its name in the `toolsDict` only so a
- * function call naming it can be routed, so a genuinely callable tool of the
- * same name takes precedence over it.
- */
-export const IN_MODEL_TOOL_SYMBOL = Symbol.for('google.adk.inModelTool');
-
-/**
- * Whether `tool` is one the model runs itself.
- */
-export function isInModelTool(tool: unknown): boolean {
-  return (
-    typeof tool === 'object' &&
-    tool !== null &&
-    (tool as Record<symbol, unknown>)[IN_MODEL_TOOL_SYMBOL] === true
-  );
-}
 
 /**
  * Type guard to check if an object is an instance of BaseTool.
@@ -179,22 +167,38 @@ export abstract class BaseTool {
       throw new Error(`Duplicate tool name: ${this.name}`);
     }
 
-    llmRequest.toolsDict[this.name] = this;
+    registerToolDeclaration({
+      llmRequest,
+      tool: this,
+      declaration: functionDeclaration,
+    });
+  }
 
-    const tool = findToolWithFunctionDeclarations(llmRequest);
-    if (tool) {
-      if (!tool.functionDeclarations) {
-        tool.functionDeclarations = [];
-      }
+  /**
+   * Returns `errorType` when `response` is a plain object carrying a truthy own
+   * `'error'` property, or `undefined` otherwise.
+   *
+   * @internal
+   */
+  protected static detectTruthyErrorField(
+    response: unknown,
+    errorType: string,
+  ): string | undefined {
+    return isPlainObject(response) &&
+      Object.hasOwn(response, 'error') &&
+      response['error']
+      ? errorType
+      : undefined;
+  }
 
-      tool.functionDeclarations.push(functionDeclaration);
-    } else {
-      llmRequest.config = llmRequest.config || {};
-      llmRequest.config.tools = llmRequest.config.tools || [];
-      llmRequest.config.tools.push({
-        functionDeclarations: [functionDeclaration],
-      });
-    }
+  /**
+   * Telemetry hook that returns an error classification when a tool response
+   * indicates failure without throwing.
+   *
+   * @internal
+   */
+  detectErrorInResponse(_response: unknown): string | undefined {
+    return undefined;
   }
 
   /**
@@ -203,12 +207,4 @@ export abstract class BaseTool {
   get apiVariant() {
     return getGoogleLlmVariant();
   }
-}
-
-function findToolWithFunctionDeclarations(
-  llmRequest: LlmRequest,
-): Tool | undefined {
-  return (llmRequest.config?.tools || []).find(
-    (tool) => 'functionDeclarations' in tool,
-  ) as Tool | undefined;
 }

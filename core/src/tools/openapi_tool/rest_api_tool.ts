@@ -9,8 +9,17 @@ import {OpenAPIV3} from 'openapi-types';
 import {Context} from '../../agents/context.js';
 import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
+import {isInputValidationError} from '../../errors/input_validation_error.js';
 import {experimental} from '../../utils/experimental.js';
 import {openApiSchemaToGeminiSchema} from '../../utils/gemini_schema_util.js';
+import {
+  mergeDefaultHeaders,
+  mergeHeadersCaseInsensitive,
+  sanitizeHeaderValue,
+  setHeaderCaseInsensitive,
+} from '../../utils/http_header_utils.js';
+import {assertSafeOutboundUrl} from '../../utils/resource_name_validation.js';
+import {version} from '../../version.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
 import {applyCredential} from './auth/auth_helpers.js';
 import {
@@ -55,8 +64,12 @@ export interface ParsedOperationInput {
   returnValue?: ApiParameter;
 }
 
+function hasOwnType(value: object): value is {type: unknown} {
+  return Object.hasOwn(value, 'type');
+}
+
 function readSchemeType(value: unknown): unknown {
-  return typeof value === 'object' && value !== null && 'type' in value
+  return typeof value === 'object' && value !== null && hasOwnType(value)
     ? value.type
     : undefined;
 }
@@ -81,12 +94,24 @@ function serializeCookieHeader(cookies: Record<string, string>): string {
     .join('; ');
 }
 
+/**
+ * Tool that executes a single HTTP operation derived from an OpenAPI
+ * specification.
+ *
+ * By default (`allowPrivateNetworkAccess: false`), outbound requests validate
+ * the target URL before preparing auth credentials or calling
+ * `headerProvider` to block private, loopback, link-local, cloud metadata,
+ * and internal hosts. All requests pass `redirect: 'error'` to `fetch` so
+ * HTTP redirects fail instead of being followed.
+ */
 @experimental
 export class RestApiTool extends BaseTool {
   private operationParser: OperationParser;
 
   private headerProvider?: (context: ReadonlyContext) => Record<string, string>;
+  private defaultHeaders: Record<string, string> = {};
   private credentialKey?: string;
+  private readonly allowPrivateNetworkAccess: boolean;
 
   constructor(
     name: string,
@@ -101,6 +126,13 @@ export class RestApiTool extends BaseTool {
       credentialKey?: string;
       operationParser?: OperationParser;
       /**
+       * Whether to allow requests to loopback, private, link-local (including
+       * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+       * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+       * local APIs. HTTP redirects are not followed regardless of this setting.
+       */
+      allowPrivateNetworkAccess?: boolean;
+      /**
        * @deprecated Emits a whole-body parameter for unconstrained object schemas.
        * Will be removed in a future release.
        */
@@ -112,6 +144,7 @@ export class RestApiTool extends BaseTool {
     this.authCredential = authCredential;
     this.headerProvider = options.headerProvider;
     this.credentialKey = options.credentialKey;
+    this.allowPrivateNetworkAccess = options.allowPrivateNetworkAccess ?? false;
     this.operationParser =
       options.operationParser ?? new OperationParser(operation, options);
   }
@@ -140,6 +173,18 @@ export class RestApiTool extends BaseTool {
     this.credentialKey = credentialKey;
   }
 
+  /**
+   * Sets default HTTP headers merged into every request without overwriting
+   * headers already set by the operation, request body, credentials, or
+   * dynamic header provider.
+   *
+   * @throws {InputValidationError} If any header name or value is invalid.
+   */
+  @experimental
+  public setDefaultHeaders(headers: Record<string, string>): void {
+    this.defaultHeaders = mergeHeadersCaseInsensitive(headers);
+  }
+
   @experimental
   override _getDeclaration(): FunctionDeclaration {
     return {
@@ -151,10 +196,50 @@ export class RestApiTool extends BaseTool {
     };
   }
 
+  /**
+   * Validates the target URL (unless `allowPrivateNetworkAccess` is `true`),
+   * prepares auth and headers, and executes the HTTP request with
+   * `redirect: 'error'`.
+   *
+   * Blocked outbound URLs return a non-retryable `{error}` object; HTTP
+   * redirects reject as `fetch` errors.
+   */
   @experimental
   override async runAsync(request: RunAsyncToolRequest): Promise<unknown> {
     const context = request.toolContext as Context;
     const args = request.args;
+
+    // Prepare request URL and parameters before auth so blocked targets never
+    // trigger OAuth consent or dynamic header providers.
+    const method = this.endpoint.method.toUpperCase();
+    const parameters = this.operationParser.getParameters();
+    const apiArgs = applyRequiredParameterDefaults(parameters, args);
+    const {
+      url: initialUrl,
+      headers,
+      body: parsedBody,
+      bodyData,
+      cookies,
+    } = prepareRequestParams(this.endpoint, parameters, apiArgs, this.name);
+
+    let validatedInitialUrl = initialUrl;
+    if (!this.allowPrivateNetworkAccess) {
+      try {
+        const parsedUrl = await assertSafeOutboundUrl(initialUrl, {
+          allowUnresolvedInBrowser: true,
+        });
+        validatedInitialUrl = parsedUrl.href;
+      } catch (error: unknown) {
+        if (isInputValidationError(error)) {
+          return {
+            error:
+              `Tool ${this.name} execution failed. Outbound URL failed safety ` +
+              'validation. Do not retry this request.',
+          };
+        }
+        throw error;
+      }
+    }
 
     const authHandler = ToolAuthHandler.fromToolContext(
       context,
@@ -173,20 +258,6 @@ export class RestApiTool extends BaseTool {
 
     const credential = authResult.authCredential;
 
-    // Prepare request
-    const method = this.endpoint.method.toUpperCase();
-    const {
-      url: initialUrl,
-      headers,
-      body: parsedBody,
-      bodyData,
-      cookies,
-    } = prepareRequestParams(
-      this.endpoint,
-      this.operationParser.getParameters(),
-      args,
-    );
-
     // Handle body
     const body = prepareRequestBody(
       this.operation.requestBody,
@@ -199,35 +270,47 @@ export class RestApiTool extends BaseTool {
     // credential against, so the two cannot disagree if this tool's own field
     // was mutated in between. A result with no scheme means the tool has none.
     const url = applyCredential(
-      initialUrl,
+      validatedInitialUrl,
       headers,
       credential,
       authResult.authScheme ?? this.authScheme,
     );
 
-    // Apply dynamic headers from provider
-    if (this.headerProvider) {
-      const providerHeaders = this.headerProvider(context);
-      Object.assign(headers, providerHeaders);
-    }
-
     const hasCookieHeader = Object.keys(headers).some(
       (header) => header.toLowerCase() === 'cookie',
     );
     if (Object.keys(cookies).length > 0 && !hasCookieHeader) {
-      headers['Cookie'] = serializeCookieHeader(cookies);
+      setHeaderCaseInsensitive(
+        headers,
+        'Cookie',
+        serializeCookieHeader(cookies),
+      );
     }
 
-    // The reference issues the request OUTSIDE its try (`rest_api_tool.py:465`),
-    // so a transport failure -- DNS, refused connection, TLS -- propagates to
-    // the caller. Catching it here and returning `{error: ...}` would hand the
-    // model a string to reason about where adk-python raises, so the fetch
-    // stays outside too.
+    const skipHeaderNames =
+      body instanceof FormData || body instanceof URLSearchParams
+        ? ['content-type']
+        : undefined;
+    mergeDefaultHeaders(headers, this.defaultHeaders, {skipHeaderNames});
+
+    // Apply dynamic headers from provider
+    if (this.headerProvider) {
+      const providerHeaders = this.headerProvider(context);
+      for (const [key, value] of Object.entries(providerHeaders ?? {})) {
+        setHeaderCaseInsensitive(headers, key, value);
+      }
+    }
+
+    // Transport and redirect failures from `fetch` (refused connection, TLS,
+    // network, connect-time DNS errors when pre-flight lookup is skipped, and
+    // HTTP redirects under `redirect: 'error'`) propagate to the caller rather
+    // than returning `{error: ...}`.
     const response = await globalThis.fetch(url, {
       method,
       headers,
       // eslint-disable-next-line no-undef
       body: body as BodyInit,
+      redirect: 'error',
     });
 
     // `raise_for_status()` -> the HTTPError branch (`rest_api_tool.py:471`).
@@ -243,7 +326,8 @@ export class RestApiTool extends BaseTool {
         error:
           `Tool ${this.name} execution failed. Analyze this execution error ` +
           `and your inputs. Retry with adjustments if applicable. But make ` +
-          `sure don't retry more than 3 times. Execution Error: ${errorDetails}`,
+          `sure don't retry more than 3 times. Execution Error: Status Code: ` +
+          `${response.status}, ${errorDetails}`,
       };
     }
 
@@ -258,6 +342,11 @@ export class RestApiTool extends BaseTool {
     } catch {
       return {text};
     }
+  }
+
+  /** @internal */
+  override detectErrorInResponse(response: unknown): string | undefined {
+    return BaseTool.detectTruthyErrorField(response, 'HTTP_ERROR');
   }
 }
 
@@ -352,12 +441,74 @@ function appendParamValue(
   }
 }
 
+/**
+ * Defines an own enumerable property on `target` without invoking inherited
+ * setters such as `Object.prototype.__proto__`.
+ */
+function setOwnProperty<T>(
+  target: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Returns a copy of `args` in which each required parameter that is omitted
+ * or `undefined` holds a clone of its non-null schema default.
+ */
+export function applyRequiredParameterDefaults(
+  parameters: readonly ApiParameter[],
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const resolvedArgs = {...args};
+  for (const param of parameters) {
+    if (
+      !param.required ||
+      (Object.hasOwn(resolvedArgs, param.name) &&
+        resolvedArgs[param.name] !== undefined)
+    ) {
+      continue;
+    }
+    const defaultVal = param.paramSchema?.default;
+    if (defaultVal !== undefined && defaultVal !== null) {
+      setOwnProperty(resolvedArgs, param.name, structuredClone(defaultVal));
+    }
+  }
+  return resolvedArgs;
+}
+
+/**
+ * Builds the URL, headers, body, and cookies for a REST API call.
+ *
+ * When `toolName` is supplied, a default `User-Agent` header
+ * (`google-adk/<version> (tool: <toolName>)`, or `google-adk/<version>` if
+ * `toolName` has no valid header characters after sanitization) is initialized
+ * before applying header parameters so explicit OpenAPI `User-Agent` headers
+ * override it.
+ *
+ * @throws {InputValidationError} If a header parameter name or value contains
+ *   invalid characters.
+ */
 export function prepareRequestParams(
   endpoint: OperationEndpoint,
   parameters: ApiParameter[],
   args: Record<string, unknown>,
+  toolName?: string,
 ): PreparedParams {
   const headers: Record<string, string> = {};
+  if (toolName !== undefined) {
+    const sanitizedToolName = sanitizeHeaderValue(toolName).trim();
+    const userAgent = sanitizedToolName
+      ? `google-adk/${version} (tool: ${sanitizedToolName})`
+      : `google-adk/${version}`;
+    setHeaderCaseInsensitive(headers, 'User-Agent', userAgent);
+  }
   const queryParams = new URLSearchParams();
   const cookies: Record<string, string> = {};
   let body: unknown = undefined;
@@ -375,9 +526,10 @@ export function prepareRequestParams(
 
     if (location === 'path') {
       if (argValue !== undefined && argValue !== null) {
-        pathParams[originalName] = encodePathParamValue(
+        setOwnProperty(
+          pathParams,
           originalName,
-          toParamString(argValue),
+          encodePathParamValue(originalName, toParamString(argValue)),
         );
       }
     } else if (location === 'query') {
@@ -389,11 +541,15 @@ export function prepareRequestParams(
       }
     } else if (location === 'header') {
       if (argValue !== undefined && argValue !== null) {
-        headers[originalName] = toParamString(argValue);
+        setHeaderCaseInsensitive(
+          headers,
+          originalName,
+          toParamString(argValue),
+        );
       }
     } else if (location === 'cookie') {
       if (argValue !== undefined && argValue !== null) {
-        cookies[originalName] = toParamString(argValue);
+        setOwnProperty(cookies, originalName, toParamString(argValue));
       }
     } else if (location === 'body') {
       if (
@@ -403,7 +559,7 @@ export function prepareRequestParams(
       ) {
         body = argValue;
       } else {
-        bodyData[originalName] = argValue;
+        setOwnProperty(bodyData, originalName, argValue);
       }
     }
   }
@@ -475,6 +631,17 @@ function appendFormFields(
   }
 }
 
+function isRequestBodyObject(
+  requestBody: OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject,
+): requestBody is OpenAPIV3.RequestBodyObject {
+  return (
+    typeof requestBody === 'object' &&
+    requestBody !== null &&
+    !Array.isArray(requestBody) &&
+    Object.hasOwn(requestBody, 'content')
+  );
+}
+
 export function prepareRequestBody(
   requestBody:
     OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject | undefined,
@@ -489,13 +656,13 @@ export function prepareRequestBody(
         ? bodyData
         : undefined;
 
-  if (requestBody && 'content' in requestBody) {
+  if (requestBody && isRequestBodyObject(requestBody)) {
     const content = requestBody.content;
     // Process only the first mime type
     const mimeType = Object.keys(content)[0];
     if (mimeType && finalData !== undefined) {
       if (mimeType === 'application/json' || mimeType.endsWith('+json')) {
-        headers['Content-Type'] = mimeType;
+        setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return typeof finalData === 'string'
           ? finalData
           : JSON.stringify(finalData);
@@ -513,16 +680,16 @@ export function prepareRequestBody(
         }
         return formData;
       } else if (mimeType === 'application/octet-stream') {
-        headers['Content-Type'] = mimeType;
+        setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return isRawBody(finalData) ? finalData : String(finalData);
       } else if (mimeType === 'text/plain') {
-        headers['Content-Type'] = mimeType;
+        setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return String(finalData);
       }
     }
   } else if (finalData !== undefined) {
     // Fallback to JSON if no requestBody content specified but data exists
-    headers['Content-Type'] = 'application/json';
+    setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
     return typeof finalData === 'string'
       ? finalData
       : JSON.stringify(finalData);
@@ -544,6 +711,13 @@ export function createRestApiTool(
     preservePropertyNames?: boolean;
     headerProvider?: (context: ReadonlyContext) => Record<string, string>;
     credentialKey?: string;
+    /**
+     * Whether to allow requests to loopback, private, link-local (including
+     * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+     * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+     * local APIs. HTTP redirects are not followed regardless of this setting.
+     */
+    allowPrivateNetworkAccess?: boolean;
     /**
      * @deprecated Emits a whole-body parameter for unconstrained object schemas.
      * Will be removed in a future release.
@@ -578,11 +752,21 @@ export function createRestApiTool(
  * object is already constrained by its type.
  *
  * @param parsedOperationJson A serialized {@link ParsedOperationInput}.
+ * @param options Options forwarded to {@link createRestApiTool}.
  * @returns The tool for that operation.
  * @throws {Error} If the auth scheme does not declare a known `type`.
  */
 export function createRestApiToolFromJson(
   parsedOperationJson: string,
+  options: {
+    /**
+     * Whether to allow requests to loopback, private, link-local (including
+     * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+     * `false` to reduce SSRF risk; only set to `true` for trusted internal or
+     * local APIs. HTTP redirects are not followed regardless of this setting.
+     */
+    allowPrivateNetworkAccess?: boolean;
+  } = {},
 ): RestApiTool {
   const parsed = JSON.parse(parsedOperationJson) as ParsedOperationInput;
   if (parsed.authScheme && !isSecurityScheme(parsed.authScheme)) {
@@ -591,5 +775,5 @@ export function createRestApiToolFromJson(
         `Expected one of: ${SECURITY_SCHEME_TYPES.join(', ')}.`,
     );
   }
-  return createRestApiTool(parsed);
+  return createRestApiTool(parsed, options);
 }

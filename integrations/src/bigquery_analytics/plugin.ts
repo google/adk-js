@@ -22,6 +22,7 @@ import {
   type LlmResponse,
   logger,
 } from '@google/adk';
+import {publicState} from '@google/adk/internal';
 import {type Content} from '@google/genai';
 import {
   classifyToolResultError,
@@ -257,8 +258,11 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     });
   }
 
-  async close(): Promise<void> {
-    await this.shutdown();
+  /**
+   * Drains queued rows and releases the write transport for plugin teardown.
+   */
+  override async close(params: {timeoutSeconds?: number} = {}): Promise<void> {
+    await this.shutdown(params);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -634,14 +638,14 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
         }
       }
 
-      const stateDelta = event.actions.stateDelta;
+      const stateDelta = publicState(event.actions.stateDelta);
       if (Object.keys(stateDelta).length > 0) {
         await this.logEvent({
           eventType: 'STATE_DELTA',
           context,
           eventData: {
             sourceEvent: event,
-            extraAttributes: {state_delta: {...stateDelta}},
+            extraAttributes: {state_delta: stateDelta},
           },
         });
       }
@@ -1246,15 +1250,8 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     });
   }
 
-  /**
-   * adk-python `on_agent_error_callback`. `BasePlugin` has no agent-error
-   * hook, so the runner never calls this; it is public so hosts that catch
-   * agent failures can report them.
-   *
-   * @experimental  (Experimental, subject to change) The signature follows
-   * the agent-error hook once `BasePlugin` defines one.
-   */
-  async onAgentErrorCallback({
+  /** Logs an `AGENT_ERROR` row and closes the active agent span. */
+  override async onAgentErrorCallback({
     callbackContext,
     error,
   }: {
@@ -1277,14 +1274,10 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
   }
 
   /**
-   * adk-python `on_run_error_callback`. `BasePlugin` has no run-error hook,
-   * so the runner never calls this; hosts that catch a failed run can call it
-   * to record the error and clean up.
-   *
-   * @experimental  (Experimental, subject to change) The signature follows
-   * the run-error hook once `BasePlugin` defines one.
+   * Logs an `INVOCATION_ERROR` row, clears invocation state, and flushes on run
+   * end when configured.
    */
-  async onRunErrorCallback({
+  override async onRunErrorCallback({
     invocationContext,
     error,
   }: {

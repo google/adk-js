@@ -7,7 +7,7 @@
 import {Environment, Tool, ToolUnion} from '@google/genai';
 
 import {Context} from '../../agents/context.js';
-import {LlmRequest} from '../../models/llm_request.js';
+import {LlmRequest, registerTool} from '../../models/llm_request.js';
 import {experimental} from '../../utils/experimental.js';
 import {logger} from '../../utils/logger.js';
 import {getGeminiMajorVersion} from '../../utils/model_name.js';
@@ -35,31 +35,33 @@ import {
  * How excluding one action name carries over to its counterparts across the
  * legacy and the Gemini 3.x action schemas.
  */
-const DIRECT_EXCLUSION_MAP: Readonly<Record<string, readonly string[]>> =
-  Object.freeze({
-    // Legacy -> modern.
-    click_at: ['click'],
-    hover_at: ['move'],
-    type_text_at: ['type'],
-    type_text: ['type'],
-    scroll_at: ['scroll'],
-    // Whole-page scroll has no modern counterpart.
-    scroll_document: [],
-    current_state: ['take_screenshot'],
-    key_combination: ['press_key', 'hotkey'],
-    wait_5_seconds: ['wait'],
-    // Modern -> legacy.
-    click: ['click_at'],
-    move: ['hover_at'],
-    type: ['type_text_at'],
-    // Does not drop scroll_document.
-    scroll: ['scroll_at'],
-    take_screenshot: ['current_state'],
-    // key_combination is dropped only when both of these are excluded.
-    press_key: [],
-    hotkey: [],
-    wait: ['wait_5_seconds'],
-  });
+const DIRECT_EXCLUSION_MAP: ReadonlyMap<string, readonly string[]> = new Map<
+  string,
+  readonly string[]
+>([
+  // Legacy -> modern.
+  ['click_at', ['click']],
+  ['hover_at', ['move']],
+  ['type_text_at', ['type']],
+  ['type_text', ['type']],
+  ['scroll_at', ['scroll']],
+  // Whole-page scroll has no modern counterpart.
+  ['scroll_document', []],
+  ['current_state', ['take_screenshot']],
+  ['key_combination', ['press_key', 'hotkey']],
+  ['wait_5_seconds', ['wait']],
+  // Modern -> legacy.
+  ['click', ['click_at']],
+  ['move', ['hover_at']],
+  ['type', ['type_text_at']],
+  // Does not drop scroll_document.
+  ['scroll', ['scroll_at']],
+  ['take_screenshot', ['current_state']],
+  // key_combination is dropped only when both of these are excluded.
+  ['press_key', []],
+  ['hotkey', []],
+  ['wait', ['wait_5_seconds']],
+]);
 
 const LEGACY_EXCLUSION_NAMES = new Set([
   'click_at',
@@ -73,7 +75,7 @@ const LEGACY_EXCLUSION_NAMES = new Set([
   'wait_5_seconds',
 ]);
 
-const MODERN_EXCLUSION_NAMES = new Set<string>([
+const MODERN_ACTION_NAMES = new Set<string>([
   'click',
   'move',
   'type',
@@ -84,6 +86,11 @@ const MODERN_EXCLUSION_NAMES = new Set<string>([
   'wait',
   ...OPTIONAL_MOUSE_ACTIONS,
   ...OPTIONAL_KEY_ACTIONS,
+]);
+
+const PREDEFINED_ACTION_NAMES = new Set<string>([
+  ...LEGACY_ACTION_NAMES,
+  ...MODERN_ACTION_NAMES,
 ]);
 
 const TYPING_ACTIONS = ['type', 'type_text_at', 'type_text'];
@@ -101,7 +108,7 @@ const computerQueues = new WeakMap<BaseComputer, Promise<void>>();
 function expandLocalExclusions(excludedNames: readonly string[]): Set<string> {
   const expanded = new Set(excludedNames);
   for (const name of excludedNames) {
-    for (const counterpart of DIRECT_EXCLUSION_MAP[name] ?? []) {
+    for (const counterpart of DIRECT_EXCLUSION_MAP.get(name) ?? []) {
       expanded.add(counterpart);
     }
   }
@@ -154,8 +161,8 @@ function resolveExcludedPredefinedFunctions({
         }
       } else if (name === 'type_text') {
         resolved.push('type_text_at');
-      } else if (MODERN_EXCLUSION_NAMES.has(name)) {
-        resolved.push(...(DIRECT_EXCLUSION_MAP[name] ?? []));
+      } else if (MODERN_ACTION_NAMES.has(name)) {
+        resolved.push(...(DIRECT_EXCLUSION_MAP.get(name) ?? []));
       } else {
         resolved.push(name);
       }
@@ -166,7 +173,7 @@ function resolveExcludedPredefinedFunctions({
   const resolved: string[] = [];
   for (const name of excludedNames ?? []) {
     if (LEGACY_EXCLUSION_NAMES.has(name)) {
-      resolved.push(...DIRECT_EXCLUSION_MAP[name]);
+      resolved.push(...(DIRECT_EXCLUSION_MAP.get(name) ?? []));
     } else {
       resolved.push(name);
     }
@@ -266,24 +273,29 @@ export async function adaptComputerUseTool({
   adapter,
   llmRequest,
 }: AdaptComputerUseToolParams): Promise<void> {
-  if (!LEGACY_ACTION_NAMES.includes(methodName)) {
-    logger.warn(`Method ${methodName} is not a valid BaseComputer method`);
+  if (!PREDEFINED_ACTION_NAMES.has(methodName)) {
+    logger.warn(
+      `Action ${methodName} is not a valid predefined computer use action`,
+    );
     return;
   }
   const original = Object.hasOwn(llmRequest.toolsDict, methodName)
     ? llmRequest.toolsDict[methodName]
     : undefined;
   if (!isComputerUseTool(original)) {
-    logger.warn(`Method ${methodName} not found in toolsDict`);
+    logger.warn(`Action ${methodName} not found in toolsDict`);
     return;
   }
 
   const adapted = await adapter(original.func);
-  llmRequest.toolsDict[adapted.name] = new ComputerUseTool({
-    ...adapted,
-    screenSize: original.screenSize,
-    virtualScreenSize: original.virtualScreenSize,
-  });
+  registerTool(
+    llmRequest.toolsDict,
+    new ComputerUseTool({
+      ...adapted,
+      screenSize: original.screenSize,
+      virtualScreenSize: original.virtualScreenSize,
+    }),
+  );
   if (adapted.name !== methodName) {
     delete llmRequest.toolsDict[methodName];
   }
@@ -412,7 +424,7 @@ export class ComputerUseToolset extends BaseToolset {
     llmRequest: LlmRequest,
   ): Promise<void> {
     for (const tool of await this.getTools()) {
-      llmRequest.toolsDict[tool.name] = tool;
+      registerTool(llmRequest.toolsDict, tool);
     }
 
     llmRequest.config ??= {};

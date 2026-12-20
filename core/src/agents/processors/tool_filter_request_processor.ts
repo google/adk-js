@@ -5,7 +5,7 @@
  */
 
 import {Event} from '../../events/event.js';
-import {LlmRequest} from '../../models/llm_request.js';
+import {LlmRequest, registerTool} from '../../models/llm_request.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {Context} from '../context.js';
 import {InvocationContext} from '../invocation_context.js';
@@ -45,9 +45,9 @@ export class ToolFilterRequestProcessor extends BaseLlmRequestProcessor {
       return;
     }
 
-    const toolsDict: Record<string, BaseTool> = {};
+    const toolsDict: Record<string, BaseTool> = Object.create(null);
     for (const tool of toolsList) {
-      toolsDict[tool.name] = tool;
+      registerTool(toolsDict, tool);
     }
 
     const callbackContext = new Context({invocationContext});

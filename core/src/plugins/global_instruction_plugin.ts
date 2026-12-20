@@ -6,9 +6,13 @@
 
 import {Context} from '../agents/context.js';
 import {injectSessionState} from '../agents/instructions.js';
-import {InstructionProvider} from '../agents/llm_agent.js';
+import {
+  type InstructionProvider,
+  type InstructionProviderObject,
+  normalizeInstructionInput,
+} from '../agents/llm_agent.js';
 import {ReadonlyContext} from '../agents/readonly_context.js';
-import {LlmRequest} from '../models/llm_request.js';
+import {isContentObject, LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BasePlugin} from './base_plugin.js';
 
@@ -24,22 +28,27 @@ import {BasePlugin} from './base_plugin.js';
  * LLM requests before they are sent to the model.
  */
 export class GlobalInstructionPlugin extends BasePlugin {
-  private readonly globalInstruction?: string | InstructionProvider;
+  private readonly globalInstruction: string | InstructionProvider;
 
   /**
    * Initializes the GlobalInstructionPlugin.
    *
-   * @param globalInstruction The instruction to apply globally. Can be a string
-   *     or an InstructionProvider function that takes ReadonlyContext and
-   *     returns a string (sync or async).
+   * Object providers (such as `McpInstructionProvider`) are wrapped in a closure
+   * on construction, so callers must retain their own reference to call
+   * `close()`.
+   *
+   * @param globalInstruction The instruction to apply globally. Can be a string,
+   *     an InstructionProvider function that takes ReadonlyContext and
+   *     returns a string (sync or async), or an InstructionProviderObject.
    * @param name The name of the plugin (defaults to 'global_instruction').
    */
   constructor(
-    globalInstruction?: string | InstructionProvider,
+    globalInstruction?:
+      string | InstructionProvider | InstructionProviderObject,
     name = 'global_instruction',
   ) {
     super(name);
-    this.globalInstruction = globalInstruction;
+    this.globalInstruction = normalizeInstructionInput(globalInstruction);
   }
 
   override async beforeModelCallback(params: {
@@ -81,11 +90,19 @@ export class GlobalInstructionPlugin extends BasePlugin {
         finalGlobalInstruction,
         ...existingInstruction,
       ];
+    } else if (isContentObject(existingInstruction)) {
+      params.llmRequest.config.systemInstruction = {
+        ...existingInstruction,
+        parts: [
+          {text: finalGlobalInstruction},
+          ...(existingInstruction.parts ?? []),
+        ],
+      };
     } else {
       params.llmRequest.config.systemInstruction = [
         finalGlobalInstruction,
         existingInstruction,
-      ] as unknown as string[];
+      ];
     }
 
     return;
@@ -97,6 +114,6 @@ export class GlobalInstructionPlugin extends BasePlugin {
     if (typeof this.globalInstruction === 'string') {
       return await injectSessionState(this.globalInstruction, readonlyContext);
     }
-    return await this.globalInstruction!(readonlyContext);
+    return await this.globalInstruction(readonlyContext);
   }
 }

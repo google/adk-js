@@ -4,19 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {Schema, Type} from '@google/genai';
-import {beforeEach, describe, expect, it} from 'vitest';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
+
+import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
 import {
+  ActiveStreamingTool,
   buildFunctionDeclarationForLangchain,
   buildFunctionDeclarationForParamsForCrewai,
   buildFunctionDeclarationUtil,
+  createSession,
   functionsExportedForTestingOnly,
   GoogleLLMVariant,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   PluginManager,
   Session,
@@ -303,6 +307,90 @@ describe('FunctionTool', () => {
         );
       }
     });
+
+    it('validates required, optional, and mixed nested object arguments in runAsync', async () => {
+      const userSchema = z3.object({
+        name: z3.string(),
+        age: z3.number(),
+        email: z3.string().nullable().optional(),
+      });
+      const preferencesSchema = z3.object({
+        theme: z3.string().default('light'),
+        notifications: z3.boolean().default(true),
+      });
+
+      const userTool = new FunctionTool({
+        name: 'processUser',
+        description: 'Processes a nested user object.',
+        parameters: z3.object({user: userSchema}),
+        execute: async ({user}) => ({
+          name: user.name,
+          age: user.age,
+          email: user.email ?? null,
+        }),
+      });
+      expect(
+        await userTool.runAsync({
+          args: {user: {name: 'Grace', age: 32}},
+          toolContext: emptyContext,
+        }),
+      ).toEqual({name: 'Grace', age: 32, email: null});
+
+      const mixedTool = new FunctionTool({
+        name: 'updateUserSettings',
+        description: 'Processes mixed scalar and nested object arguments.',
+        parameters: z3.object({
+          label: z3.string(),
+          user: userSchema,
+          preferences: preferencesSchema.nullable().optional(),
+          count: z3.number().default(5),
+        }),
+        execute: ({label, user, preferences, count}) => ({
+          label,
+          userName: user.name,
+          preferences,
+          count,
+        }),
+      });
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Henry', age: 50},
+            preferences: {},
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Henry',
+        preferences: {theme: 'light', notifications: true},
+        count: 5,
+      });
+
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Charlie', age: 35},
+            preferences: null,
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Charlie',
+        preferences: null,
+        count: 5,
+      });
+
+      await expect(
+        userTool.runAsync({
+          args: {user: 'invalidString'},
+          toolContext: emptyContext,
+        }),
+      ).rejects.toThrow("Error in tool 'processUser':");
+    });
   });
 
   describe('zod v4', () => {
@@ -529,6 +617,90 @@ describe('FunctionTool', () => {
           "Error in tool 'errorTool': Test error",
         );
       }
+    });
+
+    it('validates required, optional, and mixed nested object arguments in runAsync', async () => {
+      const userSchema = z4.object({
+        name: z4.string(),
+        age: z4.number(),
+        email: z4.string().nullable().optional(),
+      });
+      const preferencesSchema = z4.object({
+        theme: z4.string().default('light'),
+        notifications: z4.boolean().default(true),
+      });
+
+      const userTool = new FunctionTool({
+        name: 'processUserV4',
+        description: 'Processes a nested user object.',
+        parameters: z4.object({user: userSchema}),
+        execute: async ({user}) => ({
+          name: user.name,
+          age: user.age,
+          email: user.email ?? null,
+        }),
+      });
+      expect(
+        await userTool.runAsync({
+          args: {user: {name: 'Grace', age: 32}},
+          toolContext: emptyContext,
+        }),
+      ).toEqual({name: 'Grace', age: 32, email: null});
+
+      const mixedTool = new FunctionTool({
+        name: 'updateUserSettingsV4',
+        description: 'Processes mixed scalar and nested object arguments.',
+        parameters: z4.object({
+          label: z4.string(),
+          user: userSchema,
+          preferences: preferencesSchema.nullable().optional(),
+          count: z4.number().default(5),
+        }),
+        execute: ({label, user, preferences, count}) => ({
+          label,
+          userName: user.name,
+          preferences,
+          count,
+        }),
+      });
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Henry', age: 50},
+            preferences: {},
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Henry',
+        preferences: {theme: 'light', notifications: true},
+        count: 5,
+      });
+
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Charlie', age: 35},
+            preferences: null,
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Charlie',
+        preferences: null,
+        count: 5,
+      });
+
+      await expect(
+        userTool.runAsync({
+          args: {user: 'invalidString'},
+          toolContext: emptyContext,
+        }),
+      ).rejects.toThrow("Error in tool 'processUserV4':");
     });
   });
 
@@ -829,6 +1001,70 @@ describe('FunctionTool', () => {
       });
     });
 
+    describe.each([
+      {
+        version: 'Zod 3',
+        saveEditIdsParameters: z3.object({
+          artifactKey: z3.string(),
+          inputEditIds: z3.array(z3.string()).readonly(),
+        }),
+        stringResponse: z3.string(),
+        listNamesParameters: z3.object({
+          names: z3.array(z3.string()),
+        }),
+        readonlyArrayResponse: z3.array(z3.string()).readonly(),
+      },
+      {
+        version: 'Zod 4',
+        saveEditIdsParameters: z4.object({
+          artifactKey: z4.string(),
+          inputEditIds: z4.array(z4.string()).readonly(),
+        }),
+        stringResponse: z4.string(),
+        listNamesParameters: z4.object({
+          names: z4.array(z4.string()),
+        }),
+        readonlyArrayResponse: z4.array(z4.string()).readonly(),
+      },
+    ])('$version readonly array declarations', (cases) => {
+      it('converts readonly array parameters and responses without emitting readOnly', () => {
+        const parameterTool = new FunctionTool({
+          name: 'saveEditIds',
+          description: 'Saves readonly edit IDs for an artifact.',
+          parameters: cases.saveEditIdsParameters,
+          response: cases.stringResponse,
+          execute: ({artifactKey, inputEditIds}) =>
+            `Saved ${inputEditIds.length} edit IDs for ${artifactKey}`,
+        });
+        expect(parameterTool._getDeclaration().parameters).toEqual({
+          type: Type.OBJECT,
+          properties: {
+            artifactKey: {type: Type.STRING},
+            inputEditIds: {
+              type: Type.ARRAY,
+              items: {type: Type.STRING},
+            },
+          },
+          required: ['artifactKey', 'inputEditIds'],
+        });
+        expect(parameterTool._getDeclaration().response).toEqual({
+          type: Type.STRING,
+        });
+
+        const responseTool = new FunctionTool({
+          name: 'listNames',
+          description: 'Returns a readonly array of names.',
+          parameters: cases.listNamesParameters,
+          response: cases.readonlyArrayResponse,
+          execute: ({names}) => names,
+        });
+        expect(responseTool._getDeclaration().response).toEqual({
+          type: Type.ARRAY,
+          items: {type: Type.STRING},
+        });
+      });
+    });
+
     it('streams async generator items and injects inputStream in _callLive', async () => {
       const receivedStreams: unknown[] = [];
       const liveTool = new FunctionTool({
@@ -862,6 +1098,46 @@ describe('FunctionTool', () => {
       expect(chunks).toEqual(['chunk-1', 'chunk-2']);
       expect(receivedStreams).toEqual([fakeStream]);
       expect(callerArgs).toEqual({prefix: 'chunk'});
+    });
+
+    it('ignores inherited activeStreamingTools properties in _callLive', async () => {
+      const receivedStreams: unknown[] = [];
+      const liveTool = new FunctionTool({
+        name: 'constructor',
+        description: 'Checks own activeStreamingTools entries only.',
+        parameters: {type: Type.OBJECT, properties: {}},
+        execute: async function* (args) {
+          receivedStreams.push(
+            typeof args === 'object' && args !== null && 'inputStream' in args
+              ? args.inputStream
+              : undefined,
+          );
+          yield 'ok';
+        },
+      });
+
+      const inheritedTools = Object.create({
+        constructor: new ActiveStreamingTool({stream: new LiveRequestQueue()}),
+      }) as Record<string, ActiveStreamingTool>;
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-live-proto',
+        agent: new LlmAgent({name: 'testAgent', model: 'gemini-flash-latest'}),
+        session: createSession({id: 'session-1', appName: 'testApp'}),
+        pluginManager: new PluginManager(),
+        activeStreamingTools: inheritedTools,
+      });
+
+      const chunks: unknown[] = [];
+      for await (const item of liveTool._callLive({
+        args: {},
+        toolContext: new Context({invocationContext}),
+        invocationContext,
+      })) {
+        chunks.push(item);
+      }
+
+      expect(chunks).toEqual(['ok']);
+      expect(receivedStreams).toEqual([undefined]);
     });
 
     it('yields single resolved value and validates args in _callLive', async () => {
@@ -1037,6 +1313,59 @@ describe('FunctionTool', () => {
         },
         required: ['input_str'],
       });
+    });
+
+    it('maps inherited prototype keys in property types, anyOf branches, and returnType to Type.TYPE_UNSPECIFIED', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'prototypeTypeTool',
+        'Maps inherited prototype keys to unspecified.',
+        Object.assign(function prototypeTypeTool() {}, {
+          returnType: 'constructor',
+        }),
+        {
+          properties: {
+            directProto: {type: 'constructor'},
+            unionProto: {anyOf: [{type: 'toString'}]},
+          },
+        },
+      );
+
+      expect(decl.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          directProto: {type: Type.TYPE_UNSPECIFIED},
+          unionProto: {
+            type: Type.TYPE_UNSPECIFIED,
+            anyOf: [{type: Type.TYPE_UNSPECIFIED}],
+          },
+        },
+      });
+      expect(decl.response).toEqual({type: Type.TYPE_UNSPECIFIED});
+    });
+
+    it('preserves own "__proto__" keys on anyOf branches without mutating property schema prototypes', () => {
+      const schemaWithProtoBranch = JSON.parse(
+        '{"properties":{"field":{"anyOf":[{"type":"string","__proto__":{"polluted":true}},{"type":"null"}]}}}',
+      ) as Record<string, unknown>;
+
+      const decl = buildFunctionDeclarationForParamsForCrewai(
+        false,
+        'protoAnyOfTool',
+        'Strips anyOf without mutating prototypes.',
+        function protoAnyOfTool() {},
+        schemaWithProtoBranch,
+      );
+
+      const fieldSchema = decl.parameters?.properties?.['field'] as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(fieldSchema)).toBe(Object.prototype);
+      expect(Object.hasOwn(fieldSchema, '__proto__')).toBe(true);
+      expect(fieldSchema['__proto__']).toEqual({polluted: true});
+      expect('polluted' in fieldSchema).toBe(false);
+      expect(fieldSchema['type']).toBe(Type.STRING);
     });
 
     it('maps a nested object schema input to Type.OBJECT', () => {
@@ -2231,5 +2560,162 @@ describe('FunctionTool', () => {
       expect(receivedArgs).toEqual({expectedArg: 'world'});
       expect(receivedArgs).not.toHaveProperty('parameters');
     });
+
+    it('rethrows invocation cancellation unwrapped when abortSignal is aborted', async () => {
+      const abortController = new AbortController();
+      const abortReason = new DOMException('cancelled by caller', 'AbortError');
+      const tool = new FunctionTool({
+        name: 'abortableFunc',
+        description: 'Cancels on abort',
+        execute: async () => {
+          abortController.abort(abortReason);
+          throw abortReason;
+        },
+      });
+
+      const baseContext = createTestInvocationContext();
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: baseContext.invocationId,
+          agent: baseContext.agent,
+          session: baseContext.session,
+          pluginManager: baseContext.pluginManager,
+          abortSignal: abortController.signal,
+        }),
+      });
+
+      await expect(tool.runAsync({args: {}, toolContext})).rejects.toBe(
+        abortReason,
+      );
+    });
+
+    it('includes root-cause details via formatError and preserves error cause', async () => {
+      const rootCause = new Error('connection reset');
+      const outerError = new Error('request failed', {cause: rootCause});
+      const tool = new FunctionTool({
+        name: 'failingFunc',
+        description: 'Throws nested cause error',
+        execute: async () => {
+          throw outerError;
+        },
+      });
+
+      const toolContext = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+
+      let caught: Error | undefined;
+      try {
+        await tool.runAsync({args: {}, toolContext});
+      } catch (error) {
+        caught = error as Error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught?.message).toBe(
+        "Error in tool 'failingFunc': request failed: connection reset",
+      );
+      expect(caught?.cause).toBe(outerError);
+    });
+
+    it.each([false, true])(
+      'closes async generator returned from _callLive across completion, rejection, and early break (awaited=%s)',
+      async (isAwaited) => {
+        const createSpyStream = (
+          onSecondNext: () => Promise<IteratorResult<string, void>>,
+        ) => {
+          let step = 0;
+          const returnSpy = vi.fn(async () => ({
+            done: true as const,
+            value: undefined,
+          }));
+          const generator: AsyncGenerator<string, void, void> = {
+            next: async () => {
+              step += 1;
+              if (step === 1) {
+                return {done: false, value: 'first'};
+              }
+              return onSecondNext();
+            },
+            return: returnSpy,
+            throw: async (error?: unknown) => {
+              throw error;
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+          return {generator, returnSpy};
+        };
+
+        const invocationContext = createTestInvocationContext();
+        const toolContext = new Context({invocationContext});
+
+        const normalStream = createSpyStream(async () => ({
+          done: true,
+          value: undefined,
+        }));
+        const normalTool = new FunctionTool({
+          name: 'closableNormalLiveTool',
+          description: 'Closes custom AsyncGenerator on normal exhaustion.',
+          execute: isAwaited
+            ? async () => normalStream.generator
+            : () => normalStream.generator,
+        });
+        const collected: unknown[] = [];
+        for await (const item of normalTool._callLive({
+          args: {},
+          toolContext,
+          invocationContext,
+        })) {
+          collected.push(item);
+        }
+        expect(collected).toEqual(['first']);
+        expect(normalStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const nextError = new Error('live stream failed');
+        const rejectingStream = createSpyStream(async () => {
+          throw nextError;
+        });
+        const rejectingTool = new FunctionTool({
+          name: 'closableRejectingLiveTool',
+          description: 'Closes custom AsyncGenerator when next() rejects.',
+          execute: isAwaited
+            ? async () => rejectingStream.generator
+            : () => rejectingStream.generator,
+        });
+        await expect(async () => {
+          for await (const _item of rejectingTool._callLive({
+            args: {},
+            toolContext,
+            invocationContext,
+          })) {
+            // drain until next() rejects
+          }
+        }).rejects.toBe(nextError);
+        expect(rejectingStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const earlyExitStream = createSpyStream(async () => ({
+          done: false,
+          value: 'second',
+        }));
+        const earlyExitTool = new FunctionTool({
+          name: 'closableBreakLiveTool',
+          description: 'Closes custom AsyncGenerator on early consumer break.',
+          execute: isAwaited
+            ? async () => earlyExitStream.generator
+            : () => earlyExitStream.generator,
+        });
+        for await (const item of earlyExitTool._callLive({
+          args: {},
+          toolContext,
+          invocationContext,
+        })) {
+          expect(item).toBe('first');
+          break;
+        }
+        expect(earlyExitStream.returnSpy).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });

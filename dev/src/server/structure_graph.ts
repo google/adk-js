@@ -158,7 +158,7 @@ function injectTools(nodes: SerializedAgent[], edges: LevelEdge[]) {
 }
 
 function nodeLabel(name: string, type: string, noDefault: boolean): string {
-  const iconData = ICONS[type];
+  const iconData = Object.hasOwn(ICONS, type) ? ICONS[type] : undefined;
   if (!iconData) {
     return name;
   }

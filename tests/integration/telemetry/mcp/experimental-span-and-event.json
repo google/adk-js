@@ -58,7 +58,7 @@
               "gen_ai.response.finish_reasons": ["stop"],
               "gen_ai.system_instructions": [
                 {
-                  "content": "You are an agent. Your internal name is \"some_root_agent\".\n\nThe description about you is \"A sample root agent.\"\n\nyou are helpful",
+                  "content": "You are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".\n\nyou are helpful",
                   "type": "text"
                 }
               ],
@@ -69,11 +69,11 @@
                   "parameters": {
                     "properties": {
                       "arg1": {
-                        "type": "STRING"
+                        "type": "string"
                       }
                     },
                     "required": ["arg1"],
-                    "type": "OBJECT"
+                    "type": "object"
                   },
                   "type": "function"
                 }
@@ -125,7 +125,7 @@
                   "gen_ai.response.finish_reasons": ["stop"],
                   "gen_ai.system_instructions": [
                     {
-                      "content": "You are an agent. Your internal name is \"some_root_agent\".\n\nThe description about you is \"A sample root agent.\"\n\nyou are helpful",
+                      "content": "You are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".\n\nyou are helpful",
                       "type": "text"
                     }
                   ],
@@ -136,11 +136,11 @@
                       "parameters": {
                         "properties": {
                           "arg1": {
-                            "type": "STRING"
+                            "type": "string"
                           }
                         },
                         "required": ["arg1"],
-                        "type": "OBJECT"
+                        "type": "object"
                       },
                       "type": "function"
                     }
@@ -175,7 +175,7 @@
               },
               "gen_ai.tool.description": "Echoes back its input.",
               "gen_ai.tool.name": "some_tool",
-              "gen_ai.tool.type": "MCPTool"
+              "gen_ai.tool.type": "McpTool"
             },
             "status": "UNSET",
             "children": [],
@@ -248,7 +248,7 @@
               "gen_ai.response.finish_reasons": ["stop"],
               "gen_ai.system_instructions": [
                 {
-                  "content": "You are an agent. Your internal name is \"some_root_agent\".\n\nThe description about you is \"A sample root agent.\"\n\nyou are helpful",
+                  "content": "You are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".\n\nyou are helpful",
                   "type": "text"
                 }
               ],
@@ -259,11 +259,11 @@
                   "parameters": {
                     "properties": {
                       "arg1": {
-                        "type": "STRING"
+                        "type": "string"
                       }
                     },
                     "required": ["arg1"],
-                    "type": "OBJECT"
+                    "type": "object"
                   },
                   "type": "function"
                 }
@@ -342,7 +342,7 @@
                   "gen_ai.response.finish_reasons": ["stop"],
                   "gen_ai.system_instructions": [
                     {
-                      "content": "You are an agent. Your internal name is \"some_root_agent\".\n\nThe description about you is \"A sample root agent.\"\n\nyou are helpful",
+                      "content": "You are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".\n\nyou are helpful",
                       "type": "text"
                     }
                   ],
@@ -353,11 +353,11 @@
                       "parameters": {
                         "properties": {
                           "arg1": {
-                            "type": "STRING"
+                            "type": "string"
                           }
                         },
                         "required": ["arg1"],
-                        "type": "OBJECT"
+                        "type": "object"
                       },
                       "type": "function"
                     }
@@ -383,7 +383,7 @@
         "attributes": {
           "gen_ai.agent.name": "some_root_agent",
           "gen_ai.tool.name": "some_tool",
-          "gen_ai.tool.type": "MCPTool"
+          "gen_ai.tool.type": "McpTool"
         },
         "value": "PRESENT"
       }

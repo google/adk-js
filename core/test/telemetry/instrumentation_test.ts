@@ -14,6 +14,7 @@ import {
 import {
   type Attributes,
   context,
+  type HrTime,
   metrics,
   propagation,
   ROOT_CONTEXT,
@@ -54,21 +55,35 @@ import {
 } from 'vitest';
 
 import {
+  AuthSchemeType,
   BaseLlm,
   BaseLlmConnection,
+  BaseTool,
+  type CacheMetadata,
   createEvent,
+  createEventActions,
   createSession,
+  DiscoveryEngineSearchTool,
   Event,
+  type EventActions,
   FunctionNode,
   FunctionTool,
+  GoogleApiTool,
+  GoogleTool,
   InMemoryRunner,
   InvocationContext,
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  MCPSessionManager,
+  McpTool,
+  ParallelAgent,
   PluginManager,
+  RestApiTool,
   runWithAgentEngineContext,
+  SequentialAgent,
   type TelemetryConfig,
+  ToolConfirmation,
   ToolErrorType,
   ToolExecutionError,
   Workflow,
@@ -77,11 +92,14 @@ import {createCompactedEvent} from '../../src/events/compacted_event.js';
 import {ContextCompactionTrigger} from '../../src/plugins/base_plugin.js';
 import {
   type FetchFunction,
+  injectTraceContext,
   instrumentMcpFetch,
   type McpFetch,
   propagateTraceContext,
   recordAgentInvocation,
+  recordCacheCreation,
   recordCompaction,
+  recordContextCaching,
   recordInference,
   recordInvocation,
   recordMergedToolCalls,
@@ -93,14 +111,19 @@ import {
   runWithRemoteTraceContext,
   type ToolExecutionScope,
 } from '../../src/telemetry/api/instrumentation.js';
+import {openAgentFrame} from '../../src/telemetry/api/internal/common/accumulators.js';
 import {
   getToolResponseErrorType,
   resolveErrorType,
+  resolveToolResponseErrorType,
 } from '../../src/telemetry/api/internal/common/error.js';
+import {buildRequestOperationDetails} from '../../src/telemetry/api/internal/common/genai_messages.js';
+import {isJsonObject} from '../../src/utils/json_utils.js';
 import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
 const CAPTURE_ENV = 'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT';
+const LEGACY_CAPTURE_ENV = 'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS';
 const INFERENCE_EVENT = 'gen_ai.client.inference.operation.details';
 const INVOCATION_ID = 'invocation-1';
 const SESSION_ID = 'session-1';
@@ -167,6 +190,7 @@ beforeEach(async () => {
   logExporter.reset();
   await metricReader.collect();
   vi.stubEnv(CAPTURE_ENV, undefined);
+  vi.stubEnv(LEGACY_CAPTURE_ENV, undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY_FEATURES', undefined);
   vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
@@ -336,6 +360,26 @@ describe('recordInference', () => {
     });
   });
 
+  it('omits gen_ai.usage.output_tokens when candidatesTokenCount and thoughtsTokenCount are absent', async () => {
+    const response: LlmResponse = {
+      content: {role: 'model', parts: [{text: 'done'}]},
+      usageMetadata: {promptTokenCount: 50},
+      finishReason: FinishReason.STOP,
+    };
+
+    await drain(recordInference(inferenceParams(), () => streamOf([response])));
+
+    const spanAttributes = onlySpan(`generate_content ${MODEL}`).attributes;
+    expect(spanAttributes['gen_ai.usage.input_tokens']).toBe(50);
+    expect(spanAttributes).not.toHaveProperty(['gen_ai.usage.output_tokens']);
+    const records = inferenceLogs();
+    expect(records).toHaveLength(1);
+    expect(records[0].attributes['gen_ai.usage.input_tokens']).toBe(50);
+    expect(records[0].attributes).not.toHaveProperty([
+      'gen_ai.usage.output_tokens',
+    ]);
+  });
+
   it('names the Vertex AI provider in enterprise mode', async () => {
     vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', 'true');
 
@@ -438,6 +482,323 @@ describe('recordInference', () => {
 
     expect(spansNamed(`generate_content ${MODEL}`)).toHaveLength(1);
     expect(inferenceLogs()).toHaveLength(1);
+  });
+
+  it('records gen_ai.usage.cache_creation.input_tokens for positive, zero, and usage-less responses without double-counting', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    // Non-streaming positive count with usageMetadata
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            ...textResponse('done', {finishReason: FinishReason.STOP}),
+            cacheCreationTokenCount: 1500,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 1500,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 1500,
+    });
+
+    // Zero count when usageMetadata is undefined
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            content: {role: 'model', parts: [{text: 'zero-cache'}]},
+            cacheCreationTokenCount: 0,
+            finishReason: FinishReason.STOP,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 0,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 0,
+    });
+
+    // Streaming: newest value replaces earlier chunk rather than summing
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            ...textResponse('part', {partial: true}),
+            cacheCreationTokenCount: 200,
+          },
+          {
+            ...textResponse('part', {
+              partial: false,
+              finishReason: FinishReason.STOP,
+            }),
+            cacheCreationTokenCount: 250,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 250,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 250,
+    });
+
+    // Omitted when undefined
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([textResponse('plain', {finishReason: FinishReason.STOP})]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).not.toHaveProperty(
+      ['gen_ai.usage.cache_creation.input_tokens'],
+    );
+    expect(inferenceLogs()[0].attributes).not.toHaveProperty([
+      'gen_ai.usage.cache_creation.input_tokens',
+    ]);
+
+    // Streaming: forwards newestCacheCreation to enclosing accumulator TokenUsage
+    spanExporter.reset();
+    logExporter.reset();
+    const {frame, context: frameContext} = openAgentFrame(context.active());
+    await context.with(frameContext, () =>
+      drain(
+        recordInference(inferenceParams(), () =>
+          streamOf([
+            {
+              ...textResponse('part', {partial: true}),
+              cacheCreationTokenCount: 120,
+            },
+            {
+              ...textResponse('done', {
+                partial: false,
+                finishReason: FinishReason.STOP,
+              }),
+              cacheCreationTokenCount: 340,
+            },
+          ]),
+        ),
+      ),
+    );
+    expect(frame.totals.tokens?.cacheCreation).toBe(340);
+  });
+
+  it('deduplicates partial chunks when a final non-partial aggregate ends the stream', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('Hello', {partial: true}),
+          textResponse(' world', {partial: true}),
+          textResponse('Hello world', {
+            partial: false,
+            finishReason: FinishReason.STOP,
+          }),
+        ]),
+      ),
+    );
+
+    const expectedOutputMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'Hello world', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual(expectedOutputMessages);
+    expect(inferenceLogs()[0].attributes['gen_ai.output.messages']).toEqual(
+      expectedOutputMessages,
+    );
+
+    // Partial chunks carrying finishReason must keep the span open until the
+    // final non-partial aggregate arrives so output deduplication and final
+    // aggregate attributes are preserved.
+    spanExporter.reset();
+    logExporter.reset();
+    const seenWhenReceived: number[] = [];
+    for await (const _ of recordInference(inferenceParams(), () =>
+      streamOf([
+        {
+          ...textResponse('part 1', {partial: true}),
+          cacheCreationTokenCount: 100,
+        },
+        {
+          ...textResponse('part 2', {
+            partial: true,
+            finishReason: FinishReason.STOP,
+          }),
+          cacheCreationTokenCount: 150,
+        },
+        {
+          ...textResponse('part 1part 2', {
+            partial: false,
+            finishReason: FinishReason.STOP,
+          }),
+          cacheCreationTokenCount: 225,
+        },
+      ]),
+    )) {
+      seenWhenReceived.push(spansNamed(`generate_content ${MODEL}`).length);
+    }
+
+    expect(seenWhenReceived).toEqual([0, 0, 1]);
+    const expectedAggregatedMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'part 1part 2', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    const aggregatedSpan = onlySpan(`generate_content ${MODEL}`);
+    expect(
+      parseJsonAttribute(aggregatedSpan, 'gen_ai.output.messages'),
+    ).toEqual(expectedAggregatedMessages);
+    expect(aggregatedSpan.attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 225,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.output.messages': expectedAggregatedMessages,
+      'gen_ai.usage.cache_creation.input_tokens': 225,
+    });
+  });
+
+  it('keeps partial output messages when a stream ends or fails without a non-partial response', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('part 1', {partial: true}),
+          textResponse('part 2', {
+            partial: true,
+            finishReason: FinishReason.STOP,
+          }),
+        ]),
+      ),
+    );
+
+    const expectedPartialMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'part 1', type: 'text'}],
+        finish_reason: '',
+      },
+      {
+        role: 'assistant',
+        parts: [{content: 'part 2', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual(expectedPartialMessages);
+    expect(inferenceLogs()[0].attributes['gen_ai.output.messages']).toEqual(
+      expectedPartialMessages,
+    );
+
+    spanExporter.reset();
+    logExporter.reset();
+    await expect(
+      drain(
+        recordInference(inferenceParams(), async function* () {
+          yield textResponse('partial before error', {partial: true});
+          throw new Error('stream failed');
+        }),
+      ),
+    ).rejects.toThrow('stream failed');
+
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'partial before error', type: 'text'}],
+        finish_reason: '',
+      },
+    ]);
+
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([textResponse('partial no finish', {partial: true})]),
+      ),
+    );
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'partial no finish', type: 'text'}],
+        finish_reason: '',
+      },
+    ]);
+  });
+
+  it('keeps all non-partial messages while dropping earlier partial chunks', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('delta', {partial: true}),
+          textResponse('flushed text', {partial: false}),
+          {
+            content: {
+              role: 'model',
+              parts: [{functionCall: {id: 'call-1', name: 'tool', args: {}}}],
+            },
+            usageMetadata: USAGE,
+            partial: false,
+            finishReason: FinishReason.STOP,
+          },
+        ]),
+      ),
+    );
+
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'flushed text', type: 'text'}],
+        finish_reason: '',
+      },
+      {
+        role: 'assistant',
+        parts: [{id: 'call-1', name: 'tool', arguments: {}, type: 'tool_call'}],
+        finish_reason: 'stop',
+      },
+    ]);
   });
 
   it('marks a model error on the span without an error.type, and emits one record', async () => {
@@ -653,6 +1014,122 @@ describe('content capture', () => {
     ).toBe('application/octet-stream');
   });
 
+  it('preserves own __proto__ keys without mutating prototypes when capturing tool call payloads', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+    const params = inferenceParams();
+    const callArgs: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"nested":{"__proto__":null,"ok":1}}',
+    );
+    const responsePayload: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"leaked":1},"safe":"ok"}',
+    );
+    params.llmRequest.contents = [
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'call-proto',
+              name: 'inspectPayload',
+              args: callArgs,
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-proto',
+              name: 'inspectPayload',
+              response: responsePayload,
+            },
+          },
+        ],
+      },
+    ];
+
+    const details = buildRequestOperationDetails(params.llmRequest);
+    const detailMessages = details['gen_ai.input.messages'] as Array<{
+      parts: Array<{
+        arguments?: Record<string, unknown>;
+        response?: Record<string, unknown>;
+      }>;
+    }>;
+    const detailArgs = detailMessages[0].parts[0].arguments;
+    const detailResponse = detailMessages[1].parts[0].response;
+    if (!detailArgs || !detailResponse) {
+      expect.fail('expected built arguments and response objects');
+    }
+
+    expect(Object.getPrototypeOf(detailArgs)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailArgs, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailArgs, '__proto__')?.value,
+    ).toEqual({polluted: true});
+    expect('polluted' in detailArgs).toBe(false);
+
+    const detailNested = detailArgs['nested'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(detailNested)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailNested, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailNested, '__proto__')?.value,
+    ).toBeNull();
+    expect(detailNested['ok']).toBe(1);
+
+    expect(Object.getPrototypeOf(detailResponse)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailResponse, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailResponse, '__proto__')?.value,
+    ).toEqual({leaked: 1});
+    expect('leaked' in detailResponse).toBe(false);
+    expect(detailResponse['safe']).toBe('ok');
+
+    await drain(
+      recordInference(params, () =>
+        streamOf([textResponse('done', {finishReason: FinishReason.STOP})]),
+      ),
+    );
+
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'leaked')).toBe(false);
+
+    // OpenTelemetry's SDK accepts the log attribute because `toAnyValue` keeps
+    // `Object.prototype` intact rather than replacing the object prototype.
+    const [record] = inferenceLogs();
+    expect(record.attributes?.['gen_ai.input.messages']).toBeDefined();
+
+    const span = onlySpan(`generate_content ${MODEL}`);
+    const spanMessages = parseJsonAttribute(
+      span,
+      'gen_ai.input.messages',
+    ) as Array<{
+      parts: Array<{
+        arguments?: Record<string, unknown>;
+        response?: Record<string, unknown>;
+      }>;
+    }>;
+    const spanArgs = spanMessages[0].parts[0].arguments;
+    const spanResponse = spanMessages[1].parts[0].response;
+    if (!spanArgs || !spanResponse) {
+      expect.fail('expected span arguments and response objects');
+    }
+    expect(Object.hasOwn(spanArgs, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanArgs, '__proto__')?.value,
+    ).toEqual({polluted: true});
+    const spanNested = spanArgs['nested'] as Record<string, unknown>;
+    expect(Object.hasOwn(spanNested, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanNested, '__proto__')?.value,
+    ).toBeNull();
+    expect(Object.hasOwn(spanResponse, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanResponse, '__proto__')?.value,
+    ).toEqual({leaked: 1});
+  });
+
   it('does not copy inline data bytes into the messages', async () => {
     vi.stubEnv(CAPTURE_ENV, 'SPAN_ONLY');
     const params = inferenceParams();
@@ -800,36 +1277,51 @@ describe('recordToolExecution', () => {
     });
   }
 
-  function responseEvent(response: Record<string, unknown>): Event {
+  function responseEvent(
+    response: Record<string, unknown>,
+    options?: {name?: string; actions?: EventActions},
+  ): Event {
     return createEvent({
       id: EVENT_ID,
       author: 'test_agent',
+      actions: options?.actions,
       content: {
         parts: [
-          {functionResponse: {id: 'call-1', name: 'test_tool', response}},
+          {
+            functionResponse: {
+              id: 'call-1',
+              name: options?.name ?? 'test_tool',
+              response,
+            },
+          },
         ],
       },
     });
   }
 
   async function runTool(
-    response: Record<string, unknown>,
-    rawResult: unknown = response,
+    rawResult: unknown,
+    options?: {tool?: BaseTool; actions?: EventActions},
   ): Promise<ReadableSpan> {
+    const tool = options?.tool ?? createTool();
+    const response = isJsonObject(rawResult) ? rawResult : {result: rawResult};
     await recordToolExecution(
       {
-        tool: createTool(),
+        tool,
         args: {city: 'Paris'},
         invocationContext: createInvocationContext(),
       },
       async (scope) => {
         scope.recordSuccess({
-          functionResponseEvent: responseEvent(response),
+          functionResponseEvent: responseEvent(response, {
+            name: tool.name,
+            actions: options?.actions,
+          }),
           rawResult,
         });
       },
     );
-    return onlySpan('execute_tool test_tool');
+    return onlySpan(`execute_tool ${tool.name}`);
   }
 
   it('records the tool, the agent and the call', async () => {
@@ -1025,25 +1517,321 @@ describe('recordToolExecution', () => {
     },
   );
 
+  class StubDetectorTool extends BaseTool {
+    private readonly detector?: (response: unknown) => string | undefined;
+
+    constructor(options?: {
+      name?: string;
+      detectError?: (response: unknown) => string | undefined;
+    }) {
+      super({
+        name: options?.name ?? 'stubDetectorTool',
+        description: 'A configurable test tool.',
+      });
+      this.detector = options?.detectError;
+    }
+
+    override async runAsync(): Promise<unknown> {
+      return {result: 'ok'};
+    }
+
+    override detectErrorInResponse(response: unknown): string | undefined {
+      return this.detector
+        ? this.detector(response)
+        : super.detectErrorInResponse(response);
+    }
+  }
+
   it.each([
-    {response: {error: 'details', errorType: ''}},
-    {response: {error: 'details', error_type: '   '}},
-    {response: {error: 'details', errorCode: ''}},
-    {response: {error: 'details', error_code: '   '}},
-    {response: {error: null, errorType: ''}},
-    {response: {error: '', errorType: '   '}},
+    {
+      label: 'truthy error with empty errorType',
+      response: {error: 'details', errorType: ''},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'truthy error with whitespace error_type',
+      response: {error: 'details', error_type: '   '},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'truthy error with empty errorCode',
+      response: {error: 'details', errorCode: ''},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'truthy error with whitespace error_code',
+      response: {error: 'details', error_code: '   '},
+      functionToolError: 'TOOL_ERROR',
+    },
+    {
+      label: 'null error with empty errorType',
+      response: {error: null, errorType: ''},
+      functionToolError: undefined,
+    },
+    {
+      label: 'empty string error with whitespace errorType',
+      response: {error: '', errorType: '   '},
+      functionToolError: undefined,
+    },
   ])(
-    'ignores empty or whitespace error types in a tool response ($#)',
-    async ({response}) => {
+    'ignores empty or whitespace explicit error types and falls back on FunctionTool only for truthy error ($label)',
+    async ({response, functionToolError}) => {
       expect(getToolResponseErrorType(response)).toBeUndefined();
 
-      const span = await runTool(response);
+      const plainSpan = await runTool(response, {tool: new StubDetectorTool()});
+      expect(plainSpan.attributes['error.type']).toBeUndefined();
+      expect(plainSpan.status.code).toBe(SpanStatusCode.UNSET);
+      expect(plainSpan.events).toEqual([]);
+
+      const fnSpan = await runTool(response);
+      expect(fnSpan.attributes['error.type']).toBe(functionToolError);
+      expect(fnSpan.status.code).toBe(
+        functionToolError === undefined
+          ? SpanStatusCode.UNSET
+          : SpanStatusCode.ERROR,
+      );
+      expect(fnSpan.events).toEqual([]);
+    },
+  );
+
+  describe('per-tool response error detection', () => {
+    const restApiTool = new RestApiTool(
+      'restApiTool',
+      'Calls a REST endpoint.',
+      {baseUrl: 'https://api.example.com', path: '/items', method: 'get'},
+      {responses: {'200': {description: 'OK'}}},
+    );
+    const googleApiTool = new GoogleApiTool(
+      new RestApiTool(
+        'googleApiTool',
+        'Calls a Google API endpoint.',
+        {baseUrl: 'https://api.example.com', path: '/items', method: 'get'},
+        {responses: {'200': {description: 'OK'}}},
+      ),
+    );
+    const mcpTool = new McpTool(
+      {
+        name: 'mcpTool',
+        description: 'Calls an MCP tool.',
+        inputSchema: {type: 'object', properties: {}},
+      },
+      new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      }),
+    );
+    const googleTool = new GoogleTool({
+      name: 'googleTool',
+      description: 'Calls a Google tool.',
+      execute: () => ({status: 'OK'}),
+    });
+    const discoveryEngineTool = new DiscoveryEngineSearchTool({
+      name: 'discoveryTool',
+      dataStoreId:
+        'projects/test-proj/locations/global/collections/default_collection/dataStores/ds-1',
+    });
+
+    it.each([
+      {
+        label: 'FunctionTool with error payload',
+        tool: createTool(),
+        rawResult: {error: 'secret failure text'},
+        expected: 'TOOL_ERROR',
+      },
+      {
+        label: 'FunctionTool with non-error object',
+        tool: createTool(),
+        rawResult: {result: 'ok'},
+        expected: undefined,
+      },
+      {
+        label: 'FunctionTool with plain string',
+        tool: createTool(),
+        rawResult: 'plain string',
+        expected: undefined,
+      },
+      {
+        label: 'RestApiTool with HTTP error payload',
+        tool: restApiTool,
+        rawResult: {error: 'Status Code: 404, secret body'},
+        expected: 'HTTP_ERROR',
+      },
+      {
+        label: 'GoogleApiTool delegating error payload to RestApiTool',
+        tool: googleApiTool,
+        rawResult: {error: 'Status Code: 500, internal error'},
+        expected: 'HTTP_ERROR',
+      },
+      {
+        label: 'McpTool with isError true',
+        tool: mcpTool,
+        rawResult: {isError: true, content: [{type: 'text', text: 'failed'}]},
+        expected: 'MCP_TOOL_ERROR',
+      },
+      {
+        label: 'McpTool with isError false',
+        tool: mcpTool,
+        rawResult: {isError: false, content: [{type: 'text', text: 'ok'}]},
+        expected: undefined,
+      },
+      {
+        label: 'GoogleTool with status ERROR',
+        tool: googleTool,
+        rawResult: {status: 'ERROR', error_details: 'secret quota error'},
+        expected: 'TOOL_ERROR',
+      },
+      {
+        label: 'GoogleTool ignoring plain error field',
+        tool: googleTool,
+        rawResult: {error: 'not a GoogleTool status error'},
+        expected: undefined,
+      },
+      {
+        label: 'DiscoveryEngineSearchTool with status error',
+        tool: discoveryEngineTool,
+        rawResult: {status: 'error', error_message: 'secret search error'},
+        expected: 'TOOL_ERROR',
+      },
+      {
+        label: 'DiscoveryEngineSearchTool ignoring plain error field',
+        tool: discoveryEngineTool,
+        rawResult: {error: 'not a discovery status error'},
+        expected: undefined,
+      },
+    ])(
+      'classifies $label on resolveToolResponseErrorType and execute_tool span',
+      async ({tool, rawResult, expected}) => {
+        expect(resolveToolResponseErrorType({tool, rawResult})).toBe(expected);
+
+        const span = await runTool(rawResult, {tool});
+
+        expect(span.attributes['error.type']).toBe(expected);
+        if (expected === undefined) {
+          expect(span.status.code).toBe(SpanStatusCode.UNSET);
+        } else {
+          expect(span.status).toEqual({
+            code: SpanStatusCode.ERROR,
+            message: expected,
+          });
+        }
+      },
+    );
+
+    it.each([
+      {
+        label: 'requestedAuthConfigs is non-empty',
+        actions: createEventActions({
+          requestedAuthConfigs: {
+            'call-1': {
+              authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+              credentialKey: 'auth-pause-key',
+            },
+          },
+        }),
+      },
+      {
+        label: 'requestedToolConfirmations is non-empty',
+        actions: createEventActions({
+          requestedToolConfirmations: {
+            'call-1': new ToolConfirmation({
+              hint: 'Approve tool call',
+              confirmed: false,
+            }),
+          },
+        }),
+      },
+    ])('skips response error detection when $label', async ({actions}) => {
+      const tool = createTool();
+      const rawResult = {error: 'pause message', errorCode: 'E_PAUSED'};
+
+      expect(
+        resolveToolResponseErrorType({tool, rawResult, actions}),
+      ).toBeUndefined();
+
+      const span = await runTool(rawResult, {tool, actions});
 
       expect(span.attributes['error.type']).toBeUndefined();
       expect(span.status.code).toBe(SpanStatusCode.UNSET);
-      expect(span.events).toEqual([]);
-    },
-  );
+    });
+
+    it('normalizes whitespace detector output to undefined', async () => {
+      const tool = new StubDetectorTool({
+        name: 'whitespaceDetectorTool',
+        detectError: () => '   ',
+      });
+      expect(
+        resolveToolResponseErrorType({tool, rawResult: {result: 'ok'}}),
+      ).toBeUndefined();
+
+      const span = await runTool({result: 'ok'}, {tool});
+      expect(span.attributes['error.type']).toBeUndefined();
+      expect(span.status.code).toBe(SpanStatusCode.UNSET);
+    });
+
+    it('returns undefined without warning when a tool lacks detectErrorInResponse', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          resolveToolResponseErrorType({
+            tool: {},
+            rawResult: {error: 'legacy-tool-error'},
+          }),
+        ).toBeUndefined();
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('warns via resolveErrorType and returns undefined for hostile Proxy responses and throwing detectors', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const hostileProxy = new Proxy(
+          {},
+          {
+            getOwnPropertyDescriptor() {
+              throw new RangeError('sensitive-proxy-secret');
+            },
+          },
+        );
+
+        expect(
+          resolveToolResponseErrorType({
+            tool: createTool(),
+            rawResult: hostileProxy,
+          }),
+        ).toBeUndefined();
+
+        const throwingTool = new StubDetectorTool({
+          name: 'throwingDetectorTool',
+          detectError: () => {
+            throw new TypeError('sensitive-detector-secret');
+          },
+        });
+
+        expect(
+          resolveToolResponseErrorType({
+            tool: throwingTool,
+            rawResult: {result: 'ok'},
+          }),
+        ).toBeUndefined();
+
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          1,
+          'Failed to detect telemetry error type from tool response: RangeError',
+        );
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          2,
+          'Failed to detect telemetry error type from tool response: TypeError',
+        );
+        for (const [message] of warnSpy.mock.calls) {
+          expect(message).not.toContain('sensitive-');
+        }
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
 
   it('falls through to a later error field when an earlier field is empty', async () => {
     const response = {
@@ -1556,6 +2344,195 @@ describe('recordCompaction', () => {
       'gen_ai.compaction.end_timestamp': 20,
     });
   });
+
+  it('records compaction attributes for actions.compaction events without isCompacted', async () => {
+    const invocationContext = createInvocationContext();
+    const earlier = [
+      createEvent({id: 'e1', author: 'user', timestamp: 10}),
+      createEvent({id: 'e2', author: 'testAgent', timestamp: 20}),
+      createEvent({id: 'e3', author: 'user', timestamp: 30}),
+    ];
+    invocationContext.session.events.push(...earlier);
+
+    await recordCompaction(
+      {invocationContext, trigger: ContextCompactionTrigger.Auto},
+      async () => {
+        invocationContext.session.events.push(
+          createEvent({id: 'non-compaction', author: 'user', timestamp: 24}),
+          createEvent({
+            id: 'action-summary',
+            author: 'user',
+            timestamp: 25,
+            actions: createEventActions({
+              compaction: {
+                startTimestamp: 10,
+                endTimestamp: 20,
+                compactedContent: {role: 'model', parts: [{text: 'summary'}]},
+              },
+            }),
+          }),
+        );
+      },
+    );
+
+    expect(onlySpan('compact_events auto').attributes).toEqual({
+      'gen_ai.system': 'gemini',
+      'gen_ai.operation.name': 'compact_events',
+      'gen_ai.conversation.id': SESSION_ID,
+      'gen_ai.compaction.trigger': 'auto',
+      'gen_ai.compaction.event_count': 2,
+      'gen_ai.compaction.result_event_id': 'action-summary',
+      'gen_ai.compaction.start_timestamp': 10,
+      'gen_ai.compaction.end_timestamp': 20,
+    });
+  });
+});
+
+describe('recordContextCaching', () => {
+  it('records active_cache and cache_name when active CacheMetadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/c1',
+      expireTime: 2000,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 2,
+    };
+
+    const result = await recordContextCaching(async () => metadata);
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes['cache_action']).toBe('active_cache');
+    expect(span.attributes['cache_name']).toBe(metadata.cacheName);
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('records fingerprint_only without cache_name when fingerprint-only metadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      fingerprint: 'fp123',
+      contentsCount: 3,
+    };
+
+    const result = await recordContextCaching(async () => metadata);
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes['cache_action']).toBe('fingerprint_only');
+    expect(span.attributes).not.toHaveProperty('cache_name');
+  });
+
+  it('omits cache_action and cache_name when undefined is returned', async () => {
+    const result = await recordContextCaching(async () => undefined);
+
+    expect(result).toBeUndefined();
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes).not.toHaveProperty('cache_action');
+    expect(span.attributes).not.toHaveProperty('cache_name');
+  });
+
+  it('records exception and error status before rethrowing when the callback rejects', async () => {
+    const boom = new TypeError('cache lookup failed');
+
+    await expect(
+      recordContextCaching(async () => {
+        throw boom;
+      }),
+    ).rejects.toThrow(boom);
+
+    const span = onlySpan('handle_context_caching');
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('TypeError');
+    expect(span.events.some((event) => event.name === 'exception')).toBe(true);
+  });
+});
+
+describe('recordCacheCreation', () => {
+  it('records request attributes and cache_name when active CacheMetadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/created1',
+      expireTime: 2800,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 4,
+      createdAt: 1000,
+    };
+
+    const result = await recordCacheCreation(
+      {cacheContentsCount: 4, model: 'gemini-2.5-flash', ttlSeconds: 1800},
+      async () => metadata,
+    );
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(4);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(1800);
+    expect(span.attributes['cache_name']).toBe(metadata.cacheName);
+  });
+
+  it('records request attributes without cache_name when undefined is returned', async () => {
+    const result = await recordCacheCreation(
+      {cacheContentsCount: 2, model: 'gemini-2.5-flash', ttlSeconds: 600},
+      async () => undefined,
+    );
+
+    expect(result).toBeUndefined();
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(2);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(600);
+    expect(span.attributes).not.toHaveProperty('cache_name');
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('retains request attributes and records error status when creation rejects', async () => {
+    const failure = new RangeError('cache create failed');
+
+    await expect(
+      recordCacheCreation(
+        {cacheContentsCount: 5, model: 'gemini-2.5-flash', ttlSeconds: 900},
+        async () => {
+          throw failure;
+        },
+      ),
+    ).rejects.toThrow(failure);
+
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(5);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(900);
+    expect(span.attributes).not.toHaveProperty('cache_name');
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('RangeError');
+    expect(span.events.some((event) => event.name === 'exception')).toBe(true);
+  });
+
+  it('nests create_cache under handle_context_caching when invoked inside recordContextCaching', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/nested1',
+      expireTime: 2800,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: 1000,
+    };
+
+    await recordContextCaching(() =>
+      recordCacheCreation(
+        {cacheContentsCount: 1, model: 'gemini-2.5-flash', ttlSeconds: 1800},
+        async () => metadata,
+      ),
+    );
+
+    const handleSpan = onlySpan('handle_context_caching');
+    const createSpan = onlySpan('create_cache');
+    expect(createSpan.parentSpanContext?.spanId).toBe(
+      handleSpan.spanContext().spanId,
+    );
+    expect(createSpan.spanContext().traceId).toBe(
+      handleSpan.spanContext().traceId,
+    );
+  });
 });
 
 describe('recordSendData', () => {
@@ -1606,6 +2583,119 @@ describe('recordSendData', () => {
       parsed[0].parts[0].functionResponse.response['nonSerializableBigInt'],
     ).toBe('<not serializable>');
   });
+
+  async function runSendData({
+    env,
+    ignoreRunConfig,
+    telemetry,
+  }: {
+    env?: string;
+    ignoreRunConfig?: string;
+    telemetry?: TelemetryConfig;
+  }): Promise<{span: ReadableSpan; data: Content[]}> {
+    vi.stubEnv(LEGACY_CAPTURE_ENV, env);
+    if (ignoreRunConfig !== undefined) {
+      vi.stubEnv('ADK_TELEMETRY_IGNORE_RUN_CONFIG', ignoreRunConfig);
+    }
+    const invocationContext = createInvocationContext();
+    if (telemetry !== undefined) {
+      invocationContext.runConfig = {telemetry};
+    }
+    const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+    await recordSendData(
+      {invocationContext, eventId: EVENT_ID, data},
+      async () => {},
+    );
+    return {span: onlySpan('send_data'), data};
+  }
+
+  it.each([
+    {name: 'env is "false"', env: 'false', captures: false},
+    {name: 'env is "FALSE"', env: 'FALSE', captures: false},
+    {name: 'env is "0"', env: '0', captures: false},
+    {name: 'env is " false "', env: ' false ', captures: false},
+    {name: 'env is " 0 "', env: ' 0 ', captures: false},
+    {name: 'env is unset', env: undefined, captures: true},
+    {name: 'env is ""', env: '', captures: true},
+    {name: 'env is "true"', env: 'true', captures: true},
+    {name: 'env is "TRUE"', env: 'TRUE', captures: true},
+    {name: 'env is " true "', env: ' true ', captures: true},
+    {name: 'env is "1"', env: '1', captures: true},
+    {name: 'env is "yes"', env: 'yes', captures: true},
+    {
+      name: 'run sets NO_CONTENT over env "true"',
+      env: 'true',
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: false,
+    },
+    {
+      name: 'run sets EVENT_ONLY over env "true"',
+      env: 'true',
+      telemetry: {captureMessageContent: 'EVENT_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'run sets NO_CONTENT over unset env',
+      env: undefined,
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: false,
+    },
+    {
+      name: 'run sets EVENT_ONLY over unset env',
+      env: undefined,
+      telemetry: {captureMessageContent: 'EVENT_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'run sets SPAN_ONLY over env "false"',
+      env: 'false',
+      telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      captures: true,
+    },
+    {
+      name: 'run sets SPAN_AND_EVENT over env "0"',
+      env: '0',
+      telemetry: {captureMessageContent: 'SPAN_AND_EVENT'},
+      captures: true,
+    },
+    {
+      name: 'run omits captureMessageContent with env "false"',
+      env: 'false',
+      telemetry: {adkExperimentalTelemetryOptIn: true},
+      captures: false,
+    },
+    {
+      name: 'ADK_TELEMETRY_IGNORE_RUN_CONFIG keeps env "false" over SPAN_ONLY',
+      env: 'false',
+      ignoreRunConfig: 'true',
+      telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'ADK_TELEMETRY_IGNORE_RUN_CONFIG keeps unset env over NO_CONTENT',
+      env: undefined,
+      ignoreRunConfig: 'true',
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: true,
+    },
+  ] satisfies Array<{
+    name: string;
+    env?: string;
+    ignoreRunConfig?: string;
+    telemetry?: TelemetryConfig;
+    captures: boolean;
+  }>)(
+    'controls gcp.vertex.agent.data capture when $name',
+    async ({captures, ...options}) => {
+      const {span, data} = await runSendData(options);
+
+      if (captures) {
+        expect(parseJsonAttribute(span, 'gcp.vertex.agent.data')).toEqual(data);
+      } else {
+        expect(span.attributes['gcp.vertex.agent.data']).toBe('{}');
+      }
+    },
+  );
 });
 
 describe('metrics', () => {
@@ -3246,6 +4336,48 @@ describe('trace context propagation', () => {
     );
   }
 
+  describe('injectTraceContext', () => {
+    it('returns a carrier with traceparent inside an active span', () => {
+      const result = trace
+        .getTracer('test')
+        .startActiveSpan('caller', (span) => {
+          const carrier = injectTraceContext();
+          const {traceId, spanId} = span.spanContext();
+          span.end();
+          return {carrier, expected: `00-${traceId}-${spanId}-01`};
+        });
+
+      expect(result.carrier).toEqual({traceparent: result.expected});
+    });
+
+    it('returns undefined when no trace context is active', () => {
+      const carrier = context.with(ROOT_CONTEXT, () => injectTraceContext());
+
+      expect(carrier).toBeUndefined();
+    });
+
+    it('logs a warning via resolveErrorType and returns undefined when the propagator throws', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        let carrier: Record<string, string> | undefined = {stale: 'value'};
+        await withPropagator(failingPropagator, async () => {
+          trace.getTracer('test').startActiveSpan('caller', (span) => {
+            carrier = injectTraceContext();
+            span.end();
+          });
+        });
+
+        expect(carrier).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Failed to inject trace context: Error',
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
   describe('propagateTraceContext', () => {
     it('sends the active span as traceparent', async () => {
       const send = createSpyFetch();
@@ -3396,5 +4528,244 @@ describe('trace context propagation', () => {
       expect(onlySpan(ROOT_SPAN).parentSpanContext).toBeUndefined();
       warn.mockRestore();
     });
+  });
+});
+
+describe('span timestamp ordering', () => {
+  const ORDERING_ITERATIONS = 50;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function compareHrTime(a: HrTime, b: HrTime): number {
+    return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
+  }
+
+  function spanOperation(span: ReadableSpan): string {
+    const operation = span.attributes['gen_ai.operation.name'];
+    return typeof operation === 'string' ? operation : span.name;
+  }
+
+  function assertSpanOrdering(spans: readonly ReadableSpan[]): Set<string> {
+    const spansById = new Map(
+      spans.map((span) => [span.spanContext().spanId, span]),
+    );
+    const pairs = new Set<string>();
+    for (const child of spans) {
+      expect(
+        compareHrTime(child.endTime, child.startTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} < startTime ${JSON.stringify(child.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      const parentContext = child.parentSpanContext;
+      const parent =
+        parentContext && !parentContext.isRemote
+          ? spansById.get(parentContext.spanId)
+          : undefined;
+      if (
+        !parent ||
+        parent.spanContext().traceId !== child.spanContext().traceId
+      ) {
+        continue;
+      }
+      expect(
+        compareHrTime(child.startTime, parent.startTime),
+        `${child.name} startTime ${JSON.stringify(child.startTime)} < parent ${parent.name} startTime ${JSON.stringify(parent.startTime)}`,
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        compareHrTime(child.endTime, parent.endTime),
+        `${child.name} endTime ${JSON.stringify(child.endTime)} > parent ${parent.name} endTime ${JSON.stringify(parent.endTime)}`,
+      ).toBeLessThanOrEqual(0);
+      pairs.add(`${spanOperation(child)}->${spanOperation(parent)}`);
+    }
+    return pairs;
+  }
+
+  class FastLlm extends BaseLlm {
+    constructor(private readonly toolCalls: readonly string[] = []) {
+      super({model: MODEL});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void> {
+      const hasResponse = llmRequest.contents.some((content) =>
+        content.parts?.some((part) => part.functionResponse !== undefined),
+      );
+      if (this.toolCalls.length > 0 && !hasResponse) {
+        yield {
+          content: {
+            role: 'model',
+            parts: this.toolCalls.map((name, index) => ({
+              functionCall: {id: `call-${index + 1}`, name, args: {}},
+            })),
+          },
+          finishReason: FinishReason.STOP,
+        };
+        return;
+      }
+      yield textResponse('done', {finishReason: FinishReason.STOP});
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connections are not supported.');
+    }
+  }
+
+  async function runOrderedIterations(
+    agent: ConstructorParameters<typeof InMemoryRunner>[0]['agent'],
+    onRun?: () => void,
+  ): Promise<Set<string>> {
+    const runner = new InMemoryRunner({agent, appName: 'test-app'});
+    const observedPairs = new Set<string>();
+    for (let i = 0; i < ORDERING_ITERATIONS; i++) {
+      spanExporter.reset();
+      const session = await runner.sessionService.createSession({
+        appName: 'test-app',
+        userId: USER_ID,
+      });
+      await drain(
+        runner.runAsync({
+          userId: USER_ID,
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+        }),
+      );
+      for (const pair of assertSpanOrdering(spanExporter.getFinishedSpans())) {
+        observedPairs.add(pair);
+      }
+      onRun?.();
+    }
+    return observedPairs;
+  }
+
+  it('orders single-agent, tool, and merged tool spans across 50 runs', async () => {
+    const agent = new LlmAgent({
+      name: 'singleAgent',
+      model: new FastLlm(['echoTool', 'echoTool']),
+      tools: [
+        new FunctionTool({
+          name: 'echoTool',
+          description: 'Echoes input.',
+          execute: () => ({ok: true}),
+        }),
+      ],
+    });
+
+    const observedPairs = await runOrderedIterations(agent, () => {
+      const merged = onlySpan('execute_tool (merged)');
+      expect(compareHrTime(merged.startTime, merged.endTime)).toBe(0);
+    });
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders SequentialAgent parent and sub-agent spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new SequentialAgent({
+        name: 'sequentialAgent',
+        subAgents: [
+          new LlmAgent({name: 'firstAgent', model: new FastLlm()}),
+          new LlmAgent({name: 'secondAgent', model: new FastLlm()}),
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders ParallelAgent parent and sub-agent spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new ParallelAgent({
+        name: 'parallelAgent',
+        subAgents: [
+          new LlmAgent({name: 'branchOne', model: new FastLlm()}),
+          new LlmAgent({name: 'branchTwo', model: new FastLlm()}),
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_agent');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+  });
+
+  it('orders Workflow node, agent, and inference spans across 50 runs', async () => {
+    const observedPairs = await runOrderedIterations(
+      new Workflow({
+        name: 'orderWorkflow',
+        edges: [
+          [
+            'START',
+            new FunctionNode('stepNode', () => 'step-output'),
+            new LlmAgent({name: 'workflowAgent', model: new FastLlm()}),
+          ],
+        ],
+      }),
+    );
+
+    expect(observedPairs).toContain('invoke_node->invoke_workflow');
+    expect(observedPairs).toContain('invoke_agent->invoke_workflow');
+    expect(observedPairs).toContain('generate_content->invoke_agent');
+  });
+
+  it('deterministically orders direct instrumentation spans when Date.now advances faster than performance.now', async () => {
+    let perfMillis = performance.now();
+    let wallMillis = Math.ceil(performance.timeOrigin + perfMillis);
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      wallMillis += 1;
+      return wallMillis;
+    });
+    vi.spyOn(performance, 'now').mockImplementation(() => {
+      perfMillis += 0.01;
+      return perfMillis;
+    });
+
+    const invocationContext = createInvocationContext();
+    await drain(
+      recordAgentInvocation(
+        {agent: new LlmAgent({name: 'parentAgent'}), invocationContext},
+        async function* () {
+          yield* [];
+          await recordSendData(
+            {
+              invocationContext,
+              eventId: EVENT_ID,
+              data: [{role: 'user', parts: [{text: 'hi'}]}],
+            },
+            async () => {},
+          );
+          await recordCompaction(
+            {
+              invocationContext,
+              trigger: ContextCompactionTrigger.AgentControlled,
+            },
+            async () => {},
+          );
+          await recordContextCaching(() =>
+            recordCacheCreation(
+              {cacheContentsCount: 1, model: MODEL, ttlSeconds: 600},
+              async () => undefined,
+            ),
+          );
+          recordMergedToolCalls({responseEventId: 'merged-event-id'});
+        },
+      ),
+    );
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(6);
+    const observedPairs = assertSpanOrdering(spans);
+    expect(observedPairs).toContain('send_data->invoke_agent');
+    expect(observedPairs).toContain('compact_events->invoke_agent');
+    expect(observedPairs).toContain('handle_context_caching->invoke_agent');
+    expect(observedPairs).toContain('create_cache->handle_context_caching');
+    expect(observedPairs).toContain('execute_tool->invoke_agent');
+    const mergedSpan = onlySpan('execute_tool (merged)');
+    expect(compareHrTime(mergedSpan.startTime, mergedSpan.endTime)).toBe(0);
   });
 });

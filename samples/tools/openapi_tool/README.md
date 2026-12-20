@@ -108,14 +108,29 @@ const uuidTool = httpbinToolset.getTool('get_uuid');
 if (!uuidTool) {
   throw new Error('The httpbin spec did not produce a get_uuid tool.');
 }
+uuidTool.setDefaultHeaders({'X-Client-Name': 'adk-openapi-sample'});
 ```
+
+**Attach default fallback headers to a tool.** `setDefaultHeaders` adds headers
+that are not already set by the operation, `Content-Type`, credentials, or
+`headerProvider` (matched case-insensitively), and throws `InputValidationError`
+on invalid header names or values.
 
 The name to pass is the one the toolset stored. adk-js derives it from the
 `operationId`, so `getUuid` becomes `get_uuid`. A toolset built with `prefix`
 stores the prefixed name, and that is what `getTool` matches.
 
-**A failing call is a result, not an exception.** A non-2xx response comes back
-as `{error: "Tool <name> execution failed. …"}`, so the model reads the failure
+**Run and type-check the sample.**
+
+```bash
+npm run build
+npm run ts:check:samples
+npm run sample -- samples/tools/openapi_tool/agent.ts
+```
+
+**An HTTP error response is a result, not an exception.** An HTTP response
+with status `>= 400` comes back as `{error: "Tool <name> execution failed. …"}`
+(while `fetch` transport failures still reject), so the model reads the failure
 and can retry or report it. Say in the instruction what the agent should do
 with it.
 

@@ -19,9 +19,10 @@ show an ADK trace without configuration, and the `adk web` dev server reads the
 same attributes to render its Trace view.
 
 Everything a caller imports is in `@google/adk`: `maybeSetOtelProviders`, the
-`OTelHooks` and `OtelExportersConfig` types, `getGcpExporters` and
-`getGcpResource`. The functions that write the attributes are called by the
-framework, and [Limitations](#limitations) explains why they are not exported.
+`OTelHooks` and `OtelExportersConfig` types, `getGcpExporters`,
+`getGcpResource`, and the `TelemetryConfig` and `ContentCapturingMode` types.
+The functions that write the attributes are called by the framework, and
+[Limitations](#limitations) explains why they are not exported.
 
 ## Get started
 
@@ -99,6 +100,8 @@ stopped, before the agent acts on that response.
 | `invoke_node <name>`                 | One plain node in a workflow. An agent or workflow node is traced by its own span instead.                                                                         |
 | `compact_events <trigger>`           | One context compaction.                                                                                                                                            |
 | `send_data`                          | Replaying session history to a live model connection in `runLive`.                                                                                                 |
+| `handle_context_caching`             | Explicit context-cache lookup, reuse, or creation in `Gemini.generateContentAsync`.                                                                                |
+| `create_cache`                       | Explicit Gemini cache creation in `GeminiContextCacheManager`, nested under `handle_context_caching`.                                                              |
 
 A workflow passed to the `Runner` as its root runs inside the turn's
 `invoke_workflow` span rather than opening a second one. Any other workflow
@@ -115,7 +118,9 @@ span below it carries `gen_ai.workflow.nested = true`.
 | `execute_tool (merged)`    | `gen_ai.operation.name`, `gen_ai.tool.name` and `gen_ai.tool.description` set to `'(merged tools)'`, and `gen_ai.tool.call.id` and `gcp.vertex.agent.event_id` set to the merged event id.                                                                                                                                                                                                                 |
 | `invoke_node <name>`       | `gen_ai.operation.name`, `gen_ai.conversation.id`, and `gcp.vertex.agent.associated_event_ids`, the ids of the events the node emitted.                                                                                                                                                                                                                                                                    |
 | `compact_events <trigger>` | `gen_ai.operation.name`, `gen_ai.conversation.id`, `gen_ai.compaction.trigger`, and for a compaction that added a summary `gen_ai.compaction.result_event_id`, `gen_ai.compaction.event_count`, `gen_ai.compaction.start_timestamp` and `gen_ai.compaction.end_timestamp`.                                                                                                                                 |
-| `send_data`                | `gcp.vertex.agent.invocation_id`, `gcp.vertex.agent.event_id`, and `gcp.vertex.agent.data`, the replayed `Content[]` as JSON.                                                                                                                                                                                                                                                                              |
+| `send_data`                | `gcp.vertex.agent.invocation_id`, `gcp.vertex.agent.event_id`, and `gcp.vertex.agent.data`, the replayed `Content[]` as JSON (or `'{}'` when suppressed via `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` or `RunConfig.telemetry.captureMessageContent`).                                                                                                                                                        |
+| `handle_context_caching`   | `cache_action` (`'active_cache'` or `'fingerprint_only'`), and `cache_name` when an active cache is reused or created.                                                                                                                                                                                                                                                                                    |
+| `create_cache`             | `cache_contents_count`, `model`, `ttl_seconds`, and `cache_name` when explicit cache creation succeeds with a validated cache name.                                                                                                                                                                                                                                                                         |
 
 A few values follow rules worth knowing when you query them:
 
@@ -162,6 +167,16 @@ content goes. The value is read case-insensitively when each step starts.
 | `EVENT_ONLY`, `true`, `1`     | yes                       | no               |
 | `SPAN_ONLY`                   | no                        | yes              |
 | `SPAN_AND_EVENT`              | yes                       | yes              |
+
+For live-mode `send_data` spans, `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS`
+controls `gcp.vertex.agent.data`. Unlike
+`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`, it defaults to on for
+backward compatibility: setting it to `'false'` or `'0'` (ignoring case and
+surrounding whitespace) records `'{}'` instead of the serialized `Content[]`.
+When `RunConfig.telemetry.captureMessageContent` is set and
+`ADK_TELEMETRY_IGNORE_RUN_CONFIG` is not enabled, that per-run mode overrides
+`ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` (`'SPAN_ONLY'` and `'SPAN_AND_EVENT'`
+capture content; `'NO_CONTENT'` and `'EVENT_ONLY'` record `'{}'`).
 
 Message content is the user's prompt, the system instruction, the model's
 answer, the tool parameter schemas inside `gen_ai.tool.definitions`, and the
@@ -237,14 +252,14 @@ without passing through ADK, so that request is not reported.
 
 `RunConfig.telemetry` changes the telemetry of one run without changing the
 environment, for example to capture content for a single tenant. It is
-experimental. Each field overrides one environment variable, and a field left
-unset falls back to it.
+experimental. Each field overrides its corresponding environment variable(s),
+and a field left unset falls back to the environment.
 
-| Field                           | Overrides                                            |
-| :------------------------------ | :--------------------------------------------------- |
-| `captureMessageContent`         | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` |
-| `adkExperimentalTelemetryOptIn` | `ADK_EXPERIMENTAL_TELEMETRY`                         |
-| `experimentalFeaturesOptIn`     | `ADK_EXPERIMENTAL_TELEMETRY_FEATURES`                |
+| Field                           | Overrides                                                                                                        |
+| :------------------------------ | :--------------------------------------------------------------------------------------------------------------- |
+| `captureMessageContent`         | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` (and `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` on `send_data`) |
+| `adkExperimentalTelemetryOptIn` | `ADK_EXPERIMENTAL_TELEMETRY`                                                                                     |
+| `experimentalFeaturesOptIn`     | `ADK_EXPERIMENTAL_TELEMETRY_FEATURES`                                                                            |
 
 `adkExperimentalTelemetryOptIn: false` turns every experimental feature off for
 the run, also the ones the environment names. `experimentalFeaturesOptIn`
@@ -305,6 +320,19 @@ without a code change.
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`  | A span exporter.                   |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | A metric reader.                   |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`    | A log record exporter.             |
+
+`@google/adk` declares `@opentelemetry/api` and `@opentelemetry/api-logs` as
+peer dependencies, and `@google/adk-integrations` declares `@opentelemetry/api`
+as a peer dependency, so the application and ADK share one global OpenTelemetry
+API registry. npm 7+ installs these peer dependencies automatically; package
+managers that do not auto-install peers require installing them directly.
+
+When `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+span content capture (`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` set
+to `SPAN_ONLY` or `SPAN_AND_EVENT`) is configured with no active
+`TracerProvider` registered, ADK logs a one-time warning suggesting
+`maybeSetOtelProviders()` or checking that only one copy of
+`@opentelemetry/api` is installed.
 
 ### Sending log records
 
