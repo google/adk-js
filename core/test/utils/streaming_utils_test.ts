@@ -1147,6 +1147,45 @@ describe('GeminiStreamingResponseAggregator', () => {
       expect(results[0].errorCode).toBe(FinishReason.SAFETY);
     });
   });
+
+  describe('Contentless chunks in non-progressive mode', () => {
+    it('yields an error chunk as partial and keeps the error on close', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode: false,
+      });
+
+      const results = await process(aggregator, [
+        createResponse({
+          finishReason: FinishReason.MALFORMED_FUNCTION_CALL,
+          finishMessage: 'Malformed function call',
+        }),
+      ]);
+      const final = aggregator.close();
+
+      expect(results).toHaveLength(1);
+      expect(results[0].partial).toBe(true);
+      expect(final?.partial).toBe(false);
+      expect(final?.errorCode).toBe(FinishReason.MALFORMED_FUNCTION_CALL);
+      expect(final?.errorMessage).toBe('Malformed function call');
+    });
+
+    it('does not turn a usage-only STOP chunk into an error', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode: false,
+      });
+      const chunk = createResponse({finishReason: FinishReason.STOP});
+      chunk.usageMetadata = {totalTokenCount: 15};
+
+      const results = await process(aggregator, [chunk]);
+
+      const final = aggregator.close();
+
+      expect(results).toEqual([]);
+      expect(final?.partial).toBe(false);
+      expect(final?.errorCode).toBeUndefined();
+      expect(final?.usageMetadata).toEqual({totalTokenCount: 15});
+    });
+  });
 });
 
 describe('GeminiStreamingResponseAggregator with inline audio', () => {
