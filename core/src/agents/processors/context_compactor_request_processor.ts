@@ -13,6 +13,7 @@ import {isInvocationCancellation} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
 import {InvocationContext} from '../invocation_context.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+import {filterRewoundEvents} from './content_processor_utils.js';
 
 /**
  * A processor that evaluates a set of compactors to optionally compact
@@ -46,6 +47,14 @@ export class ContextCompactorRequestProcessor implements BaseLlmRequestProcessor
     invocationContext: InvocationContext,
     _llmRequest: LlmRequest,
   ): AsyncGenerator<Event, void, void> {
+    // Turns undone by `Runner.rewindAsync` stay in the session. Compactors read
+    // the events directly, so drop those turns before they reach a summary.
+    const events = invocationContext.session.events;
+    const activeEvents = filterRewoundEvents(events);
+    if (activeEvents.length !== events.length) {
+      events.splice(0, events.length, ...activeEvents);
+    }
+
     for (const compactor of this.compactors) {
       const shouldCompact = await Promise.resolve(
         compactor.shouldCompact(invocationContext),
