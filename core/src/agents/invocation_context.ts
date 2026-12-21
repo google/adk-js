@@ -240,6 +240,9 @@ export function isLlmCallsLimitExceededError(
 class InvocationCostManager {
   private numberOfLlmCalls: number = 0;
 
+  /** Whether a model call was refused because of `RunConfig.maxLlmCalls`. */
+  llmCallsLimitExceeded = false;
+
   /**
    * Function call IDs of `NodeTool` invocations that completed synchronously
    * in this invocation (shared across cloned child contexts).
@@ -260,6 +263,7 @@ class InvocationCostManager {
       runConfig.maxLlmCalls! > 0 &&
       this.numberOfLlmCalls > runConfig.maxLlmCalls!
     ) {
+      this.llmCallsLimitExceeded = true;
       throw new LlmCallsLimitExceededError(
         `Max number of llm calls limit of ${runConfig.maxLlmCalls!} exceeded`,
       );
@@ -831,6 +835,16 @@ export class InvocationContext {
    */
   incrementLlmCallCount() {
     this.invocationCostManager.incrementAndEnforceLlmCallsLimit(this.runConfig);
+  }
+
+  /**
+   * Whether a model call in this invocation was refused because of
+   * {@link RunConfig.maxLlmCalls}.
+   *
+   * @internal
+   */
+  get llmCallsLimitExceeded(): boolean {
+    return this.invocationCostManager.llmCallsLimitExceeded;
   }
 
   /**
