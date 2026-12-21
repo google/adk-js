@@ -66,7 +66,7 @@ Few-shot example structures (`Example`), dynamic example providers (`BaseExample
 
 The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `isContextCacheRequestProcessor`), `staticInstruction` and fenced dynamic-instruction routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools, deterministic stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
 
-- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
+- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `onModelErrorCallback`, `FeatureName.PROGRESSIVE_SSE_STREAMING`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
 
 ### Integrations
 

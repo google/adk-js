@@ -565,7 +565,7 @@ const server = new AdkApiServer(options);
 
 `setupAdkLogger(level)` installs a logger via `setLogger` that formats records with an ISO timestamp and level name and writes them to `process.stderr`.
 
-`logToTmpFolder(options)` creates `<os.tmpdir()>/<subFolder>/<logFilePrefix>.<timestamp>.<pid>.log`, routes the global ADK logger to append to that file, and updates `<logFilePrefix>.latest.log` in the same folder as a symbolic link pointing to the newest log file. The default `subFolder` contains the current user name, so users who share a temp folder do not write to the same files. The process ID in the file name keeps two processes that start in the same second apart. The folder is created with mode `0o700` and the log file with mode `0o600`.
+`logToTmpFolder(options)` creates `<os.tmpdir()>/<subFolder>/<logFilePrefix>.<logFileTimestamp>.log` (defaulting `subFolder` to `'agents_log'` with `<subFolder>_<uid>` fallback when the shared directory is a symlink, not a directory, or owned by another user, and defaulting `logFileTimestamp` to `YYYYMMDD_HHMMSS_<pid>`), routes the global ADK logger to write to that file descriptor, prints `Log setup complete: <logFilepath>` to `process.stderr`, and updates `<logFilePrefix>.latest.log` in the same folder when symbolic links are supported. If `<logFilePrefix>.latest.log` is an existing symlink (including a dangling link), it is replaced; if a non-symlink file or directory exists at that path, it is preserved untouched and `Cannot create symlink for latest log file: file exists at <path>` is logged as a warning. When symlink creation throws, `logToTmpFolder` logs a warning that includes the error's message. It then writes `To access latest log: tail -F <latestLogLink>` to `process.stderr` when symlink creation succeeds, or `To access latest log: tail -F <logFilepath>` when symlink creation fails or is skipped. The folder is created with mode `0o700` and the log file with mode `0o600`.
 
 On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `adk deploy cloud_run` (`cloud-run`), `adk deploy agent_engine` (`agent-engine`), `adk deploy reasoning_engine` (`reasoning-engine`), and `adk deploy gke` accept `-v, --verbose` as a shorthand for `--log_level debug`. When both `-v` / `--verbose` and an explicit `--log-level` / `--log_level` option are passed in either order, the explicit `--log_level` value takes precedence.
 
@@ -670,12 +670,12 @@ The GCS managers implement the same interfaces as the local managers, with async
 
 ### LogToTmpFolderOptions
 
-| Option             | Type       | Default               | Description                                                             |
-| :----------------- | :--------- | :-------------------- | :---------------------------------------------------------------------- |
-| `level`            | `LogLevel` | `LogLevel.INFO`       | Minimum `LogLevel` written to the file.                                 |
-| `subFolder`        | `string`   | `'agents_log_<user>'` | Subfolder created inside `os.tmpdir()`.                                 |
-| `logFilePrefix`    | `string`   | `'agent'`             | Filename prefix for `<prefix>.<timestamp>.<pid>.log` and `.latest.log`. |
-| `logFileTimestamp` | `string`   | `YYYYMMDD_HHMMSS`     | Timestamp segment in the generated log filename.                        |
+| Option             | Type       | Default                | Description                                                                                  |
+| :----------------- | :--------- | :--------------------- | :------------------------------------------------------------------------------------------- |
+| `level`            | `LogLevel` | `LogLevel.INFO`        | Minimum `LogLevel` written to the file.                                                      |
+| `subFolder`        | `string`   | `'agents_log'`         | Subfolder created inside `os.tmpdir()` (falls back to `<subFolder>_<uid>` if unsafe).        |
+| `logFilePrefix`    | `string`   | `'agent'`              | Filename prefix for `<prefix>.<logFileTimestamp>.log` and `<prefix>.latest.log`.             |
+| `logFileTimestamp` | `string`   | `YYYYMMDD_HHMMSS_<pid>` | Timestamp segment in the generated log filename.                                             |
 
 ### RunEvalsOptions
 

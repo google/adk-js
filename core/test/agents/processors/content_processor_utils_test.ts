@@ -6,7 +6,7 @@
 
 import {CompactedEvent, createEvent, createEventActions} from '@google/adk';
 import {Content, Language, Outcome, Part} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
   getContents,
   getCurrentTurnContents,
@@ -14,6 +14,7 @@ import {
   removeClientFunctionCallId,
 } from '../../../src/agents/processors/content_processor_utils.js';
 import {createCompactedEvent} from '../../../src/events/compacted_event.js';
+import {LogLevel, logger, setLogLevel} from '../../../src/utils/logger.js';
 
 describe('getContents', () => {
   it('should handle object responses in convertForeignEvent', () => {
@@ -372,9 +373,19 @@ describe('getContents', () => {
       },
     });
 
-    expect(() => getContents([e0, e1, e2], 'my_agent')).toThrowError(
-      'No function call event found for function responses ids: id2',
-    );
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    setLogLevel(LogLevel.DEBUG);
+    try {
+      expect(() => getContents([e0, e1, e2], 'my_agent')).toThrowError(
+        'No function call event found for function responses ids: id2',
+      );
+      expect(debugSpy).toHaveBeenCalledExactlyOnceWith(
+        `No function call event found for function responses ids: id2 (eventCount=3, eventIds=${e0.id}, ${e1.id}, ${e2.id})`,
+      );
+    } finally {
+      debugSpy.mockRestore();
+      setLogLevel(LogLevel.ERROR);
+    }
   });
 
   it('should throw subset error when response is for an id from a call event, but contains other unexpected ids', () => {

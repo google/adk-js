@@ -10762,7 +10762,7 @@ describe('LlmAgent grounding metadata propagation', () => {
   });
 
   it('lazily populates canonicalToolsCache once when callLlmAsync starts with a cold cache', async () => {
-    const spy = vi.fn(async () => [createHelperTool()]);
+    const spy = vi.fn(async () => [createPropagatingAgentTool()]);
     const agent = new TestLlmAgent({
       name: 'coldCacheAgent',
       model: new StreamingMockLlm([
@@ -10798,6 +10798,9 @@ describe('LlmAgent grounding metadata propagation', () => {
     expect(responses).toHaveLength(3);
     expect(spy).toHaveBeenCalledTimes(1);
     expect(ctx.canonicalToolsCache).toHaveLength(1);
+    for (const r of responses) {
+      expect(r.groundingMetadata).toEqual(sampleGroundingMetadata);
+    }
   });
 
   it('resets canonicalToolsCache between steps and isolates caches across transferred sub-agents', async () => {
