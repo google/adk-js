@@ -168,6 +168,20 @@ function resolveReferences(spec: OpenAPIV3.Document): OpenAPIV3.Document {
 }
 
 /**
+ * Decodes one token of a `$ref` JSON Pointer: percent-encoding first, then
+ * `~1` as `/` and `~0` as `~` (RFC 6901).
+ */
+function decodeRefToken(token: string): string {
+  let decoded = token;
+  try {
+    decoded = decodeURIComponent(token);
+  } catch {
+    // Not valid percent-encoding, so the `%` is literal.
+  }
+  return decoded.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+/**
  * Resolves a single JSON reference string against the document.
  */
 function resolveRef(
@@ -181,15 +195,18 @@ function resolveRef(
 
   let current: unknown = currentDoc;
   for (const part of parts.slice(1)) {
-    if (
-      typeof current === 'object' &&
-      current !== null &&
-      Object.hasOwn(current, part)
-    ) {
-      current = (current as Record<string, unknown>)[part];
-    } else {
+    if (typeof current !== 'object' || current === null) {
       return undefined;
     }
+    // Some specs repeat a key verbatim instead of escaping it, so fall back to
+    // the raw token.
+    const key = [decodeRefToken(part), part].find((candidate) =>
+      Object.hasOwn(current as object, candidate),
+    );
+    if (key === undefined) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[key];
   }
   return typeof current === 'object' &&
     current !== null &&
