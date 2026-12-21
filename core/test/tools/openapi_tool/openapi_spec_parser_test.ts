@@ -634,6 +634,106 @@ describe('OpenApiSpecParser', () => {
         'https://api.example.com',
       );
     });
+
+    function parseNestedBaseUrls(
+      pathServers: unknown,
+      operationServers: unknown,
+      rootServers: OpenAPIV3.ServerObject[] | null = [
+        {url: 'https://api.example.com'},
+      ],
+    ): Record<string, string> {
+      const spec = {
+        openapi: '3.0.0',
+        info: {title: 'Server API', version: '1.0.0'},
+        ...(rootServers ? {servers: rootServers} : {}),
+        paths: {
+          '/files': {
+            ...(pathServers !== undefined ? {servers: pathServers} : {}),
+            get: {operationId: 'listFiles', responses: {}},
+            post: {
+              operationId: 'uploadFile',
+              ...(operationServers !== undefined
+                ? {servers: operationServers}
+                : {}),
+              responses: {},
+            },
+          },
+          '/users': {get: {operationId: 'listUsers', responses: {}}},
+        },
+      } as unknown as OpenAPIV3.Document;
+
+      return Object.fromEntries(
+        new OpenApiSpecParser()
+          .parse(spec)
+          .map((op) => [op.name, op.endpoint.baseUrl]),
+      );
+    }
+
+    it('should send operations to their own and their path servers', () => {
+      expect(
+        parseNestedBaseUrls(
+          [{url: 'https://files.example.com'}],
+          [
+            {url: 'https://uploads.example.com'},
+            {url: 'https://uploads-fallback.example.com'},
+          ],
+        ),
+      ).toEqual({
+        list_files: 'https://files.example.com',
+        upload_file: 'https://uploads.example.com',
+        list_users: 'https://api.example.com',
+      });
+    });
+
+    it('should use path servers when the spec has no root servers', () => {
+      expect(
+        parseNestedBaseUrls(
+          [{url: 'https://files.example.com'}],
+          undefined,
+          null,
+        ),
+      ).toEqual({
+        list_files: 'https://files.example.com',
+        upload_file: 'https://files.example.com',
+        list_users: '',
+      });
+    });
+
+    it('should resolve server variables and relative URLs in nested servers', () => {
+      expect(
+        parseNestedBaseUrls(
+          [{url: '/v2'}],
+          [
+            {
+              url: 'https://{region}.uploads.example.com',
+              variables: {region: {default: 'eu'}},
+            },
+          ],
+        ),
+      ).toEqual({
+        list_files: 'https://api.example.com/v2',
+        upload_file: 'https://eu.uploads.example.com',
+        list_users: 'https://api.example.com',
+      });
+    });
+
+    it('should keep the enclosing server for unusable nested servers', () => {
+      for (const servers of [
+        [],
+        [{url: ''}],
+        [{description: 'no url'}],
+        [null],
+        [{url: 'https://{region}.example.com'}],
+        [{url: 'https://[host].example.com'}],
+        [{url: 'http://insecure.example.com'}],
+      ]) {
+        expect(parseNestedBaseUrls(servers, servers)).toEqual({
+          list_files: 'https://api.example.com',
+          upload_file: 'https://api.example.com',
+          list_users: 'https://api.example.com',
+        });
+      }
+    });
   });
 
   describe('parsed operation fields', () => {
