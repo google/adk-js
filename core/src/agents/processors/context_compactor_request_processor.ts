@@ -58,6 +58,7 @@ export class ContextCompactorRequestProcessor implements BaseLlmRequestProcessor
         });
 
         const oldEvents = new Set(invocationContext.session.events);
+        const oldEventIds = new Set([...oldEvents].map((e) => e.id));
         try {
           await recordCompaction({invocationContext, trigger}, async () =>
             compactor.compact(invocationContext),
@@ -81,8 +82,11 @@ export class ContextCompactorRequestProcessor implements BaseLlmRequestProcessor
           trigger,
         });
 
+        // A compactor may replace an event with a trimmed copy that keeps its
+        // ID. The runner appends what is yielded here, so yielding the copy
+        // would store the event again and apply its old state delta.
         const newEvents = invocationContext.session.events.filter(
-          (e) => !oldEvents.has(e),
+          (e) => !oldEvents.has(e) && !(e.id && oldEventIds.has(e.id)),
         );
         for (const e of newEvents) {
           yield e;
