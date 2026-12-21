@@ -820,7 +820,7 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
  * an OpenAPI schema that does not name one of these is dropped, because the
  * Gemini backend rejects a schema carrying a field it does not know.
  */
-const GEMINI_SCHEMA_FIELDS: ReadonlySet<string> = new Set([
+export const GEMINI_SCHEMA_FIELDS: ReadonlySet<string> = new Set([
   'anyOf',
   'default',
   'description',

@@ -15,7 +15,69 @@ import {
 import {z as z3} from 'zod/v3';
 import {toJSONSchema as toJSONSchemaV4, z as z4} from 'zod/v4';
 
-import {copySchemaConstraints} from './gemini_schema_util.js';
+import {
+  copySchemaConstraints,
+  dereferenceSchema,
+  GEMINI_SCHEMA_FIELDS,
+} from './gemini_schema_util.js';
+
+/**
+ * Keys that are not `Schema` fields but are kept on a converted node. The
+ * composition keys are accepted by the Gemini backend, and the reference keys
+ * are inlined before the schema is returned.
+ */
+const KEPT_NON_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  'oneOf',
+  'allOf',
+  'not',
+  '$ref',
+  '$defs',
+  'definitions',
+]);
+
+/** Keys of a schema node whose value is one schema or a list of schemas. */
+const SUBSCHEMA_KEYS = ['items', 'not', 'anyOf', 'oneOf', 'allOf'] as const;
+
+/**
+ * Deletes every key of `node` that the Gemini `Schema` does not declare, such
+ * as `exclusiveMinimum`, `multipleOf`, `uniqueItems` or `examples`. The Gemini
+ * backend rejects a request whose schema carries a field it does not know, so
+ * the constraint is not declared to the model. The Zod schema still enforces it
+ * when the arguments are parsed.
+ */
+function dropUnsupportedSchemaKeys(node: Record<string, unknown>): void {
+  for (const key of Object.keys(node)) {
+    if (!GEMINI_SCHEMA_FIELDS.has(key) && !KEPT_NON_SCHEMA_KEYS.has(key)) {
+      delete node[key];
+    }
+  }
+}
+
+/**
+ * Upper-cases the `type` of `node` and of every schema below it. Only keys
+ * that hold schemas are followed, so a `default`, `example` or `enum` value
+ * that happens to have a `type` key is left alone.
+ */
+function upperCaseSchemaTypes(node: unknown): void {
+  if (Array.isArray(node)) {
+    node.forEach(upperCaseSchemaTypes);
+    return;
+  }
+  if (node === null || typeof node !== 'object') {
+    return;
+  }
+  const schema = node as Record<string, unknown>;
+  if (typeof schema['type'] === 'string') {
+    schema['type'] = schema['type'].toUpperCase();
+  }
+  const properties = schema['properties'];
+  if (properties !== null && typeof properties === 'object') {
+    Object.values(properties).forEach(upperCaseSchemaTypes);
+  }
+  for (const key of SUBSCHEMA_KEYS) {
+    upperCaseSchemaTypes(schema[key]);
+  }
+}
 
 export type ZodSchema<T = unknown> = z3.ZodType<T> | z4.ZodType<T>;
 
@@ -134,7 +196,7 @@ export function zodObjectToSchema(
   }
 
   if (isZodV4Schema(schema)) {
-    return toJSONSchemaV4(schema, {
+    const converted = toJSONSchemaV4(schema, {
       target: 'openapi-3.0',
       io: 'input',
       override: (ctx) => {
@@ -156,6 +218,10 @@ export function zodObjectToSchema(
           jsonSchema as unknown as Record<string, unknown>,
         );
 
+        dropUnsupportedSchemaKeys(
+          jsonSchema as unknown as Record<string, unknown>,
+        );
+
         if (jsonSchema.enum?.length === 1 && jsonSchema.enum[0] === null) {
           (jsonSchema as Schema).type = Type.NULL;
           delete jsonSchema.enum;
@@ -167,7 +233,20 @@ export function zodObjectToSchema(
           ).type.toUpperCase();
         }
       },
-    }) as Schema;
+    }) as Record<string, unknown>;
+
+    // A recursive schema, or one registered with `.meta({id})`, is emitted as
+    // a `$ref` into `definitions`, and the genai `Schema` type has no `$ref`.
+    // Inline every occurrence instead, as `$refStrategy: 'none'` does for Zod
+    // v3 below. A cycle has no finite inlining and degrades to an untyped
+    // object.
+    if (converted['definitions'] === undefined) {
+      return converted as Schema;
+    }
+    const inlined = dereferenceSchema(converted);
+    // The node that stands in for a cycle is created with a lower-case type.
+    upperCaseSchemaTypes(inlined);
+    return inlined as Schema;
   }
 
   if (isZodV3Schema(schema)) {
@@ -196,6 +275,27 @@ export function zodObjectToSchema(
         // response declare the same constraints for the same Zod schema.
         copySchemaConstraints(
           jsonSchema as unknown as Record<string, unknown>,
+          jsonSchema as unknown as Record<string, unknown>,
+        );
+
+        // `Schema.items` is one schema, so a tuple's per-position list becomes
+        // the union of its positions and its rest element, as the Zod v4
+        // branch emits it.
+        const tuple = jsonSchema as {
+          items?: unknown;
+          additionalItems?: unknown;
+        };
+        if (Array.isArray(tuple.items)) {
+          const rest = tuple.additionalItems;
+          tuple.items = {
+            anyOf:
+              rest !== null && typeof rest === 'object'
+                ? [...tuple.items, rest]
+                : tuple.items,
+          };
+        }
+
+        dropUnsupportedSchemaKeys(
           jsonSchema as unknown as Record<string, unknown>,
         );
 
