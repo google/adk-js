@@ -171,14 +171,19 @@ function tenantSource(
  * session.
  *
  * Chunks of a session overlap, so a turn arrives more than once. Keying on the
- * timestamp keeps the first copy and drops the rest. Sessions stay apart, in
+ * timestamp, author, and text keeps the first copy of each event while
+ * preserving distinct messages that share a timestamp. Sessions stay apart, in
  * the order the corpus returned them.
  */
+function eventDedupeKey(event: TranscriptEvent): string {
+  return JSON.stringify([event.timestamp, event.author, event.text]);
+}
+
 function toMemoryEntries(
   contexts: RagContext[],
   request: SearchMemoryRequest,
 ): MemoryEntry[] {
-  const eventsBySession = new Map<string, Map<number, TranscriptEvent>>();
+  const eventsBySession = new Map<string, Map<string, TranscriptEvent>>();
   for (const context of contexts) {
     const source = tenantSource(
       context.sourceDisplayName,
@@ -190,12 +195,13 @@ function toMemoryEntries(
     }
     let events = eventsBySession.get(source.sessionId);
     if (!events) {
-      events = new Map<number, TranscriptEvent>();
+      events = new Map<string, TranscriptEvent>();
       eventsBySession.set(source.sessionId, events);
     }
     for (const event of parseTranscriptEvents(context.text ?? '')) {
-      if (!events.has(event.timestamp)) {
-        events.set(event.timestamp, event);
+      const key = eventDedupeKey(event);
+      if (!events.has(key)) {
+        events.set(key, event);
       }
     }
   }
