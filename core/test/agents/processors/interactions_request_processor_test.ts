@@ -325,6 +325,44 @@ describe('InteractionsRequestProcessor', () => {
       ],
       expected: undefined,
     },
+    {
+      label: 'rewound newest turn chains to the turn before it',
+      events: [
+        {
+          ...createMockEvent('1', 'testAgent', 'main', 'int-1'),
+          invocationId: 'inv-1',
+        },
+        {
+          ...createMockEvent('2', 'testAgent', 'main', 'int-2'),
+          invocationId: 'inv-2',
+        },
+        {
+          ...createMockEvent('3', 'user', 'main'),
+          invocationId: 'inv-3',
+          actions: {rewindBeforeInvocationId: 'inv-2'} as EventActions,
+        },
+      ],
+      expected: 'int-1',
+    },
+    {
+      label: 'rewound first turn leaves no interaction to chain to',
+      events: [
+        {
+          ...createMockEvent('1', 'testAgent', 'main', 'int-1'),
+          invocationId: 'inv-1',
+        },
+        {
+          ...createMockEvent('2', 'testAgent', 'main', 'int-2'),
+          invocationId: 'inv-2',
+        },
+        {
+          ...createMockEvent('3', 'user', 'main'),
+          invocationId: 'inv-3',
+          actions: {rewindBeforeInvocationId: 'inv-1'} as EventActions,
+        },
+      ],
+      expected: undefined,
+    },
   ])('$label', async ({events, expected}) => {
     const geminiModel = new Gemini({
       model: 'gemini-2.5-flash',
