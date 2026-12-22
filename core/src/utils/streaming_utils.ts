@@ -9,6 +9,7 @@ import {
   FinishReason,
   FunctionCall,
   GenerateContentResponse,
+  GenerateContentResponsePromptFeedback,
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
   LogprobsResult,
@@ -530,6 +531,7 @@ export class GeminiStreamingResponseAggregator {
   private modelVersion?: string;
   private response?: GenerateContentResponse;
   private finishReason?: FinishReason;
+  private promptFeedback?: GenerateContentResponsePromptFeedback;
 
   private readonly strategy: StreamingStrategy;
 
@@ -565,6 +567,14 @@ export class GeminiStreamingResponseAggregator {
     response: GenerateContentResponse,
   ): AsyncGenerator<LlmResponse, void, void> {
     const llmResponse = createLlmResponse(response);
+
+    // A prompt block only applies when the response has no candidates, matching
+    // createLlmResponse().
+    if (response.candidates?.length) {
+      this.promptFeedback = undefined;
+    } else if (response.promptFeedback?.blockReason) {
+      this.promptFeedback = response.promptFeedback;
+    }
 
     // Suppress empty chunks that carry no meaningful content (e.g. trailing empty
     // STOP chunks or intermediate empty chunks) to avoid yielding empty events
@@ -626,7 +636,12 @@ export class GeminiStreamingResponseAggregator {
       this.lastAvgLogprobs !== undefined ||
       this.logprobsResult !== undefined;
 
-    if (!finalParts && !hasMetadata) {
+    const hasErrorFinishReason = isErrorFinishReason(finishReason);
+    const promptBlockFeedback = hasErrorFinishReason
+      ? undefined
+      : this.promptFeedback;
+
+    if (!finalParts && !hasMetadata && !promptBlockFeedback) {
       return undefined;
     }
 
@@ -634,6 +649,13 @@ export class GeminiStreamingResponseAggregator {
       !this.hasUnweightedAvgLogprobs && this.avgLogprobsTokenCount > 0
         ? this.avgLogprobsWeightedSum / this.avgLogprobsTokenCount
         : this.lastAvgLogprobs;
+
+    const errorCode = hasErrorFinishReason
+      ? finishReason
+      : promptBlockFeedback?.blockReason;
+    const errorMessage = hasErrorFinishReason
+      ? candidate?.finishMessage
+      : promptBlockFeedback?.blockReasonMessage;
 
     return {
       // Only attach a model `content` when there are actual parts to emit. When
@@ -650,11 +672,8 @@ export class GeminiStreamingResponseAggregator {
       citationMetadata: this.citationMetadata,
       avgLogprobs,
       logprobsResult: this.logprobsResult,
-      errorCode: finishReason === FinishReason.STOP ? undefined : finishReason,
-      errorMessage:
-        finishReason === FinishReason.STOP
-          ? undefined
-          : candidate?.finishMessage,
+      errorCode,
+      errorMessage,
       usageMetadata: this.usageMetadata,
       finishReason: finishReason,
       modelVersion: this.modelVersion,

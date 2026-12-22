@@ -5,6 +5,7 @@
  */
 
 import {
+  BlockedReason,
   Candidate,
   FinishReason,
   FunctionCall,
@@ -2295,5 +2296,263 @@ describe('GeminiStreamingResponseAggregator thought signatures', () => {
       sig('mid'),
       {text: 'bye'},
     ]);
+  });
+});
+
+describe('GeminiStreamingResponseAggregator promptFeedback errors', () => {
+  describe.each([false, true])('isProgressiveMode=%s', (isProgressiveMode) => {
+    it('surfaces promptFeedback blockReason from close() without usage', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.PROHIBITED_CONTENT,
+        blockReasonMessage: 'Prompt was blocked.',
+      };
+
+      const yielded: LlmResponse[] = [];
+      for await (const res of aggregator.processResponse(blockedChunk)) {
+        yielded.push(res);
+      }
+      expect(yielded).toHaveLength(0);
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.content).toBeUndefined();
+      expect(finalResponse?.partial).toBe(false);
+      expect(finalResponse?.errorCode).toBe(BlockedReason.PROHIBITED_CONTENT);
+      expect(finalResponse?.errorMessage).toBe('Prompt was blocked.');
+      expect(finalResponse?.usageMetadata).toBeUndefined();
+    });
+
+    it('surfaces promptFeedback blockReason without blockReasonMessage', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.SAFETY,
+      };
+
+      const yielded: LlmResponse[] = [];
+      for await (const res of aggregator.processResponse(blockedChunk)) {
+        yielded.push(res);
+      }
+      expect(yielded).toHaveLength(0);
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.errorCode).toBe(BlockedReason.SAFETY);
+      expect(finalResponse?.errorMessage).toBeUndefined();
+    });
+
+    it('preserves promptFeedback error alongside usageMetadata', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.SAFETY,
+        blockReasonMessage: 'Blocked by safety filter.',
+      };
+      blockedChunk.usageMetadata = {
+        promptTokenCount: 7,
+        totalTokenCount: 7,
+      };
+      blockedChunk.modelVersion = 'gemini-2.5-flash';
+
+      const yielded: LlmResponse[] = [];
+      for await (const res of aggregator.processResponse(blockedChunk)) {
+        yielded.push(res);
+      }
+      expect(yielded).toHaveLength(0);
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.content).toBeUndefined();
+      expect(finalResponse?.partial).toBe(false);
+      expect(finalResponse?.errorCode).toBe(BlockedReason.SAFETY);
+      expect(finalResponse?.errorMessage).toBe('Blocked by safety filter.');
+      expect(finalResponse?.usageMetadata).toEqual({
+        promptTokenCount: 7,
+        totalTokenCount: 7,
+      });
+      expect(finalResponse?.modelVersion).toBe('gemini-2.5-flash');
+    });
+
+    it('preserves promptFeedback error when usageMetadata arrives in a trailing chunk', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.PROHIBITED_CONTENT,
+        blockReasonMessage: 'Prompt was blocked.',
+      };
+
+      const usageChunk = new GenerateContentResponse();
+      usageChunk.candidates = [];
+      usageChunk.usageMetadata = {
+        promptTokenCount: 12,
+        totalTokenCount: 12,
+      };
+
+      const yielded: LlmResponse[] = [];
+      for await (const res of aggregator.processResponse(blockedChunk)) {
+        yielded.push(res);
+      }
+      for await (const res of aggregator.processResponse(usageChunk)) {
+        yielded.push(res);
+      }
+      expect(yielded).toHaveLength(0);
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.errorCode).toBe(BlockedReason.PROHIBITED_CONTENT);
+      expect(finalResponse?.errorMessage).toBe('Prompt was blocked.');
+      expect(finalResponse?.usageMetadata).toEqual({
+        promptTokenCount: 12,
+        totalTokenCount: 12,
+      });
+    });
+
+    it('preserves partial text and sets error when a prompt block follows streamed text', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const textChunk = new GenerateContentResponse();
+      textChunk.candidates = [
+        {
+          content: {role: 'model', parts: [{text: 'Partial reply'}]},
+        },
+      ];
+
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.PROHIBITED_CONTENT,
+        blockReasonMessage: 'Prompt was blocked.',
+      };
+
+      for await (const _ of aggregator.processResponse(textChunk)) {
+        // consume
+      }
+      for await (const _ of aggregator.processResponse(blockedChunk)) {
+        // consume
+      }
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.content?.parts).toEqual([{text: 'Partial reply'}]);
+      expect(finalResponse?.errorCode).toBe(BlockedReason.PROHIBITED_CONTENT);
+      expect(finalResponse?.errorMessage).toBe('Prompt was blocked.');
+    });
+
+    it('lets an empty STOP candidate win over promptFeedback on the same chunk', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const chunk = new GenerateContentResponse();
+      chunk.candidates = [
+        {
+          content: {role: 'model', parts: []},
+          finishReason: FinishReason.STOP,
+        },
+      ];
+      chunk.promptFeedback = {
+        blockReason: BlockedReason.PROHIBITED_CONTENT,
+        blockReasonMessage: 'Should not override candidate.',
+      };
+
+      for await (const _ of aggregator.processResponse(chunk)) {
+        // consume
+      }
+
+      expect(aggregator.close()).toBeUndefined();
+    });
+
+    it('clears a prior prompt block when a later chunk carries candidates', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.SAFETY,
+        blockReasonMessage: 'Initial block.',
+      };
+
+      const candidateChunk = new GenerateContentResponse();
+      candidateChunk.candidates = [
+        {
+          content: {role: 'model', parts: [{text: 'Hello'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ];
+
+      for await (const _ of aggregator.processResponse(blockedChunk)) {
+        // consume
+      }
+      for await (const _ of aggregator.processResponse(candidateChunk)) {
+        // consume
+      }
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.content?.parts).toEqual([{text: 'Hello'}]);
+      expect(finalResponse?.errorCode).toBeUndefined();
+      expect(finalResponse?.errorMessage).toBeUndefined();
+    });
+
+    it('ignores promptFeedback without a blockReason', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const nonBlockedChunk = new GenerateContentResponse();
+      nonBlockedChunk.promptFeedback = {
+        safetyRatings: [],
+      };
+
+      for await (const _ of aggregator.processResponse(nonBlockedChunk)) {
+        // consume
+      }
+
+      expect(aggregator.close()).toBeUndefined();
+    });
+
+    it('does not overwrite candidate response when promptFeedback is also present', async () => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      const chunk = new GenerateContentResponse();
+      chunk.candidates = [
+        {
+          content: {role: 'model', parts: [{text: 'Hello'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ];
+      chunk.promptFeedback = {
+        blockReason: BlockedReason.SAFETY,
+        blockReasonMessage: 'Should not override candidate.',
+      };
+
+      for await (const _ of aggregator.processResponse(chunk)) {
+        // consume
+      }
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      expect(finalResponse?.content?.parts).toEqual([{text: 'Hello'}]);
+      expect(finalResponse?.errorCode).toBeUndefined();
+      expect(finalResponse?.errorMessage).toBeUndefined();
+    });
   });
 });
