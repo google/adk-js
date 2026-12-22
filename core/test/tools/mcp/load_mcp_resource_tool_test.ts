@@ -14,6 +14,8 @@ import {
 import {Content, Type} from '@google/genai';
 import {beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 
+import {markTransientUserContents} from '../../../src/models/llm_request.js';
+
 /**
  * Builds a {@link LoadMcpResourceTool} backed by a minimal mock toolset. Only
  * `listResources`/`readResource` are exercised by the tool, so those are the
@@ -356,6 +358,25 @@ describe('LoadMcpResourceTool', () => {
 
       expect(llmRequest.contents).toHaveLength(6);
       expect(llmRequest.contents[5].parts?.[1].text).toBe('sequential content');
+    });
+
+    it('loads a resource when a transient instruction follows the function response', async () => {
+      readResource.mockResolvedValue([
+        {uri: 'file:///res1', mimeType: 'text/plain', text: 'hello content'},
+      ]);
+      const instruction = {
+        role: 'user' as const,
+        parts: [{text: 'dynamic instruction'}],
+      };
+      const llmRequest = makeLlmRequest([
+        functionResponseContent({resource_names: ['res1']}),
+        instruction,
+      ]);
+      markTransientUserContents(llmRequest, [instruction]);
+
+      await tool.processLlmRequest({toolContext, llmRequest});
+
+      expect(readResource).toHaveBeenCalledWith('res1');
     });
   });
 });
