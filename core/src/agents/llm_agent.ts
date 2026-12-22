@@ -5,6 +5,7 @@
  */
 
 import {
+  Behavior,
   GenerateContentConfig,
   Modality,
   Schema,
@@ -2233,6 +2234,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
       }
     }
+
+    applyLiveToolBehavior(llmRequest);
   }
 
   private async runSendLoop(
@@ -3916,4 +3919,46 @@ function parseErrorResponseFields(error: Error): {
 
 function collectAvailableAgentNames(agent: BaseAgent): string[] {
   return [agent.name, ...agent.subAgents.flatMap(collectAvailableAgentNames)];
+}
+
+/**
+ * Applies Live API `behavior` to function declarations in live mode
+ * (`BidiGenerateContent`). Respects any `behavior` already set on the
+ * declaration or tool, and defaults tools with `responseScheduling` to
+ * `NON_BLOCKING` since the Live API only applies `FunctionResponse.scheduling`
+ * to `NON_BLOCKING` calls.
+ */
+function applyLiveToolBehavior(llmRequest: LlmRequest): void {
+  const tools = llmRequest.config?.tools;
+  if (!tools) {
+    return;
+  }
+  for (const geminiTool of tools) {
+    if (
+      typeof geminiTool !== 'object' ||
+      geminiTool === null ||
+      !('functionDeclarations' in geminiTool) ||
+      !Array.isArray(geminiTool.functionDeclarations)
+    ) {
+      continue;
+    }
+    const declarations = geminiTool.functionDeclarations;
+    for (let i = 0; i < declarations.length; i++) {
+      const declaration = declarations[i];
+      if (!declaration?.name || declaration.behavior !== undefined) {
+        continue;
+      }
+      const tool = Object.hasOwn(llmRequest.toolsDict, declaration.name)
+        ? llmRequest.toolsDict[declaration.name]
+        : undefined;
+      const behavior =
+        tool?.behavior ??
+        (tool?.responseScheduling !== undefined
+          ? Behavior.NON_BLOCKING
+          : undefined);
+      if (behavior !== undefined) {
+        declarations[i] = {...declaration, behavior};
+      }
+    }
+  }
 }

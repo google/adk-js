@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Schema, Type} from '@google/genai';
+import {
+  Behavior,
+  FunctionResponseScheduling,
+  Schema,
+  Type,
+} from '@google/genai';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {Context, FunctionTool, isFunctionTool} from '@google/adk';
@@ -2717,5 +2722,31 @@ describe('FunctionTool', () => {
         expect(earlyExitStream.returnSpy).toHaveBeenCalledTimes(1);
       },
     );
+  });
+
+  describe('Live API behavior and responseScheduling options', () => {
+    it('stores behavior and responseScheduling without adding live-only behavior to _getDeclaration()', () => {
+      const nonBlockingTool = new FunctionTool({
+        name: 'end_call',
+        description: 'Ends the call.',
+        execute: () => ({ended: true}),
+        behavior: Behavior.NON_BLOCKING,
+        responseScheduling: FunctionResponseScheduling.SILENT,
+      });
+      expect(nonBlockingTool.behavior).toBe(Behavior.NON_BLOCKING);
+      expect(nonBlockingTool.responseScheduling).toBe(
+        FunctionResponseScheduling.SILENT,
+      );
+      expect('behavior' in nonBlockingTool._getDeclaration()).toBe(false);
+
+      const defaultTool = new FunctionTool({
+        name: 'plain_tool',
+        description: 'A regular tool.',
+        execute: () => ({ok: true}),
+      });
+      expect(defaultTool.behavior).toBeUndefined();
+      expect(defaultTool.responseScheduling).toBeUndefined();
+      expect('behavior' in defaultTool._getDeclaration()).toBe(false);
+    });
   });
 });

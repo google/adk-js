@@ -44,7 +44,14 @@ import {
   type SingleOnToolErrorCallback,
   ToolConfirmation,
 } from '@google/adk';
-import {Content, FunctionCall, FunctionResponse, Type} from '@google/genai';
+import {
+  Behavior,
+  Content,
+  FunctionCall,
+  FunctionResponse,
+  FunctionResponseScheduling,
+  Type,
+} from '@google/genai';
 import {context, SpanStatusCode, trace} from '@opentelemetry/api';
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
 import {
@@ -6718,5 +6725,133 @@ describe('sequential FunctionTool execution in Runner.runAsync', () => {
       },
     ]);
     expect(functionCalled).toBe(3);
+  });
+});
+
+describe('Live API responseScheduling on FunctionResponse', () => {
+  it('sets scheduling on FunctionResponse in handleFunctionCallsLive and omits it in handleFunctionCallsAsync', async () => {
+    const silentTool = new FunctionTool({
+      name: 'end_call',
+      description: 'Ends the call.',
+      execute: () => ({ended: true}),
+      behavior: Behavior.NON_BLOCKING,
+      responseScheduling: FunctionResponseScheduling.SILENT,
+    });
+    const plainTool = new FunctionTool({
+      name: 'plain_tool',
+      description: 'Regular tool.',
+      execute: () => ({ok: true}),
+    });
+    const callEvent = createEvent({
+      invocationId: 'inv-sched',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {id: 'fc-1', name: 'end_call', args: {}}},
+          {functionCall: {id: 'fc-2', name: 'plain_tool', args: {}}},
+        ],
+      },
+    });
+    const toolsDict = {end_call: silentTool, plain_tool: plainTool};
+    const makeContext = (liveRequestQueue?: LiveRequestQueue) =>
+      new InvocationContext({
+        invocationId: 'inv-sched',
+        agent: new LlmAgent({name: 'agent'}),
+        session: createSession({
+          id: 'session-sched',
+          appName: 'app',
+          userId: 'user',
+        }),
+        sessionService: new InMemorySessionService(),
+        pluginManager: new PluginManager(),
+        liveRequestQueue,
+      });
+
+    const liveEvent = await handleFunctionCallsLive({
+      invocationContext: makeContext(new LiveRequestQueue()),
+      functionCallEvent: callEvent,
+      toolsDict,
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    const liveResponses = getFunctionResponses(liveEvent!);
+    expect(liveResponses).toHaveLength(2);
+    expect(liveResponses[0]).toEqual({
+      id: 'fc-1',
+      name: 'end_call',
+      response: {ended: true},
+      scheduling: FunctionResponseScheduling.SILENT,
+    });
+    expect(liveResponses[1]).toEqual({
+      id: 'fc-2',
+      name: 'plain_tool',
+      response: {ok: true},
+    });
+    expect('scheduling' in liveResponses[1]).toBe(false);
+
+    const nonLiveEvent = await handleFunctionCallsAsync({
+      invocationContext: makeContext(),
+      functionCallEvent: callEvent,
+      toolsDict,
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    const nonLiveResponses = getFunctionResponses(nonLiveEvent!);
+    expect(nonLiveResponses).toHaveLength(2);
+    expect('scheduling' in nonLiveResponses[0]).toBe(false);
+    expect('scheduling' in nonLiveResponses[1]).toBe(false);
+  });
+
+  it('supports responseScheduling configured on a custom BaseTool subclass in live mode', async () => {
+    class CustomScheduledTool extends BaseTool {
+      constructor() {
+        super({
+          name: 'custom_interrupt',
+          description: 'Interrupts with urgent update.',
+          responseScheduling: FunctionResponseScheduling.INTERRUPT,
+        });
+      }
+      override async runAsync() {
+        return {urgent: true};
+      }
+    }
+
+    const tool = new CustomScheduledTool();
+    const liveEvent = await handleFunctionCallsLive({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-custom-sched',
+        agent: new LlmAgent({name: 'agent'}),
+        session: createSession({
+          id: 'session-custom-sched',
+          appName: 'app',
+          userId: 'user',
+        }),
+        sessionService: new InMemorySessionService(),
+        pluginManager: new PluginManager(),
+        liveRequestQueue: new LiveRequestQueue(),
+      }),
+      functionCallEvent: createEvent({
+        invocationId: 'inv-custom-sched',
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-custom',
+                name: 'custom_interrupt',
+                args: {},
+              },
+            },
+          ],
+        },
+      }),
+      toolsDict: {custom_interrupt: tool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    const [fr] = getFunctionResponses(liveEvent!);
+    expect(fr.scheduling).toBe(FunctionResponseScheduling.INTERRUPT);
   });
 });
