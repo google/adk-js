@@ -461,4 +461,107 @@ describe('computeArtifactDeltaForRewind', () => {
       text: 'v0',
     });
   });
+
+  describe('custom metadata', () => {
+    const sessionId = 'sess-metadata';
+    const key = {appName: APP, userId: USER, sessionId, filename: 'route.csv'};
+    const session = makeSession(
+      [
+        makeEvent('inv-1', {artifactDelta: {'route.csv': 0}}),
+        makeEvent('inv-2', {artifactDelta: {'route.csv': 1}}),
+      ],
+      {},
+      sessionId,
+    );
+
+    async function createService(customMetadata?: Record<string, unknown>) {
+      const service = new InMemoryArtifactService();
+      await service.saveArtifact({
+        ...key,
+        artifact: {text: 'Riverside,5'},
+        customMetadata,
+      });
+      await service.saveArtifact({
+        ...key,
+        artifact: {text: 'Lakeside,8'},
+        customMetadata: {unit: 'mi'},
+      });
+      return service;
+    }
+
+    it.each([[{unit: 'km'}], [undefined]])(
+      'restores the custom metadata %j of the pre-rewind version',
+      async (customMetadata) => {
+        const artifactService = await createService(customMetadata);
+
+        const delta = await computeArtifactDeltaForRewind({
+          session,
+          rewindEventIndex: 1,
+          artifactService,
+        });
+
+        expect(delta).toEqual({'route.csv': 2});
+        const restored = await artifactService.getArtifactVersion(key);
+        expect(restored?.version).toBe(2);
+        expect(restored?.customMetadata).toEqual(customMetadata);
+        expect(await artifactService.loadArtifact(key)).toEqual({
+          text: 'Riverside,5',
+        });
+      },
+    );
+
+    it('writes a tombstone without custom metadata', async () => {
+      const artifactService = await createService({unit: 'km'});
+
+      await computeArtifactDeltaForRewind({
+        session,
+        rewindEventIndex: 0,
+        artifactService,
+      });
+
+      const tombstone = await artifactService.getArtifactVersion(key);
+      expect(tombstone?.version).toBe(2);
+      expect(tombstone?.customMetadata).toBeUndefined();
+    });
+
+    it('restores the content when the version metadata is not found', async () => {
+      const artifactService = await createService({unit: 'km'});
+      vi.spyOn(artifactService, 'getArtifactVersion').mockResolvedValue(
+        undefined,
+      );
+
+      const delta = await computeArtifactDeltaForRewind({
+        session,
+        rewindEventIndex: 1,
+        artifactService,
+      });
+
+      expect(delta).toEqual({'route.csv': 2});
+      expect(await artifactService.loadArtifact(key)).toEqual({
+        text: 'Riverside,5',
+      });
+    });
+
+    it('logs a warning and restores the content when the metadata lookup throws', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const error = new Error('Not supported.');
+      const artifactService = await createService({unit: 'km'});
+      vi.spyOn(artifactService, 'getArtifactVersion').mockRejectedValue(error);
+
+      const delta = await computeArtifactDeltaForRewind({
+        session,
+        rewindEventIndex: 1,
+        artifactService,
+      });
+
+      expect(delta).toEqual({'route.csv': 2});
+      expect(await artifactService.loadArtifact(key)).toEqual({
+        text: 'Riverside,5',
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Failed to resolve artifact version for route.csv:',
+        error,
+      );
+    });
+  });
 });
