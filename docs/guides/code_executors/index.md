@@ -578,7 +578,7 @@ Code execution in this release has these limits.
   inline outputs via `CodeExecutionResponseProcessor`.
 - **There is no Vertex AI Code Interpreter executor.** adk-python has a
   `VertexAiCodeExecutor` that calls the Vertex AI Code Interpreter extension.
-  Neither `@google-cloud/vertexai` nor `@google/genai` has a client for Vertex
+  Neither `@google-cloud/agentplatform` nor `@google/genai` has a client for Vertex
   AI Extensions, and the service is a deprecated Preview offering. Use
   `AgentEngineSandboxCodeExecutor` to run code in a managed Google Cloud
   sandbox instead.
