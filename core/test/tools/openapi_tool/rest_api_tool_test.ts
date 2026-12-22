@@ -566,6 +566,54 @@ describe('RestApiTool', () => {
     expect(calledBody.get('baz')).toBe('qux');
   });
 
+  it('should send the JSON body when the media type declares a charset', async () => {
+    const endpoint = {
+      baseUrl: 'http://api.example.com',
+      path: '/orders',
+      method: 'POST',
+    };
+    const operation: OpenAPIV3.OperationObject = {
+      responses: {},
+      requestBody: {
+        content: {
+          'application/json; charset=utf-8': {
+            schema: {
+              type: 'object',
+              properties: {item: {type: 'string'}, quantity: {type: 'integer'}},
+            },
+          },
+        },
+      },
+    };
+    const tool = new RestApiTool(
+      'create_order',
+      'description',
+      endpoint,
+      operation,
+    );
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {get: () => 'text/plain'},
+      text: async () => 'ok',
+    });
+
+    await tool.runAsync({
+      args: {item: 'book', quantity: 2},
+      toolContext: {} as unknown as Context,
+    });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        body: JSON.stringify({item: 'book', quantity: 2}),
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json; charset=utf-8',
+        }),
+      }),
+    );
+  });
+
   it('should handle multipart/form-data body', async () => {
     const endpoint = {
       baseUrl: 'http://api.example.com',
@@ -1709,6 +1757,73 @@ describe('RestApiTool Utilities', () => {
 
       expect(headers['Content-Type']).toBe('application/json');
       expect(body).toBe(JSON.stringify({name: 'alpha'}));
+    });
+
+    describe('media types with parameters or uppercase letters', () => {
+      const bodyFor = (mimeType: string): OpenAPIV3.RequestBodyObject => ({
+        content: {[mimeType]: {schema: {type: 'object'}}},
+      });
+
+      it.each([
+        'application/json; charset=utf-8',
+        'application/json;charset=UTF-8',
+        'Application/JSON',
+        'application/vnd.api+json; charset=utf-8',
+      ])('should encode a JSON body for %s', (mimeType) => {
+        const headers: Record<string, string> = {};
+
+        const result = prepareRequestBody(
+          bodyFor(mimeType),
+          undefined,
+          {name: 'alpha'},
+          headers,
+        );
+
+        expect(result).toBe(JSON.stringify({name: 'alpha'}));
+        expect(headers).toEqual({'Content-Type': mimeType});
+      });
+
+      it('should encode a urlencoded body when a charset is declared', () => {
+        const result = prepareRequestBody(
+          bodyFor('application/x-www-form-urlencoded; charset=utf-8'),
+          undefined,
+          {name: 'alpha'},
+          {},
+        );
+
+        expect(result).toBeInstanceOf(URLSearchParams);
+        expect((result as URLSearchParams).toString()).toBe('name=alpha');
+      });
+
+      it('should build a multipart body when the media type has parameters', () => {
+        const headers: Record<string, string> = {};
+
+        const result = prepareRequestBody(
+          bodyFor('Multipart/Form-Data; boundary=declared'),
+          undefined,
+          {name: 'alpha'},
+          headers,
+        );
+
+        expect(result).toBeInstanceOf(FormData);
+        expect((result as FormData).get('name')).toBe('alpha');
+        // fetch sets the Content-Type with the boundary it generates.
+        expect(headers).toEqual({});
+      });
+
+      it('should send a text body when a charset is declared', () => {
+        const headers: Record<string, string> = {};
+
+        const result = prepareRequestBody(
+          bodyFor('text/plain; charset=utf-8'),
+          'hello',
+          {},
+          headers,
+        );
+
+        expect(result).toBe('hello');
+        expect(headers).toEqual({'Content-Type': 'text/plain; charset=utf-8'});
+      });
     });
 
     describe('form bodies', () => {
