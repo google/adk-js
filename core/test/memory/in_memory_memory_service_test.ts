@@ -222,6 +222,29 @@ describe('InMemoryMemoryService', () => {
       );
     });
 
+    it.each([
+      {query: 'résumé', text: 'The total sum is 10'},
+      {query: 'cafe\u0301', text: 'cafe'},
+      {query: 'caf', text: 'café'},
+      {query: 'cafe', text: 'cafe\u0301'},
+    ])(
+      'does not match ASCII fragments for "$query" against "$text"',
+      async ({query, text}) => {
+        const scope = {appName: 'myApp', userId: 'alice'};
+        const session = await sessionService.createSession(scope);
+        const event = createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [{text}]},
+        });
+        await sessionService.appendEvent({session, event});
+        await service.addSessionToMemory(session);
+
+        const result = await service.searchMemory({...scope, query});
+
+        expect(result.memories).toEqual([]);
+      },
+    );
+
     it('does not return memories from a different user', async () => {
       const event = createEvent({
         author: 'user',

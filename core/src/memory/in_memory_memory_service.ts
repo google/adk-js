@@ -113,14 +113,18 @@ function getUserKey(appName: string, userId: string): string {
 }
 
 /**
- * Extracts runs of ASCII letters from the text.
+ * Extracts ASCII-only words across script boundaries in mixed text.
  *
  * @param text The text to extract the words from.
  * @return A set of words.
  */
 function extractAsciiWordsLower(text: string): Set<string> {
+  // Keep accented Latin letters and combining marks in the same word.
+  const latinWords = text.match(/(?:(?=\p{Script=Latin})\p{L}\p{M}*)+/gu) ?? [];
   return new Set(
-    [...text.matchAll(/[A-Za-z]+/g)].map((match) => match[0].toLowerCase()),
+    latinWords
+      .filter((word) => /^[A-Za-z]+$/.test(word))
+      .map((word) => word.toLowerCase()),
   );
 }
 
