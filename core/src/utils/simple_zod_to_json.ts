@@ -53,29 +53,37 @@ function dropUnsupportedSchemaKeys(node: Record<string, unknown>): void {
   }
 }
 
+/** Keys that point at, or hold, a schema defined elsewhere in the document. */
+const REFERENCE_KEYS = ['$ref', '$defs', 'definitions'] as const;
+
 /**
- * Upper-cases the `type` of `node` and of every schema below it. Only keys
- * that hold schemas are followed, so a `default`, `example` or `enum` value
- * that happens to have a `type` key is left alone.
+ * Calls `visit` on `node` and on every schema below it. Only keys that hold
+ * schemas are followed, so a `default`, `example` or `enum` value that happens
+ * to look like a schema is never visited.
  */
-function upperCaseSchemaTypes(node: unknown): void {
+function visitSchemaNodes(
+  node: unknown,
+  visit: (schema: Record<string, unknown>) => void,
+): void {
   if (Array.isArray(node)) {
-    node.forEach(upperCaseSchemaTypes);
+    for (const item of node) {
+      visitSchemaNodes(item, visit);
+    }
     return;
   }
   if (node === null || typeof node !== 'object') {
     return;
   }
   const schema = node as Record<string, unknown>;
-  if (typeof schema['type'] === 'string') {
-    schema['type'] = schema['type'].toUpperCase();
-  }
+  visit(schema);
   const properties = schema['properties'];
   if (properties !== null && typeof properties === 'object') {
-    Object.values(properties).forEach(upperCaseSchemaTypes);
+    for (const property of Object.values(properties)) {
+      visitSchemaNodes(property, visit);
+    }
   }
   for (const key of SUBSCHEMA_KEYS) {
-    upperCaseSchemaTypes(schema[key]);
+    visitSchemaNodes(schema[key], visit);
   }
 }
 
@@ -236,16 +244,29 @@ export function zodObjectToSchema(
     }) as Record<string, unknown>;
 
     // A recursive schema, or one registered with `.meta({id})`, is emitted as
-    // a `$ref` into `definitions`, and the genai `Schema` type has no `$ref`.
-    // Inline every occurrence instead, as `$refStrategy: 'none'` does for Zod
-    // v3 below. A cycle has no finite inlining and degrades to an untyped
-    // object.
-    if (converted['definitions'] === undefined) {
+    // a `$ref`: into `definitions`, or as `"#"` when the object passed in is
+    // itself the recursive one, in which case there is no `definitions` key.
+    // The genai `Schema` type has no `$ref`, so inline every occurrence
+    // instead, as `$refStrategy: 'none'` does for Zod v3 below. A cycle has no
+    // finite inlining and degrades to an untyped object.
+    let hasReference = false;
+    visitSchemaNodes(converted, (node) => {
+      hasReference ||= REFERENCE_KEYS.some((key) => node[key] !== undefined);
+    });
+    if (!hasReference) {
       return converted as Schema;
     }
     const inlined = dereferenceSchema(converted);
-    // The node that stands in for a cycle is created with a lower-case type.
-    upperCaseSchemaTypes(inlined);
+    visitSchemaNodes(inlined, (node) => {
+      // `dereferenceSchema` leaves a reference it cannot resolve in place.
+      for (const key of REFERENCE_KEYS) {
+        delete node[key];
+      }
+      // The node that stands in for a cycle is created with a lower-case type.
+      if (typeof node['type'] === 'string') {
+        node['type'] = node['type'].toUpperCase();
+      }
+    });
     return inlined as Schema;
   }
 

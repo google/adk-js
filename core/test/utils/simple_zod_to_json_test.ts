@@ -715,6 +715,109 @@ describe('zodObjectToSchema', () => {
       );
       expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
     });
+
+    // The object passed in is the recursive one, so Zod points back at it with
+    // `"$ref": "#"` and emits no `definitions`.
+    it('inlines a getter recursion on the object itself', () => {
+      const node = z4.object({
+        name: z4.string(),
+        get children() {
+          return z4.array(node);
+        },
+      });
+
+      const jsonSchema = zodObjectToSchema(node);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          name: {type: Type.STRING},
+          children: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: {type: Type.STRING},
+                children: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    description: expect.stringContaining('Circular ref'),
+                  },
+                },
+              },
+              required: ['name', 'children'],
+            },
+          },
+        },
+        required: ['name', 'children'],
+      });
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+    });
+
+    it('inlines a lazy recursion on the object itself', () => {
+      interface Tree {
+        name: string;
+        child?: Tree;
+      }
+      const tree = z4.object({
+        name: z4.string(),
+        child: z4.lazy((): z4.ZodType<Tree> => tree).optional(),
+      });
+
+      const jsonSchema = zodObjectToSchema(tree);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          name: {type: Type.STRING},
+          child: {
+            allOf: [
+              {
+                type: Type.OBJECT,
+                properties: {
+                  name: {type: Type.STRING},
+                  child: {
+                    allOf: [
+                      {
+                        type: Type.OBJECT,
+                        description: expect.stringContaining('Circular ref'),
+                      },
+                    ],
+                  },
+                },
+                required: ['name'],
+              },
+            ],
+          },
+        },
+        required: ['name'],
+      });
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+    });
+
+    it('inlines a recursion on the object itself next to a registered schema', () => {
+      const tag = z4.object({label: z4.string()}).meta({id: 'Tag'});
+      const node = z4.object({
+        tag,
+        other: tag,
+        get next() {
+          return node.optional();
+        },
+      });
+
+      const jsonSchema = zodObjectToSchema(node);
+
+      const inlinedTag = {
+        type: Type.OBJECT,
+        properties: {label: {type: Type.STRING}},
+        required: ['label'],
+      };
+      expect(jsonSchema.properties?.['tag']).toEqual(inlinedTag);
+      expect(jsonSchema.properties?.['other']).toEqual(inlinedTag);
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+      expect(JSON.stringify(jsonSchema)).not.toContain('definitions');
+    });
   });
 
   describe('z3 recursive schemas', () => {
