@@ -181,7 +181,7 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
         // Every further model call would be refused too, so without
         // maxIterations the loop would never end.
         if (context.llmCallsLimitExceeded) {
-          return;
+          shouldExit = true;
         }
 
         const subAgentEnded =

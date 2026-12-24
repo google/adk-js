@@ -1542,13 +1542,24 @@ describe('LoopAgent and RunConfig.maxLlmCalls', () => {
     }
   }
 
-  async function run(wrap: (loop: LoopAgent) => BaseAgent) {
+  async function run(
+    wrap: (loop: LoopAgent) => BaseAgent,
+    {maxIterations, resumable = false} = {} as {
+      maxIterations?: number;
+      resumable?: boolean;
+    },
+  ) {
     const model = new CountingLlm();
     const loop = new LoopAgent({
       name: 'refine',
+      maxIterations,
       subAgents: [new LlmAgent({name: 'writer', model})],
     });
-    const runner = new InMemoryRunner({agent: wrap(loop), appName: 'app'});
+    const runner = new InMemoryRunner({
+      agent: wrap(loop),
+      appName: 'app',
+      resumabilityConfig: createResumabilityConfig({isResumable: resumable}),
+    });
     const session = await runner.sessionService.createSession({
       appName: 'app',
       userId: 'user',
@@ -1581,5 +1592,17 @@ describe('LoopAgent and RunConfig.maxLlmCalls', () => {
     expect(events.at(-1)?.errorMessage).toContain(
       'Max number of llm calls limit of 3 exceeded',
     );
+  });
+
+  it('ends a resumable loop with its final state event', async () => {
+    const {events, calls} = await run((loop) => loop, {
+      maxIterations: 5,
+      resumable: true,
+    });
+
+    expect(calls).toBe(3);
+    expect(events.filter((event) => event.errorMessage)).toHaveLength(1);
+    expect(events.at(-1)?.author).toBe('refine');
+    expect(events.at(-1)?.actions.endOfAgent).toBe(true);
   });
 });
