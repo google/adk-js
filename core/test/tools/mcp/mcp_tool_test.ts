@@ -780,6 +780,18 @@ describe('MCPTool', () => {
         expected: {Authorization: 'Basic dXNlcjpwYXNz'},
       },
       {
+        label: 'basic credentials with an empty password',
+        scheme: 'basic',
+        credentials: {username: 'api-key', password: ''},
+        expected: {Authorization: 'Basic YXBpLWtleTo='},
+      },
+      {
+        label: 'basic credentials with an empty username',
+        scheme: 'basic',
+        credentials: {username: '', password: 'pass'},
+        expected: {Authorization: 'Basic OnBhc3M='},
+      },
+      {
         label: 'a token for another scheme with that scheme name',
         scheme: 'Token',
         credentials: {token: 'abc'},
