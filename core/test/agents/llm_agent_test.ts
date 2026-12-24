@@ -12045,7 +12045,7 @@ describe('LlmAgent with a code executor and a callback that writes state', () =>
 
   class CodeLlm extends BaseLlm {
     calls = 0;
-    constructor() {
+    constructor(private readonly report: Partial<LlmResponse>) {
       super({model: 'code-llm'});
     }
     async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
@@ -12056,7 +12056,7 @@ describe('LlmAgent with a code executor and a callback that writes state', () =>
           : 'The sum is 55.';
       yield {
         content: {role: 'model', parts: [{text}]},
-        usageMetadata: {totalTokenCount: 20},
+        ...this.report,
       };
     }
     async connect(): Promise<BaseLlmConnection> {
@@ -12064,20 +12064,22 @@ describe('LlmAgent with a code executor and a callback that writes state', () =>
     }
   }
 
-  it('calls the model again with the result of the code', async () => {
-    const model = new CodeLlm();
+  const reports: Array<Partial<LlmResponse>> = [
+    {usageMetadata: {totalTokenCount: 20}},
+    {cacheMetadata: {fingerprint: 'abc', contentsCount: 1}},
+  ];
+
+  it.each(reports)('calls the model again after %j', async (report) => {
+    const model = new CodeLlm(report);
     const runner = new InMemoryRunner({
       appName: 'app',
       agent: new LlmAgent({
         name: 'analyst',
         model,
         codeExecutor: new FakeExecutor(),
-        afterModelCallback: ({context, response}) => {
-          const used = (context.state.get('tokens') as number) ?? 0;
-          context.state.set(
-            'tokens',
-            used + (response.usageMetadata?.totalTokenCount ?? 0),
-          );
+        afterModelCallback: ({context}) => {
+          const calls = (context.state.get('calls') as number) ?? 0;
+          context.state.set('calls', calls + 1);
           return undefined;
         },
       }),
@@ -12102,6 +12104,6 @@ describe('LlmAgent with a code executor and a callback that writes state', () =>
       ...key,
       sessionId,
     });
-    expect(session?.state['tokens']).toBe(40);
+    expect(session?.state['calls']).toBe(2);
   });
 });

@@ -1101,11 +1101,12 @@ function isToolAllowed({
 }
 
 function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
-  // Model callbacks write to the same actions, so a usage report can carry
-  // their state and artifact deltas. It is still not an answer.
-  const actions = event.usageMetadata
-    ? {...event.actions, stateDelta: {}, artifactDelta: {}}
-    : event.actions;
+  // Model callbacks write to the same actions, so a usage or cache report can
+  // carry their state and artifact deltas. It is still not an answer.
+  const actions =
+    event.usageMetadata || event.cacheMetadata
+      ? {...event.actions, stateDelta: {}, artifactDelta: {}}
+      : event.actions;
   return (
     event.author === agentName &&
     !event.partial &&
