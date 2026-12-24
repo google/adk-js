@@ -17,7 +17,7 @@ import {
   pruneThoughts,
   stringifyContent,
 } from '@google/adk';
-import {Outcome} from '@google/genai';
+import {Outcome, type Part, ToolType} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {
   createNewEventId,
@@ -419,6 +419,70 @@ describe('Event Utils', () => {
       expect(restored.actions?.agentState).toEqual({
         input: {userId: 42, camelKey: 'v'},
       });
+    });
+
+    it('round-trips server-side tool payloads and partMetadata without mangling keys', () => {
+      const parts: Part[] = [
+        {
+          toolCall: {
+            id: 'st-1',
+            toolType: ToolType.GOOGLE_SEARCH_WEB,
+            args: {search_queries: ['adk'], maxResults: 3, 'X-Trace': 'a'},
+          },
+        },
+        {
+          toolResponse: {
+            id: 'st-1',
+            toolType: ToolType.GOOGLE_SEARCH_WEB,
+            response: {search_suggestions: '<div></div>', nextPage: 2},
+          },
+        },
+        {
+          text: 'answer',
+          partMetadata: {source_file: 'a.pdf', pageNumber: 4},
+        },
+      ];
+      const original = createEvent({
+        content: {role: 'model', parts},
+        actions: {
+          compaction: {
+            startTimestamp: 1,
+            endTimestamp: 2,
+            compactedContent: {role: 'model', parts},
+          },
+        },
+      });
+
+      const snake = transformToSnakeCaseEvent(original);
+      expect(snake['content']).toEqual({
+        role: 'model',
+        parts: [
+          {
+            tool_call: {
+              id: 'st-1',
+              tool_type: ToolType.GOOGLE_SEARCH_WEB,
+              args: {search_queries: ['adk'], maxResults: 3, 'X-Trace': 'a'},
+            },
+          },
+          {
+            tool_response: {
+              id: 'st-1',
+              tool_type: ToolType.GOOGLE_SEARCH_WEB,
+              response: {search_suggestions: '<div></div>', nextPage: 2},
+            },
+          },
+          {
+            text: 'answer',
+            part_metadata: {source_file: 'a.pdf', pageNumber: 4},
+          },
+        ],
+      });
+
+      const restored = transformToCamelCaseEvent(snake);
+      expect(restored.content?.parts).toEqual(parts);
+      expect(restored.actions.compaction?.compactedContent.parts).toEqual(
+        parts,
+      );
     });
 
     it('round-trips active cacheMetadata and positive cacheCreationTokenCount across snake_case and camelCase', () => {
