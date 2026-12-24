@@ -136,6 +136,50 @@ describe('OpenApiSpecParser', () => {
     expect(op.parameters.map((param) => param.name)).toEqual(['value']);
   });
 
+  it.each([
+    ['address/properties/zip', 'string'],
+    ['address%2Fproperties%2Fzip', 'string'],
+    ['address~1properties~1zip', 'integer'],
+  ])('should resolve property %s to the %s schema', (pointer, type) => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: {title: 'Schemas API', version: '1.0.0'},
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            parameters: [
+              {
+                name: 'zip',
+                in: 'query',
+                schema: {$ref: `#/components/schemas/T/properties/${pointer}`},
+              },
+            ],
+            responses: {},
+          },
+        },
+      },
+      components: {
+        schemas: {
+          T: {
+            type: 'object',
+            properties: {
+              'address': {
+                type: 'object',
+                properties: {zip: {type: 'string'}},
+              },
+              'address/properties/zip': {type: 'integer'},
+            },
+          },
+        },
+      },
+    };
+
+    const [op] = new OpenApiSpecParser().parse(spec);
+
+    expect(op.parameters[0].paramSchema.type).toBe(type);
+  });
+
   it('should handle circular references and break the cycle', () => {
     const spec: OpenAPIV3.Document = {
       openapi: '3.0.0',

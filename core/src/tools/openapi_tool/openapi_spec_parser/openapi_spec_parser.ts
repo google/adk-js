@@ -168,39 +168,35 @@ function resolveReferences(spec: OpenAPIV3.Document): OpenAPIV3.Document {
 }
 
 /**
- * Decodes one token of a `$ref` JSON Pointer: percent-encoding first, then
- * `~1` as `/` and `~0` as `~` (RFC 6901).
+ * Decodes the percent-encoding of a `$ref` fragment. A `%` that is not valid
+ * percent-encoding is literal.
  */
-function decodeRefToken(token: string): string {
-  let decoded = token;
-  try {
-    decoded = decodeURIComponent(token);
-  } catch {
-    // Not valid percent-encoding, so the `%` is literal.
-  }
-  return decoded.replace(/~1/g, '/').replace(/~0/g, '~');
+function decodeFragment(fragment: string): string {
+  return fragment.replace(/(?:%[0-9a-f]{2})+/gi, (encoded) => {
+    try {
+      return decodeURIComponent(encoded);
+    } catch {
+      return encoded;
+    }
+  });
 }
 
 /**
- * Resolves a single JSON reference string against the document.
+ * Looks up a JSON Pointer (RFC 6901) in the document.
  */
-function resolveRef(
-  refString: string,
+function resolvePointer(
+  pointer: string,
   currentDoc: OpenAPIV3.Document,
 ): unknown {
-  const parts = refString.split('/');
-  if (parts[0] !== '#') {
-    throw new Error(`External references not supported: ${refString}`);
-  }
-
   let current: unknown = currentDoc;
-  for (const part of parts.slice(1)) {
+  for (const token of pointer.split('/').slice(1)) {
     if (typeof current !== 'object' || current === null) {
       return undefined;
     }
     // Some specs repeat a key verbatim instead of escaping it, so fall back to
     // the raw token.
-    const key = [decodeRefToken(part), part].find((candidate) =>
+    const unescaped = token.replace(/~1/g, '/').replace(/~0/g, '~');
+    const key = [unescaped, token].find((candidate) =>
       Object.hasOwn(current as object, candidate),
     );
     if (key === undefined) {
@@ -213,6 +209,26 @@ function resolveRef(
     !Array.isArray(current)
     ? current
     : undefined;
+}
+
+/**
+ * Resolves a single JSON reference string against the document.
+ */
+function resolveRef(
+  refString: string,
+  currentDoc: OpenAPIV3.Document,
+): unknown {
+  if (refString.split('/')[0] !== '#') {
+    throw new Error(`External references not supported: ${refString}`);
+  }
+
+  // Percent-encoding belongs to the URI fragment, so decode it before the
+  // pointer is split. Fall back to the raw fragment for unescaped keys.
+  const fragment = refString.slice(1);
+  return (
+    resolvePointer(decodeFragment(fragment), currentDoc) ??
+    resolvePointer(fragment, currentDoc)
+  );
 }
 
 /**
