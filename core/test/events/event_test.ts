@@ -485,6 +485,40 @@ describe('Event Utils', () => {
       );
     });
 
+    it.each([
+      [['source_file', 'sourceFile', 'source-file']],
+      [['source-file', 'sourceFile', 'source_file']],
+    ])('keeps partMetadata keys that differ only in case style: %j', (keys) => {
+      const partMetadata = Object.fromEntries(
+        keys.map((key) => [key, `value of ${key}`]),
+      );
+      const parts: Part[] = [{text: 'answer', partMetadata}];
+      const original = createEvent({
+        content: {role: 'model', parts},
+        actions: {
+          compaction: {
+            startTimestamp: 1,
+            endTimestamp: 2,
+            compactedContent: {role: 'model', parts},
+          },
+        },
+      });
+
+      // Colliding keys are lost on write, so check the stored form too.
+      const snake = transformToSnakeCaseEvent(original);
+      const storedParts = [{text: 'answer', part_metadata: partMetadata}];
+      expect(snake).toMatchObject({
+        content: {parts: storedParts},
+        actions: {compaction: {compacted_content: {parts: storedParts}}},
+      });
+
+      const restored = transformToCamelCaseEvent(snake);
+      expect(restored.content?.parts).toEqual(parts);
+      expect(restored.actions.compaction?.compactedContent.parts).toEqual(
+        parts,
+      );
+    });
+
     it('round-trips active cacheMetadata and positive cacheCreationTokenCount across snake_case and camelCase', () => {
       const cacheMetadata = createCacheMetadata({
         cacheName: 'projects/123/locations/us-central1/cachedContents/456',
