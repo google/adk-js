@@ -494,6 +494,7 @@ export function applyRequiredParameterDefaults(
  *
  * @throws {InputValidationError} If a header parameter name or value contains
  *   invalid characters.
+ * @throws {Error} If a path placeholder has no value or its value is blank.
  */
 export function prepareRequestParams(
   endpoint: OperationEndpoint,
