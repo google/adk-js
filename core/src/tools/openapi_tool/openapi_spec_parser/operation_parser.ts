@@ -23,6 +23,10 @@ export interface ApiParameter {
   description?: string;
   name: string; // The name used in the generated tool schema (may be snake_cased)
   required: boolean;
+  /** The OpenAPI serialization `style` declared for the parameter, if any. */
+  style?: string;
+  /** The OpenAPI `explode` flag declared for the parameter, if any. */
+  explode?: boolean;
 }
 
 function isObject(value: unknown): value is object {
@@ -178,6 +182,10 @@ export class OperationParser {
           description,
           required: location === 'path' || (param.required ?? false),
           name: this.getParamName(originalName),
+          ...(typeof param.style === 'string' ? {style: param.style} : {}),
+          ...(typeof param.explode === 'boolean'
+            ? {explode: param.explode}
+            : {}),
         });
       }
     }
