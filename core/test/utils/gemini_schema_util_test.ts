@@ -2341,6 +2341,140 @@ describe('openApiSchemaToGeminiSchema', () => {
     });
   });
 
+  describe('allOf', () => {
+    const pet = {
+      type: 'object',
+      required: ['name'],
+      properties: {name: {type: 'string'}, age: {type: 'integer'}},
+    };
+
+    it('merges the properties and required lists of every branch', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        allOf: [
+          pet,
+          {
+            type: 'object',
+            required: ['breed'],
+            properties: {breed: {type: 'string'}},
+          },
+        ],
+      });
+
+      expect(schema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          name: {type: Type.STRING},
+          age: {type: Type.INTEGER},
+          breed: {type: Type.STRING},
+        },
+        required: ['name', 'breed'],
+      });
+    });
+
+    it('keeps the type of a single non-object branch', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        allOf: [{type: 'string', enum: ['available', 'sold']}],
+      });
+
+      expect(schema).toEqual({
+        type: Type.STRING,
+        enum: ['available', 'sold'],
+      });
+    });
+
+    it('lets keys beside allOf take precedence over the branches', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        description: 'who owns the pet',
+        nullable: true,
+        allOf: [{...pet, description: 'a pet'}],
+      });
+
+      expect(schema).toEqual({
+        type: Type.OBJECT,
+        description: 'who owns the pet',
+        nullable: true,
+        properties: {name: {type: Type.STRING}, age: {type: Type.INTEGER}},
+        required: ['name'],
+      });
+    });
+
+    it('combines its own properties with those of the branches', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        type: 'object',
+        required: ['own'],
+        properties: {own: {type: 'string'}},
+        allOf: [pet],
+      });
+
+      expect(schema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          name: {type: Type.STRING},
+          age: {type: Type.INTEGER},
+          own: {type: Type.STRING},
+        },
+        required: ['name', 'own'],
+      });
+    });
+
+    it('merges a branch that carries its own allOf', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        allOf: [
+          {allOf: [pet, {properties: {x: {type: 'number'}}}]},
+          {properties: {y: {type: 'boolean'}}},
+        ],
+      });
+
+      expect(Object.keys(schema.properties ?? {})).toEqual([
+        'name',
+        'age',
+        'x',
+        'y',
+      ]);
+      expect(schema.type).toBe(Type.OBJECT);
+    });
+
+    it('merges an allOf on a nested property', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        type: 'object',
+        properties: {owner: {allOf: [pet]}},
+      });
+
+      expect(schema.properties?.owner).toEqual({
+        type: Type.OBJECT,
+        properties: {name: {type: Type.STRING}, age: {type: Type.INTEGER}},
+        required: ['name'],
+      });
+    });
+
+    it('keeps a union that comes from a branch', () => {
+      const schema = openApiSchemaToGeminiSchema({
+        allOf: [{oneOf: [{type: 'string'}, {type: 'integer'}]}],
+      });
+
+      expect(schema).toEqual({
+        anyOf: [{type: Type.STRING}, {type: Type.INTEGER}],
+      });
+    });
+
+    it('treats an empty allOf as an untyped schema', () => {
+      expect(openApiSchemaToGeminiSchema({allOf: []})).toEqual({
+        type: Type.OBJECT,
+      });
+    });
+
+    it('does not let a branch key reach Object.prototype', () => {
+      const schema = openApiSchemaToGeminiSchema(
+        JSON.parse(
+          '{"allOf":[{"type":"object","__proto__":{"polluted":true}}]}',
+        ),
+      );
+
+      expect(schema).toEqual({type: Type.OBJECT});
+      expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+    });
+  });
+
   it('collapses a oneOf with a single non-null branch into that branch', () => {
     const schema = openApiSchemaToGeminiSchema({
       oneOf: [{type: 'string', format: 'date-time'}, {type: 'null'}],
