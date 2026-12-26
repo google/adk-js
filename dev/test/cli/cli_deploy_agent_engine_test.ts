@@ -172,7 +172,7 @@ const mockCreateInternal = vi.fn();
 const mockUpdateInternal = vi.fn();
 const mockGetAgentOperationInternal = vi.fn();
 
-vi.mock('@google-cloud/vertexai', () => ({
+vi.mock('@google-cloud/agentplatform', () => ({
   Client: class {
     agentEnginesInternal = {
       createInternal: mockCreateInternal,

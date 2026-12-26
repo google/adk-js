@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
+import {Client} from '@google-cloud/agentplatform';
 import {
   createEvent,
   InMemorySessionService,
@@ -18,32 +18,27 @@ import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {GeminiWithMockResponses} from '../test_case_utils.js';
 
 describe('VertexAiMemoryBankService Integration', () => {
-  let mockMemories: {
-    createInternal: ReturnType<typeof vi.fn>;
-    generateInternal: ReturnType<typeof vi.fn>;
-    retrieveInternal: ReturnType<typeof vi.fn>;
-  };
+  // Stands in for the client's `ApiClient`, so requests go through the real
+  // `Memories` module.
+  let request: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    mockMemories = {
-      createInternal: vi
-        .fn()
-        .mockResolvedValue({name: 'operations/create-op', done: true}),
-      generateInternal: vi
-        .fn()
-        .mockResolvedValue({name: 'operations/generate-op', done: true}),
-      retrieveInternal: vi.fn().mockResolvedValue({
-        retrievedMemories: [
-          {
-            memory: {
-              fact: 'Your favorite color is green.',
-              updateTime: '2026-04-21T12:00:00Z',
-            },
-            distance: 0.1,
-          },
-        ],
-      }),
-    };
+    request = vi.fn(async ({path}: {path: string}) => ({
+      json: async () =>
+        path.endsWith('memories:retrieve')
+          ? {
+              retrievedMemories: [
+                {
+                  memory: {
+                    fact: 'Your favorite color is green.',
+                    updateTime: '2026-04-21T12:00:00Z',
+                  },
+                  distance: 0.1,
+                },
+              ],
+            }
+          : {name: 'operations/generate-op', done: true},
+    }));
   });
 
   it('should work with Runner and LOAD_MEMORY tool', async () => {
@@ -87,9 +82,7 @@ describe('VertexAiMemoryBankService Integration', () => {
     ]);
 
     const mockClient = {
-      agentEnginesInternal: {
-        memories: mockMemories,
-      },
+      apiClient: {isVertexAI: () => true, request},
     };
 
     const runner = new Runner({
@@ -116,7 +109,12 @@ describe('VertexAiMemoryBankService Integration', () => {
 
     await runner.memoryService!.addSessionToMemory(memorySession);
 
-    expect(mockMemories.generateInternal).toHaveBeenCalled();
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: 'reasoningEngines/test-engine-id/memories:generate',
+        httpMethod: 'POST',
+      }),
+    );
 
     const session = await runner.sessionService.createSession({
       appName: 'test_memory_app',
@@ -148,12 +146,12 @@ describe('VertexAiMemoryBankService Integration', () => {
     expect(memoryLoaded).toBe(true);
     expect(finalResponse).toContain('Your favorite color is green.');
 
-    expect(mockMemories.retrieveInternal).toHaveBeenCalledWith(
-      expect.objectContaining({
-        similaritySearchParams: {
-          searchQuery: 'favorite color',
-        },
-      }),
+    const retrieveCall = request.mock.calls.find(
+      ([{path}]) =>
+        path === 'reasoningEngines/test-engine-id/memories:retrieve',
     );
+    expect(JSON.parse(retrieveCall![0].body)).toMatchObject({
+      similaritySearchParams: {searchQuery: 'favorite color'},
+    });
   });
 });

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
+import {Sessions} from '@google-cloud/agentplatform/build/src/sessions.js';
 import {
   type AuthConfig,
   AuthSchemeType,
@@ -38,8 +38,8 @@ const clientConstructor = vi.hoisted(() => vi.fn());
 
 // The service imports Client from the package root, so the mock must target
 // the root. Keep the other root exports for the rest of the module graph.
-vi.mock('@google-cloud/vertexai', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@google-cloud/vertexai')>()),
+vi.mock('@google-cloud/agentplatform', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@google-cloud/agentplatform')>()),
   Client: class {
     readonly agentEnginesInternal = {sessions: {}};
 

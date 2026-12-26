@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
-import {Language} from '@google-cloud/vertexai/build/src/genai/types.js';
+import {Client, Language} from '@google-cloud/agentplatform';
 import {InvocationContext} from '../agents/invocation_context.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {formatError, formatOperationError} from '../utils/error_utils.js';

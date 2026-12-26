@@ -8,7 +8,7 @@ import {isEnterpriseModeEnabled} from './env_aware_utils.js';
 
 export const EXPRESS_MODE_UNSUPPORTED_MESSAGE =
   'Vertex AI Express Mode (expressModeApiKey / GOOGLE_API_KEY) is not ' +
-  'supported: the @google-cloud/vertexai Agent Engine client cannot send an ' +
+  'supported: the @google-cloud/agentplatform Agent Engine client cannot send an ' +
   'API key. Provide projectId and location (with Application Default ' +
   'Credentials), or inject a preconfigured client.';
 

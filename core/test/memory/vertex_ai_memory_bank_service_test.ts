@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
+import {Client} from '@google-cloud/agentplatform';
 import {
   createEvent,
   createSession,
@@ -26,12 +26,22 @@ const TEST_LOCATION = 'us-central1';
 const clientConstructor = vi.hoisted(() => vi.fn());
 
 // The service imports Client from the package root, so the mock must target it.
-vi.mock('@google-cloud/vertexai', () => ({
+vi.mock('@google-cloud/agentplatform', () => ({
   Client: class {
-    readonly agentEnginesInternal = {memories: {}};
+    readonly apiClient = {memories: {}};
 
     constructor(options: {project?: string; location?: string}) {
       clientConstructor(options);
+    }
+  },
+}));
+
+// The service builds `Memories` from the client's `ApiClient`, so the fake
+// client carries the fake module there.
+vi.mock('@google-cloud/agentplatform/build/src/memories.js', () => ({
+  Memories: class {
+    constructor(apiClient: {memories: object}) {
+      return apiClient.memories;
     }
   },
 }));
@@ -81,9 +91,7 @@ describe('VertexAiMemoryBankService', () => {
     };
 
     const mockClient = {
-      agentEnginesInternal: {
-        memories: mockMemories,
-      },
+      apiClient: {memories: mockMemories},
     };
 
     service = new VertexAiMemoryBankService({
@@ -260,7 +268,7 @@ describe('VertexAiMemoryBankService', () => {
       new VertexAiMemoryBankService({
         agentEngineId: 'test-engine-id',
         client: {
-          agentEnginesInternal: {memories: mockMemories},
+          apiClient: {memories: mockMemories},
         } as unknown as Client,
       });
 
