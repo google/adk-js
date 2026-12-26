@@ -17,6 +17,7 @@ import {
   createEventActions,
   isSqliteSessionService,
 } from '@google/adk';
+import {type Part, ToolType} from '@google/genai';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -422,6 +423,38 @@ describe('SqliteSessionService', () => {
       expect(reloaded?.events[0]?.groundingMetadata).toEqual(
         event.groundingMetadata,
       );
+    });
+
+    it('persists server-side tool payloads and partMetadata with their original keys', async () => {
+      const service = createTempDbService();
+      const session = await service.createSession(sessionKey());
+      const parts: Part[] = [
+        {
+          toolCall: {
+            id: 'st-1',
+            toolType: ToolType.GOOGLE_SEARCH_WEB,
+            args: {search_queries: ['adk'], maxResults: 3},
+          },
+        },
+        {
+          toolResponse: {
+            id: 'st-1',
+            toolType: ToolType.GOOGLE_SEARCH_WEB,
+            response: {search_suggestions: '<div></div>', nextPage: 2},
+          },
+        },
+        {
+          text: 'answer',
+          partMetadata: {source_file: 'a.pdf', pageNumber: 4},
+        },
+      ];
+      await service.appendEvent({
+        session,
+        event: createEvent({author: 'agent', content: {role: 'model', parts}}),
+      });
+
+      const reloaded = await service.getSession(sessionKey());
+      expect(reloaded?.events[0]?.content?.parts).toEqual(parts);
     });
 
     it('persists complete event fields including inputTranscription and outputTranscription', async () => {

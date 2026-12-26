@@ -98,6 +98,9 @@ const MICROSECONDS_PER_SECOND = 1_000_000;
 const COMPACTED_CONTENT_SNAKE_PRESERVE_KEYS = [
   'parts.function_call.args',
   'parts.function_response.response',
+  'parts.tool_call.args',
+  'parts.tool_response.response',
+  'parts.part_metadata',
 ];
 
 /**
