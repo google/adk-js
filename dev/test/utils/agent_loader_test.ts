@@ -2700,6 +2700,23 @@ describe('AgentLoader', () => {
         );
         await loader.disposeAll();
       });
+
+      it('ignores top-level services.* files when scanning an agents directory', async () => {
+        await fs.writeFile(
+          path.join(tempAgentsDir, 'services.ts'),
+          'throw new Error("services.ts should not be loaded as an agent");\n',
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        expect(await loader.listAgents()).toEqual([
+          'agent1',
+          'agent2',
+          'agent3',
+        ]);
+        expect(await loader.listLoadFailures()).toEqual([]);
+        expect(esbuild.build).toHaveBeenCalledTimes(3);
+        await loader.disposeAll();
+      });
     });
   });
 
