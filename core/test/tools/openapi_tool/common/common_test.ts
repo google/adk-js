@@ -143,6 +143,30 @@ describe('ApiParameter', () => {
     expect(param.description).toBe('A string description');
   });
 
+  it('carries style and explode only when they are given', () => {
+    const paramSchema: OpenAPIV3.SchemaObject = {
+      type: 'array',
+      items: {type: 'string'},
+    };
+    const styled = createApiParameter({
+      originalName: 'ids',
+      paramLocation: 'query',
+      paramSchema,
+      style: 'pipeDelimited',
+      explode: false,
+    });
+    const plain = createApiParameter({
+      originalName: 'ids',
+      paramLocation: 'query',
+      paramSchema,
+    });
+
+    expect(styled.style).toBe('pipeDelimited');
+    expect(styled.explode).toBe(false);
+    expect(plain).not.toHaveProperty('style');
+    expect(plain).not.toHaveProperty('explode');
+  });
+
   // test_api_parameter_keyword_rename
   it('prefixes reserved keyword parameter names with param_', () => {
     const param = createApiParameter({

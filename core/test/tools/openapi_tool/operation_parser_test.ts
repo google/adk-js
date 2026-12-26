@@ -93,6 +93,30 @@ describe('OperationParser', () => {
     expect(schema.title).toBe('testOp_Arguments');
   });
 
+  it('should keep the declared style and explode of a parameter', () => {
+    const op: OpenAPIV3.OperationObject = {
+      operationId: 'listItems',
+      parameters: [
+        {
+          name: 'ids',
+          in: 'query',
+          style: 'pipeDelimited',
+          explode: false,
+          schema: {type: 'array', items: {type: 'string'}},
+        },
+        {name: 'q', in: 'query', schema: {type: 'string'}},
+      ],
+      responses: {},
+    };
+
+    const [ids, q] = new OperationParser(op).getParameters();
+
+    expect(ids.style).toBe('pipeDelimited');
+    expect(ids.explode).toBe(false);
+    expect(q).not.toHaveProperty('style');
+    expect(q).not.toHaveProperty('explode');
+  });
+
   it('should emit an empty required array when no argument is required', () => {
     const op: OpenAPIV3.OperationObject = {
       operationId: 'listItems',

@@ -441,6 +441,78 @@ function appendParamValue(
   }
 }
 
+/** Separators for a non-exploded array, by OpenAPI query `style`. */
+const QUERY_ARRAY_SEPARATORS: Readonly<Record<string, string>> = {
+  spaceDelimited: ' ',
+  pipeDelimited: '|',
+};
+
+/**
+ * Applies a query parameter's OpenAPI `style` and `explode` to its value,
+ * matching `adk-python`'s `_serialize_query_param`.
+ *
+ * The default for a query parameter is `style: form` with `explode: true`:
+ * an array repeats the key and an object becomes one pair per property. A
+ * non-exploded array is joined with the separator of its style, a
+ * `deepObject` becomes `name[key]=value` pairs, and a non-exploded object
+ * becomes `name=key,value,...`. `null` and `undefined` entries are dropped,
+ * and an empty array or object sends nothing.
+ *
+ * When an exploded object declares `properties` without
+ * `additionalProperties`, undeclared keys are dropped so a tool call cannot
+ * add arbitrary top-level query parameters.
+ *
+ * @returns The query entries to send, as `[name, value]` pairs.
+ */
+function serializeQueryParam(
+  param: ApiParameter,
+  value: unknown,
+): Array<[string, unknown]> {
+  const name = param.originalName;
+  const style = param.style || 'form';
+  const explode = param.explode ?? style === 'form';
+
+  if (Array.isArray(value)) {
+    const items = value.filter((item) => item !== undefined && item !== null);
+    if (items.length === 0) {
+      return [];
+    }
+    if (explode) {
+      return [[name, items]];
+    }
+    const separator = Object.hasOwn(QUERY_ARRAY_SEPARATORS, style)
+      ? QUERY_ARRAY_SEPARATORS[style]
+      : ',';
+    return [[name, items.map(toParamString).join(separator)]];
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.entries(value).filter(
+      ([, item]) => item !== undefined && item !== null,
+    );
+    if (entries.length === 0) {
+      return [];
+    }
+    if (style === 'deepObject') {
+      return entries.map(([key, item]) => [`${name}[${key}]`, item]);
+    }
+    if (explode) {
+      const {properties, additionalProperties} = param.paramSchema;
+      if (
+        typeof properties === 'object' &&
+        properties !== null &&
+        !additionalProperties
+      ) {
+        return entries.filter(([key]) => Object.hasOwn(properties, key));
+      }
+      return entries;
+    }
+    return [[name, toParamString(Object.fromEntries(entries))]];
+  }
+
+  return [[name, value]];
+}
+
 /**
  * Defines an own enumerable property on `target` without invoking inherited
  * setters such as `Object.prototype.__proto__`.
@@ -514,6 +586,11 @@ export function prepareRequestParams(
   let body: unknown = undefined;
 
   const paramsMap = new Map(parameters.map((p) => [p.name, p]));
+  const queryNames = new Set(
+    parameters
+      .filter((p) => p.paramLocation === 'query')
+      .map((p) => p.originalName),
+  );
   const pathParams: Record<string, string> = {};
   const bodyData: Record<string, unknown> = {};
 
@@ -537,7 +614,13 @@ export function prepareRequestParams(
       // the reference implementation, which drops every falsy value and so
       // loses `?count=0` and `?flag=false`.
       if (argValue !== undefined && argValue !== null && argValue !== '') {
-        appendParamValue(queryParams, originalName, argValue);
+        for (const [key, item] of serializeQueryParam(param, argValue)) {
+          // A property spread from an exploded object must not shadow another
+          // declared query parameter.
+          if (key === originalName || !queryNames.has(key)) {
+            appendParamValue(queryParams, key, item);
+          }
+        }
       }
     } else if (location === 'header') {
       if (argValue !== undefined && argValue !== null) {

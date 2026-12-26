@@ -1438,10 +1438,104 @@ describe('RestApiTool Utilities', () => {
       expect(result.url).toBe('https://example.com/items');
     });
 
-    it('JSON-encodes an object instead of "[object Object]"', () => {
-      const query = queryOf({filter: {a: 1, b: ['x']}});
+    it('sends an object as one pair per property (form, explode: true)', () => {
+      const result = prepareRequestParams(itemsEndpoint, parameters, {
+        filter: {a: 1, b: ['x', 'y'], c: null},
+      });
 
-      expect(query.getAll('filter')).toEqual(['{"a":1,"b":["x"]}']);
+      expect(result.url).toBe('https://example.com/items?a=1&b=x&b=y');
+    });
+
+    describe('with a declared style or explode', () => {
+      const styled = (
+        name: string,
+        paramSchema: object,
+        extra: {style?: string; explode?: boolean},
+      ) => ({...queryParam(name, paramSchema), ...extra});
+      const stringArray = {type: 'array', items: {type: 'string'}};
+      const abObject = {
+        type: 'object',
+        properties: {a: {type: 'string'}, b: {type: 'integer'}},
+      };
+      const styledParameters = [
+        styled('ids', stringArray, {explode: false}),
+        styled('piped', stringArray, {style: 'pipeDelimited', explode: false}),
+        styled('spaced', stringArray, {
+          style: 'spaceDelimited',
+          explode: false,
+        }),
+        styled('exploded', stringArray, {style: 'form', explode: true}),
+        styled('filter', abObject, {}),
+        styled('deep', abObject, {style: 'deepObject', explode: true}),
+        styled('flat', abObject, {explode: false}),
+        queryParam('b', {type: 'string'}),
+      ];
+      const styledQuery = (args: Record<string, unknown>) =>
+        new URL(prepareRequestParams(itemsEndpoint, styledParameters, args).url)
+          .searchParams;
+
+      it('joins a non-exploded array with commas', () => {
+        const query = styledQuery({ids: ['1', '2', null, '3']});
+
+        expect(query.getAll('ids')).toEqual(['1,2,3']);
+      });
+
+      it('joins a pipeDelimited array with pipes', () => {
+        expect(styledQuery({piped: ['a', 'b']}).getAll('piped')).toEqual([
+          'a|b',
+        ]);
+      });
+
+      it('joins a spaceDelimited array with spaces', () => {
+        expect(styledQuery({spaced: ['a', 'b']}).getAll('spaced')).toEqual([
+          'a b',
+        ]);
+      });
+
+      it('repeats the key when explode is declared true', () => {
+        expect(styledQuery({exploded: ['a', 'b']}).getAll('exploded')).toEqual([
+          'a',
+          'b',
+        ]);
+      });
+
+      it('sends nothing for an empty or all-null non-exploded array', () => {
+        expect(styledQuery({ids: []}).toString()).toBe('');
+        expect(styledQuery({ids: [null]}).toString()).toBe('');
+      });
+
+      it('sends a deepObject as bracketed keys', () => {
+        const query = styledQuery({deep: {a: 'x', b: 2}});
+
+        expect([...query.entries()]).toEqual([
+          ['deep[a]', 'x'],
+          ['deep[b]', '2'],
+        ]);
+      });
+
+      it('sends a non-exploded object as one comma-joined value', () => {
+        expect(styledQuery({flat: {a: 'x', b: 2}}).getAll('flat')).toEqual([
+          'a,x,b,2',
+        ]);
+      });
+
+      it('drops undeclared keys of an exploded object with declared properties', () => {
+        const query = styledQuery({filter: {a: 'x', admin: 'true'}});
+
+        expect([...query.entries()]).toEqual([['a', 'x']]);
+      });
+
+      it('does not let an exploded object property shadow another query parameter', () => {
+        const query = styledQuery({filter: {a: 'x', b: 2}, b: 'own'});
+
+        expect(query.getAll('a')).toEqual(['x']);
+        expect(query.getAll('b')).toEqual(['own']);
+      });
+
+      it('sends nothing for an empty object', () => {
+        expect(styledQuery({filter: {}}).toString()).toBe('');
+        expect(styledQuery({deep: {a: null}}).toString()).toBe('');
+      });
     });
 
     it('JSON-encodes object elements of an array', () => {

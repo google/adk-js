@@ -26,6 +26,10 @@ export interface ApiParameterInit {
   description?: string;
   name?: string;
   required?: boolean;
+  /** The OpenAPI serialization `style` of a query parameter. */
+  style?: string;
+  /** The OpenAPI `explode` flag of a query parameter. */
+  explode?: boolean;
 }
 
 const ANY_TYPE_HINT = 'Any';
@@ -220,5 +224,7 @@ export function createApiParameter(init: ApiParameterInit): ApiParameter {
     name:
       init.name || renameReservedKeywords(toSnakeCaseName(init.originalName)),
     required: init.required ?? false,
+    ...(init.style !== undefined ? {style: init.style} : {}),
+    ...(init.explode !== undefined ? {explode: init.explode} : {}),
   };
 }
