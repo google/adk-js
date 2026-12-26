@@ -510,6 +510,32 @@ describe('SqliteSessionService', () => {
       expect(session.events).toHaveLength(0);
       expect((await service.getSession(sessionKey()))?.events).toHaveLength(0);
     });
+
+    it('updates in-memory and persisted lastUpdateTime to event timestamp on appendEvent', async () => {
+      const service = createTempDbService();
+      const session = await service.createSession(sessionKey());
+      const firstTimestamp = session.lastUpdateTime + 10_000;
+      await service.appendEvent({
+        session,
+        event: createEvent({author: 'user', timestamp: firstTimestamp}),
+      });
+      expect(session.lastUpdateTime).toBe(firstTimestamp);
+      expect((await service.getSession(sessionKey()))?.lastUpdateTime).toBe(
+        firstTimestamp,
+      );
+
+      const secondTimestamp = firstTimestamp + 10_000;
+      await appendDelta({
+        service,
+        session,
+        stateDelta: {step: 'two'},
+        timestamp: secondTimestamp,
+      });
+      expect(session.lastUpdateTime).toBe(secondTimestamp);
+      const reloaded = await service.getSession(sessionKey());
+      expect(reloaded?.lastUpdateTime).toBe(secondTimestamp);
+      expect(reloaded?.state['step']).toBe('two');
+    });
   });
 
   describe.skipIf(!sqliteModule)(
