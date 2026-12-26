@@ -36,7 +36,10 @@ import {isComputerUseTool} from '../tools/computer_use/computer_use_tool.js';
 import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
 import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
-import {ToolConfirmation} from '../tools/tool_confirmation.js';
+import {
+  evaluateToolConfirmation,
+  ToolConfirmation,
+} from '../tools/tool_confirmation.js';
 import {isPlainObject} from '../utils/content_utils.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {formatError} from '../utils/error_utils.js';
@@ -1230,6 +1233,17 @@ async function processFunctionLiveHelper({
     }
   } else if (isStreamingTool(tool)) {
     // Case 2: the function is an async generator function (streaming tool).
+    // `_callLive` runs the tool directly, so the approval check that
+    // `runAsync` makes has to happen before the task starts.
+    if (await tool.checkRequireConfirmation(functionArgs, toolContext)) {
+      const pending = evaluateToolConfirmation({
+        toolName: tool.name,
+        toolContext,
+      });
+      if (pending) {
+        return pending;
+      }
+    }
     const task = new Task<void>(async (abortSignal) => {
       const generator = new Aclosing(
         callToolLive({
