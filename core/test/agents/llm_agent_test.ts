@@ -11801,6 +11801,45 @@ describe('LlmAgent onModelErrorCallback', () => {
     expect(cbAbort.map((e) => e.errorCode)).toEqual(['INVOCATION_ABORTED']);
   });
 
+  it('routes afterModelCallback throws to onModelErrorCallback', async () => {
+    const afterError = new Error('after model boom');
+    const seen: Error[] = [];
+    const observer = new (class extends BasePlugin {
+      override async onModelErrorCallback(params: {
+        callbackContext: Context;
+        llmRequest: LlmRequest;
+        error: Error;
+      }): Promise<LlmResponse | undefined> {
+        seen.push(params.error);
+        return undefined;
+      }
+    })('afterModelErrorObserver');
+
+    const unrecovered = await runEvents({
+      agent: new LlmAgent({
+        name: 'afterThrowAgent',
+        model: new MockLlm(modelText('ok')),
+        afterModelCallback: throwFn(afterError),
+      }),
+      plugins: [observer],
+    });
+    expect(seen).toEqual([afterError]);
+    expect(unrecovered.at(-1)?.errorCode).toBe('UNKNOWN_ERROR');
+    expect(unrecovered.at(-1)?.errorMessage).toBe('after model boom');
+
+    const recovered = await runEvents({
+      agent: new LlmAgent({
+        name: 'afterThrowRecoverAgent',
+        model: new MockLlm(modelText('ok')),
+        afterModelCallback: throwFn(new Error('after model boom')),
+        onModelErrorCallback: () => modelText('recovered after callback'),
+      }),
+    });
+    expect(recovered.at(-1)?.content?.parts?.[0]?.text).toBe(
+      'recovered after callback',
+    );
+  });
+
   it('converts non-model step errors to UNKNOWN_ERROR without invoking onModelErrorCallback', async () => {
     const onErr = vi.fn<SingleOnModelErrorCallback>(() => modelText('unused'));
     const cases = [
