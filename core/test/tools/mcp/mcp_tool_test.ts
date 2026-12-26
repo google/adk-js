@@ -1388,9 +1388,11 @@ describe('MCPTool', () => {
     const createSessionSpy = vi
       .spyOn(sessionManager, 'createSession')
       .mockResolvedValue(sessionClient);
-    vi.spyOn(sessionManager, 'closeSession').mockResolvedValue(undefined);
+    const closeSessionSpy = vi
+      .spyOn(sessionManager, 'closeSession')
+      .mockResolvedValue(undefined);
     vi.spyOn(sessionManager, 'getRequestOptions').mockReturnValue({});
-    return {callTool, sessionManager, createSessionSpy};
+    return {callTool, sessionManager, createSessionSpy, closeSessionSpy};
   }
 
   function createMcpToolContext(
@@ -1904,6 +1906,53 @@ describe('MCPTool', () => {
         arguments: {text: 'hello'},
       });
       expect(Object.hasOwn(sentParams, '_meta')).toBe(false);
+    });
+  });
+
+  describe('retry behavior', () => {
+    const retryToolDef: Tool = {
+      name: 'echo',
+      description: 'Echoes text.',
+      inputSchema: {type: 'object', properties: {text: {type: 'string'}}},
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('retries createSession once on transient failure, calls callTool once, and closes the session', async () => {
+      const {callTool, sessionManager, createSessionSpy, closeSessionSpy} =
+        createMcpToolHarness();
+      createSessionSpy.mockRejectedValueOnce(new Error('connect reset'));
+      const tool = new McpTool(retryToolDef, sessionManager);
+
+      const result = await tool.runAsync({
+        args: {text: 'hello'},
+        toolContext: createMcpToolContext(),
+      });
+
+      expect(result).toEqual({content: [{type: 'text', text: 'ok'}]});
+      expect(createSessionSpy).toHaveBeenCalledTimes(2);
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(closeSessionSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry callTool when callTool fails with a transport error', async () => {
+      const {callTool, sessionManager, createSessionSpy, closeSessionSpy} =
+        createMcpToolHarness();
+      callTool.mockRejectedValueOnce(new Error('connection dropped'));
+      const tool = new McpTool(retryToolDef, sessionManager);
+
+      await expect(
+        tool.runAsync({
+          args: {text: 'hello'},
+          toolContext: createMcpToolContext(),
+        }),
+      ).rejects.toThrow('connection dropped');
+
+      expect(createSessionSpy).toHaveBeenCalledTimes(1);
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(closeSessionSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

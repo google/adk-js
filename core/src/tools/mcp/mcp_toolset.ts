@@ -22,7 +22,11 @@ import {BaseTool} from '../base_tool.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 
 import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
-import {MCPConnectionParams, MCPSessionManager} from './mcp_session_manager.js';
+import {
+  MCPConnectionParams,
+  MCPSessionManager,
+  retryOnErrors,
+} from './mcp_session_manager.js';
 import {
   McpTool,
   type McpHeaderProvider,
@@ -232,46 +236,52 @@ export class McpToolset extends BaseToolset {
   }
 
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    let headers: Record<string, string> | undefined;
-    if (this.headerProvider && context) {
-      const providedHeaders = await this.headerProvider(context);
-      const mergedHeaders = mergeHeaders(providedHeaders);
-      if (Object.keys(mergedHeaders).length > 0) {
-        headers = mergedHeaders;
-      }
-    }
-    const session = await this.mcpSessionManager.createSession(headers);
+    const signal = context?.invocationContext?.abortSignal;
+    return retryOnErrors(
+      async () => {
+        let headers: Record<string, string> | undefined;
+        if (this.headerProvider && context) {
+          const providedHeaders = await this.headerProvider(context);
+          const mergedHeaders = mergeHeaders(providedHeaders);
+          if (Object.keys(mergedHeaders).length > 0) {
+            headers = mergedHeaders;
+          }
+        }
+        const session = await this.mcpSessionManager.createSession(headers);
 
-    let listResult: ListToolsResult;
-    try {
-      listResult = (await session.listTools(
-        undefined,
-        this.mcpSessionManager.getRequestOptions(),
-      )) as ListToolsResult;
-    } finally {
-      await this.mcpSessionManager.closeSession(session);
-    }
-    logger.debug(`number of tools: ${listResult.tools.length}`);
-    for (const tool of listResult.tools) {
-      logger.debug(`tool: ${tool.name}`);
-    }
+        let listResult: ListToolsResult;
+        try {
+          listResult = (await session.listTools(
+            undefined,
+            this.mcpSessionManager.getRequestOptions(signal),
+          )) as ListToolsResult;
+        } finally {
+          await this.mcpSessionManager.closeSession(session);
+        }
+        logger.debug(`number of tools: ${listResult.tools.length}`);
+        for (const tool of listResult.tools) {
+          logger.debug(`tool: ${tool.name}`);
+        }
 
-    const tools = listResult.tools.map((tool) => {
-      const mcpTool = this.prefix
-        ? {...tool, name: `${this.prefix}_${tool.name}`}
-        : tool;
-      return new McpTool({
-        mcpTool,
-        mcpSessionManager: this.mcpSessionManager,
-        originalName: tool.name,
-        authConfig: this.authConfig,
-        requireConfirmation: this.requireConfirmation,
-        headerProvider: this.headerProvider,
-        includeOutputSchema: this.includeOutputSchema,
-      });
-    });
+        const tools = listResult.tools.map((tool) => {
+          const mcpTool = this.prefix
+            ? {...tool, name: `${this.prefix}_${tool.name}`}
+            : tool;
+          return new McpTool({
+            mcpTool,
+            mcpSessionManager: this.mcpSessionManager,
+            originalName: tool.name,
+            authConfig: this.authConfig,
+            requireConfirmation: this.requireConfirmation,
+            headerProvider: this.headerProvider,
+            includeOutputSchema: this.includeOutputSchema,
+          });
+        });
 
-    return tools.filter((tool) => this.isToolSelected(tool, context));
+        return tools.filter((tool) => this.isToolSelected(tool, context));
+      },
+      {signal, operationName: 'getTools'},
+    )();
   }
 
   /**
