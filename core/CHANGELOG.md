@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.8.0](https://github.com/google/adk-js/compare/adk-v2.7.0...adk-v2.8.0) (2026-12-26)
+
+
+### Features
+
+* **cli:** add local .adk storage helpers and harden log symlinks ([#1690](https://github.com/google/adk-js/issues/1690)) ([b0f884a](https://github.com/google/adk-js/commit/b0f884a887ad674cd3d1f87afbce43e07f36b346))
+* **runner:** close plugins on runner shutdown and add pluginCloseTimeoutMs ([#1691](https://github.com/google/adk-js/issues/1691)) ([6a2970a](https://github.com/google/adk-js/commit/6a2970a4211950abb1b9c895bc659681833e0728))
+
+
+### Bug Fixes
+
+* **flows:** log unmatched function responses and add flow tests and guide updates ([#1687](https://github.com/google/adk-js/issues/1687)) ([119b7c0](https://github.com/google/adk-js/commit/119b7c06f562353a516192ce67cdab5530a88121))
+
 ## [2.7.0](https://github.com/google/adk-js/compare/adk-v2.6.0...adk-v2.7.0) (2026-12-18)
 
 
