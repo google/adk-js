@@ -218,6 +218,21 @@ function compileField(
 }
 
 /**
+ * Resolves a local JSON Schema reference against its document. Returns
+ * `undefined` when the reference cannot be resolved.
+ */
+export function resolveLocalJsonSchemaRef(
+  document: unknown,
+  ref: string,
+): unknown {
+  try {
+    return resolvePointer(document, ref);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Resolves a local JSON Pointer (`#/properties/foo`) against `document`.
  */
 function resolvePointer(document: unknown, ref: string): unknown {

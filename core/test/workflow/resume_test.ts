@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Part} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {z} from 'zod/v4';
 import {
@@ -20,6 +21,7 @@ import {NodeContext} from '../../src/workflow/node_context.js';
 import {RequestInput} from '../../src/workflow/request_input.js';
 import {
   createRequestInputEvent,
+  createRequestInputResponse,
   hasRequestInputFunctionCall,
 } from '../../src/workflow/utils/hitl_utils.js';
 import {
@@ -426,6 +428,59 @@ describe('Phase 5b — a reply that answers no open interrupt', () => {
 });
 
 describe('Phase 5b — HITL resume via the Runner', () => {
+  it.each([
+    {resultSchema: z.string(), reply: {result: 'approved'}},
+    {
+      resultSchema: z.object({approved: z.boolean()}),
+      reply: {result: {approved: true}},
+    },
+  ])(
+    'passes the declared result field to the next node for $reply',
+    async ({resultSchema, reply}) => {
+      const gate = node(
+        () =>
+          new RequestInput({
+            interruptId: 'gate-1',
+            responseSchema: z.object({result: resultSchema}),
+          }),
+        {name: 'gate'},
+      );
+      const next = node((_ctx, input) => input, {name: 'next'});
+      const agent = new Workflow({
+        name: 'resume_wf',
+        edges: [['START', gate, next]],
+      });
+      const scope = {appName: 'test_app', userId: 'u1'};
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession(scope);
+      const runner = new Runner({
+        appName: scope.appName,
+        agent,
+        sessionService,
+      });
+
+      async function send(parts: Part[]): Promise<Event[]> {
+        const events: Event[] = [];
+        for await (const event of runner.runAsync({
+          userId: scope.userId,
+          sessionId: session.id,
+          newMessage: {role: 'user', parts},
+        })) {
+          events.push(event);
+        }
+        return events;
+      }
+
+      expect(
+        (await send([{text: 'start'}])).some(hasRequestInputFunctionCall),
+      ).toBe(true);
+      const resumed = await send([createRequestInputResponse('gate-1', reply)]);
+      expect(resumed.find((event) => event.author === 'next')?.output).toEqual(
+        reply,
+      );
+    },
+  );
+
   it('resumes an interrupted workflow without re-running completed nodes', async () => {
     let aRuns = 0;
     const a = node(
