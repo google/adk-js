@@ -10,6 +10,7 @@ import {
   AsyncQueue,
   AUTH_PREPROCESSOR,
   BaseAgent,
+  BaseCodeExecutor,
   BaseLlm,
   BaseLlmConnection,
   BaseLlmRequestProcessor,
@@ -18,6 +19,7 @@ import {
   BaseTool,
   BaseToolset,
   BuiltInPlanner,
+  CodeExecutionResult,
   CONTENT_REQUEST_PROCESSOR,
   Context,
   CONTEXT_CACHE_REQUEST_PROCESSOR,
@@ -12031,5 +12033,77 @@ describe('LlmAgent onModelErrorCallback', () => {
       }).catch((e: unknown) => e),
     ).toBe(postVal);
     expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('LlmAgent with a code executor and a callback that writes state', () => {
+  class FakeExecutor extends BaseCodeExecutor {
+    override async executeCode(): Promise<CodeExecutionResult> {
+      return {stdout: '55\n', stderr: '', outputFiles: []};
+    }
+  }
+
+  class CodeLlm extends BaseLlm {
+    calls = 0;
+    constructor(private readonly report: Partial<LlmResponse>) {
+      super({model: 'code-llm'});
+    }
+    async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
+      this.calls++;
+      const text =
+        this.calls === 1
+          ? '```tool_code\nprint(sum(range(11)))\n```'
+          : 'The sum is 55.';
+      yield {
+        content: {role: 'model', parts: [{text}]},
+        ...this.report,
+      };
+    }
+    async connect(): Promise<BaseLlmConnection> {
+      throw new Error('not used');
+    }
+  }
+
+  const reports: Array<Partial<LlmResponse>> = [
+    {usageMetadata: {totalTokenCount: 20}},
+    {cacheMetadata: {fingerprint: 'abc', contentsCount: 1}},
+  ];
+
+  it.each(reports)('calls the model again after %j', async (report) => {
+    const model = new CodeLlm(report);
+    const runner = new InMemoryRunner({
+      appName: 'app',
+      agent: new LlmAgent({
+        name: 'analyst',
+        model,
+        codeExecutor: new FakeExecutor(),
+        afterModelCallback: ({context}) => {
+          const calls = (context.state.get('calls') as number) ?? 0;
+          context.state.set('calls', calls + 1);
+          return undefined;
+        },
+      }),
+    });
+    const key = {appName: 'app', userId: 'user'};
+    const {id: sessionId} = await runner.sessionService.createSession(key);
+
+    const texts: string[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user',
+      sessionId,
+      newMessage: {role: 'user', parts: [{text: 'sum 0..10'}]},
+    })) {
+      for (const {text} of event.content?.parts ?? []) {
+        if (text) texts.push(text);
+      }
+    }
+
+    expect(model.calls).toBe(2);
+    expect(texts.at(-1)).toBe('The sum is 55.');
+    const session = await runner.sessionService.getSession({
+      ...key,
+      sessionId,
+    });
+    expect(session?.state['calls']).toBe(2);
   });
 });
