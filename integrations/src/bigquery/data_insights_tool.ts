@@ -25,6 +25,7 @@ import {
   type BigQueryToolConfig,
   type BigQueryToolConfigOptions,
   DEFAULT_MAX_QUERY_RESULT_ROWS,
+  isPlainObject,
   resolveMaxQueryResultRows,
   resolveValidatedBigQueryConfig,
 } from './config.js';
@@ -138,14 +139,6 @@ export type AskDataInsightsResult =
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
 }
 
 function validateTableReferences(
