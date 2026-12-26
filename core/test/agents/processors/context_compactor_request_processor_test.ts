@@ -16,6 +16,7 @@ import {
   LlmResponse,
   LlmSummarizer,
   TokenBasedContextCompactor,
+  TrajectoryThoughtPruningCompactor,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {ContextCompactionTrigger} from '../../../src/plugins/base_plugin.js';
@@ -222,5 +223,66 @@ describe('ContextCompactorRequestProcessor', () => {
       'Context compaction failed; continuing with the uncompacted history.',
       expect.objectContaining({message: '429 RESOURCE_EXHAUSTED'}),
     );
+  });
+});
+
+describe('thought pruning and session state', () => {
+  class ThinkingLlm extends BaseLlm {
+    constructor() {
+      super({model: 'thinking-llm'});
+    }
+    async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
+      yield {
+        content: {
+          role: 'model',
+          parts: [{text: 'thinking', thought: true}, {text: 'answer'}],
+        },
+      };
+    }
+    async connect(): Promise<BaseLlmConnection> {
+      throw new Error('not used');
+    }
+  }
+
+  it('does not store pruned events again or bring back their old state', async () => {
+    const runner = new InMemoryRunner({
+      appName: 'app',
+      agent: new LlmAgent({
+        name: 'assistant',
+        model: new ThinkingLlm(),
+        afterModelCallback: ({context}) => {
+          const turns = (context.state.get('user:turns') as number) ?? 0;
+          context.state.set('user:turns', turns + 1);
+          return undefined;
+        },
+        contextCompactors: [
+          new TrajectoryThoughtPruningCompactor({eventRetentionSize: 2}),
+        ],
+      }),
+    });
+    const key = {appName: 'app', userId: 'user'};
+    const {id: sessionId} = await runner.sessionService.createSession(key);
+
+    const turns: unknown[] = [];
+    let eventIds: string[] = [];
+    for (let turn = 1; turn <= 4; turn++) {
+      for await (const _ of runner.runAsync({
+        userId: 'user',
+        sessionId,
+        newMessage: {role: 'user', parts: [{text: `question ${turn}`}]},
+      })) {
+        // consume
+      }
+      const session = await runner.sessionService.getSession({
+        ...key,
+        sessionId,
+      });
+      turns.push(session?.state['user:turns']);
+      eventIds = session?.events.map((event) => event.id) ?? [];
+    }
+
+    expect(turns).toEqual([1, 2, 3, 4]);
+    expect(eventIds).toHaveLength(8);
+    expect(new Set(eventIds).size).toBe(8);
   });
 });
