@@ -2500,7 +2500,9 @@ export class AdkApiServer {
       const abortController = new AbortController();
       let responseCompleted = false;
 
-      req.on('close', () => {
+      // `req` can emit 'close' as soon as its body is read, so only an early
+      // close of the response aborts the run.
+      res.on('close', () => {
         if (!responseCompleted) {
           this.logger.info(
             `HTTP connection closed. Aborting agent execution for session ${sessionId}`,
@@ -2880,8 +2882,12 @@ export class AdkApiServer {
           return;
         }
         const abortController = new AbortController();
-        req.on('close', () => {
-          abortController.abort();
+        // `req` can emit 'close' as soon as its body is read, so only an
+        // early close of the response aborts the run.
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
         });
         runStarted = true;
         for await (const e of new Aclosing(
@@ -3046,7 +3052,9 @@ export class AdkApiServer {
       const abortController = new AbortController();
       let responseCompleted = false;
 
-      req.on('close', () => {
+      // `req` can emit 'close' as soon as its body is read, so only an early
+      // close of the response aborts the run.
+      res.on('close', () => {
         if (!responseCompleted) {
           this.logger.info(
             `HTTP connection closed. Aborting agent SSE execution for session ${sessionId}`,
