@@ -8,6 +8,8 @@ import {
   getClientLabels,
   MCPConnectionParams,
   MCPSessionManager,
+  retryOnErrors,
+  type RetryOnErrorsOptions,
   runWithClientLabel,
   SseConnectionParams,
   SseServerParams,
@@ -1140,5 +1142,53 @@ describe('MCPSessionManager', () => {
         }
       },
     );
+  });
+});
+
+describe('retryOnErrors', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('retries once on error, forwards arguments, and propagates second failure', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const fn = vi
+      .fn<(value: string) => Promise<string>>()
+      .mockRejectedValueOnce(new Error('transient error'))
+      .mockResolvedValueOnce('ok:one');
+    const options: RetryOnErrorsOptions = {operationName: 'customTask'};
+
+    await expect(retryOnErrors(fn, options)('one')).resolves.toBe('ok:one');
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(fn).toHaveBeenNthCalledWith(2, 'one');
+    expect(debugSpy).toHaveBeenCalledWith(
+      'Retrying customTask due to error: transient error',
+    );
+
+    const secondError = new Error('second failure');
+    const alwaysFails = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error('first failure'))
+      .mockRejectedValueOnce(secondError);
+    await expect(retryOnErrors(alwaysFails)()).rejects.toBe(secondError);
+    expect(alwaysFails).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry cancellation errors or aborted signals', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const abortError = new DOMException('aborted', 'AbortError');
+    const abortFn = vi.fn().mockRejectedValue(abortError);
+    await expect(retryOnErrors(abortFn)()).rejects.toBe(abortError);
+    expect(abortFn).toHaveBeenCalledTimes(1);
+
+    const controller = new AbortController();
+    controller.abort();
+    const resetError = new Error('connection reset');
+    const signalFn = vi.fn().mockRejectedValue(resetError);
+    await expect(
+      retryOnErrors(signalFn, {signal: controller.signal})(),
+    ).rejects.toBe(resetError);
+    expect(signalFn).toHaveBeenCalledTimes(1);
+    expect(debugSpy).not.toHaveBeenCalled();
   });
 });

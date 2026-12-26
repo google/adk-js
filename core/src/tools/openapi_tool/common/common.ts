@@ -202,23 +202,46 @@ function describeProperties(
   }, ' Object properties:\n');
 }
 
+const LOCATION_DEFAULT_NAMES: Readonly<Record<string, string>> = {
+  body: 'body',
+  query: 'query_param',
+  path: 'path_param',
+  header: 'header_param',
+  cookie: 'cookie_param',
+};
+
+/**
+ * Returns the fallback parameter name for an OpenAPI parameter location when
+ * `originalName` produces an empty identifier.
+ */
+export function defaultParamName(paramLocation?: string): string {
+  return paramLocation !== undefined &&
+    Object.hasOwn(LOCATION_DEFAULT_NAMES, paramLocation)
+    ? LOCATION_DEFAULT_NAMES[paramLocation]
+    : 'value';
+}
+
 /**
  * Builds an {@link ApiParameter} with derived default fields.
  *
  * `name` falls back to the reserved-word-safe snake_case form of
- * `originalName`, and `description` falls back to the schema description.
+ * `originalName`, or to a location-based default (`body`, `query_param`,
+ * `path_param`, `header_param`, `cookie_param`, or `value`) when that is
+ * empty, and `description` falls back to the schema description.
  *
  * @param init The parameter fields.
  * @returns The parameter with its derived fields filled in.
  */
 export function createApiParameter(init: ApiParameterInit): ApiParameter {
+  const inferredName = renameReservedKeywords(
+    toSnakeCaseName(init.originalName),
+  );
   return {
     originalName: init.originalName,
     paramLocation: init.paramLocation,
     paramSchema: init.paramSchema,
     description: init.description || init.paramSchema.description || '',
-    name:
-      init.name || renameReservedKeywords(toSnakeCaseName(init.originalName)),
+    name: init.name || inferredName || defaultParamName(init.paramLocation),
     required: init.required ?? false,
   };
 }
