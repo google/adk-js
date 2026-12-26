@@ -26,6 +26,10 @@ import {Runner} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {Session} from '../sessions/session.js';
+import {
+  EVAL_CLIENT_LABEL,
+  runWithDefaultClientLabel,
+} from '../utils/client_labels.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {logger} from '../utils/logger.js';
 import {
@@ -823,20 +827,22 @@ async function generateActualInvocations(
   });
 
   try {
-    for (const turn of evalCase.data) {
-      for await (const _event of new Aclosing(
-        runner.runAsync({
-          userId,
-          sessionId,
-          newMessage: {
-            role: 'user',
-            parts: [{text: turn.query}],
-          },
-        }),
-      )) {
-        // Consume all events produced for this turn.
+    await runWithDefaultClientLabel(EVAL_CLIENT_LABEL, async () => {
+      for (const turn of evalCase.data) {
+        for await (const _event of new Aclosing(
+          runner.runAsync({
+            userId,
+            sessionId,
+            newMessage: {
+              role: 'user',
+              parts: [{text: turn.query}],
+            },
+          }),
+        )) {
+          // Consume all events produced for this turn.
+        }
       }
-    }
+    });
   } finally {
     for (const [llmAgent, originalCallback] of savedCallbacks.entries()) {
       llmAgent.beforeToolCallback = originalCallback;
