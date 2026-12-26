@@ -54,6 +54,8 @@ class MockSummarizer implements BaseSummarizer {
   }
 }
 
+let nextMockTimestamp = 1000;
+
 function createMockEvent(
   id: string,
   tokenCount?: number,
@@ -64,7 +66,7 @@ function createMockEvent(
   const event: Event = {
     id,
     author: 'user',
-    timestamp: Date.now(),
+    timestamp: nextMockTimestamp++,
     content: {role: 'user', parts: []},
   } as unknown as Event;
   if (tokenCount !== undefined) {
@@ -634,5 +636,59 @@ describe('TokenBasedContextCompactor', () => {
     expect(await retentionCompactor.shouldCompact(retentionContext)).toBe(
       false,
     );
+  });
+
+  it('moves the compaction boundary earlier so retained events sharing a millisecond remain active', async () => {
+    const compactor = new TokenBasedContextCompactor({
+      tokenThreshold: 10,
+      eventRetentionSize: 2,
+      summarizer: new MockSummarizer(),
+    });
+
+    const e1 = createMockEvent('1', 5, false, false, 'first');
+    e1.timestamp = 100;
+    const e2 = createMockEvent('2', 8, false, false, 'second');
+    e2.timestamp = 101;
+    const e3 = createMockEvent('3', 12, false, false, 'third');
+    e3.timestamp = 101;
+    const e4 = createMockEvent('4', 15, false, false, 'fourth');
+    e4.timestamp = 102;
+
+    const context = createMockInvocationContext([e1, e2, e3, e4]);
+    expect(await compactor.shouldCompact(context)).toBe(true);
+
+    await compactor.compact(context);
+
+    const active = applyCompactionRanges(context.session.events);
+    expect(active.map((e) => e.id)).toEqual(['mock-id', '2', '3', '4']);
+  });
+
+  it('skips compaction when all raw events share the same millisecond', async () => {
+    const compactor = new TokenBasedContextCompactor({
+      tokenThreshold: 10,
+      eventRetentionSize: 2,
+      summarizer: new MockSummarizer(),
+    });
+
+    const events = [
+      createMockEvent('1', 5, false, false, 'a'),
+      createMockEvent('2', 8, false, false, 'b'),
+      createMockEvent('3', 12, false, false, 'c'),
+      createMockEvent('4', 15, false, false, 'd'),
+    ];
+    for (const event of events) {
+      event.timestamp = 500;
+    }
+
+    const context = createMockInvocationContext(events);
+    expect(await compactor.shouldCompact(context)).toBe(false);
+
+    await compactor.compact(context);
+    expect(context.session.events.map((e) => e.id)).toEqual([
+      '1',
+      '2',
+      '3',
+      '4',
+    ]);
   });
 });
