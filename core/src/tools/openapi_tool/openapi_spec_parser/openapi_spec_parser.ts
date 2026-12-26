@@ -292,6 +292,73 @@ export function resolveServerUrl(server: OpenAPIV3.ServerObject): string {
   });
 }
 
+/**
+ * Parses `url` as an absolute URL, or returns undefined if it is relative or
+ * malformed.
+ */
+function parseAbsoluteUrl(url: string): URL | undefined {
+  try {
+    return new URL(url);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Returns the base URL of a path item or operation, following the OpenAPI
+ * precedence of operation, then path item, then root `servers`.
+ *
+ * The first server declared at this level wins, resolved against the
+ * enclosing level's URL when it is relative. The enclosing URL is kept when
+ * this level declares no usable server: no or empty `servers`, a server
+ * without a `url`, a URL variable with no value, a URL that cannot be parsed,
+ * or a URL that would downgrade an `https` enclosing URL to another scheme.
+ */
+function resolveNestedServerUrl(
+  servers: unknown,
+  enclosingUrl: string,
+): string {
+  if (!Array.isArray(servers) || servers.length === 0) {
+    return enclosingUrl;
+  }
+  const server: unknown = servers[0];
+  if (
+    typeof server !== 'object' ||
+    server === null ||
+    typeof (server as {url?: unknown}).url !== 'string' ||
+    !(server as {url: string}).url
+  ) {
+    return enclosingUrl;
+  }
+
+  let url: string;
+  try {
+    url = resolveServerUrl(server as OpenAPIV3.ServerObject);
+  } catch {
+    return enclosingUrl;
+  }
+
+  const enclosing = parseAbsoluteUrl(enclosingUrl);
+  if (!enclosing) {
+    return enclosingUrl ? enclosingUrl : url;
+  }
+
+  let resolved = parseAbsoluteUrl(url);
+  if (!resolved) {
+    try {
+      resolved = new URL(url, enclosing);
+    } catch {
+      return enclosingUrl;
+    }
+    url = resolved.href;
+  }
+
+  if (enclosing.protocol === 'https:' && resolved.protocol !== 'https:') {
+    return enclosingUrl;
+  }
+  return url;
+}
+
 function isParameterObject(
   param: OpenAPIV3.ReferenceObject | OpenAPIV3.ParameterObject,
 ): param is OpenAPIV3.ParameterObject {
@@ -318,7 +385,7 @@ function collectOperations(
     options.unconstrainedObjectBodyAsParameter ?? false;
   const operations: ParsedOperation[] = [];
   const server = spec.servers?.[0];
-  const baseUrl = server ? resolveServerUrl(server) : '';
+  const rootBaseUrl = server ? resolveServerUrl(server) : '';
 
   const globalSchemeName = requiredSchemeName(spec.security);
 
@@ -330,6 +397,9 @@ function collectOperations(
 
   for (const [path, pathItem] of Object.entries(spec.paths || {})) {
     if (!pathItem) continue;
+
+    // Path-level servers override the root servers for this path.
+    const pathBaseUrl = resolveNestedServerUrl(pathItem.servers, rootBaseUrl);
 
     const methods = [
       'get',
@@ -390,6 +460,9 @@ function collectOperations(
         authSchemeName && Object.hasOwn(authSchemes, authSchemeName)
           ? authSchemes[authSchemeName]
           : undefined;
+
+      // Operation-level servers override the path and root servers.
+      const baseUrl = resolveNestedServerUrl(operation.servers, pathBaseUrl);
 
       operations.push({
         name: parser.getFunctionName(),
