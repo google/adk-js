@@ -56,6 +56,130 @@ describe('OpenApiSpecParser', () => {
     expect(schema.properties?.name).toBeDefined();
   });
 
+  it.each([
+    '#/paths/~1users~1{id}/get/parameters/0',
+    '#/paths/~1users~1%7Bid%7D/get/parameters/0',
+  ])('should resolve a reference into paths: %s', ($ref) => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: {title: 'Users API', version: '1.0.0'},
+      paths: {
+        '/users/{id}': {
+          get: {
+            operationId: 'getUser',
+            parameters: [
+              {
+                name: 'id',
+                in: 'path',
+                required: true,
+                schema: {type: 'string'},
+              },
+            ],
+            responses: {},
+          },
+          delete: {
+            operationId: 'deleteUser',
+            parameters: [{$ref}],
+            responses: {},
+          },
+        },
+      },
+    };
+
+    const deleteUser = new OpenApiSpecParser()
+      .parse(spec)
+      .find((op) => op.name === 'delete_user');
+
+    expect(deleteUser?.parameters).toEqual([
+      expect.objectContaining({
+        originalName: 'id',
+        paramLocation: 'path',
+        required: true,
+      }),
+    ]);
+  });
+
+  it.each([
+    ['a~b', 'a~0b'],
+    ['a~1b', 'a~01b'],
+    ['My Schema', 'My%20Schema'],
+    ['My%20Schema', 'My%20Schema'],
+    ['100%', '100%'],
+  ])('should resolve schema name %s from reference token %s', (name, token) => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: {title: 'Schemas API', version: '1.0.0'},
+      paths: {
+        '/test': {
+          post: {
+            operationId: 'testOp',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {$ref: `#/components/schemas/${token}`},
+                },
+              },
+            },
+            responses: {},
+          },
+        },
+      },
+      components: {
+        schemas: {
+          [name]: {type: 'object', properties: {value: {type: 'string'}}},
+        },
+      },
+    };
+
+    const [op] = new OpenApiSpecParser().parse(spec);
+
+    expect(op.parameters.map((param) => param.name)).toEqual(['value']);
+  });
+
+  it.each([
+    ['address/properties/zip', 'string'],
+    ['address%2Fproperties%2Fzip', 'string'],
+    ['address~1properties~1zip', 'integer'],
+  ])('should resolve property %s to the %s schema', (pointer, type) => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: {title: 'Schemas API', version: '1.0.0'},
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            parameters: [
+              {
+                name: 'zip',
+                in: 'query',
+                schema: {$ref: `#/components/schemas/T/properties/${pointer}`},
+              },
+            ],
+            responses: {},
+          },
+        },
+      },
+      components: {
+        schemas: {
+          T: {
+            type: 'object',
+            properties: {
+              'address': {
+                type: 'object',
+                properties: {zip: {type: 'string'}},
+              },
+              'address/properties/zip': {type: 'integer'},
+            },
+          },
+        },
+      },
+    };
+
+    const [op] = new OpenApiSpecParser().parse(spec);
+
+    expect(op.parameters[0].paramSchema.type).toBe(type);
+  });
+
   it('should handle circular references and break the cycle', () => {
     const spec: OpenAPIV3.Document = {
       openapi: '3.0.0',
