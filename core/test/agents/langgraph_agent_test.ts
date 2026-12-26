@@ -379,6 +379,149 @@ describe('LangGraphAgent', () => {
     ]);
   });
 
+  it('stops getLastHumanMessages at the agent reply when the newest user message starts with an image', () => {
+    const events = [
+      ...createEvents([
+        ['user', 'Q1'],
+        ['agent', 'reply'],
+      ]),
+      createEvent({
+        invocationId: 'test_invocation_id',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {inlineData: {mimeType: 'image/png', data: 'iVBORw0KGgo='}},
+            {text: 'Q2'},
+          ],
+        },
+      }),
+    ];
+
+    expect(getLastHumanMessages(events)).toEqual([
+      {type: 'human', content: 'Q2'},
+    ]);
+  });
+
+  it('does not resend earlier user messages when the newest one has no text', () => {
+    const events = [
+      ...createEvents([
+        ['user', 'Q1'],
+        ['agent', 'reply'],
+      ]),
+      createEvent({
+        invocationId: 'test_invocation_id',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{inlineData: {mimeType: 'image/png', data: 'iVBORw0KGgo='}}],
+        },
+      }),
+    ];
+
+    expect(getLastHumanMessages(events)).toEqual([]);
+  });
+
+  it('skips an image-only user message between consecutive user messages', () => {
+    const events = [
+      ...createEvents([
+        ['user', 'Q1'],
+        ['agent', 'r'],
+        ['user', 'Q2'],
+      ]),
+      createEvent({
+        invocationId: 'test_invocation_id',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{inlineData: {mimeType: 'image/png', data: 'iVBORw0KGgo='}}],
+        },
+      }),
+      ...createEvents([['user', 'Q3']]),
+    ];
+
+    expect(getLastHumanMessages(events)).toEqual([
+      {type: 'human', content: 'Q2'},
+      {type: 'human', content: 'Q3'},
+    ]);
+  });
+
+  it('excludes thought parts in getLastHumanMessages', () => {
+    const events = [
+      createEvent({
+        invocationId: 'test_invocation_id',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: 'x', thought: true}, {text: 'Q'}],
+        },
+      }),
+    ];
+
+    expect(getLastHumanMessages(events)).toEqual([
+      {type: 'human', content: 'Q'},
+    ]);
+  });
+
+  it('joins every text part of a user message in getLastHumanMessages', () => {
+    const events = [
+      createEvent({
+        invocationId: 'test_invocation_id',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Q1 '}, {text: 'Q2'}]},
+      }),
+    ];
+
+    expect(getLastHumanMessages(events)).toEqual([
+      {type: 'human', content: 'Q1 Q2'},
+    ]);
+  });
+
+  it('joins every text part of a user message when checkpointer is absent', async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      messages: [{type: 'ai', content: 'reply'} satisfies LangGraphAIMessage],
+    });
+    const agent = new LangGraphAgent({
+      name: 'multi_part_agent',
+      graph: {checkpointer: undefined, invoke},
+    });
+    const session = createSession({
+      id: 'session_multi_part',
+      appName: 'test_app',
+      userId: 'test_user',
+      state: {},
+      events: [
+        createEvent({
+          invocationId: 'inv-multi-part',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {inlineData: {mimeType: 'image/png', data: 'iVBORw0KGgo='}},
+              {text: 'Q1 '},
+              {text: 'Q2'},
+            ],
+          },
+        }),
+      ],
+    });
+    const context = new InvocationContext({
+      invocationId: 'inv-multi-part',
+      agent,
+      session,
+      pluginManager: new PluginManager(),
+    });
+
+    const yieldedEvents: Event[] = [];
+    for await (const event of agent.runAsync(context)) {
+      yieldedEvents.push(event);
+    }
+
+    expect(invoke.mock.calls[0][0]).toEqual({
+      messages: [{type: 'human', content: 'Q1 Q2'}],
+    });
+  });
+
   it('identifies LangGraphAgent via isLangGraphAgent and clones configuration', () => {
     const mockGraph: CompiledGraphLike = {
       getGraph: vi.fn(),

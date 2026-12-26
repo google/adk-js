@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {createEvent, Event} from '../events/event.js';
+import {createEvent, Event, stringifyContent} from '../events/event.js';
 import {sha256Hex} from '../utils/hash_utils.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
 import {InvocationContext} from './invocation_context.js';
@@ -156,14 +156,18 @@ export function getLastHumanMessages(
   events: readonly Event[],
 ): LangGraphHumanMessage[] {
   const messages: LangGraphHumanMessage[] = [];
+  let seenUserEvent = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (messages.length > 0 && event.author !== 'user') {
+    if (seenUserEvent && event.author !== 'user') {
       break;
     }
-    const text = event.content?.parts?.[0]?.text;
-    if (event.author === 'user' && text !== undefined) {
-      messages.push({type: 'human', content: text});
+    if (event.author === 'user') {
+      seenUserEvent = true;
+      const text = stringifyContent(event);
+      if (text) {
+        messages.push({type: 'human', content: text});
+      }
     }
   }
   return messages.reverse();
@@ -315,8 +319,8 @@ export class LangGraphAgent extends BaseAgent<LangGraphAgentConfig> {
   ): Array<LangGraphHumanMessage | LangGraphAIMessage> {
     const messages: Array<LangGraphHumanMessage | LangGraphAIMessage> = [];
     for (const event of events) {
-      const text = event.content?.parts?.[0]?.text;
-      if (text === undefined) {
+      const text = stringifyContent(event);
+      if (!text) {
         continue;
       }
       if (event.author === 'user') {
