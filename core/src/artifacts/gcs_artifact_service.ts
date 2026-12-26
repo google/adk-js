@@ -34,6 +34,7 @@ import {
   SaveArtifactRequest,
 } from './base_artifact_service.js';
 
+const MAX_SAVE_ATTEMPTS = 5;
 const GCS_FILE_URI_METADATA_KEY = 'adkFileUri';
 const GCS_FILE_MIME_TYPE_METADATA_KEY = 'adkFileMimeType';
 const GCS_DISPLAY_NAME_METADATA_KEY = 'adkDisplayName';
@@ -77,12 +78,13 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 
   async saveArtifact(request: SaveArtifactRequest): Promise<number> {
-    buildGcsArtifactKey({
+    const key = {
       appName: request.appName,
       userId: request.userId,
       sessionId: request.sessionId,
       filename: request.filename,
-    });
+    };
+    buildGcsArtifactKey(key);
 
     const validated = validateArtifactPayload({
       artifact: request.artifact,
@@ -91,40 +93,23 @@ export class GcsArtifactService implements BaseArtifactService {
       sessionId: request.sessionId,
     });
 
-    const versions = await this.listVersions(request);
-    const version = versions.length > 0 ? Math.max(...versions) + 1 : 0;
-    const bucket = await this.getBucket();
-    const file = bucket.file(
-      buildGcsArtifactKey({
-        appName: request.appName,
-        userId: request.userId,
-        sessionId: request.sessionId,
-        filename: request.filename,
-        version,
-      }),
-    );
-
     const customMetadata = stringifyMetadataValues(request.customMetadata);
-
+    let data: string | Buffer;
+    let contentType: string | undefined;
     switch (validated.kind) {
       case 'inlineData': {
         if (validated.displayName) {
           customMetadata[GCS_DISPLAY_NAME_METADATA_KEY] = validated.displayName;
         }
-        await file.save(Buffer.from(validated.data, 'base64'), {
-          contentType: validated.mimeType,
-          metadata: {metadata: customMetadata},
-        });
-        return version;
+        data = Buffer.from(validated.data, 'base64');
+        contentType = validated.mimeType;
+        break;
       }
       case 'text': {
-        await file.save(validated.text, {
-          contentType: 'text/plain',
-          metadata: {
-            metadata: {...customMetadata, [GCS_IS_TEXT_METADATA_KEY]: 'true'},
-          },
-        });
-        return version;
+        customMetadata[GCS_IS_TEXT_METADATA_KEY] = 'true';
+        data = validated.text;
+        contentType = 'text/plain';
+        break;
       }
       case 'fileData': {
         // Store the URI, mimeType, and displayName as blob metadata; no content to upload.
@@ -135,17 +120,35 @@ export class GcsArtifactService implements BaseArtifactService {
         if (validated.displayName) {
           customMetadata[GCS_DISPLAY_NAME_METADATA_KEY] = validated.displayName;
         }
-        await file.save('', {
-          contentType: validated.mimeType || undefined,
-          metadata: {metadata: customMetadata},
-        });
-        return version;
+        data = '';
+        contentType = validated.mimeType || undefined;
+        break;
       }
       default: {
         const exhaustive: never = validated;
         throw new Error(
           `Unsupported artifact payload: ${JSON.stringify(exhaustive)}`,
         );
+      }
+    }
+
+    const bucket = await this.getBucket();
+    for (let attempt = 1; ; attempt++) {
+      const versions = await this.listVersions(key);
+      const version = versions.length > 0 ? Math.max(...versions) + 1 : 0;
+      const file = bucket.file(buildGcsArtifactKey({...key, version}));
+      try {
+        // Another writer can claim this version between listing and uploading.
+        await file.save(data, {
+          contentType,
+          metadata: {metadata: customMetadata},
+          preconditionOpts: {ifGenerationMatch: 0},
+        });
+        return version;
+      } catch (error) {
+        if (attempt >= MAX_SAVE_ATTEMPTS || !isPreconditionFailed(error)) {
+          throw error;
+        }
       }
     }
   }
@@ -431,6 +434,17 @@ export class GcsArtifactService implements BaseArtifactService {
       return undefined;
     }
   }
+}
+
+function isPreconditionFailed(error: unknown): boolean {
+  // The Storage client reports 412 as status when opening a resumable
+  // upload and as code when committing the object.
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (('status' in error && error.status === 412) ||
+      ('code' in error && error.code === 412))
+  );
 }
 
 function getOptionalNonEmptyString(value: unknown): string | undefined {
