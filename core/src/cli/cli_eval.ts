@@ -759,7 +759,7 @@ async function generateActualInvocations(
   actualInvocations: EvaluationItem[];
   sessionId: string;
   userId: string;
-  recordedSession?: Session;
+  recordedSession: Session;
 }> {
   if (resetFunc) {
     await resetFunc();
@@ -848,6 +848,11 @@ async function generateActualInvocations(
     userId,
     sessionId,
   });
+  if (!recordedSession) {
+    throw new NotFoundError(
+      `Session ${sessionId} not found after running eval ${evalCase.name}.`,
+    );
+  }
   const actualInvocations = convertSessionToEvalFormat(recordedSession);
 
   // Pad if fewer invocations were recorded than expected turns.
@@ -1105,7 +1110,7 @@ export async function* runEvals(
         overall_eval_metric_results: overallEvalMetricResults,
         eval_metric_result_per_invocation: perInvocationMap,
         session_id: sessionId,
-        session_details: recordedSession && publicSession(recordedSession),
+        session_details: publicSession(recordedSession),
         user_id: userId,
       };
 

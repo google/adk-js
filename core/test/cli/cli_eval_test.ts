@@ -397,6 +397,45 @@ describe('cli/cli_eval', () => {
   });
 
   describe('runEvals', () => {
+    it('rejects a missing session instead of grading an empty trajectory', async () => {
+      const sessionService = new InMemorySessionService();
+      const agent = new DeterministicEvalAgent();
+      const run = () =>
+        runEvals({
+          evalCasesByEvalSetId: {
+            sample: [
+              {
+                name: 'no_tools',
+                data: [
+                  {
+                    query: 'hello',
+                    expected_tool_use: [],
+                    expected_intermediate_agent_responses: [],
+                    reference: 'Echo: hello',
+                  },
+                ],
+              },
+            ],
+          },
+          rootAgent: agent,
+          sessionService,
+          evalMetrics: [{metric_name: TOOL_TRAJECTORY_SCORE_KEY, threshold: 1}],
+        });
+
+      const recorded = await run().next();
+      expect(recorded.value?.final_eval_status).toBe(EvalStatus.PASSED);
+
+      const getSession = sessionService.getSession.bind(sessionService);
+      vi.spyOn(sessionService, 'getSession').mockImplementation(async (key) => {
+        const session = await getSession(key);
+        if (session?.events.some((event) => event.author === agent.name)) {
+          return undefined;
+        }
+        return session;
+      });
+      await expect(run().next()).rejects.toThrow(NotFoundError);
+    });
+
     it('evaluates tool trajectory and response match scores and records eval sessions', async () => {
       const agent = new DeterministicEvalAgent();
       const sessionService = new InMemorySessionService();
