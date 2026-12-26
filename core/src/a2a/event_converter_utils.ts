@@ -13,8 +13,6 @@ import {
 } from '@a2a-js/sdk';
 import {
   CitationMetadata,
-  createModelContent,
-  createUserContent,
   Part as GenAIPart,
   GroundingMetadata,
   UsageMetadata,
@@ -267,9 +265,10 @@ function messageToAdkEvent({
   const content =
     parts.length === 0
       ? undefined
-      : msg.role === MessageRole.USER
-        ? createUserContent(parts)
-        : createModelContent(parts);
+      : {
+          role: msg.role === MessageRole.USER ? 'user' : 'model',
+          parts,
+        };
 
   return {
     ...createAdkEventFromMetadata(msg),
@@ -327,7 +326,7 @@ function artifactUpdateToAdkEvent({
     invocationId,
     author: agentName,
     branch,
-    content: parts.length > 0 ? createModelContent(parts) : undefined,
+    content: parts.length > 0 ? {role: 'model', parts} : undefined,
     longRunningToolIds,
     partial,
   };
@@ -366,7 +365,7 @@ function finalTaskStatusUpdateToAdkEvent({
       ? getFailedTaskStatusUpdateEventError(a2aEvent)
       : undefined,
     content:
-      !isFailedTask && parts.length > 0 ? createModelContent(parts) : undefined,
+      !isFailedTask && parts.length > 0 ? {role: 'model', parts} : undefined,
     longRunningToolIds,
     turnComplete: true,
   };
@@ -403,7 +402,7 @@ function taskStatusUpdateToAdkEvent({
     invocationId,
     author: agentName,
     branch,
-    content: createModelContent(parts),
+    content: {role: 'model', parts},
     longRunningToolIds,
     turnComplete: false,
     partial: true,
@@ -483,7 +482,7 @@ function taskToAdkEvent({
     invocationId,
     author: agentName,
     branch,
-    content: isFailed ? undefined : createModelContent(parts),
+    content: isFailed ? undefined : {role: 'model', parts},
     errorMessage: isFailed
       ? getFailedTaskStatusUpdateEventError(a2aTask)
       : undefined,

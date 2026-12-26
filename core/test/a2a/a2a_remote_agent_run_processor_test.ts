@@ -805,4 +805,51 @@ describe('A2ARemoteAgentRunProcessor', () => {
       });
     });
   });
+
+  it('preserves thoughtSignature on streamed text and signature-only parts during aggregation', () => {
+    const processor = new A2ARemoteAgentRunProcessor();
+    const context = createMockContext();
+
+    const chunk1: A2AEvent = {
+      kind: 'artifact-update',
+      append: true,
+      lastChunk: false,
+      artifact: {artifactId: 'art-sig', parts: []},
+      taskId: 't1',
+      contextId: 'c1',
+    };
+    const adkEvent1 = createEvent({
+      content: {
+        role: 'model',
+        parts: [{text: 'signed text', thoughtSignature: 'sig-text'}],
+      },
+    });
+
+    const chunk2: A2AEvent = {
+      kind: 'artifact-update',
+      append: true,
+      lastChunk: true,
+      artifact: {artifactId: 'art-sig', parts: []},
+      taskId: 't1',
+      contextId: 'c1',
+    };
+    const adkEvent2 = createEvent({
+      content: {
+        role: 'model',
+        parts: [{thoughtSignature: 'sig-only'}],
+      },
+    });
+
+    processor.aggregatePartial(context, chunk1, adkEvent1);
+    const result = processor.aggregatePartial(context, chunk2, adkEvent2);
+
+    expect(result).toHaveLength(2);
+    expect(result[1].content).toEqual({
+      role: 'model',
+      parts: [
+        {text: 'signed text', thoughtSignature: 'sig-text'},
+        {thoughtSignature: 'sig-only'},
+      ],
+    });
+  });
 });
