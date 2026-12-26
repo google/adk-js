@@ -32,7 +32,10 @@ import {
 } from '@google/adk';
 import {GoogleAuth, OAuth2Client} from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {isInternalStateKey} from '../../../src/sessions/internal_state.js';
+import {
+  isInternalStateKey,
+  tempInternalStateKey,
+} from '../../../src/sessions/internal_state.js';
 import {State} from '../../../src/sessions/state.js';
 import {AutoAuthCredentialExchanger} from '../../../src/tools/openapi_tool/auth/credential_exchangers/auto_auth_credential_exchanger.js';
 import {logger} from '../../../src/utils/logger.js';
@@ -131,7 +134,7 @@ describe('ToolAuthHandler', () => {
   it('should return done after exchange if credential in context', async () => {
     const mockContext = {
       state: new State(),
-      getAuthResponse: vi.fn().mockReturnValue({
+      getAuthResponseAsync: vi.fn().mockResolvedValue({
         authType: AuthCredentialTypes.API_KEY,
         apiKey: 'key',
       }),
@@ -154,7 +157,7 @@ describe('ToolAuthHandler', () => {
   it('should return pending and request credential if not in context', async () => {
     const mockContext = {
       state: new State(),
-      getAuthResponse: vi.fn().mockReturnValue(undefined),
+      getAuthResponseAsync: vi.fn().mockResolvedValue(undefined),
       requestCredential: vi.fn(),
     } as unknown as Context;
 
@@ -213,7 +216,7 @@ describe('ToolAuthHandler', () => {
     const state = new State();
     const mockContext = {
       state,
-      getAuthResponse: vi.fn().mockReturnValue({
+      getAuthResponseAsync: vi.fn().mockResolvedValue({
         authType: AuthCredentialTypes.API_KEY,
         apiKey: 'key',
       }),
@@ -243,7 +246,7 @@ describe('ToolAuthHandler', () => {
     const firstState = new State();
     const firstContext = {
       state: firstState,
-      getAuthResponse: vi.fn().mockReturnValue({
+      getAuthResponseAsync: vi.fn().mockResolvedValue({
         authType: AuthCredentialTypes.API_KEY,
         apiKey: 'key',
       }),
@@ -260,7 +263,7 @@ describe('ToolAuthHandler', () => {
     const secondState = new State(firstState.toRecord());
     const secondContext = {
       state: secondState,
-      getAuthResponse: vi.fn(),
+      getAuthResponseAsync: vi.fn(),
     } as unknown as Context;
     const result = await new ToolAuthHandler(secondContext, {
       type: 'apiKey',
@@ -273,13 +276,13 @@ describe('ToolAuthHandler', () => {
       'exchanged-token',
     );
     // The cached credential was reused; no second exchange was triggered.
-    expect(secondContext.getAuthResponse).not.toHaveBeenCalled();
+    expect(secondContext.getAuthResponseAsync).not.toHaveBeenCalled();
   });
 
   it('uses the credential the tool was configured with instead of requesting one', async () => {
     const mockContext = {
       state: new State(),
-      getAuthResponse: vi.fn().mockReturnValue(undefined),
+      getAuthResponseAsync: vi.fn().mockResolvedValue(undefined),
       requestCredential: vi.fn(),
     } as unknown as Context;
 
@@ -314,7 +317,7 @@ describe('ToolAuthHandler', () => {
     const state = new State();
     const mockContext = {
       state,
-      getAuthResponse: vi.fn().mockReturnValue(undefined),
+      getAuthResponseAsync: vi.fn().mockResolvedValue(undefined),
       requestCredential: vi.fn(),
     } as unknown as Context;
 
@@ -343,7 +346,7 @@ describe('ToolAuthHandler', () => {
     const state = new State();
     const mockContext = {
       state,
-      getAuthResponse: vi.fn().mockReturnValue(undefined),
+      getAuthResponseAsync: vi.fn().mockResolvedValue(undefined),
       requestCredential: vi.fn(),
     } as unknown as Context;
     const scheme: AuthScheme = {
@@ -619,7 +622,7 @@ describe('ToolContextCredentialStore', () => {
     );
 
     // A credential cached for the first scheme is invisible to the second.
-    vi.spyOn(context, 'getAuthResponse').mockReturnValue({
+    vi.spyOn(context, 'getAuthResponseAsync').mockResolvedValue({
       authType: AuthCredentialTypes.API_KEY,
       apiKey: 'first-key',
     });
@@ -894,7 +897,7 @@ describe('ToolAuthHandler collaborators', () => {
     const context = createToolContext();
     const store = new ToolContextCredentialStore(context);
     const keyBefore = store.getCredentialKey(scheme, credential);
-    vi.spyOn(context, 'getAuthResponse').mockReturnValue({
+    vi.spyOn(context, 'getAuthResponseAsync').mockResolvedValue({
       authType: AuthCredentialTypes.API_KEY,
       apiKey: 'from-response',
     });
@@ -919,7 +922,7 @@ describe('ToolAuthHandler collaborators', () => {
   it('carries the auth scheme on every result that has one', async () => {
     const pendingContext = createToolContext();
     const doneContext = createToolContext();
-    vi.spyOn(doneContext, 'getAuthResponse').mockReturnValue({
+    vi.spyOn(doneContext, 'getAuthResponseAsync').mockResolvedValue({
       authType: AuthCredentialTypes.API_KEY,
       apiKey: 'key',
     });
@@ -1048,9 +1051,9 @@ describe('ToolAuthHandler OpenID Connect', () => {
       authType: AuthCredentialTypes.OPEN_ID_CONNECT,
       oauth2: {authResponseUri: 'https://test.com/callback?code=123'},
     };
-    const getAuthResponse = vi
-      .spyOn(context, 'getAuthResponse')
-      .mockReturnValue(returnedCredential);
+    const getAuthResponseAsync = vi
+      .spyOn(context, 'getAuthResponseAsync')
+      .mockResolvedValue(returnedCredential);
     const credentialStore = new ToolContextCredentialStore(context);
 
     const handler = new ToolAuthHandler(context, scheme, credential, {
@@ -1066,7 +1069,7 @@ describe('ToolAuthHandler OpenID Connect', () => {
     expect(credentialStore.getCredential(scheme, credential)).toEqual(
       result.authCredential,
     );
-    expect(getAuthResponse).toHaveBeenCalledOnce();
+    expect(getAuthResponseAsync).toHaveBeenCalledOnce();
   });
 
   it('returns an existing HTTP bearer credential from the store', async () => {
@@ -1362,6 +1365,18 @@ function tokenRequestBody(
   return new URLSearchParams(init.body);
 }
 
+/** Stores a sign-in response the way a redacted auth request leaves it. */
+function storeUnredeemedAuthResponse(context: Context): void {
+  context.state.set(tempInternalStateKey('auth_default_openapi_key'), {
+    authType: AuthCredentialTypes.OAUTH2,
+    oauth2: {
+      clientId: 'client-id',
+      redirectUri: 'https://example.com/callback',
+      authResponseUri: 'https://example.com/callback?code=single-use',
+    },
+  });
+}
+
 describe('ToolAuthHandler OAuth2 across turns', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -1374,7 +1389,7 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
       {access_token: 'first-access-token', expires_in: 3600},
     ]);
     const context = createToolContext();
-    vi.spyOn(context, 'getAuthResponse').mockReturnValue({
+    vi.spyOn(context, 'getAuthResponseAsync').mockResolvedValue({
       authType: AuthCredentialTypes.OAUTH2,
       oauth2: {
         ...AUTH_CODE_CREDENTIAL.oauth2,
@@ -1425,7 +1440,7 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
       },
     };
     const context = createToolContext();
-    vi.spyOn(context, 'getAuthResponse').mockReturnValue(redeemed);
+    vi.spyOn(context, 'getAuthResponseAsync').mockResolvedValue(redeemed);
     const credentialStore = new ToolContextCredentialStore(context);
     const exchanger = await createRealAutoAuthCredentialExchanger();
     const newHandler = () =>
@@ -1476,6 +1491,78 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     expect(stored?.oauth2?.refreshToken).toBe('refresh-token');
     expect(stored?.oauth2?.expiresAt).toBe(Date.now() + 3_600_000);
     expect(stored?.oauth2).not.toHaveProperty('clientSecret');
+  });
+
+  it('keeps the refresh token of a code it redeems and refreshes with it on a later turn', async () => {
+    vi.useFakeTimers({toFake: ['Date']});
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const fetchMock = stubTokenEndpoint([
+      {
+        access_token: 'first-access-token',
+        refresh_token: 'refresh-token',
+        expires_in: 3600,
+      },
+      {access_token: 'second-access-token', expires_in: 3600},
+    ]);
+    const context = createToolContext();
+    storeUnredeemedAuthResponse(context);
+    const credentialStore = new ToolContextCredentialStore(context);
+    const options = {
+      credentialStore,
+      credentialExchanger: await createRealAutoAuthCredentialExchanger(),
+    };
+    const prepare = () =>
+      new ToolAuthHandler(
+        context,
+        AUTH_CODE_SCHEME,
+        AUTH_CODE_CREDENTIAL,
+        options,
+      ).prepareAuthCredentials();
+
+    const first = await prepare();
+
+    expect(first.authCredential?.http?.credentials.token).toBe(
+      'first-access-token',
+    );
+    const stored = credentialStore.getCredential(
+      AUTH_CODE_SCHEME,
+      AUTH_CODE_CREDENTIAL,
+    );
+    expect(stored?.oauth2?.refreshToken).toBe('refresh-token');
+    expect(stored?.oauth2?.expiresAt).toBe(Date.now() + 3_600_000);
+    expect(stored?.oauth2).not.toHaveProperty('clientSecret');
+
+    vi.setSystemTime(new Date('2026-01-01T02:00:00Z'));
+    const second = await prepare();
+
+    expect(second.authCredential?.http?.credentials.token).toBe(
+      'second-access-token',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(tokenRequestBody(fetchMock, 0).get('client_secret')).toBe(
+      'client-secret',
+    );
+    expect(tokenRequestBody(fetchMock, 1).get('refresh_token')).toBe(
+      'refresh-token',
+    );
+  });
+
+  it('requests the credential again after one failed exchange', async () => {
+    const fetchMock = stubTokenEndpoint([]);
+    const context = createToolContext();
+    storeUnredeemedAuthResponse(context);
+    const requestCredential = vi.spyOn(context, 'requestCredential');
+
+    const result = await new ToolAuthHandler(
+      context,
+      AUTH_CODE_SCHEME,
+      AUTH_CODE_CREDENTIAL,
+      {credentialExchanger: await createRealAutoAuthCredentialExchanger()},
+    ).prepareAuthCredentials();
+
+    expect(result.state).toBe('pending');
+    expect(requestCredential).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('refreshes with the configured client credentials when the store omits them', async () => {
@@ -1756,7 +1843,9 @@ describe('ToolAuthHandler service account credentials', () => {
         },
       };
       if (source === 'authResponse') {
-        vi.spyOn(context, 'getAuthResponse').mockReturnValue(untrustedSa);
+        vi.spyOn(context, 'getAuthResponseAsync').mockResolvedValue(
+          untrustedSa,
+        );
       } else {
         const store = new ToolContextCredentialStore(context);
         store.storeCredential(

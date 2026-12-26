@@ -5,6 +5,7 @@
  */
 
 import {
+  generateAuthEvent,
   handleFunctionCallsAsync,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
 } from '../agents/functions.js';
@@ -573,6 +574,15 @@ export class AuthPreprocessor extends BaseLlmRequestProcessor {
                   value,
                 );
               }
+            }
+            // A resumed tool can request a credential again, for example after a
+            // failed token exchange.
+            const authEvent = generateAuthEvent(
+              invocationContext,
+              functionResponseEvent,
+            );
+            if (authEvent) {
+              yield authEvent;
             }
             yield functionResponseEvent;
           } else if (Object.keys(consumedStateDelta).length > 0) {

@@ -4,55 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {cloneDeep} from 'lodash-es';
-
 import {Context} from '../../agents/context.js';
 import {internalStateKey} from '../../sessions/internal_state.js';
 import {logger} from '../../utils/logger.js';
 import {AuthCredential, isAuthCredential} from '../auth_credential.js';
 import {AuthConfig} from '../auth_tool.js';
+import {
+  credentialWithoutClientSecret,
+  withConfiguredClientSecret,
+} from '../credential_redaction.js';
 import {BaseCredentialService} from './base_credential_service.js';
 
 function credentialStateKey(credentialKey: string): string {
   return internalStateKey(`cred_${credentialKey}`);
-}
-
-/**
- * Returns a copy of `credential` with the OAuth2 client secret removed.
- *
- * The client secret identifies the agent's OAuth2 client, not the end user, so
- * it must not reach session state even though credentials are stored under the
- * `__adk_internal_` state prefix (which `publicSession` and `publicEvent`
- * redact on egress). Call sites that need it for a token request restore it
- * from the tool's own configuration.
- */
-function credentialWithoutClientSecret(
-  credential: AuthCredential,
-): AuthCredential {
-  const redacted = cloneDeep(credential);
-  if (redacted.oauth2) {
-    delete redacted.oauth2.clientSecret;
-  }
-  return redacted;
-}
-
-/**
- * Returns a copy of `credential` with the configured OAuth2 client secret
- * restored from `rawCredential`.
- */
-function withConfiguredClientSecret(
-  credential: AuthCredential,
-  rawCredential?: AuthCredential,
-): AuthCredential {
-  const restored = cloneDeep(credential);
-  if (restored.oauth2 && rawCredential?.oauth2) {
-    if (rawCredential.oauth2.clientSecret !== undefined) {
-      restored.oauth2.clientSecret = rawCredential.oauth2.clientSecret;
-    } else {
-      delete restored.oauth2.clientSecret;
-    }
-  }
-  return restored;
 }
 
 /**

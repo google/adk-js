@@ -9,9 +9,17 @@ import {cloneDeep} from 'lodash-es';
 import {tempInternalStateKey} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
+import {formatError} from '../utils/error_utils.js';
+import {logger} from '../utils/logger.js';
 
 import {AuthCredential} from './auth_credential.js';
 import {AuthConfig} from './auth_tool.js';
+import {authResponseLockKey, runSerialized} from './credential_lock.js';
+import {
+  authConfigWithoutSecrets,
+  credentialWithoutClientSecret,
+  withConfiguredClient,
+} from './credential_redaction.js';
 import {OAuth2CredentialExchanger} from './oauth2/oauth2_credential_exchanger.js';
 import {
   createS256CodeChallenge,
@@ -38,33 +46,95 @@ export class AuthHandler {
    */
   constructor(public authConfig: AuthConfig) {}
 
+  /**
+   * Returns the stored auth response with the configured OAuth2 client
+   * restored onto it.
+   *
+   * The response may still hold an unredeemed authorization code. Use
+   * {@link getAuthResponseAsync} to have it exchanged.
+   */
   getAuthResponse(state: State): AuthCredential | undefined {
-    return state.get<AuthCredential>(
+    const stored = state.get<AuthCredential>(
       authResponseStateKey(this.authConfig.credentialKey),
+    );
+    return (
+      stored && withConfiguredClient(stored, this.authConfig.rawAuthCredential)
     );
   }
 
   /**
-   * Exchanges the authorization response in {@link authConfig} for tokens.
+   * Returns the stored auth response, exchanging it for tokens if needed.
+   *
+   * The tokens replace the stored response, so its single-use authorization
+   * code is spent once. Calls with the same credential key and `lockScope` run
+   * one at a time, so parallel tool calls do not both redeem it.
+   *
+   * @param state The session state holding the auth response.
+   * @param lockScope Identifies the session that owns the response, so that
+   *     exchanges in different sessions do not wait on each other.
+   * @return The credential, or `undefined` if there is no response or its
+   *     exchange failed. A failed exchange is logged rather than thrown so the
+   *     caller can request the credential again.
+   */
+  async getAuthResponseAsync(
+    state: State,
+    lockScope: readonly string[] = [],
+  ): Promise<AuthCredential | undefined> {
+    const {credentialKey} = this.authConfig;
+    const lockKey = authResponseLockKey(credentialKey, lockScope);
+
+    return runSerialized(lockKey, async () => {
+      const credential = this.getAuthResponse(state);
+      if (!credential || !this.isExchangeable(credential)) {
+        return credential;
+      }
+
+      try {
+        const exchanged = await this.exchange(credential);
+        state.set(
+          authResponseStateKey(credentialKey),
+          credentialWithoutClientSecret(exchanged),
+        );
+        return exchanged;
+      } catch (e: unknown) {
+        logger.error(`Failed to exchange auth response: ${formatError(e)}`);
+        return undefined;
+      }
+    });
+  }
+
+  /**
+   * Exchanges the authorization response in {@link authConfig} for tokens,
+   * authenticating as the configured OAuth2 client.
    *
    * @return The exchanged credential, or `undefined` if no exchanged credential
    *     is present.
    */
   async exchangeAuthToken(): Promise<AuthCredential | undefined> {
-    if (!this.authConfig.exchangedAuthCredential) {
-      return undefined;
-    }
+    const {exchangedAuthCredential, rawAuthCredential} = this.authConfig;
+    return (
+      exchangedAuthCredential &&
+      this.exchange(
+        withConfiguredClient(exchangedAuthCredential, rawAuthCredential),
+      )
+    );
+  }
 
-    const exchanger = new OAuth2CredentialExchanger();
-    const exchangedCredential = await exchanger.exchange({
-      authCredential: this.authConfig.exchangedAuthCredential,
+  private async exchange(credential: AuthCredential): Promise<AuthCredential> {
+    const result = await new OAuth2CredentialExchanger().exchange({
+      authCredential: credential,
       authScheme: this.authConfig.authScheme,
     });
-    return exchangedCredential.credential;
+    return result.credential;
   }
 
   /**
-   * Stores the exchanged credential in the session state.
+   * Stores the auth response in the session state, without its client secret.
+   *
+   * The response is exchanged for tokens first when the config has the client
+   * secret that takes. A config read back off a redacted auth request has none,
+   * so the response is stored as is and {@link getAuthResponseAsync} completes
+   * the exchange with the caller's config.
    *
    * @param state The session state to store the credential in.
    * @throws Error: If the auth config has no credentialKey.
@@ -76,45 +146,59 @@ export class AuthHandler {
 
     const credentialKey = authResponseStateKey(this.authConfig.credentialKey);
 
-    const authSchemeType = this.authConfig.authScheme.type;
-    if (!['oauth2', 'openIdConnect'].includes(authSchemeType)) {
-      state.set(credentialKey, this.authConfig.exchangedAuthCredential);
+    const {authScheme, exchangedAuthCredential, rawAuthCredential} =
+      this.authConfig;
+    if (!['oauth2', 'openIdConnect'].includes(authScheme.type)) {
+      state.set(credentialKey, exchangedAuthCredential);
 
       return;
     }
 
-    if (this.authConfig.exchangedAuthCredential) {
-      state.set(credentialKey, await this.exchangeAuthToken());
+    if (exchangedAuthCredential) {
+      const response = withConfiguredClient(
+        exchangedAuthCredential,
+        rawAuthCredential,
+      );
+      const credential = this.isExchangeable(response)
+        ? await this.exchange(response)
+        : response;
+      state.set(credentialKey, credentialWithoutClientSecret(credential));
     }
+  }
+
+  /** Whether `credential` still needs a token exchange, and can do one. */
+  private isExchangeable({oauth2}: AuthCredential): boolean {
+    return (
+      ['oauth2', 'openIdConnect'].includes(this.authConfig.authScheme.type) &&
+      Boolean(oauth2?.clientId && oauth2.clientSecret && !oauth2.accessToken)
+    );
   }
 
   /**
    * Builds the auth request to send to the client.
    *
-   * The result is always a new object, and its `exchangedAuthCredential` is
-   * never an object held by {@link authConfig}. A caller that fills in the
-   * response, for example `exchangedAuthCredential.oauth2.authResponseUri`,
-   * therefore leaves the handler's credentials unchanged.
-   *
-   * When the config is returned as is, because the scheme is not OAuth2 or
-   * OpenID Connect or the exchanged credential already has an auth URI, the
-   * result is a deep copy of the whole config. In the other branches only the
-   * exchanged credential is guaranteed independent: `authScheme` and
-   * `rawAuthCredential` are the handler's own objects.
+   * The result is always a deep copy, so a caller that fills in the response,
+   * for example `exchangedAuthCredential.oauth2.authResponseUri`, leaves the
+   * handler's credentials unchanged. It carries none of the secrets the agent
+   * configured, because it is sent to the client and kept in session history.
    *
    * @return The auth config to request from the client.
    * @throws Error: If an OAuth2 or OpenID Connect scheme has no raw
    *     credential, no `oauth2` on it, or no client ID and secret.
    */
   generateAuthRequest(): AuthConfig {
+    return authConfigWithoutSecrets(this.buildAuthRequest());
+  }
+
+  private buildAuthRequest(): AuthConfig {
     const authSchemeType = this.authConfig.authScheme.type;
 
     if (!['oauth2', 'openIdConnect'].includes(authSchemeType)) {
-      return cloneDeep(this.authConfig);
+      return this.authConfig;
     }
 
     if (this.authConfig.exchangedAuthCredential?.oauth2?.authUri) {
-      return cloneDeep(this.authConfig);
+      return this.authConfig;
     }
 
     if (!this.authConfig.rawAuthCredential) {

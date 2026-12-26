@@ -316,8 +316,9 @@ credential:
    configured credential when the stored one omits them. It persists the
    refreshed OAuth2 credential back to the store before converting it into an
    HTTP bearer credential for the request.
-3. **A credential to work with.** `Context.getAuthResponse` returns what the
-   client supplied interactively; with none, the handler falls back to the
+3. **A credential to work with.** `Context.getAuthResponseAsync` returns what
+   the client supplied interactively, with an authorization code already
+   exchanged for tokens; with none, the handler falls back to the
    credential the tool was configured with, because `apiKey`, `http` and
    `serviceAccount` need no interaction and requesting one would leave the tool
    pending forever.

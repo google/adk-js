@@ -608,7 +608,6 @@ describe('GoogleApiToolset', () => {
       authType: AuthCredentialTypes.OPEN_ID_CONNECT,
       oauth2: {
         clientId: 'oidc-client-id',
-        clientSecret: 'oidc-client-secret',
       },
     });
   });
@@ -659,7 +658,6 @@ describe('GoogleApiToolset', () => {
       authType: AuthCredentialTypes.OPEN_ID_CONNECT,
       oauth2: {
         clientId: 'updated-client-id',
-        clientSecret: 'updated-client-secret',
       },
     });
   });

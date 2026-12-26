@@ -114,6 +114,12 @@ function createOAuth2Credential(
   };
 }
 
+function withoutClientSecret(credential: AuthCredential): AuthCredential {
+  const copy = structuredClone(credential);
+  delete copy.oauth2?.clientSecret;
+  return copy;
+}
+
 function createServiceAccountCredential(): AuthCredential {
   return createServiceAccountCredentialFixture();
 }
@@ -1292,6 +1298,44 @@ describe('CredentialManager', () => {
     }
   });
 
+  it('redeems an authorization code once across parallel and later calls without a credential service', async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({access_token: 'token-1'}), {status: 200}),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const authConfig: AuthConfig = {
+      credentialKey: 'code_cred',
+      authScheme: AUTHORIZATION_CODE_SCHEME,
+      rawAuthCredential: createOAuth2Credential(),
+    };
+    const responseKey = tempInternalStateKey('auth_code_cred');
+    const context = createToolContext({
+      state: {[responseKey]: createOAuth2Credential({authCode: 'code-1'})},
+    });
+    const getToken = async () =>
+      (await new CredentialManager(authConfig).getAuthCredential(context))
+        ?.oauth2?.accessToken;
+
+    // A tool reading the response directly shares the code with the managers.
+    const [first, second, direct] = await Promise.all([
+      getToken(),
+      getToken(),
+      context.getAuthResponseAsync(authConfig),
+    ]);
+
+    expect([first, second, direct?.oauth2?.accessToken]).toEqual([
+      'token-1',
+      'token-1',
+      'token-1',
+    ]);
+    expect(await getToken()).toBe('token-1');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(
+      context.state.get<AuthCredential>(responseKey)?.oauth2,
+    ).not.toHaveProperty('clientSecret');
+  });
+
   it('ignores a stored unredeemed authorization code and exchanges a fresh auth response', async () => {
     const storedSpent = createOAuth2Credential({
       authCode: 'spent-code',
@@ -2403,11 +2447,11 @@ describe('CredentialManager', () => {
       expect(
         contextA.eventActions.requestedAuthConfigs['call-a']
           ?.exchangedAuthCredential,
-      ).toEqual(consentCredentialA);
+      ).toEqual(withoutClientSecret(consentCredentialA));
       expect(
         contextB.eventActions.requestedAuthConfigs['call-b']
           ?.exchangedAuthCredential,
-      ).toEqual(consentCredentialB);
+      ).toEqual(withoutClientSecret(consentCredentialB));
     });
 
     it('throws when a registered auth provider returns undefined', async () => {
