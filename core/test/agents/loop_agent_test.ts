@@ -15,6 +15,7 @@ import {
   createResumabilityConfig,
   createSession,
   Event,
+  InMemoryRunner,
   InvocationContext,
   isLoopAgent,
   LlmAgent,
@@ -1523,5 +1524,85 @@ describe('LoopAgent stream cleanup and abort handling', () => {
     expect(step2Spy).toHaveBeenCalledTimes(2);
     expect(resumedEvents.at(-1)?.author).toBe('silentPauseLoop');
     expect(resumedEvents.at(-1)?.actions.endOfAgent).toBe(true);
+  });
+});
+
+describe('LoopAgent and RunConfig.maxLlmCalls', () => {
+  class CountingLlm extends BaseLlm {
+    calls = 0;
+    constructor() {
+      super({model: 'counting-llm'});
+    }
+    async *generateContentAsync(): AsyncGenerator<LlmResponse, void> {
+      this.calls++;
+      yield {content: {role: 'model', parts: [{text: 'a better draft'}]}};
+    }
+    async connect(): Promise<BaseLlmConnection> {
+      throw new Error('not used');
+    }
+  }
+
+  async function run(
+    wrap: (loop: LoopAgent) => BaseAgent,
+    {maxIterations, resumable = false} = {} as {
+      maxIterations?: number;
+      resumable?: boolean;
+    },
+  ) {
+    const model = new CountingLlm();
+    const loop = new LoopAgent({
+      name: 'refine',
+      maxIterations,
+      subAgents: [new LlmAgent({name: 'writer', model})],
+    });
+    const runner = new InMemoryRunner({
+      agent: wrap(loop),
+      appName: 'app',
+      resumabilityConfig: createResumabilityConfig({isResumable: resumable}),
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'app',
+      userId: 'user',
+    });
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'write a poem'}]},
+      runConfig: {maxLlmCalls: 3},
+    })) {
+      events.push(event);
+      // The loop has no maxIterations, so do not hang if it fails to stop.
+      if (events.length >= 50) break;
+    }
+    return {events, calls: model.calls};
+  }
+
+  it.each([
+    ['a loop without maxIterations', (loop: LoopAgent) => loop],
+    [
+      'a loop inside another loop',
+      (loop: LoopAgent) => new LoopAgent({name: 'outer', subAgents: [loop]}),
+    ],
+  ])('ends %s when the limit is reached', async (_name, wrap) => {
+    const {events, calls} = await run(wrap);
+
+    expect(calls).toBe(3);
+    expect(events).toHaveLength(4);
+    expect(events.at(-1)?.errorMessage).toContain(
+      'Max number of llm calls limit of 3 exceeded',
+    );
+  });
+
+  it('ends a resumable loop with its final state event', async () => {
+    const {events, calls} = await run((loop) => loop, {
+      maxIterations: 5,
+      resumable: true,
+    });
+
+    expect(calls).toBe(3);
+    expect(events.filter((event) => event.errorMessage)).toHaveLength(1);
+    expect(events.at(-1)?.author).toBe('refine');
+    expect(events.at(-1)?.actions.endOfAgent).toBe(true);
   });
 });
