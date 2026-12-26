@@ -310,20 +310,10 @@ export class AgentTool extends BaseTool {
     });
 
     if (this.includePlugins) {
-      // Parent runner owns inherited plugins; keep them open once Runner.close()
-      // closes its plugin manager.
+      // Parent runner owns inherited plugins; keep them open when closing the
+      // child runner.
       runner.pluginManager.setSkipClosingPlugins(true);
     }
-    // Guard against double-closing while Runner.runAsync still closes itself in
-    // its own finally block.
-    let closed = false;
-    const baseClose = runner.close.bind(runner);
-    runner.close = async () => {
-      if (!closed) {
-        closed = true;
-        await baseClose();
-      }
-    };
 
     let lastContent: Content | undefined;
     let lastGroundingMetadata: GroundingMetadata | undefined;
