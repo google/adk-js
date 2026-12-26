@@ -16,6 +16,7 @@ import {
   geminiInitParams,
   GeminiParams,
   GoogleLLMVariant,
+  InMemoryRunner,
   InputValidationError,
   InvocationContext,
   LlmAgent,
@@ -23,10 +24,12 @@ import {
   LlmRequest,
   LlmResponse,
   PluginManager,
+  StreamingMode,
   version,
 } from '@google/adk';
 import {
   ApiError,
+  BlockedReason,
   type CallableTool,
   type Content,
   type ContentUnion,
@@ -4558,4 +4561,82 @@ describe('Gemini context caching telemetry', () => {
       0,
     );
   });
+});
+
+describe('Gemini StreamingMode.SSE promptFeedback end-to-end', () => {
+  it.each([
+    {
+      label: 'without usageMetadata',
+      usageMetadata: undefined,
+    },
+    {
+      label: 'with usageMetadata',
+      usageMetadata: {promptTokenCount: 7, totalTokenCount: 7},
+    },
+  ])(
+    'emits one error event and invokes afterModelCallback once ($label)',
+    async ({usageMetadata}) => {
+      const blockedChunk = new GenerateContentResponse();
+      blockedChunk.promptFeedback = {
+        blockReason: BlockedReason.PROHIBITED_CONTENT,
+        blockReasonMessage: 'Prompt was blocked.',
+      };
+      if (usageMetadata) {
+        blockedChunk.usageMetadata = usageMetadata;
+      }
+
+      const model = new Gemini({model: 'gemini-2.5-flash', apiKey: 'test-key'});
+      vi.spyOn(model, 'apiClient', 'get').mockReturnValue({
+        models: {
+          generateContentStream: vi.fn().mockResolvedValue(
+            (async function* () {
+              yield blockedChunk;
+            })(),
+          ),
+        },
+      } as unknown as GoogleGenAI);
+
+      let afterModelCallbacks = 0;
+      const agent = new LlmAgent({
+        name: 'test_agent',
+        model,
+        afterModelCallback: () => {
+          afterModelCallbacks++;
+          return undefined;
+        },
+      });
+
+      const runner = new InMemoryRunner({agent, appName: 'test_app'});
+      const session = await runner.sessionService.createSession({
+        appName: 'test_app',
+        userId: 'user_1',
+      });
+
+      const events = [];
+      for await (const event of runner.runAsync({
+        userId: 'user_1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+        runConfig: {streamingMode: StreamingMode.SSE},
+      })) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].errorCode).toBe(BlockedReason.PROHIBITED_CONTENT);
+      expect(events[0].errorMessage).toBe('Prompt was blocked.');
+      expect(events[0].usageMetadata).toEqual(usageMetadata);
+      expect(afterModelCallbacks).toBe(1);
+
+      const saved = await runner.sessionService.getSession({
+        appName: 'test_app',
+        userId: 'user_1',
+        sessionId: session.id,
+      });
+      expect(saved?.events.map((e) => e.author)).toEqual([
+        'user',
+        'test_agent',
+      ]);
+    },
+  );
 });
