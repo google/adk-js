@@ -37,7 +37,7 @@ import type {RunAsyncToolRequest} from '../base_tool.js';
 import {evaluateToolConfirmation} from '../tool_confirmation.js';
 
 import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
-import {MCPSessionManager} from './mcp_session_manager.js';
+import {MCPSessionManager, retryOnErrors} from './mcp_session_manager.js';
 
 /**
  * Callback that supplies dynamic per-request HTTP headers for an MCP session
@@ -246,9 +246,10 @@ function getAuthHeaders(
  * {@link MCPSessionManager}.
  *
  * When an LLM decides to call this tool, the `runAsync` method will be
- * invoked, which in turn establishes an MCP session, sends a `callTool`
- * request with the provided arguments, and returns the result from the
- * remote tool.
+ * invoked, which in turn establishes an MCP session (retrying session setup
+ * once on non-cancellation errors), sends a `callTool` request with the
+ * provided arguments without retrying, and returns the result from the remote
+ * tool.
  *
  * The originalName parameter allows the tool to track the native tool name
  * exposed by the MCP server. This is critical when the toolset applies a
@@ -408,7 +409,10 @@ export class McpTool extends BaseAuthenticatedTool {
     const mergedHeaders = mergeHeaders(dynamicHeaders, authHeaders);
     const headers =
       Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined;
-    const session = await this.mcpSessionManager.createSession(headers);
+    const session = await retryOnErrors(
+      () => this.mcpSessionManager.createSession(headers),
+      {signal: toolContext.abortSignal, operationName: 'createSession'},
+    )();
 
     try {
       const traceContext = injectTraceContext();

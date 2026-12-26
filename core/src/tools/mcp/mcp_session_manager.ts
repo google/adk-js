@@ -19,7 +19,7 @@ import {
   HeadersInput,
   mergeTrackingHeaders,
 } from '../../utils/client_labels.js';
-import {formatError} from '../../utils/error_utils.js';
+import {formatError, isCancellationError} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
 import {loadOptionalPeer, OptionalPeer} from '../../utils/optional_peer.js';
 
@@ -36,6 +36,43 @@ const MCP_SDK: OptionalPeer = {
   packageName: '@modelcontextprotocol/sdk',
   feature: 'MCPSessionManager (and the MCP tools built on it)',
 };
+
+/** Options for {@link retryOnErrors}. */
+export interface RetryOnErrorsOptions {
+  /** Optional abort signal; when aborted, errors are rethrown without retrying. */
+  signal?: AbortSignal;
+  /** Optional operation label used in debug retry log messages. */
+  operationName?: string;
+}
+
+/**
+ * Wraps an async function to automatically retry once when an error occurs.
+ *
+ * Cancellation errors (an aborted `options.signal`, `AbortError`,
+ * `InvocationAbortedError`, or an error whose `.cause` chain contains one) are
+ * rethrown immediately without retrying.
+ *
+ * @param fn The async function to wrap.
+ * @param options Optional retry configuration.
+ * @return A wrapped function that retries once on non-cancellation errors.
+ */
+export function retryOnErrors<TArgs extends unknown[], TResult>(
+  fn: (...args: TArgs) => Promise<TResult>,
+  options?: RetryOnErrorsOptions,
+): (...args: TArgs) => Promise<TResult> {
+  return async (...args: TArgs): Promise<TResult> => {
+    try {
+      return await fn(...args);
+    } catch (error: unknown) {
+      if (isCancellationError(error, options?.signal)) {
+        throw error;
+      }
+      const label = options?.operationName || 'operation';
+      logger.debug(`Retrying ${label} due to error: ${formatError(error)}`);
+      return fn(...args);
+    }
+  };
+}
 
 /** Surfaces a background transport error that would otherwise be dropped. */
 function logTransportError(err: unknown): void {
