@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.8.0](https://github.com/google/adk-js/compare/devtools-v2.7.0...devtools-v2.8.0) (2026-12-26)
+
+
+### Features
+
+* **runner:** close plugins on runner shutdown and add pluginCloseTimeoutMs ([#1691](https://github.com/google/adk-js/issues/1691)) ([6a2970a](https://github.com/google/adk-js/commit/6a2970a4211950abb1b9c895bc659681833e0728))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.7.0 to ^2.8.0
+
 ## [2.7.0](https://github.com/google/adk-js/compare/devtools-v2.6.0...devtools-v2.7.0) (2026-12-18)
 
 
