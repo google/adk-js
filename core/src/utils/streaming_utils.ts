@@ -15,14 +15,16 @@ import {
   Part,
   PartialArg,
 } from '@google/genai';
-import {generateClientFunctionCallId} from '../events/event.js';
+import {
+  AF_FUNCTION_CALL_ID_PREFIX,
+  generateClientFunctionCallId,
+} from '../events/event.js';
 import {FeatureName, isFeatureEnabled} from '../features/feature_registry.js';
 import {createLlmResponse, LlmResponse} from '../models/llm_response.js';
 import {
   getValueByJsonPath,
   parseJsonPath,
   setValueByJsonPath,
-  UNSAFE_PROPERTY_KEYS,
 } from './json_path_tracker.js';
 
 interface StreamingStrategy {
@@ -32,20 +34,87 @@ interface StreamingStrategy {
   close(finishReason?: FinishReason): Part[] | undefined;
 }
 
+interface ActiveFunctionCall {
+  name?: string;
+  args: Record<string, unknown>;
+  argChunks: Map<string, string[]>;
+  id: string;
+  thoughtSignature?: string;
+  sequenceIndex: number;
+}
+
+function emptyContainerFromPath(jsonPath: string):
+  | {
+      containerPath: string;
+      emptyContainer: unknown[] | Record<string, unknown>;
+    }
+  | undefined {
+  if (jsonPath.endsWith('[]')) {
+    return {containerPath: jsonPath.slice(0, -2), emptyContainer: []};
+  }
+  if (jsonPath.endsWith('{}')) {
+    return {containerPath: jsonPath.slice(0, -2), emptyContainer: {}};
+  }
+  return undefined;
+}
+
+function bufferStringChunk(
+  state: ActiveFunctionCall,
+  jsonPath: string,
+  stringChunk: string,
+): void {
+  let chunks = state.argChunks.get(jsonPath);
+  if (chunks === undefined) {
+    const parsedPath = parseJsonPath(jsonPath);
+    const [existingValue, found] = getValueByJsonPath(state.args, parsedPath);
+    chunks = found && typeof existingValue === 'string' ? [existingValue] : [];
+    state.argChunks.set(jsonPath, chunks);
+    // Reserve the key so the flushed args keep their arrival order.
+    setValueByJsonPath(state.args, parsedPath, '');
+  }
+  chunks.push(stringChunk);
+}
+
+function getValueFromPartialArg(partialArg: PartialArg): [unknown, boolean] {
+  if (partialArg.numberValue !== undefined) {
+    return [partialArg.numberValue, true];
+  }
+  if (partialArg.boolValue !== undefined) {
+    return [partialArg.boolValue, true];
+  }
+  if (partialArg.nullValue !== undefined) {
+    return [null, true];
+  }
+  return [undefined, false];
+}
+
+function deduplicateFunctionCalls(parts: Part[]): Part[] {
+  const seenFcIds = new Set<string>();
+  const dedupedParts: Part[] = [];
+  for (const part of parts) {
+    const fc = part.functionCall;
+    if (fc?.id && !fc.id.startsWith(AF_FUNCTION_CALL_ID_PREFIX)) {
+      if (seenFcIds.has(fc.id)) {
+        continue;
+      }
+      seenFcIds.add(fc.id);
+    }
+    dedupedParts.push(part);
+  }
+  return dedupedParts;
+}
+
 /**
  * Progressive strategy for SSE streaming mode: flushes parts as they arrive.
  */
 class ProgressiveStrategy implements StreamingStrategy {
-  private partsSequence: Part[] = [];
+  private partsSequence: Array<Part | undefined> = [];
   private currentTextBuffer = '';
   private currentTextIsThought?: boolean;
   private currentTextThoughtSignature?: string;
 
   // For streaming function call arguments
-  private currentFcName?: string;
-  private currentFcArgs: Record<string, unknown> = {};
-  private currentFcId?: string;
-  private currentThoughtSignature?: string | Uint8Array;
+  private activeFunctionCall?: ActiveFunctionCall;
 
   private flushTextBufferToSequence(): void {
     if (!this.currentTextBuffer) {
@@ -64,108 +133,86 @@ class ProgressiveStrategy implements StreamingStrategy {
     this.currentTextThoughtSignature = undefined;
   }
 
-  private getValueFromPartialArg(
-    partialArg: PartialArg,
-    jsonPath: string,
-  ): [unknown, boolean] {
-    let value: unknown = null;
-    let hasValue = false;
-
-    const stringValue = partialArg.stringValue;
-    const numberValue = partialArg.numberValue;
-    const boolValue = partialArg.boolValue;
-    const nullValue = partialArg.nullValue;
-
-    if (stringValue !== undefined) {
-      const stringChunk = stringValue;
-      hasValue = true;
-
-      const pathParts = parseJsonPath(jsonPath);
-      const [existingValue, found] = getValueByJsonPath(
-        this.currentFcArgs,
-        pathParts,
-      );
-
-      if (found && typeof existingValue === 'string') {
-        value = existingValue + stringChunk;
-      } else {
-        value = stringChunk;
-      }
-    } else if (numberValue !== undefined) {
-      value = numberValue;
-      hasValue = true;
-    } else if (boolValue !== undefined) {
-      value = boolValue;
-      hasValue = true;
-    } else if (nullValue !== undefined) {
-      value = null;
-      hasValue = true;
-    }
-
-    return [value, hasValue];
-  }
-
-  private setValueByJsonPath(jsonPath: string, value: unknown): void {
-    const pathParts = parseJsonPath(jsonPath);
-
-    // Reject model-controlled paths that target prototype-chain properties,
-    // which would otherwise pollute `Object.prototype` (e.g.
-    // `$.__proto__.polluted`).
-    if (
-      pathParts.some(
-        (part) => typeof part === 'string' && UNSAFE_PROPERTY_KEYS.has(part),
-      )
-    ) {
+  private flushFunctionCallToSequence(): void {
+    const state = this.activeFunctionCall;
+    if (!state?.name) {
+      this.activeFunctionCall = undefined;
       return;
     }
 
-    setValueByJsonPath(this.currentFcArgs, pathParts, value);
-  }
-
-  private flushFunctionCallToSequence(): void {
-    if (this.currentFcName) {
-      const fcPart: Part = {
-        functionCall: {
-          name: this.currentFcName,
-          args: JSON.parse(JSON.stringify(this.currentFcArgs)),
-          id: this.currentFcId ?? generateClientFunctionCallId(),
-        } as FunctionCall,
-      };
-
-      if (this.currentThoughtSignature) {
-        fcPart.thoughtSignature = this.currentThoughtSignature.toString();
-      }
-
-      this.partsSequence.push(fcPart);
-
-      this.currentFcName = undefined;
-      this.currentFcArgs = {};
-      this.currentFcId = undefined;
-      this.currentThoughtSignature = undefined;
+    for (const [jsonPath, chunks] of state.argChunks) {
+      setValueByJsonPath(state.args, parseJsonPath(jsonPath), chunks.join(''));
     }
+
+    const fcPart: Part = {
+      functionCall: {
+        name: state.name,
+        args: structuredClone(state.args),
+        id: state.id,
+      },
+    };
+
+    if (state.thoughtSignature) {
+      fcPart.thoughtSignature = state.thoughtSignature;
+    }
+
+    if (
+      state.sequenceIndex >= 0 &&
+      state.sequenceIndex < this.partsSequence.length &&
+      this.partsSequence[state.sequenceIndex] === undefined
+    ) {
+      this.partsSequence[state.sequenceIndex] = fcPart;
+    } else {
+      this.partsSequence.push(fcPart);
+    }
+
+    this.activeFunctionCall = undefined;
   }
 
   private processStreamingFunctionCall(fc: FunctionCall): void {
-    if (fc.name) {
-      this.currentFcName = fc.name;
-    }
-    if (fc.id) {
-      this.currentFcId = fc.id;
+    const state = this.activeFunctionCall;
+    if (!state) {
+      return;
     }
 
-    for (const partialArg of fc.partialArgs || []) {
+    for (const partialArg of fc.partialArgs ?? []) {
       const jsonPath = partialArg.jsonPath;
       if (!jsonPath) {
         continue;
       }
 
-      const [value, hasValue] = this.getValueFromPartialArg(
-        partialArg,
-        jsonPath,
-      );
+      if (partialArg.stringValue !== undefined) {
+        bufferStringChunk(state, jsonPath, partialArg.stringValue);
+        continue;
+      }
 
+      const [value, hasValue] = getValueFromPartialArg(partialArg);
       if (hasValue) {
-        this.setValueByJsonPath(jsonPath, value);
+        state.argChunks.delete(jsonPath);
+        setValueByJsonPath(state.args, parseJsonPath(jsonPath), value);
+        continue;
+      }
+
+      const container = emptyContainerFromPath(jsonPath);
+      if (container !== undefined) {
+        const parsedPath = parseJsonPath(container.containerPath);
+        if (parsedPath.length > 0) {
+          const [existingValue, found] = getValueByJsonPath(
+            state.args,
+            parsedPath,
+          );
+          if (
+            !found ||
+            (existingValue === null &&
+              typeof parsedPath[parsedPath.length - 1] === 'number')
+          ) {
+            setValueByJsonPath(
+              state.args,
+              parsedPath,
+              container.emptyContainer,
+            );
+          }
+        }
       }
     }
 
@@ -176,26 +223,58 @@ class ProgressiveStrategy implements StreamingStrategy {
   }
 
   private processFunctionCallPart(part: Part): void {
-    const fc = part.functionCall as FunctionCall;
+    const fc = part.functionCall;
     if (!fc) {
       return;
     }
 
-    if (fc.partialArgs || fc.willContinue) {
-      if (!fc.id && !this.currentFcId) {
-        fc.id = generateClientFunctionCallId();
+    const isStreamingChunk =
+      Boolean(fc.partialArgs?.length) ||
+      fc.willContinue !== undefined ||
+      (this.activeFunctionCall !== undefined &&
+        (!fc.args || Object.keys(fc.args).length === 0));
+
+    if (isStreamingChunk) {
+      if (
+        fc.name &&
+        this.activeFunctionCall?.name &&
+        fc.name !== this.activeFunctionCall.name
+      ) {
+        this.flushTextBufferToSequence();
+        this.flushFunctionCallToSequence();
       }
 
-      if (part.thoughtSignature && !this.currentThoughtSignature) {
-        this.currentThoughtSignature = part.thoughtSignature;
+      if (!this.activeFunctionCall) {
+        this.flushTextBufferToSequence();
+        const id = fc.id ? fc.id : generateClientFunctionCallId();
+        const sequenceIndex = this.partsSequence.length;
+        this.partsSequence.push(undefined);
+        this.activeFunctionCall = {
+          args: {},
+          argChunks: new Map<string, string[]>(),
+          id,
+          sequenceIndex,
+        };
       }
+
+      const state = this.activeFunctionCall;
+      if (fc.name) {
+        state.name = fc.name;
+      }
+      fc.id = state.id;
+      if (part.thoughtSignature && !state.thoughtSignature) {
+        state.thoughtSignature = part.thoughtSignature;
+      }
+
       this.processStreamingFunctionCall(fc);
     } else {
+      this.flushTextBufferToSequence();
+      this.flushFunctionCallToSequence();
+
       if (fc.name) {
         if (!fc.id) {
           fc.id = generateClientFunctionCallId();
         }
-        this.flushTextBufferToSequence();
         this.partsSequence.push(part);
       }
     }
@@ -241,11 +320,14 @@ class ProgressiveStrategy implements StreamingStrategy {
     this.flushTextBufferToSequence();
     this.flushFunctionCallToSequence();
 
-    const finalParts = this.partsSequence;
-    if (finalParts.length === 0) {
+    const validParts = this.partsSequence.filter(
+      (part): part is Part => part !== undefined,
+    );
+    const dedupedParts = deduplicateFunctionCalls(validParts);
+    if (dedupedParts.length === 0) {
       return undefined;
     }
-    return finalParts;
+    return dedupedParts;
   }
 }
 
