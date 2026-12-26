@@ -199,6 +199,7 @@ export abstract class BaseAgent<
     );
     this.afterAgentCallback = getCannonicalCallback(config.afterAgentCallback);
 
+    warnDuplicateSubAgentNames(this.subAgents, this.name);
     this.setParentAgentForSubAgents();
   }
 
@@ -742,6 +743,46 @@ export function validateAgentName(name: string): string {
   }
 
   return name;
+}
+
+function collectSubtreeNames(root: BaseAgent): Set<string> {
+  const names = new Set<string>();
+  const visited = new Set<BaseAgent>();
+  const stack: BaseAgent[] = [root];
+  while (stack.length > 0) {
+    const agent = stack.pop();
+    if (!agent || visited.has(agent)) continue;
+    visited.add(agent);
+    if (typeof agent.name === 'string') names.add(agent.name);
+    if (Array.isArray(agent.subAgents)) stack.push(...agent.subAgents);
+  }
+  return names;
+}
+
+function warnDuplicateSubAgentNames(
+  subAgents: readonly BaseAgent[],
+  parentName: string,
+): void {
+  const seenNames = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const subAgent of subAgents) {
+    for (const name of collectSubtreeNames(subAgent)) {
+      if (seenNames.has(name)) {
+        duplicates.add(name);
+      } else {
+        seenNames.add(name);
+      }
+    }
+  }
+  if (seenNames.has(parentName)) duplicates.add(parentName);
+  if (duplicates.size === 0) return;
+  const duplicateNames = [...duplicates]
+    .sort()
+    .map((name) => `\`${name}\``)
+    .join(', ');
+  logger.warn(
+    `Found duplicate agent names: ${duplicateNames}. All agents in the tree must have unique names. findAgent() returns the first match in a depth-first walk.`,
+  );
 }
 
 /**
