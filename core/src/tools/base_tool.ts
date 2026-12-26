@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FunctionDeclaration} from '@google/genai';
+import {
+  Behavior,
+  FunctionDeclaration,
+  FunctionResponseScheduling,
+} from '@google/genai';
 
 import {
   type LlmRequest,
@@ -43,6 +47,24 @@ export interface BaseToolParams {
   isLongRunning?: boolean;
   /** Optional JSON-serializable key-value metadata associated with the tool. */
   customMetadata?: Record<string, unknown>;
+  /**
+   * Optional Live API execution behavior (`BLOCKING` or `NON_BLOCKING`)
+   * applied to this tool's `FunctionDeclaration` in live mode
+   * (`BidiGenerateContent`). Ignored in non-live requests. Note:
+   * `NON_BLOCKING` only tells the model not to wait for the response; ADK
+   * still awaits tool execution in the live receive loop, so a slow tool
+   * delays processing of subsequent model messages.
+   */
+  behavior?: Behavior;
+  /**
+   * Optional Live API scheduling policy for this tool's function responses
+   * (`SILENT`, `WHEN_IDLE`, or `INTERRUPT`). Applied to `FunctionResponse` in
+   * live mode; when `behavior` is omitted, live preprocessing marks the
+   * declaration `NON_BLOCKING`. Note: for async-generator streaming tools,
+   * this applies only to the initial pending response; subsequent streamed
+   * outputs are sent as plain user text.
+   */
+  responseScheduling?: FunctionResponseScheduling;
 }
 
 /**
@@ -77,6 +99,16 @@ export abstract class BaseTool {
   readonly isLongRunning: boolean;
   /** Optional JSON-serializable key-value metadata associated with the tool. */
   customMetadata?: Record<string, unknown>;
+  /**
+   * Optional Live API execution behavior applied to this tool's declaration in
+   * live mode (`BidiGenerateContent`).
+   */
+  readonly behavior?: Behavior;
+  /**
+   * Optional Live API scheduling policy for this tool's function responses.
+   * Only applied in live mode (`BidiGenerateContent`).
+   */
+  readonly responseScheduling?: FunctionResponseScheduling;
 
   /**
    * Base constructor for a tool.
@@ -88,6 +120,8 @@ export abstract class BaseTool {
     this.description = params.description;
     this.isLongRunning = params.isLongRunning ?? false;
     this.customMetadata = params.customMetadata;
+    this.behavior = params.behavior;
+    this.responseScheduling = params.responseScheduling;
   }
 
   /**
