@@ -170,15 +170,14 @@ function tenantSource(
  * Rebuilds the retrieved chunks into one chronological run of events per
  * session.
  *
- * Chunks of a session overlap, so a turn arrives more than once. Keying on the
- * timestamp keeps the first copy and drops the rest. Sessions stay apart, in
- * the order the corpus returned them.
+ * Keep the first copy of each event with the same timestamp, author, and text.
+ * Sessions stay apart, in the order the corpus returned them.
  */
 function toMemoryEntries(
   contexts: RagContext[],
   request: SearchMemoryRequest,
 ): MemoryEntry[] {
-  const eventsBySession = new Map<string, Map<number, TranscriptEvent>>();
+  const eventsBySession = new Map<string, Map<string, TranscriptEvent>>();
   for (const context of contexts) {
     const source = tenantSource(
       context.sourceDisplayName,
@@ -190,12 +189,13 @@ function toMemoryEntries(
     }
     let events = eventsBySession.get(source.sessionId);
     if (!events) {
-      events = new Map<number, TranscriptEvent>();
+      events = new Map<string, TranscriptEvent>();
       eventsBySession.set(source.sessionId, events);
     }
     for (const event of parseTranscriptEvents(context.text ?? '')) {
-      if (!events.has(event.timestamp)) {
-        events.set(event.timestamp, event);
+      const key = JSON.stringify([event.timestamp, event.author, event.text]);
+      if (!events.has(key)) {
+        events.set(key, event);
       }
     }
   }
