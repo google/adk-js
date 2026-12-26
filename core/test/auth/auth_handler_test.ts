@@ -116,6 +116,54 @@ describe('AuthHandler', () => {
 
       expect(response).toBeUndefined();
     });
+
+    it('restores the configured OAuth2 client onto the stored response', () => {
+      const handler = new AuthHandler({
+        credentialKey: 'testKey',
+        authScheme: {
+          type: 'oauth2',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://auth.com',
+              tokenUrl: 'https://token.com',
+              scopes: {},
+            },
+          },
+        },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'configured-id', clientSecret: 'configured'},
+        },
+      });
+      const state = new State({
+        [tempInternalStateKey('auth_testKey')]: {
+          authType: 'oauth2',
+          oauth2: {authCode: 'code-1', clientId: 'client-supplied-id'},
+        },
+      });
+
+      const response = handler.getAuthResponse(state);
+
+      expect(response?.oauth2?.clientId).toBe('configured-id');
+      expect(response?.oauth2?.clientSecret).toBe('configured');
+      expect(response?.oauth2?.authCode).toBe('code-1');
+    });
+
+    it('drops a client secret the response supplied when none is configured', () => {
+      const authConfig = authConfigWithOAuth2({});
+      delete authConfig.rawAuthCredential?.oauth2?.clientSecret;
+      const state = new State({
+        [tempInternalStateKey('auth_testKey')]: {
+          authType: 'oauth2',
+          oauth2: {authCode: 'code-1', clientSecret: 'client-supplied'},
+        },
+      });
+
+      const response = new AuthHandler(authConfig).getAuthResponse(state);
+
+      expect(response?.oauth2?.clientId).toBe('id');
+      expect(response?.oauth2).not.toHaveProperty('clientSecret');
+    });
   });
 
   describe('parseAndStoreAuthResponse', () => {
@@ -166,6 +214,10 @@ describe('AuthHandler', () => {
             },
           },
         },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'id', clientSecret: 'secret'},
+        },
         exchangedAuthCredential: {
           authType: AuthCredentialTypes.OAUTH2,
           oauth2: {authCode: '123'},
@@ -181,6 +233,39 @@ describe('AuthHandler', () => {
         oauth2: {accessToken: 'mockAccessToken'},
       });
       expect(state.get('temp:testKey')).toBeUndefined();
+    });
+
+    it('stores the response unexchanged when no client secret is available', async () => {
+      const authConfig: AuthConfig = {
+        credentialKey: 'testKey',
+        authScheme: {
+          type: 'oauth2',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://auth.com',
+              tokenUrl: 'https://token.com',
+              scopes: {},
+            },
+          },
+        },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'id'},
+        },
+        exchangedAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {authCode: '123'},
+        },
+      };
+      const handler = new AuthHandler(authConfig);
+      const state = new State();
+
+      await handler.parseAndStoreAuthResponse(state);
+
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
+        authType: 'oauth2',
+        oauth2: {authCode: '123', clientId: 'id'},
+      });
     });
 
     it('throws when credentialKey is an empty string', async () => {
@@ -411,6 +496,101 @@ describe('AuthHandler', () => {
       expect(request.exchangedAuthCredential).toBeDefined();
       expect(request.exchangedAuthCredential?.oauth2?.authUri).toContain(
         'https://auth.com',
+      );
+    });
+  });
+
+  describe('generateAuthRequest redaction', () => {
+    it.each<[string, AuthCredential, AuthCredential]>([
+      [
+        'an API key',
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'configured-key'},
+        {authType: AuthCredentialTypes.API_KEY},
+      ],
+      [
+        'an HTTP password, token and additional headers',
+        {
+          authType: AuthCredentialTypes.HTTP,
+          http: {
+            scheme: 'bearer',
+            credentials: {username: 'user', password: 'pass', token: 'token'},
+            additionalHeaders: {'X-Api-Secret': 'header-secret'},
+          },
+        },
+        {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {username: 'user'}},
+        },
+      ],
+      [
+        'a service account',
+        {
+          authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+          serviceAccount: {useDefaultCredential: true, scopes: ['scope']},
+        },
+        {authType: AuthCredentialTypes.SERVICE_ACCOUNT},
+      ],
+      [
+        'an OAuth2 client secret, tokens and authorization response',
+        {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {
+            clientId: 'id',
+            clientSecret: 'secret',
+            accessToken: 'access-token',
+            refreshToken: 'refresh-token',
+            idToken: 'id-token',
+            authCode: 'code',
+            authResponseUri: 'https://redirect.com/?code=code',
+          },
+        },
+        {authType: AuthCredentialTypes.OAUTH2, oauth2: {clientId: 'id'}},
+      ],
+    ])('removes %s', (_name, credential, redacted) => {
+      const authConfig: AuthConfig = {
+        credentialKey: 'testKey',
+        authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
+        rawAuthCredential: credential,
+        exchangedAuthCredential: credential,
+      };
+      const configured = structuredClone(authConfig);
+
+      const request = new AuthHandler(authConfig).generateAuthRequest();
+
+      // Strict, so a key left behind as `undefined` fails too.
+      expect(request).toStrictEqual({
+        ...authConfig,
+        rawAuthCredential: redacted,
+        exchangedAuthCredential: redacted,
+      });
+      expect(authConfig).toStrictEqual(configured);
+    });
+
+    it('keeps the client ID and auth URI on a generated request', () => {
+      const request = new AuthHandler(
+        authConfigWithOAuth2({}),
+      ).generateAuthRequest();
+
+      expect(request.rawAuthCredential).toStrictEqual({
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {clientId: 'id', redirectUri: 'https://redirect.com'},
+      });
+      expect(request.exchangedAuthCredential?.oauth2).not.toHaveProperty(
+        'clientSecret',
+      );
+      expect(
+        authUriParams(request.exchangedAuthCredential).get('client_id'),
+      ).toBe('id');
+    });
+
+    it('adds no credential keys to a config that has none', () => {
+      const authConfig: AuthConfig = {
+        credentialKey: 'testKey',
+        authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
+      };
+
+      expect(new AuthHandler(authConfig).generateAuthRequest()).toStrictEqual(
+        authConfig,
       );
     });
   });
@@ -774,7 +954,12 @@ describe('AuthHandler generateAuthRequest copies', () => {
     const request = handler.generateAuthRequest();
 
     expect(request).not.toBe(authConfig);
-    expect(request).toEqual(authConfig);
+    expect(request).toEqual({
+      ...authConfig,
+      exchangedAuthCredential: {
+        authType: AuthCredentialTypes.API_KEY,
+      },
+    });
     expect(request.exchangedAuthCredential).not.toBe(
       authConfig.exchangedAuthCredential,
     );
@@ -793,7 +978,20 @@ describe('AuthHandler generateAuthRequest copies', () => {
     const request = handler.generateAuthRequest();
 
     expect(request).not.toBe(authConfig);
-    expect(request).toEqual(authConfig);
+    expect(request).toEqual({
+      ...authConfig,
+      rawAuthCredential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {
+          clientId: 'id',
+          redirectUri: 'https://redirect.com',
+        },
+      },
+      exchangedAuthCredential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {authUri: 'https://auth.com/existing'},
+      },
+    });
 
     exchangedOAuth2(request).authResponseUri = 'https://redirect.com/?code=abc';
     expect(
@@ -801,7 +999,7 @@ describe('AuthHandler generateAuthRequest copies', () => {
     ).toBeUndefined();
   });
 
-  it('returns a copy of the raw credential when it already has an auth URI', () => {
+  it('returns a redacted copy of the raw credential when it already has an auth URI', () => {
     const authConfig = authConfigWithOAuth2({
       authUri: 'https://auth.com/prebuilt',
     });
@@ -812,9 +1010,15 @@ describe('AuthHandler generateAuthRequest copies', () => {
     expect(request.exchangedAuthCredential).not.toBe(
       authConfig.rawAuthCredential,
     );
-    expect(request.exchangedAuthCredential).toEqual(
-      authConfig.rawAuthCredential,
-    );
+    expect(request.exchangedAuthCredential).not.toBe(request.rawAuthCredential);
+    expect(request.exchangedAuthCredential).toStrictEqual({
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'id',
+        redirectUri: 'https://redirect.com',
+        authUri: 'https://auth.com/prebuilt',
+      },
+    });
     expect(request.credentialKey).toBe('testKey');
   });
 

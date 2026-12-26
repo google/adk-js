@@ -84,7 +84,9 @@ An OpenAPI tool resolves its credential through `ToolAuthHandler`, which calls `
 
 ### Building the auth request
 
-`generateAuthRequest` returns a new `AuthConfig` every time. For a scheme that is not `oauth2` or `openIdConnect`, and for a config whose `exchangedAuthCredential` already has an `authUri`, it returns a deep copy of the config. For a raw credential that already has an `authUri`, it returns a config whose `exchangedAuthCredential` is a deep copy of the raw credential. Otherwise it requires `clientId` and `clientSecret` on the raw credential, and fills `exchangedAuthCredential` with the result of `generateAuthUri`.
+`generateAuthRequest` returns a deep copy every time. For a scheme that is not `oauth2` or `openIdConnect`, and for a config whose `exchangedAuthCredential` already has an `authUri`, it copies the config. For a raw credential that already has an `authUri`, it also copies the raw credential into `exchangedAuthCredential`. Otherwise it requires `clientId` and `clientSecret` on the raw credential, and fills `exchangedAuthCredential` with the result of `generateAuthUri`.
+
+The request is sent to the client and kept in session history, so both of its credentials leave out the secrets you configured: `apiKey`, `serviceAccount`, the `http` `password`, `token` and `additionalHeaders`, and the `oauth2` `clientSecret`, `accessToken`, `refreshToken`, `idToken`, `authCode` and `authResponseUri`.
 
 The copy matters because the client fills in the request. When the user finishes signing in, the client sets `exchangedAuthCredential.oauth2.authResponseUri` on the request it received. That write does not reach the tool's own config, so a second request for the same tool starts from the credential you configured.
 
@@ -92,7 +94,19 @@ The copy matters because the client fills in the request. When the user finishes
 
 ### Storing the response
 
-`AuthPreprocessor` runs before each model call of an `LlmAgent`. When the latest event holds a response to an `adk_request_credential` function call that the agent raised, it binds the response to the original request, calls `AuthHandler.parseAndStoreAuthResponse`, and runs the tool call that was waiting for the credential again. `parseAndStoreAuthResponse` stores the credential in session state under `temp:__adk_internal_auth_` plus the `credentialKey`. For `oauth2` and `openIdConnect` it first calls `AuthHandler.exchangeAuthToken` to exchange the authorization response for tokens. `getAuthResponse` reads the stored credential back.
+`AuthPreprocessor` runs before each model call of an `LlmAgent`. When the latest event holds a response to an `adk_request_credential` function call that the agent raised, it binds the response to the original request, calls `AuthHandler.parseAndStoreAuthResponse`, and runs the tool call that was waiting for the credential again. `parseAndStoreAuthResponse` stores the credential in session state under `temp:__adk_internal_auth_` plus the `credentialKey`. It never stores the `oauth2.clientSecret`.
+
+The config `AuthPreprocessor` reads back from the request has no client secret, so for `oauth2` and `openIdConnect` it stores the authorization response as is, and your tool exchanges it by reading it with the config it holds. `getAuthResponseAsync` exchanges the response for tokens as the configured client, stores the tokens in its place, and returns them. Parallel calls for the same session and `credentialKey` exchange it once. It returns `undefined` when there is no response or the exchange failed, so request the credential again:
+
+```ts
+const credential = await toolContext.getAuthResponseAsync(authConfig);
+if (!credential) {
+  toolContext.requestCredential(authConfig);
+  return {status: 'auth_required'};
+}
+```
+
+`getAuthResponse` is synchronous and does not exchange anything, so an OAuth2 credential it returns may still hold an authorization code instead of an `accessToken`. In a workflow, and when you call `parseAndStoreAuthResponse` with a config that has the client secret, the response is exchanged before it is stored.
 
 ### Managing credentials with `CredentialManager`
 
@@ -103,7 +117,7 @@ The copy matters because the client fills in the request. When the user finishes
 3. For other types, it loads an existing credential from `context.invocationContext.credentialService` (skipped when `rawAuthCredential` is `SERVICE_ACCOUNT`), falling back to `context.getAuthResponse(authConfig)`.
 4. When no stored or auth-response credential exists, it uses a deep copy of `rawAuthCredential` for OAuth2/OIDC client-credentials flows, or returns `undefined` so the caller can call `requestCredential(context)`.
 5. It runs the `BaseCredentialExchanger` registered for `credential.authType`. By default, `OAUTH2` and `OPEN_ID_CONNECT` use `OAuth2CredentialExchanger`, and `SERVICE_ACCOUNT` uses `ServiceAccountCredentialExchanger` in Node.js. Outside Node.js (such as browsers and Web Workers), `SERVICE_ACCOUNT` exchange throws unless you register a custom exchanger. When the credential was not exchanged, it checks the registered `BaseCredentialRefresher` (defaulting `OAUTH2` and `OPEN_ID_CONNECT` to `OAuth2CredentialRefresher`) and refreshes expired tokens.
-6. When the credential came from an auth response, was exchanged, or was refreshed (and is not a `SERVICE_ACCOUNT` raw credential), it saves the updated credential to `credentialService` without mutating the shared `AuthConfig`.
+6. When the credential came from an auth response, was exchanged, or was refreshed (and is not a `SERVICE_ACCOUNT` raw credential), it saves the updated credential to `credentialService` without mutating the shared `AuthConfig`. An exchanged auth response also replaces the one in session state, so its authorization code is not used again when there is no `credentialService`.
 
 `CredentialManager` never returns `authConfig.exchangedAuthCredential` as a cached credential, because one `AuthConfig` is shared by every user of a tool. Parallel `getAuthCredential` calls for the same app, user, and `credentialKey` run one at a time, so a later call reuses the credential an earlier call saved instead of exchanging or refreshing the token again. Calls for other keys or users do not wait.
 
