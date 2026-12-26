@@ -162,7 +162,16 @@ export class LLMRegistry {
       }
     }
 
-    throw new Error(`Model ${model} not found.`);
+    let errorMessage = `Model ${model} not found.`;
+    if (/^claude-/.test(model)) {
+      errorMessage +=
+        '\n\nClaude models are provided by @google/adk-integrations.' +
+        '\nInstall it with: npm install @google/adk-integrations @anthropic-ai/sdk' +
+        '\nFor Vertex AI, also install @anthropic-ai/vertex-sdk.' +
+        '\nPass new AnthropicLlm() or new Claude() to LlmAgent, or call LLMRegistry.register(Claude) to resolve claude-* names.';
+    }
+
+    throw new Error(errorMessage);
   }
 }
 

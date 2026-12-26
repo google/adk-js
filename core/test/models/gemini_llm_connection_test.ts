@@ -1382,6 +1382,51 @@ describe('GeminiLlmConnection', () => {
 
       expect((await generator.next()).done).toBe(true);
     });
+
+    it.each([{generationComplete: true}, {turnComplete: true}])(
+      'flushes pending input and output transcriptions on %o',
+      async (signal) => {
+        const connection = new GeminiLlmConnection(
+          mockSession,
+          'gemini-2.5-flash',
+          messageQueue,
+        );
+        for (const serverContent of [
+          {inputTranscription: {text: 'Hello', finished: false}},
+          {outputTranscription: {text: 'How can', finished: false}},
+          signal,
+        ]) {
+          messageQueue.push(liveServerMessage({serverContent}));
+        }
+        messageQueue.close();
+
+        expect(await drain(connection.receive())).toEqual([
+          {
+            inputTranscription: {text: 'Hello', finished: false},
+            partial: true,
+            modelVersion: 'gemini-2.5-flash',
+          },
+          {
+            outputTranscription: {text: 'How can', finished: false},
+            partial: true,
+            modelVersion: 'gemini-2.5-flash',
+          },
+          {
+            inputTranscription: {text: 'Hello', finished: true},
+            partial: false,
+            modelVersion: 'gemini-2.5-flash',
+          },
+          {
+            outputTranscription: {text: 'How can', finished: true},
+            partial: false,
+            modelVersion: 'gemini-2.5-flash',
+          },
+          ...(signal.turnComplete
+            ? [{turnComplete: true, modelVersion: 'gemini-2.5-flash'}]
+            : []),
+        ]);
+      },
+    );
   });
 });
 
