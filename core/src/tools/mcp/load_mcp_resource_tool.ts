@@ -10,7 +10,12 @@ import type {
   TextResourceContents,
 } from '@modelcontextprotocol/sdk/types.js';
 
-import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
+import {
+  appendInstructions,
+  isTransientUserContent,
+  LlmRequest,
+  markTransientUserContents,
+} from '../../models/llm_request.js';
 import {logger} from '../../utils/logger.js';
 import {
   BaseTool,
@@ -99,6 +104,11 @@ export class LoadMcpResourceTool extends BaseTool {
     let startIndex = 0;
     for (let i = contents.length - 1; i >= 0; i--) {
       const content = contents[i];
+      // Dynamic instructions and loader payloads are appended after the tool
+      // result. Skip them so the current turn's function response is still found.
+      if (isTransientUserContent(llmRequest, content)) {
+        continue;
+      }
       const hasFunctionResponse = content.parts?.some(
         (part) => part.functionResponse !== undefined,
       );
@@ -140,13 +150,15 @@ export class LoadMcpResourceTool extends BaseTool {
         const resourceContents =
           await this.mcpToolset.readResource(resourceName);
         for (const content of resourceContents) {
-          llmRequest.contents.push({
-            role: 'user',
+          const resourceContent = {
+            role: 'user' as const,
             parts: [
               {text: `Resource ${resourceName} is:`},
               this.mcpContentToPart(content, resourceName),
             ],
-          });
+          };
+          llmRequest.contents.push(resourceContent);
+          markTransientUserContents(llmRequest, [resourceContent]);
         }
       } catch (e) {
         logger.warn(`Failed to read MCP resource '${resourceName}': ${e}`);

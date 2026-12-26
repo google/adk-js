@@ -6,6 +6,10 @@
 
 import {FunctionDeclaration, Type} from '@google/genai';
 import path from 'node:path';
+import {
+  lastNonTransientContent,
+  markTransientUserContents,
+} from '../../models/llm_request.js';
 import {recordSkillActivity} from '../../telemetry/api/instrumentation.js';
 import {experimental} from '../../utils/experimental.js';
 import {guessMimeType} from '../../utils/file_utils.js';
@@ -165,8 +169,8 @@ export class LoadSkillResourceTool extends BaseTool {
       return;
     }
 
-    const lastContent = llmRequest.contents[llmRequest.contents.length - 1];
-    if (lastContent.role !== 'user' || !lastContent.parts) {
+    const lastContent = lastNonTransientContent(llmRequest);
+    if (!lastContent || lastContent.role !== 'user' || !lastContent.parts) {
       return;
     }
 
@@ -213,8 +217,8 @@ export class LoadSkillResourceTool extends BaseTool {
 
           if (Buffer.isBuffer(content)) {
             const mimeType = guessMimeType(resourcePath);
-            llmRequest.contents.push({
-              role: 'user',
+            const binaryContent = {
+              role: 'user' as const,
               parts: [
                 {text: `The content of binary file '${resourcePath}' is:`},
                 {
@@ -224,7 +228,9 @@ export class LoadSkillResourceTool extends BaseTool {
                   },
                 },
               ],
-            });
+            };
+            llmRequest.contents.push(binaryContent);
+            markTransientUserContents(llmRequest, [binaryContent]);
           }
         }
       }
