@@ -15,7 +15,7 @@ import esbuild from 'esbuild';
 import {shimPlugin} from 'esbuild-shim-plugin';
 import * as fs from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
-import {createRequire} from 'node:module';
+import {createRequire, isBuiltin} from 'node:module';
 import * as path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
@@ -190,6 +190,158 @@ export function replaceDirnamePlugin(
   };
 }
 
+function getBarePackageName(specifier: string): string | undefined {
+  if (
+    !specifier ||
+    specifier.startsWith('.') ||
+    specifier.startsWith('/') ||
+    specifier.startsWith('\\') ||
+    specifier.startsWith('#') ||
+    isBuiltin(specifier) ||
+    /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(specifier)
+  ) {
+    return undefined;
+  }
+  if (specifier.startsWith('@')) {
+    const parts = specifier.split('/');
+    return parts.length >= 2 && parts[0].length > 1 && parts[1].length > 0
+      ? `${parts[0]}/${parts[1]}`
+      : undefined;
+  }
+  const slashIndex = specifier.indexOf('/');
+  return slashIndex === -1 ? specifier : specifier.slice(0, slashIndex);
+}
+
+function getOptionalDepsForDir(
+  dir: string,
+  cache: Map<string, Promise<Set<string>>>,
+): Promise<Set<string>> {
+  const cached = cache.get(dir);
+  if (cached) {
+    return cached;
+  }
+
+  const promise = (async () => {
+    const pkgPath = path.join(dir, 'package.json');
+    try {
+      const raw = await fsPromises.readFile(pkgPath, 'utf8');
+      const pkg = JSON.parse(raw) as {
+        name?: unknown;
+        optionalDependencies?: Record<string, unknown>;
+        peerDependenciesMeta?: Record<string, {optional?: unknown}>;
+      };
+      // Skip marker-only package.json files (e.g. dist/cjs/package.json with
+      // only {"type": "commonjs"}) so we inspect the owning package manifest.
+      if (pkg && typeof pkg.name === 'string' && pkg.name.length > 0) {
+        const optionalDeps = new Set<string>();
+        if (
+          pkg.peerDependenciesMeta &&
+          typeof pkg.peerDependenciesMeta === 'object'
+        ) {
+          for (const [dep, meta] of Object.entries(pkg.peerDependenciesMeta)) {
+            if (meta && typeof meta === 'object' && meta.optional === true) {
+              optionalDeps.add(dep);
+            }
+          }
+        }
+        if (
+          pkg.optionalDependencies &&
+          typeof pkg.optionalDependencies === 'object'
+        ) {
+          for (const dep of Object.keys(pkg.optionalDependencies)) {
+            optionalDeps.add(dep);
+          }
+        }
+        return optionalDeps;
+      }
+    } catch {
+      // No readable package.json in this directory; continue walking up.
+    }
+
+    const parentDir = path.dirname(dir);
+    if (parentDir === dir) {
+      return new Set<string>();
+    }
+    return getOptionalDepsForDir(parentDir, cache);
+  })();
+
+  cache.set(dir, promise);
+  return promise;
+}
+
+/**
+ * Returns an esbuild plugin that marks optional peer dependencies and optional
+ * dependencies declared by an importing package as external.
+ *
+ * When `@google/adk` preserves native `import()` calls in its Node build,
+ * esbuild would otherwise try to statically resolve every reachable optional
+ * peer before tree-shaking (failing when optional peers are uninstalled) and
+ * eagerly bundle installed optional dependencies such as `dockerode`. Keeping
+ * them external lets Node resolve them lazily at runtime from `node_modules`.
+ *
+ * @returns An esbuild plugin that externalizes optional dependencies.
+ */
+export function externalizeOptionalDependenciesPlugin(): esbuild.Plugin {
+  const dirCache = new Map<string, Promise<Set<string>>>();
+
+  return {
+    name: 'externalize-optional-dependencies',
+    setup(build: esbuild.PluginBuild) {
+      build.onResolve(
+        {filter: /^[^./\\#]/, namespace: 'file'},
+        async (args: esbuild.OnResolveArgs) => {
+          const pluginData = args.pluginData as
+            {skipOptionalDepsCheck?: boolean} | undefined;
+          if (!args.importer || pluginData?.skipOptionalDepsCheck) {
+            return undefined;
+          }
+
+          const packageName = getBarePackageName(args.path);
+          if (!packageName) {
+            return undefined;
+          }
+
+          const importerOptionalDeps = await getOptionalDepsForDir(
+            path.dirname(args.importer),
+            dirCache,
+          );
+          if (importerOptionalDeps.has(packageName)) {
+            return {path: args.path, external: true};
+          }
+
+          // Keep dynamic imports of packages that declare optional peers
+          // external so esbuild does not inline a subpath entrypoint and hoist
+          // static optional-peer imports to the top level of ESM bundles
+          // (for example, `@a2a-js/sdk/server/express` importing `express`).
+          if (args.kind === 'dynamic-import') {
+            const resolved = await build.resolve(args.path, {
+              resolveDir: args.resolveDir,
+              kind: args.kind,
+              importer: args.importer,
+              pluginData: {skipOptionalDepsCheck: true},
+            });
+            if (
+              resolved.errors.length === 0 &&
+              !resolved.external &&
+              resolved.path
+            ) {
+              const targetOptionalDeps = await getOptionalDepsForDir(
+                path.dirname(resolved.path),
+                dirCache,
+              );
+              if (targetOptionalDeps.size > 0) {
+                return {path: args.path, external: true};
+              }
+            }
+          }
+
+          return undefined;
+        },
+      );
+    },
+  };
+}
+
 /**
  * Wrapper class which loads file that contains base agent or app (support both .js and
  * .ts) and has a dispose function to cleanup the compiled artifact after file
@@ -281,6 +433,9 @@ export class AgentFile implements AgentFileHandle {
         sourcesContent: false,
         plugins: [
           replaceDirnamePlugin(filePath, originalDir, debugBuild),
+          ...(this.options.bundle
+            ? [externalizeOptionalDependenciesPlugin()]
+            : []),
           shimPlugin(),
         ],
         // esbuild rejects `packages` and `external` unless it is bundling, so
