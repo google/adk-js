@@ -48,13 +48,22 @@ const IGNORED_DIRECTORIES = new Set([
   '.idea',
 ]);
 
-const IGNORED_EXTENSIONS = new Set([
-  '.pyc',
-  '.pyo',
-  '.pyd',
-  '.tsbuildinfo',
-  '.DS_Store',
-]);
+const IGNORED_EXTENSIONS = new Set(['.pyc', '.pyo', '.pyd', '.tsbuildinfo']);
+
+const IGNORED_FILE_NAMES = new Set(['.DS_Store']);
+
+/**
+ * Checks whether a file is a system or build artifact rather than part of the
+ * skill.
+ *
+ * `.DS_Store` is matched by name because `path.extname('.DS_Store')` is empty.
+ */
+function isIgnoredFile(fileName: string): boolean {
+  return (
+    IGNORED_FILE_NAMES.has(fileName) ||
+    IGNORED_EXTENSIONS.has(path.extname(fileName))
+  );
+}
 
 /**
  * Decodes skill resource bytes as UTF-8 text when valid, otherwise keeps the
@@ -95,7 +104,7 @@ async function loadDir(
           .relative(directoryPath, fullPath)
           .split(path.sep)
           .join('/');
-        if (IGNORED_EXTENSIONS.has(path.extname(entry.name))) {
+        if (isIgnoredFile(entry.name)) {
           continue;
         }
 
@@ -506,6 +515,7 @@ export function loadSkillFromZipBuffer(zipBuffer: Buffer): Skill {
       if (entry.isDirectory) continue;
       if (entry.entryName.startsWith(normPrefix)) {
         if (entry.entryName.includes('__pycache__')) continue;
+        if (isIgnoredFile(path.posix.basename(entry.entryName))) continue;
         const relativePath = entry.entryName.substring(normPrefix.length);
         if (!relativePath) continue;
         const data = entry.getData();
