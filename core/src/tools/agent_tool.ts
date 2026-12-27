@@ -404,7 +404,7 @@ export class AgentTool extends BaseTool {
         return output.slice(0, end);
       })
       .filter((text) => text)
-      .join('\n');
+      .join(hasOutputSchema ? '' : '\n');
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
       const toolResult = validateAndStripAgentOutput(this.agent, mergedText);
