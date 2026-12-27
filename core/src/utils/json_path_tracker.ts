@@ -19,7 +19,7 @@ export const UNSAFE_PROPERTY_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const JSON_PATH_TOKEN_RE =
-  /\[\s*(\d+)\s*\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|(?:\.?((?:[^.[\]\\]|\\.)+))/g;
+  /\[\s*(\d+)\s*\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|(?:^|\.)((?:[^.[\]\\]|\\.)+)/gy;
 
 const SIMPLE_IDENTIFIER_KEY_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
@@ -85,18 +85,21 @@ export function appendJsonPathKey(path: string, key: string): string {
 
 /**
  * Parses a JSONPath string into an ordered sequence of object keys and array
- * indices.
+ * indices. Returns an empty path if a token is malformed or too deep.
  */
-export function parseJsonPath(jsonPath: string): Array<string | number> {
-  let path = jsonPath;
-  if (path.startsWith('$.')) {
-    path = path.slice(2);
-  } else if (path.startsWith('$')) {
-    path = path.slice(1);
-  }
-
+export function parseJsonPath(
+  jsonPath: string,
+  maxDepth = Infinity,
+): Array<string | number> {
+  const path = jsonPath.startsWith('$') ? jsonPath.slice(1) : jsonPath;
   const result: Array<string | number> = [];
+  // The sticky matcher stops at the first gap instead of skipping bad tokens.
+  let consumed = 0;
   for (const match of path.matchAll(JSON_PATH_TOKEN_RE)) {
+    if (result.length >= maxDepth) {
+      return [];
+    }
+    consumed += match[0].length;
     if (match[1] !== undefined) {
       result.push(Number.parseInt(match[1], 10));
     } else if (match[2] !== undefined) {
@@ -107,7 +110,7 @@ export function parseJsonPath(jsonPath: string): Array<string | number> {
       result.push(unescapeJsonPathString(match[4]));
     }
   }
-  return result;
+  return consumed === path.length ? result : [];
 }
 
 /**
@@ -171,14 +174,35 @@ function isSafeWritablePath(
 /**
  * Sets `value` at `parsedPath` inside `target`, creating intermediate objects
  * or arrays and ignoring unsafe keys or out-of-bounds array indices.
+ * An optional shared budget limits newly allocated slots across writes.
  */
 export function setValueByJsonPath(
   target: Record<string, unknown> | unknown[],
   parsedPath: ReadonlyArray<string | number>,
   value: unknown,
+  arrayBudget?: {remaining: number},
 ): void {
   if (!isSafeWritablePath(parsedPath)) {
     return;
+  }
+
+  // Check growth before creating any containers. Reusing an existing array
+  // slot costs nothing, including when appending another string chunk.
+  let newSlots = 0;
+  if (arrayBudget) {
+    let existing: unknown = target;
+    for (const part of parsedPath) {
+      if (typeof part === 'number') {
+        const length = Array.isArray(existing) ? existing.length : 0;
+        newSlots += Math.max(0, part + 1 - length);
+        if (newSlots > arrayBudget.remaining) {
+          return;
+        }
+      }
+      if (existing !== undefined) {
+        [existing] = getValueByJsonPath(existing, [part]);
+      }
+    }
   }
 
   let current: unknown = target;
@@ -222,6 +246,9 @@ export function setValueByJsonPath(
       current.push(null);
     }
     current[lastPart] = value;
+  }
+  if (arrayBudget) {
+    arrayBudget.remaining -= newSlots;
   }
 }
 
