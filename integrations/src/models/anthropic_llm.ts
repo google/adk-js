@@ -18,7 +18,11 @@ import {
   JsonPathTracker,
   resolveCacheConfig,
 } from '@google/adk/internal';
-import type {Part, PartialArg} from '@google/genai';
+import {
+  FunctionCallingConfigMode,
+  type Part,
+  type PartialArg,
+} from '@google/genai';
 
 import {
   type AnthropicUsageLike,
@@ -132,8 +136,12 @@ function buildAnthropicRequestParams({
     }
   }
 
-  const toolChoice: Anthropic.ToolChoiceAuto | undefined =
-    tools !== undefined && tools.length > 0 ? {type: 'auto'} : undefined;
+  let toolChoice: Anthropic.ToolChoice | undefined;
+  if (tools?.length) {
+    const mode = llmRequest.config?.toolConfig?.functionCallingConfig?.mode;
+    toolChoice =
+      mode === FunctionCallingConfigMode.NONE ? {type: 'none'} : {type: 'auto'};
+  }
   const thinking = buildAnthropicThinkingParam(llmRequest.config);
 
   return {

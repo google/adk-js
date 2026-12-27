@@ -31,7 +31,12 @@ import {
   isClaude,
   MAX_TOKEN,
 } from '@google/adk-integrations';
-import {type ContentUnion, FinishReason, Type} from '@google/genai';
+import {
+  type ContentUnion,
+  FinishReason,
+  FunctionCallingConfigMode,
+  Type,
+} from '@google/genai';
 import {
   afterEach,
   beforeAll,
@@ -1477,6 +1482,43 @@ describe('AnthropicLlm', () => {
       type: 'auto',
     });
   });
+
+  it.each([undefined, FunctionCallingConfigMode.NONE])(
+    'honors tool choice %s for streaming and non-streaming requests',
+    async (mode) => {
+      mockMessagesCreate
+        .mockResolvedValueOnce(createSampleAnthropicMessage())
+        .mockResolvedValueOnce(
+          createMockStream([
+            createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+            createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 0}),
+            {type: 'message_stop'},
+          ]),
+        );
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {
+          tools: [{functionDeclarations: [{name: 'lookup'}]}],
+          toolConfig: {functionCallingConfig: {mode}},
+        },
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      for (const stream of [false, true]) {
+        for await (const _ of llm.generateContentAsync(request, stream)) {
+          // Consume both request paths.
+        }
+      }
+
+      expect(mockMessagesCreate).toHaveBeenCalledTimes(2);
+      for (const [body] of mockMessagesCreate.mock.calls) {
+        expect(body.tools).toMatchObject([{name: 'lookup'}]);
+        expect(body.tool_choice).toEqual({type: mode ? 'none' : 'auto'});
+      }
+    },
+  );
 
   it('sets tool_choice to auto when config.tools has declarations even if toolsDict is empty', async () => {
     mockMessagesCreate.mockResolvedValue(
