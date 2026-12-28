@@ -123,6 +123,88 @@ function stringifyEnum(schema: Record<string, unknown>): void {
 }
 
 /**
+ * Rewrites a JSON Schema type array (e.g. ["string", "null"] or
+ * ["string", "number"]) into Gemini Schema's scalar type / nullable / anyOf
+ * representation. @google/genai only rewrites type arrays inside properties,
+ * items and anyOf, leaving type arrays inside oneOf, allOf or not untouched,
+ * which the Gemini API rejects with a 400.
+ */
+function rewriteTypeArray(schema: Record<string, unknown>): void {
+  const rawType = schema['type'];
+  if (!Array.isArray(rawType)) {
+    return;
+  }
+  delete schema['type'];
+
+  let hasNull = false;
+  const nonNull: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawType) {
+    if (typeof entry !== 'string') {
+      continue;
+    }
+    if (entry.toLowerCase() === 'null') {
+      hasNull = true;
+      continue;
+    }
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      nonNull.push(entry);
+    }
+  }
+
+  if (hasNull) {
+    schema['nullable'] = true;
+  }
+  if (schema['anyOf'] !== undefined) {
+    return;
+  }
+  if (nonNull.length === 1) {
+    schema['type'] = nonNull[0];
+  } else if (nonNull.length > 1) {
+    schema['anyOf'] = nonNull.map((t) => ({type: t}));
+  }
+}
+
+function isNullTypeBranch(branch: unknown): boolean {
+  if (!isPlainRecord(branch)) {
+    return false;
+  }
+  const branchType = branch['type'];
+  return typeof branchType === 'string' && branchType.toLowerCase() === 'null';
+}
+
+/**
+ * Collapses null branches inside anyOf (such as a nullable array or object
+ * inside a discriminatedUnion branch) into nullable: true, because the Gemini
+ * Schema Type enum has no null value and @google/genai does not recurse into
+ * oneOf, allOf or not.
+ */
+function rewriteNullableAnyOf(schema: Record<string, unknown>): void {
+  const branches = schema['anyOf'];
+  if (!Array.isArray(branches)) {
+    return;
+  }
+  const nonNull = branches.filter((branch) => !isNullTypeBranch(branch));
+  if (nonNull.length === branches.length) {
+    return;
+  }
+  schema['nullable'] = true;
+  if (nonNull.length === 1 && isPlainRecord(nonNull[0])) {
+    delete schema['anyOf'];
+    for (const [key, value] of Object.entries(nonNull[0])) {
+      if (schema[key] === undefined) {
+        schema[key] = value;
+      }
+    }
+  } else if (nonNull.length > 0) {
+    schema['anyOf'] = nonNull;
+  } else {
+    delete schema['anyOf'];
+  }
+}
+
+/**
  * Normalizes one schema node and every schema below it in place.
  */
 function normalizeNode(node: unknown): unknown {
@@ -139,6 +221,7 @@ function normalizeNode(node: unknown): unknown {
   rewriteConst(schema);
   rewritePrefixItems(schema);
   stringifyEnum(schema);
+  rewriteTypeArray(schema);
 
   for (const key of Object.keys(schema)) {
     if (!GEMINI_SCHEMA_FIELDS.has(key) && !KEPT_COMPOSITION_FIELDS.has(key)) {
@@ -164,6 +247,8 @@ function normalizeNode(node: unknown): unknown {
       schema[key] = branches.map((branch) => normalizeNode(branch));
     }
   }
+
+  rewriteNullableAnyOf(schema);
   return schema;
 }
 
@@ -172,16 +257,13 @@ function normalizeNode(node: unknown): unknown {
  * LangChain or CrewAI tool, so that it only uses fields the Gemini Schema
  * accepts. The schema is modified in place and returned.
  *
- * Zod v4 emits propertyNames for z.record, const for z.literal, and
- * prefixItems for z.tuple. None of these is a Schema field. Constraints that
- * have a Schema equivalent are rewritten (const becomes a one-value enum,
- * prefixItems becomes items); the others are dropped, and the wrapped tool
- * still validates its input against its own schema.
- *
- * A type array is left as it is: the adapters already split a top-level one
- * into an anyOf, and @google/genai rewrites a nested one before sending.
- * Rewriting a nested one into an anyOf here would not survive the builders,
- * which copy the type of an anyOf branch onto the node that holds it.
+ * Zod v4 emits propertyNames for z.record, const for z.literal, prefixItems
+ * for z.tuple, and type arrays for nullable or union fields. None of these is
+ * a Gemini Schema field. Constraints that have a Schema equivalent are
+ * rewritten (const becomes a one-value enum, prefixItems becomes items, type
+ * arrays and nullable anyOf branches become scalar type/nullable/anyOf); the
+ * others are dropped, and the wrapped tool still validates its input against
+ * its own schema.
  */
 export function normalizeSchemaForGemini<T>(schema: T): T {
   return normalizeNode(schema) as T;

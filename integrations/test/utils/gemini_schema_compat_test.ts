@@ -174,15 +174,67 @@ describe.each(adapters)('%s Gemini schema compatibility', (_name, declare) => {
     });
   });
 
-  it('keeps a nested type array, which the SDK rewrites before sending', () => {
+  it('normalizes a nested type array into anyOf', () => {
     const parameters = declare(
       z.object({nested: z.object({v: z.union([z.string(), z.number()])})}),
     );
     expect(parameters?.['properties']).toEqual({
       nested: {
         type: Type.OBJECT,
-        properties: {v: {type: ['string', 'number']}},
+        properties: {
+          v: {anyOf: [{type: 'string'}, {type: 'number'}]},
+        },
         required: ['v'],
+      },
+    });
+  });
+
+  it('normalizes nullable and union fields inside z.discriminatedUnion branches', () => {
+    const parameters = declare(
+      z.object({
+        shape: z.discriminatedUnion('k', [
+          z.object({
+            k: z.literal('a'),
+            note: z.string().nullable(),
+            tags: z.array(z.string()).nullable(),
+          }),
+          z.object({
+            k: z.literal('b'),
+            val: z.union([z.string(), z.number()]),
+            both: z.union([z.string(), z.number()]).nullable(),
+          }),
+        ]),
+      }),
+    );
+    expect(parameters?.['properties']).toEqual({
+      shape: {
+        oneOf: [
+          {
+            type: 'object',
+            properties: {
+              k: {type: 'string', enum: ['a']},
+              note: {nullable: true, type: 'string'},
+              tags: {
+                nullable: true,
+                type: 'array',
+                items: {type: 'string'},
+              },
+            },
+            required: ['k', 'note', 'tags'],
+          },
+          {
+            type: 'object',
+            properties: {
+              k: {type: 'string', enum: ['b']},
+              val: {anyOf: [{type: 'string'}, {type: 'number'}]},
+              both: {
+                nullable: true,
+                anyOf: [{type: 'string'}, {type: 'number'}],
+              },
+            },
+            required: ['k', 'val', 'both'],
+          },
+        ],
       },
     });
   });
@@ -293,5 +345,89 @@ describe('normalizeSchemaForGemini', () => {
         enum: [value],
       }),
     ).toEqual({type: 'object', default: value});
+  });
+
+  it('normalizes type arrays inside oneOf, allOf, anyOf and not', () => {
+    expect(
+      normalizeSchemaForGemini({
+        oneOf: [
+          {type: ['string', 'null'], minLength: 1},
+          {type: ['string', 'number']},
+        ],
+        allOf: [{type: ['integer', 'number', 'null']}],
+        anyOf: [{type: ['boolean', 'null']}],
+        not: {type: ['string', 'number']},
+      }),
+    ).toEqual({
+      oneOf: [
+        {nullable: true, type: 'string', minLength: 1},
+        {anyOf: [{type: 'string'}, {type: 'number'}]},
+      ],
+      allOf: [{nullable: true, anyOf: [{type: 'integer'}, {type: 'number'}]}],
+      anyOf: [{nullable: true, type: 'boolean'}],
+      not: {anyOf: [{type: 'string'}, {type: 'number'}]},
+    });
+  });
+
+  it('handles null-only type arrays and avoids clobbering existing anyOf', () => {
+    expect(normalizeSchemaForGemini({type: ['null']})).toEqual({
+      nullable: true,
+    });
+    expect(
+      normalizeSchemaForGemini({
+        type: ['string', 'string', 'null'],
+      }),
+    ).toEqual({
+      nullable: true,
+      type: 'string',
+    });
+    expect(
+      normalizeSchemaForGemini({
+        type: ['string', 'null'],
+        anyOf: [{type: 'string', minLength: 1}],
+      }),
+    ).toEqual({
+      nullable: true,
+      anyOf: [{type: 'string', minLength: 1}],
+    });
+  });
+
+  it('collapses null branches in anyOf while preserving sibling fields', () => {
+    expect(
+      normalizeSchemaForGemini({
+        oneOf: [
+          {
+            type: 'object',
+            properties: {
+              meta: {
+                description: 'Optional metadata',
+                anyOf: [
+                  {
+                    type: 'object',
+                    properties: {id: {type: 'string'}},
+                    additionalProperties: false,
+                  },
+                  {type: 'null'},
+                ],
+              },
+            },
+          },
+        ],
+      }),
+    ).toEqual({
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            meta: {
+              description: 'Optional metadata',
+              nullable: true,
+              type: 'object',
+              properties: {id: {type: 'string'}},
+            },
+          },
+        },
+      ],
+    });
   });
 });
