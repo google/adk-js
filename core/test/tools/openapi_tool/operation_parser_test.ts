@@ -135,6 +135,61 @@ describe('OperationParser', () => {
     expect(schema.properties).toHaveProperty('verbose');
   });
 
+  it('should ignore header parameters named Accept, Content-Type or Authorization', () => {
+    const op: OpenAPIV3.OperationObject = {
+      operationId: 'uploadFile',
+      parameters: [
+        {
+          name: 'Authorization',
+          in: 'header',
+          required: true,
+          schema: {type: 'string'},
+        },
+        {
+          name: 'content-type',
+          in: 'header',
+          required: true,
+          schema: {type: 'string'},
+        },
+        {name: 'ACCEPT', in: 'header', schema: {type: 'string'}},
+        {name: 'X-Trace', in: 'header', schema: {type: 'string'}},
+      ],
+      responses: {},
+    };
+
+    const parser = new OperationParser(op);
+    const schema = parser.getJsonSchema();
+
+    expect(parser.getParameters().map((param) => param.originalName)).toEqual([
+      'X-Trace',
+    ]);
+    expect(Object.keys(schema.properties as object)).toEqual(['x_trace']);
+    expect(schema.required).toEqual([]);
+  });
+
+  it('should keep a parameter named like a reserved header outside the headers', () => {
+    const op: OpenAPIV3.OperationObject = {
+      operationId: 'listReports',
+      parameters: [
+        {name: 'accept', in: 'query', schema: {type: 'string'}},
+        {name: 'authorization', in: 'cookie', schema: {type: 'string'}},
+        {
+          name: 'Content-Type',
+          in: 'path',
+          required: true,
+          schema: {type: 'string'},
+        },
+      ],
+      responses: {},
+    };
+
+    const params = new OperationParser(op).getParameters();
+
+    expect(
+      params.map((param) => `${param.paramLocation}:${param.originalName}`),
+    ).toEqual(['query:accept', 'cookie:authorization', 'path:Content-Type']);
+  });
+
   it('should emit an empty required array for an operation with no parameters', () => {
     const op: OpenAPIV3.OperationObject = {
       operationId: 'ping',
