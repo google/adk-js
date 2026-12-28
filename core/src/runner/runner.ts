@@ -436,11 +436,12 @@ export class Runner implements AsyncDisposable {
    * @param params.invocationId Optional invocation ID to resume a paused
    *     resumable invocation, or to tag a new turn when resumability is
    *     disabled. When resumability is enabled, passing `invocationId` enters
-   *     resumption and requires a non-empty session. Ignored for workflow
-   *     roots, which always generate a fresh invocation ID per turn.
+   *     resumption and requires a non-empty session. For workflow roots, pass
+   *     it without `newMessage` to continue a run that stopped before it
+   *     finished; nodes with a stored output are not executed again. With
+   *     `newMessage` it is ignored, and a new run starts.
    * @param params.newMessage Optional new message to append to the session.
-   *     Required unless resuming a paused resumable agent invocation by
-   *     `invocationId`.
+   *     Required unless resuming an invocation by `invocationId`.
    * @param params.stateDelta An optional state delta to apply to the session.
    * @param params.runConfig The run config for the agent.
    * @param params.abortSignal Optional signal to abort the run.
@@ -700,32 +701,50 @@ export class Runner implements AsyncDisposable {
 
           if (!isBaseAgent(runnerCtx.agent)) {
             if (!newMessage) {
-              throw new Error(
-                'Running a workflow requires a newMessage; resuming by ' +
-                  'invocationId without newMessage is not supported. ' +
-                  `Session: ${sessionId}, User: ${userId}`,
-              );
+              if (!invocationId) {
+                throw new Error(
+                  'Running a workflow requires either a newMessage or an ' +
+                    'invocationId to resume. ' +
+                    `Session: ${sessionId}, User: ${userId}`,
+                );
+              }
+              // Continue a run that stopped before it finished, e.g. because
+              // the process was killed. Keeping its invocationId keeps its
+              // events in `eventsForCurrentRun`, so nodes with a stored result
+              // are not executed again.
+              assertLatestWorkflowRun(session.events, invocationId);
+              invocationContext =
+                await runnerCtx.setupContextForResumedInvocation({
+                  session,
+                  userId,
+                  sessionId,
+                  invocationId,
+                  runConfig,
+                  stateDelta,
+                  abortSignal: params.abortSignal,
+                  customMetadata: params.customMetadata,
+                });
+            } else {
+              if (invocationId) {
+                logger.warn(
+                  `Provided invocationId ${invocationId} is ignored for workflow roots; generating a fresh invocationId.`,
+                );
+              }
+              // A new message starts a new turn, and `eventsForCurrentRun`
+              // delimits runs by per-turn invocationId; reusing a
+              // caller-supplied or inferred one would merge the turn into an
+              // earlier run and replay its finished outputs.
+              invocationContext = await runnerCtx.setupContextForNewInvocation({
+                session,
+                userId,
+                sessionId,
+                newMessage,
+                runConfig,
+                stateDelta,
+                abortSignal: params.abortSignal,
+                customMetadata: params.customMetadata,
+              });
             }
-            if (invocationId) {
-              logger.warn(
-                `Provided invocationId ${invocationId} is ignored for workflow roots; generating a fresh invocationId.`,
-              );
-            }
-            // Workflow roots delimit runs in `eventsForCurrentRun` by per-turn
-            // invocationId and treat any invocation with an interrupt event as
-            // still paused; reusing a caller-supplied or inferred invocationId
-            // across turns would merge them into a paused run and cause later
-            // turns to replay finished outputs.
-            invocationContext = await runnerCtx.setupContextForNewInvocation({
-              session,
-              userId,
-              sessionId,
-              newMessage,
-              runConfig,
-              stateDelta,
-              abortSignal: params.abortSignal,
-              customMetadata: params.customMetadata,
-            });
           } else if (!isResumable) {
             if (!newMessage) {
               throw new Error(
@@ -2386,6 +2405,22 @@ function isPlainTextResumeReply(
   // while a gate remains pending as a duplicate so the runner logs a warning
   // and skips appending it again.
   return !isEqual(lastNonFrUserContent, message);
+}
+
+/**
+ * Throws if a later invocation ran workflow nodes in the session. Resuming an
+ * older run would mix the stored node results of two runs.
+ */
+function assertLatestWorkflowRun(events: Event[], invocationId: string): void {
+  const latest = filterRewoundEvents(events)
+    .filter((event) => event.nodeInfo?.path && event.invocationId)
+    .at(-1)?.invocationId;
+  if (latest !== undefined && latest !== invocationId) {
+    throw new Error(
+      `Cannot resume workflow invocation ${invocationId}: a later ` +
+        `invocation, ${latest}, already ran in this session.`,
+    );
+  }
 }
 
 /**
