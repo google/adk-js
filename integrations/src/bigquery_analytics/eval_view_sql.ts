@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Templates use Python `str.format` syntax (`{name}`, `{{` for a literal brace)
-// so the SQL stays byte-identical to adk-python's; render them with
-// `formatSqlTemplate` from `./views`.
+// Render these templates with `formatSqlTemplate` from `./views`, using
+// adk-python's `str.format` syntax (`{name}`, `{{` for a literal brace).
 
 export const EVAL_VIEW_CTES_SQL = `WITH
   raw_events AS (
@@ -359,7 +358,10 @@ export const EVAL_VIEW_CTES_SQL = `WITH
         ),
         FALSE
       ) AS has_error,
-      LOGICAL_OR(COALESCE(is_truncated, FALSE)) AS has_truncated_content,
+      -- Only count rows included in events. LLM_REQUEST can repeat a
+      -- truncated message from an earlier turn even when this turn is intact.
+      LOGICAL_OR(event_content IS NOT NULL AND COALESCE(is_truncated, FALSE))
+        AS has_truncated_content,
       COALESCE(MAX(tool_call_run_length), 0) >= 3 AS has_tool_loop,
       COALESCE(MAX(tool_call_run_length), 0)
         AS max_consecutive_identical_tool_calls,
@@ -436,6 +438,7 @@ export const EVAL_VIEW_CTES_SQL = `WITH
       (
         has_user_message
         AND is_complete
+        AND NOT COALESCE(has_truncated_content, FALSE)
         AND COALESCE(ARRAY_LENGTH(events), 0) > 0
       ) AS eval_ready,
       (
@@ -465,6 +468,7 @@ export const EVAL_VIEW_CTES_SQL = `WITH
             )
           )
         )
+        AND NOT COALESCE(has_truncated_content, FALSE)
         AND COALESCE(ARRAY_LENGTH(events), 0) > 0
       ) AS session_turn_eval_ready
     FROM

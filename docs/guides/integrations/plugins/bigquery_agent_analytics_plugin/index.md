@@ -6,7 +6,7 @@
 
 The plugin records user messages, LLM requests and responses, tool calls, agent lifecycle events, workflow nodes and human-in-the-loop events. It writes them to BigQuery through the Storage Write API.
 
-It is a port of adk-python's `BigQueryAgentAnalyticsPlugin`. It writes the same table schema, schema version, JSON payloads and views, so Python and TypeScript agents can log into one `agent_events` table and share its views. The view SQL is pinned to adk-python at commit `3640e7d0`.
+It is a port of adk-python's `BigQueryAgentAnalyticsPlugin`. It writes the same table schema, schema version, JSON payloads and views, so Python and TypeScript agents can log into one `agent_events` table and share its views. The view SQL is based on adk-python at commit `3640e7d0` with the evaluation truncation rules from [`16898f30`](https://github.com/google/adk-python/commit/16898f30c9a5c6b2ae1ecf099424afff8fd28e77).
 
 The plugin runs on Node.js only. The `@google-cloud/*` clients load lazily, the first time the plugin needs them.
 
@@ -97,6 +97,8 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 | `createEvalViews`     | `false`                              | Also create the evaluation views.                                                             |
 | `exactlyOnceDelivery` | `false`                              | Write through committed streams with offsets instead of the default stream.                   |
 | `customTags`          | `{}`                                 | Tags added to every row.                                                                      |
+
+With `createEvalViews` enabled, a truncated event in the trace sets `has_truncated_content` to true and `eval_ready` to false for both its turn and the session. Later turns can still be ready individually, even if an `LLM_REQUEST` repeats the truncated history.
 
 ## How it works
 
