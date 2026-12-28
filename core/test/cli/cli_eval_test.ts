@@ -397,6 +397,59 @@ describe('cli/cli_eval', () => {
   });
 
   describe('runEvals', () => {
+    it.each([
+      ['東京', '大阪', 0],
+      ['東京', '東京', 1],
+      ['مرحبا', '', 0],
+      ['Hola 東京', 'hola 大阪', 0.5],
+      ['CAFÉ', 'cafe\u0301', 1],
+      ['हिंदी', 'हिंदा', 0],
+      ['✅', '❌', 0],
+      ['!', '!', 1],
+      ['', '', 1],
+      ['one one two', 'one two two', 2 / 3],
+    ] as const)(
+      'scores response unigrams for %j and %j',
+      async (reference, prediction, score) => {
+        class ResponseAgent extends DeterministicEvalAgent {
+          protected override async *runAsyncImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: prediction}]},
+            });
+          }
+        }
+
+        const run = runEvals({
+          evalCasesByEvalSetId: {
+            sample: [
+              {
+                evalId: 'unigrams',
+                conversation: [
+                  {
+                    userContent: {parts: [{text: 'respond'}]},
+                    finalResponse: {parts: [{text: reference}]},
+                  },
+                ],
+              },
+            ],
+          },
+          rootAgent: new ResponseAgent(),
+          evalMetrics: [
+            {metric_name: RESPONSE_MATCH_SCORE_KEY, threshold: 1},
+            {metric_name: RESPONSE_EVALUATION_SCORE_KEY, threshold: 1},
+          ],
+        });
+        const {value} = await run.next();
+        const scores = value?.overall_eval_metric_results;
+        expect(scores?.[0].score).toBeCloseTo(score);
+        expect(scores?.[1].score).toBeCloseTo(score);
+      },
+    );
+
     it('evaluates tool trajectory and response match scores and records eval sessions', async () => {
       const agent = new DeterministicEvalAgent();
       const sessionService = new InMemorySessionService();
