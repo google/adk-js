@@ -264,6 +264,11 @@ describe('WriterLifecycle', () => {
       'stuck',
     );
     expect(released).toHaveBeenCalledOnce();
+    expect(writer.isClosed).toBe(true);
+    await expect(
+      writer.shutdown({onReleased: released}),
+    ).resolves.toBeUndefined();
+    expect(released).toHaveBeenCalledOnce();
   });
 
   it('bounds an owned transport close by the remaining per-call budget', async () => {
