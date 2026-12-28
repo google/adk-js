@@ -271,6 +271,71 @@ describe('WebMCPTool', () => {
       expect(executeTool.mock.calls[2][1]).toBe('{"flightId":"SB-102"}');
     });
 
+    it('should rethrow the original parse error when fallback returns a parse failure', async () => {
+      const executeTool = vi.fn(async (_tool: unknown, args: unknown) => {
+        if (typeof args === 'string') {
+          return {error: 'Failed to parse input arguments'};
+        }
+        throw new Error('Failed to parse input arguments: object');
+      });
+      const tool = new WebMCPTool({
+        tool: SAMPLE_TOOL,
+        document: docWith(executeTool),
+      });
+
+      await expect(
+        tool.runAsync({
+          args: {flightId: 'SB-101'},
+          toolContext: toolContextWith(),
+        }),
+      ).rejects.toThrow('Failed to parse input arguments: object');
+      expect(executeTool).toHaveBeenCalledTimes(2);
+    });
+
+    it('should surface the original parse failure when fallback throws a parse error', async () => {
+      const executeTool = vi.fn(async (_tool: unknown, args: unknown) => {
+        if (typeof args === 'string') {
+          throw new Error('Failed to parse input arguments: string');
+        }
+        return {error: 'Failed to parse input arguments: object'};
+      });
+      const tool = new WebMCPTool({
+        tool: SAMPLE_TOOL,
+        document: docWith(executeTool),
+      });
+
+      const result = await tool.runAsync({
+        args: {flightId: 'SB-101'},
+        toolContext: toolContextWith(),
+      });
+
+      expect(result).toEqual({
+        error: 'Failed to parse input arguments: object',
+      });
+      expect(executeTool).toHaveBeenCalledTimes(2);
+    });
+
+    it('should rethrow the original parse error when both encodings throw parse errors', async () => {
+      const executeTool = vi.fn(async (_tool: unknown, args: unknown) => {
+        if (typeof args === 'string') {
+          throw new Error('Failed to parse input arguments: string');
+        }
+        throw new Error('Failed to parse input arguments: object');
+      });
+      const tool = new WebMCPTool({
+        tool: SAMPLE_TOOL,
+        document: docWith(executeTool),
+      });
+
+      await expect(
+        tool.runAsync({
+          args: {flightId: 'SB-101'},
+          toolContext: toolContextWith(),
+        }),
+      ).rejects.toThrow('Failed to parse input arguments: object');
+      expect(executeTool).toHaveBeenCalledTimes(2);
+    });
+
     it('should propagate unrelated tool errors without retrying', async () => {
       const executeTool = vi.fn(async () => {
         throw new Error('Flight service unavailable');
