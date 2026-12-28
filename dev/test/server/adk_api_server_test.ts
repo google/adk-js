@@ -11982,17 +11982,14 @@ export class CustomFilePlugin {
         expect(loadCalls).toBe(1);
         expect(runAsyncSpy.mock.contexts).toHaveLength(2);
         expect(runAsyncSpy.mock.contexts[0]).toBe(runAsyncSpy.mock.contexts[1]);
-        // Each /run turn closes its toolset once (2 total, 0 retired runners).
+        // Each /run turn closes its toolset once without closing the cached runner.
         expect(toolset.closeCalls).toBe(2);
-        expect(closeSpy).toHaveBeenCalledTimes(2);
-        expect(closeSpy.mock.contexts).toEqual([
-          runAsyncSpy.mock.contexts[0],
-          runAsyncSpy.mock.contexts[0],
-        ]);
+        expect(closeSpy).not.toHaveBeenCalled();
 
         await coldServer.stop();
         expect(toolset.closeCalls).toBe(3);
-        expect(closeSpy).toHaveBeenCalledTimes(3);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(closeSpy.mock.contexts).toEqual([runAsyncSpy.mock.contexts[0]]);
       } finally {
         releaseGate();
         await coldServer.stop();

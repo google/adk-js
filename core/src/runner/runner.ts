@@ -213,6 +213,13 @@ export interface RunnerConfig {
    * use is expected to create it.
    */
   autoCreateSession?: boolean;
+
+  /**
+   * Timeout in milliseconds for closing registered plugins in
+   * {@link Runner.close} (forwarded to {@link PluginManagerOptions.closeTimeoutMs};
+   * defaults to `5000`, maximum `2147483647`).
+   */
+  pluginCloseTimeoutMs?: number;
 }
 
 /**
@@ -330,7 +337,12 @@ export class Runner implements AsyncDisposable {
     this.agent = asRunnableRoot(agent);
     const appPlugins = input.app?.plugins ?? [];
     const configPlugins = input.plugins ?? [];
-    this.pluginManager = new PluginManager([...appPlugins, ...configPlugins]);
+    this.pluginManager = new PluginManager(
+      [...appPlugins, ...configPlugins],
+      input.pluginCloseTimeoutMs !== undefined
+        ? {closeTimeoutMs: input.pluginCloseTimeoutMs}
+        : undefined,
+    );
     this.artifactService = input.artifactService;
     this.sessionService = input.sessionService;
     this.memoryService = input.memoryService;
@@ -415,6 +427,9 @@ export class Runner implements AsyncDisposable {
   /**
    * Runs the agent with the given message or resumes a paused invocation, and
    * returns an async generator of events.
+   *
+   * When `eventsCompactionConfig` is configured, post-invocation sliding-window
+   * event compaction finishes before the async generator completes.
    *
    * @param params.userId The user ID of the session.
    * @param params.sessionId The session ID of the session.
@@ -809,7 +824,7 @@ export class Runner implements AsyncDisposable {
         },
       );
     } finally {
-      await this.close();
+      await cleanupToolsets(collectToolsets(this.agent));
     }
   }
 
@@ -1164,11 +1179,14 @@ export class Runner implements AsyncDisposable {
   }
 
   /**
-   * Closes the runner and cleans up all toolsets reachable from the root agent
-   * or workflow.
+   * Closes the runner by cleaning up all reachable toolsets and closing
+   * registered plugins within the configured `pluginCloseTimeoutMs`.
    */
   async close(): Promise<void> {
+    logger.debug('Closing runner...');
     await cleanupToolsets(collectToolsets(this.agent));
+    await this.pluginManager.close();
+    logger.debug('Runner closed.');
   }
 
   /**

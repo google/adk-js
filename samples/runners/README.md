@@ -77,8 +77,8 @@ const archiveRunner = new Runner({
 
 **Archiving is one call on a session the caller already holds.** The transcript
 is replayed through `appendEvent` here, where a real caller would have run the
-conversation with `runAsync` instead, and `await archiveRunner.close()` closes
-any toolsets attached to the runner when done.
+conversation with `runAsync` instead, and `await archiveRunner.close()` cleans up
+any toolsets and closes any plugins attached to the runner when done.
 
 ```ts
 await memoryService.addSessionToMemory(session);
