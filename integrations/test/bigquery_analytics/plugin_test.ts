@@ -985,6 +985,30 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     expect(shutdownSpy).toHaveBeenCalledWith({});
   });
 
+  it('ignores callbacks after shutdown resolves without recording shutdown_race drops', async () => {
+    const {plugin, invocationContext} = await primedPlugin();
+    await plugin.shutdown();
+
+    const appendedBefore = appended.length;
+    const dropsBefore = plugin.getDropStats();
+
+    await plugin.beforeRunCallback({invocationContext});
+    await plugin.onUserMessageCallback({
+      invocationContext,
+      userMessage: {role: 'user', parts: [{text: 'late message'}]},
+    });
+    await plugin.onEventCallback({
+      invocationContext,
+      event: nodeEvent('late@1', {}, 1_700_000_005_000),
+    });
+    await plugin.afterRunCallback({invocationContext});
+    await plugin.shutdown();
+
+    expect(appended).toHaveLength(appendedBefore);
+    expect(plugin.getDropStats()).toEqual(dropsBefore);
+    expect(plugin.getDropStats()['shutdown_race']).toBeUndefined();
+  });
+
   it('truncates messages, prompts, and tool payloads past maxContentLength', async () => {
     const {plugin, invocationContext} = await primedPlugin({
       maxContentLength: 40,

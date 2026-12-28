@@ -289,7 +289,11 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
    * first use.
    */
   private observing(): boolean {
-    return this.config.enabled && !this.lifecycle.isShuttingDown;
+    return (
+      this.config.enabled &&
+      !this.lifecycle.isShuttingDown &&
+      !this.lifecycle.isClosed
+    );
   }
 
   private eventTypeFiltered(eventType: string): boolean {
