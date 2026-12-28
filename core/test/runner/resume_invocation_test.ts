@@ -2031,7 +2031,7 @@ describe('Runner invocation resumption', () => {
   );
 
   it.each([false, true])(
-    'rejects invocationId-only resume without newMessage on a Workflow root (isResumable: %s)',
+    'keeps a paused Workflow root waiting on an invocationId-only resume (isResumable: %s)',
     async (isResumable) => {
       const runs: string[] = [];
       const ask = new FunctionNode(
@@ -2090,15 +2090,13 @@ describe('Runner invocation resumption', () => {
       });
       const eventCountBefore = sessionBefore?.events.length ?? 0;
 
-      await expect(
-        collectEvents(runner, {
-          userId: TEST_USER_ID,
-          sessionId: session.id,
-          invocationId: turn1InvocationId,
-        }),
-      ).rejects.toThrow(
-        `Running a workflow requires a newMessage; resuming by invocationId without newMessage is not supported. Session: ${session.id}, User: ${TEST_USER_ID}`,
-      );
+      // The run is waiting for a person, so resuming it by id alone keeps it
+      // waiting. The original message must not be taken as the answer.
+      await collectEvents(runner, {
+        userId: TEST_USER_ID,
+        sessionId: session.id,
+        invocationId: turn1InvocationId,
+      });
 
       expect(runs).toEqual(['ask']);
       const sessionAfter = await runner.sessionService.getSession({
@@ -2106,7 +2104,8 @@ describe('Runner invocation resumption', () => {
         userId: TEST_USER_ID,
         sessionId: session.id,
       });
-      expect(sessionAfter?.events).toHaveLength(eventCountBefore);
+      const added = sessionAfter?.events.slice(eventCountBefore) ?? [];
+      expect(added.every((event) => event.output === undefined)).toBe(true);
     },
   );
 
