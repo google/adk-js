@@ -666,6 +666,62 @@ describe('OAuth2DiscoveryManager', () => {
       expect(result).toBeUndefined();
     });
 
+    it('strips trailing slashes when building resource discovery endpoints', async () => {
+      vi.mocked(fetch).mockResolvedValue({
+        ok: false,
+      } as Response);
+
+      await manager.discoverResourceMetadata('https://example.com/api/v1/');
+      expect(fetch).toHaveBeenCalledWith(
+        'https://example.com/.well-known/oauth-protected-resource/api/v1',
+        expect.anything(),
+      );
+
+      vi.mocked(fetch).mockClear();
+      await manager.discoverResourceMetadata('https://example.com///');
+      expect(fetch).toHaveBeenCalledWith(
+        'https://example.com/.well-known/oauth-protected-resource',
+        expect.anything(),
+      );
+    });
+
+    it('strips trailing slashes when building auth server discovery endpoints', async () => {
+      vi.mocked(fetch).mockResolvedValue({
+        ok: false,
+      } as Response);
+
+      await manager.discoverAuthServerMetadata('https://example.com/tenant/');
+      expect(fetch).toHaveBeenNthCalledWith(
+        1,
+        'https://example.com/.well-known/oauth-authorization-server/tenant',
+        expect.anything(),
+      );
+      expect(fetch).toHaveBeenNthCalledWith(
+        2,
+        'https://example.com/.well-known/openid-configuration/tenant',
+        expect.anything(),
+      );
+      expect(fetch).toHaveBeenNthCalledWith(
+        3,
+        'https://example.com/tenant/.well-known/openid-configuration',
+        expect.anything(),
+      );
+
+      vi.mocked(fetch).mockClear();
+      await manager.discoverAuthServerMetadata('https://example.com///');
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenNthCalledWith(
+        1,
+        'https://example.com/.well-known/oauth-authorization-server',
+        expect.anything(),
+      );
+      expect(fetch).toHaveBeenNthCalledWith(
+        2,
+        'https://example.com/.well-known/openid-configuration',
+        expect.anything(),
+      );
+    });
+
     it('returns metadata when resource matches even with trailing slash differences', async () => {
       const resourceUrl = 'https://example.com/';
       const mockMetadata = {
