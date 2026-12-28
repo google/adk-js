@@ -2425,13 +2425,13 @@ describe('openApiSchemaToGeminiSchema', () => {
         ],
       });
 
-      expect(Object.keys(schema.properties ?? {})).toEqual([
+      expect(Object.keys(schema?.properties ?? {})).toEqual([
         'name',
         'age',
         'x',
         'y',
       ]);
-      expect(schema.type).toBe(Type.OBJECT);
+      expect(schema?.type).toBe(Type.OBJECT);
     });
 
     it('merges an allOf on a nested property', () => {
@@ -2440,7 +2440,7 @@ describe('openApiSchemaToGeminiSchema', () => {
         properties: {owner: {allOf: [pet]}},
       });
 
-      expect(schema.properties?.owner).toEqual({
+      expect(schema?.properties?.owner).toEqual({
         type: Type.OBJECT,
         properties: {name: {type: Type.STRING}, age: {type: Type.INTEGER}},
         required: ['name'],
