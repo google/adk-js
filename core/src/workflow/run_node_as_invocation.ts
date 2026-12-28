@@ -154,7 +154,15 @@ function resumeInputsFromPlainText(
   const pending = new Set<string>();
   // Scoped to the run still in progress: a pause belonging to a run that
   // already finished is not resumable, and must not swallow the new message.
-  const events = eventsForCurrentRun(ic.session?.events ?? [], ic.invocationId);
+  const runEvents = eventsForCurrentRun(
+    ic.session?.events ?? [],
+    ic.invocationId,
+  );
+  // An interrupt raised after the user last wrote cannot have been answered by
+  // that message. This happens when a run is resumed by invocation id alone.
+  const lastUserTurn = runEvents.map((e) => e.author).lastIndexOf('user');
+  const events =
+    lastUserTurn === -1 ? runEvents : runEvents.slice(0, lastUserTurn);
   for (const nodeState of reconstructNodeStates(events).values()) {
     for (const id of nodeState.interruptIds) {
       if (!nodeState.resolvedResponses.has(id)) {
