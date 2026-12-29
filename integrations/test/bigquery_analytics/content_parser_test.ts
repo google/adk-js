@@ -541,6 +541,31 @@ describe('HybridContentParser media and paths', () => {
     });
   });
 
+  it.each(['content', 'llm_request'] as const)(
+    'uploads nothing for a %s when offload is false',
+    async (kind) => {
+      const offloader = new FakeOffloader();
+      const text = 'a'.repeat(40 * 1024);
+      const message = {
+        role: 'user',
+        parts: [{text}, inlinePart('x', 'image/png')],
+      };
+      const {payload, parts} = await parser(-1, offloader).parse(
+        kind === 'content'
+          ? message
+          : {contents: [message], config: {systemInstruction: message}},
+        {kind, offload: false},
+      );
+      expect(offloader.upload).not.toHaveBeenCalled();
+      expect(payload).toEqual(
+        kind === 'content'
+          ? {text_summary: text}
+          : {prompt: [{role: 'user', content: text}], system_prompt: text},
+      );
+      expect(parts[1]?.text).toBe('[BINARY DATA]');
+    },
+  );
+
   it('builds call-local, unique, full-uid object paths', async () => {
     const offloader = new FakeOffloader();
     const p = parser(20_000, offloader);

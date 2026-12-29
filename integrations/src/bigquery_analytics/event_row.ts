@@ -565,7 +565,8 @@ export function prepareContent({
 
 /**
  * Parses content into the `content` JSON and `content_parts`, writing a
- * sentinel when parsing fails.
+ * sentinel when parsing fails. Parsing is skipped when neither column will be
+ * persisted.
  */
 export async function parseContent({
   eventType,
@@ -573,6 +574,7 @@ export async function parseContent({
   contentKind,
   ids,
   parser,
+  contentPartsPersisted,
   settings,
 }: {
   eventType: string;
@@ -580,10 +582,11 @@ export async function parseContent({
   contentKind?: ContentKind;
   ids: RowIds;
   parser: HybridContentParser;
+  contentPartsPersisted: boolean;
   settings: RowSettings;
 }): Promise<ParsedContent> {
   const {deniedColumns, config} = settings;
-  if (deniedColumns.has('content') && deniedColumns.has('content_parts')) {
+  if (deniedColumns.has('content') && !contentPartsPersisted) {
     return {content: null, parts: [], isTruncated: false, parseFailed: false};
   }
   try {
@@ -591,6 +594,7 @@ export async function parseContent({
       traceId: ids.traceId ?? 'no_trace',
       spanId: ids.spanId ?? 'no_span',
       kind: contentKind,
+      offload: contentPartsPersisted,
     });
     const normalizedContent = normalizeJsonNative({
       value: parsed.payload,
@@ -636,6 +640,7 @@ export function buildEventRow({
   ids,
   prepared,
   parsed,
+  contentPartsPersisted,
   settings,
 }: {
   eventType: string;
@@ -644,6 +649,7 @@ export function buildEventRow({
   ids: RowIds;
   prepared: PreparedContent;
   parsed: ParsedContent;
+  contentPartsPersisted: boolean;
   settings: RowSettings;
 }): EventRow {
   const {config, deniedColumns, customMetadata} = settings;
@@ -688,7 +694,7 @@ export function buildEventRow({
     row.content = parsed.content;
   }
   if (!deniedColumns.has('content_parts')) {
-    row.content_parts = config.logMultiModalContent ? parsed.parts : [];
+    row.content_parts = contentPartsPersisted ? parsed.parts : [];
   }
   if (!deniedColumns.has('attributes')) {
     row.attributes = attributes;

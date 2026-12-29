@@ -77,26 +77,27 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 
 `config` mirrors adk-python's `BigQueryLoggerConfig` field for field, in camelCase (`batch_flush_interval` becomes `batchFlushInterval`), except `credentials_identifier`, which has no adk-js equivalent. Durations are in seconds. Commonly used fields:
 
-| Field                 | Default                              | Description                                                                                   |
-| :-------------------- | :----------------------------------- | :-------------------------------------------------------------------------------------------- |
-| `enabled`             | `true`                               | Whether the plugin logs events. When `false`, setup is skipped and no rows are written.       |
-| `tableId`             | `'agent_events'`                     | Events table.                                                                                 |
-| `eventAllowlist`      | `null`                               | Event types to log. `null` logs all of them.                                                  |
-| `eventDenylist`       | `null`                               | Event types to skip. Takes precedence over `eventAllowlist`.                                  |
-| `batchSize`           | `1`                                  | Rows per append.                                                                              |
-| `batchFlushInterval`  | `1`                                  | Seconds before a partial batch is written.                                                    |
-| `queueMaxSize`        | `10000`                              | Rows held in memory. Rows past this are dropped and counted.                                  |
-| `contentFormatter`    | `null`                               | Redaction callback; writes `[FORMATTER_FAILED]` if it throws or returns an unsupported value. |
-| `shutdownTimeout`     | `10`                                 | Seconds `shutdown()` waits for queued rows.                                                   |
-| `flushOnRunEnd`       | `true`                               | Wait, up to `shutdownTimeout`, for a run's rows when the run ends.                            |
-| `maxContentLength`    | `512000`                             | Code points of text kept per field before it is truncated or offloaded. `-1` keeps all of it. |
-| `gcsBucketName`       | `null`                               | Bucket for large text and binary parts. Unused if `logMultiModalContent` is `false`.          |
-| `clusteringFields`    | `['event_type', 'agent', 'user_id']` | Clustering of a newly created table.                                                          |
-| `autoSchemaUpgrade`   | `true`                               | Add missing columns to an existing table.                                                     |
-| `createViews`         | `true`                               | Create one view per event type, named with `viewPrefix` (`'v'`).                              |
-| `createEvalViews`     | `false`                              | Also create the evaluation views.                                                             |
-| `exactlyOnceDelivery` | `false`                              | Write through committed streams with offsets instead of the default stream.                   |
-| `customTags`          | `{}`                                 | Tags added to every row.                                                                      |
+| Field                  | Default                              | Description                                                                                                                           |
+| :--------------------- | :----------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
+| `enabled`              | `true`                               | Whether the plugin logs events. When `false`, setup is skipped and no rows are written.                                               |
+| `tableId`              | `'agent_events'`                     | Events table.                                                                                                                         |
+| `eventAllowlist`       | `null`                               | Event types to log. `null` logs all of them.                                                                                          |
+| `eventDenylist`        | `null`                               | Event types to skip. Takes precedence over `eventAllowlist`.                                                                          |
+| `batchSize`            | `1`                                  | Rows per append.                                                                                                                      |
+| `batchFlushInterval`   | `1`                                  | Seconds before a partial batch is written.                                                                                            |
+| `queueMaxSize`         | `10000`                              | Rows held in memory. Rows past this are dropped and counted.                                                                          |
+| `contentFormatter`     | `null`                               | Redaction callback; writes `[FORMATTER_FAILED]` if it throws or returns an unsupported value.                                         |
+| `shutdownTimeout`      | `10`                                 | Seconds `shutdown()` waits for queued rows.                                                                                           |
+| `flushOnRunEnd`        | `true`                               | Wait, up to `shutdownTimeout`, for a run's rows when the run ends.                                                                    |
+| `maxContentLength`     | `512000`                             | Code points of text kept per field before it is truncated or offloaded. `-1` keeps all of it.                                         |
+| `logMultiModalContent` | `true`                               | Write the `content_parts` column. When `false`, the column is empty, nothing is uploaded, and binary parts are not stored.            |
+| `gcsBucketName`        | `null`                               | Bucket for large text and binary parts. Unused if `logMultiModalContent` is `false` or `payloadColumnDenylist` has `'content_parts'`. |
+| `clusteringFields`     | `['event_type', 'agent', 'user_id']` | Clustering of a newly created table.                                                                                                  |
+| `autoSchemaUpgrade`    | `true`                               | Add missing columns to an existing table.                                                                                             |
+| `createViews`          | `true`                               | Create one view per event type, named with `viewPrefix` (`'v'`).                                                                      |
+| `createEvalViews`      | `false`                              | Also create the evaluation views.                                                                                                     |
+| `exactlyOnceDelivery`  | `false`                              | Write through committed streams with offsets instead of the default stream.                                                           |
+| `customTags`           | `{}`                                 | Tags added to every row.                                                                                                              |
 
 ## How it works
 

@@ -7,6 +7,8 @@
 import {type BigQuery, type Query} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
 import {type Storage} from '@google-cloud/storage';
+import {logger} from '@google/adk';
+import {type Part} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {BatchProcessor} from '../../src/bigquery_analytics/batch_processor.js';
 import {
@@ -193,32 +195,50 @@ describe('WriterLifecycle', () => {
 
   it.each([
     {
-      name: 'logMultiModalContent is false',
+      reason: 'logMultiModalContent is false',
       config: {logMultiModalContent: false},
       deniedColumns: new Set<string>(),
     },
     {
-      name: 'content_parts is denied',
+      reason: "payloadColumnDenylist drops 'content_parts'",
       config: {},
       deniedColumns: new Set(['content_parts']),
     },
   ])(
-    'keeps large text inline instead of uploading it when $name',
-    async ({config, deniedColumns}) => {
+    'keeps content inline and warns when $reason',
+    async ({reason, config, deniedColumns}) => {
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const {storage, save} = fakeStorage();
       const writer = lifecycle({
         bigQuery: fakeBigQuery().bigQuery,
-        config: {gcsBucketName: 'bucket', ...config},
+        config: {
+          gcsBucketName: 'bucket',
+          maxContentLength: 40 * 1024,
+          ...config,
+        },
         deniedColumns,
         storage,
       });
       await writer.ensureStarted();
-      const text = 'a'.repeat(40 * 1024);
-      const parsed = await writer.parser?.parse(
-        {role: 'user', parts: [{text}]},
-        {kind: 'content'},
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(`GCS offload disabled: ${reason}`),
       );
-      expect(parsed?.payload).toEqual({text_summary: text});
+
+      const text = 'a'.repeat(40 * 1024);
+      const parse = (parts: Part[]) =>
+        writer.parser?.parse({role: 'user', parts}, {kind: 'content'});
+      expect(await parse([{text}])).toMatchObject({
+        payload: {text_summary: text},
+        isTruncated: false,
+      });
+      expect(await parse([{text: `${text}b`}])).toMatchObject({
+        payload: {text_summary: `${text}...[TRUNCATED]`},
+        isTruncated: true,
+      });
+      const binary = await parse([
+        {inlineData: {data: 'eA==', mimeType: 'image/png'}},
+      ]);
+      expect(binary?.parts[0]?.text).toBe('[BINARY DATA]');
       expect(save).not.toHaveBeenCalled();
       await writer.shutdown({onReleased});
     },

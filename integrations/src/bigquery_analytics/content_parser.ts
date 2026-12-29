@@ -89,6 +89,7 @@ interface ParseIdentity {
   spanId: string;
   parseUid: string;
   contentOrdinal: number;
+  offload: boolean;
 }
 
 interface SerializedPartModel {
@@ -344,16 +345,23 @@ export class HybridContentParser {
    * the parser is shared across concurrent events, so instance fields would let
    * one event's GCS objects land under another's path. `kind` says what the
    * caller holds: adk-python dispatches on the SDK type, which a plain
-   * JavaScript object does not carry.
+   * JavaScript object does not carry. Pass `offload: false` when the row will
+   * not persist the parts, so nothing is uploaded and text stays in the payload.
    */
   async parse(
     content: unknown,
-    ids: {traceId?: string; spanId?: string; kind?: ContentKind} = {},
+    ids: {
+      traceId?: string;
+      spanId?: string;
+      kind?: ContentKind;
+      offload?: boolean;
+    } = {},
   ): Promise<ParseResult> {
     const traceId = ids.traceId ?? this.traceId;
     const spanId = ids.spanId ?? this.spanId;
     const parseUid = randomUUID().replaceAll('-', '');
     const kind = ids.kind ?? 'json';
+    const offload = ids.offload ?? true;
 
     if (
       kind === 'llm_request' &&
@@ -366,6 +374,7 @@ export class HybridContentParser {
         traceId,
         spanId,
         parseUid,
+        offload,
       });
     }
     if (kind === 'content' && (isRecord(content) || Array.isArray(content))) {
@@ -374,6 +383,7 @@ export class HybridContentParser {
         spanId,
         parseUid,
         contentOrdinal: 0,
+        offload,
       });
       return {
         payload: {text_summary: parsed.summary},
@@ -787,7 +797,7 @@ export class HybridContentParser {
     partData: ContentPart,
     identity: ParseIdentity,
   ): Promise<ContentPart> {
-    if (this.offloader === null) {
+    if (this.offloader === null || !identity.offload) {
       return {...partData, text: '[BINARY DATA]'};
     }
     const mimeType = inlineData.mimeType || 'application/octet-stream';
@@ -827,6 +837,7 @@ export class HybridContentParser {
       Buffer.byteLength(safe.text, 'utf8') > INLINE_TEXT_BYTE_LIMIT;
     if (
       this.offloader !== null &&
+      identity.offload &&
       (exceedsInlineBytes || exceedsCodePoints(safe.text, this.maxLength))
     ) {
       try {

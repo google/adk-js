@@ -6,6 +6,7 @@
 
 import {type BigQuery} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
+import {type Storage} from '@google-cloud/storage';
 import {
   BaseAgent,
   BaseLlm,
@@ -200,14 +201,21 @@ function fakeBigQuery(
   return {bigQuery: client as unknown as BigQuery, createTable, query};
 }
 
+function fakeStorage(save: () => Promise<void>): Storage {
+  const bucket = (name: string) => ({name, file: () => ({save})});
+  return {bucket} as unknown as Storage;
+}
+
 function makePlugin(
   config: Partial<BigQueryLoggerConfig> = {},
   {
     createTable,
     writeClient = {} as managedwriter.WriterClient,
+    storage,
   }: {
     createTable?: () => Promise<unknown[]>;
     writeClient?: managedwriter.WriterClient;
+    storage?: Storage;
   } = {},
 ) {
   const fake = fakeBigQuery(createTable);
@@ -216,6 +224,7 @@ function makePlugin(
     datasetId: 'test_dataset',
     bigQuery: fake.bigQuery,
     writeClient,
+    storage,
     config: {createViews: false, ...config},
   });
   return {plugin, ...fake};
@@ -617,6 +626,66 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     expect(JSON.stringify(attributes['session_metadata'])).toContain('nordics');
     expect(JSON.stringify(json(response, 'content'))).toContain('formatted');
     expect(response).not.toHaveProperty('content_parts');
+  });
+
+  it('does not mark rows truncated for content that is not persisted', async () => {
+    const {plugin} = makePlugin({
+      logMultiModalContent: false,
+      payloadColumnDenylist: ['content'],
+      maxContentLength: 1000,
+    });
+    await run({
+      plugin,
+      responses: [textResponse('Hello.')],
+      prompt: 'a'.repeat(2000),
+    });
+    await plugin.shutdown();
+
+    const message = rowsOf('USER_MESSAGE_RECEIVED')[0];
+    expect(message['is_truncated']).toBe(false);
+    expect(message).not.toHaveProperty('content');
+    expect(plugin.getDropStats()).not.toHaveProperty('content_parse_failed');
+  });
+
+  it('stops offloading when logMultiModalContent is turned off at runtime', async () => {
+    const save = vi.fn(() => Promise.resolve());
+    const {plugin} = makePlugin(
+      {gcsBucketName: 'bucket'},
+      {storage: fakeStorage(save)},
+    );
+    await run({plugin, responses: [textResponse('Hello.')]});
+    appended.length = 0;
+    plugin.config.logMultiModalContent = false;
+    const prompt = 'a'.repeat(40 * 1024);
+    await run({plugin, responses: [textResponse('Hello.')], prompt});
+    await plugin.shutdown();
+
+    const message = rowsOf('USER_MESSAGE_RECEIVED')[0];
+    expect(json(message, 'content')).toEqual({text_summary: prompt});
+    expect(message['content_parts']).toEqual([]);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the parts of a row whose upload was running when logMultiModalContent is turned off', async () => {
+    const save = vi.fn(async () => {
+      plugin.config.logMultiModalContent = false;
+    });
+    const {plugin} = makePlugin(
+      {gcsBucketName: 'bucket'},
+      {storage: fakeStorage(save)},
+    );
+    await run({
+      plugin,
+      responses: [textResponse('Hello.')],
+      prompt: 'a'.repeat(40 * 1024),
+    });
+    await plugin.shutdown();
+
+    expect(save).toHaveBeenCalledOnce();
+    expect(rowsOf('USER_MESSAGE_RECEIVED')[0]['content_parts']).toEqual([
+      expect.objectContaining({storage_mode: 'GCS_REFERENCE'}),
+    ]);
+    expect(rowsOf('LLM_REQUEST')[0]['content_parts']).toEqual([]);
   });
 
   it('records a content formatter failure without dropping the row', async () => {
