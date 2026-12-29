@@ -19,7 +19,7 @@ import {
   strictAncestorNodePaths,
 } from '../../src/bigquery_analytics/callback_support.js';
 import {resolveLoggerConfig} from '../../src/bigquery_analytics/config.js';
-import {type HybridContentParser} from '../../src/bigquery_analytics/content_parser.js';
+import {HybridContentParser} from '../../src/bigquery_analytics/content_parser.js';
 import {
   buildEventRow,
   nodeRunIds,
@@ -373,6 +373,24 @@ describe('parseContent', () => {
       access_token: '[REDACTED]',
       size: 10,
     });
+  });
+
+  it('still parses when content is denied but content_parts is persisted', async () => {
+    const parser = new HybridContentParser({
+      offloader: null,
+      traceId: 't',
+      spanId: 's',
+    });
+    const {parts} = await parseContent({
+      eventType: 'USER_MESSAGE_RECEIVED',
+      content: {role: 'user', parts: [{text: 'hello'}]},
+      contentKind: 'content',
+      ids: {traceId: 't', spanId: 's', parentSpanId: null},
+      parser,
+      contentPartsPersisted: true,
+      settings: {...settings(), deniedColumns: new Set(['content'])},
+    });
+    expect(parts).toEqual([expect.objectContaining({text: 'hello'})]);
   });
 
   it('skips parsing when neither payload column is persisted', async () => {
