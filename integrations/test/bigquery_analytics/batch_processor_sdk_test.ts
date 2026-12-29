@@ -72,13 +72,15 @@ afterEach(() => {
 describe('BatchProcessor over the managedwriter SDK', () => {
   it.each([
     GRPC_CODE.DEADLINE_EXCEEDED,
+    GRPC_CODE.RESOURCE_EXHAUSTED,
+    GRPC_CODE.ABORTED,
     GRPC_CODE.INTERNAL,
     GRPC_CODE.UNAVAILABLE,
   ])(
-    'retries an in-band code %i the SDK raises, then writes the batch',
+    'retries an in-band code %i over the SDK, then writes the batch',
     async (code) => {
       const {processor, requests} = sdkProcessor({
-        firstError: {code, message: 'transient deadline'},
+        firstError: {code, message: 'transient error'},
       });
       processor.append(row('e1'));
       await processor.flush();
@@ -110,9 +112,9 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     await processor.shutdown();
   });
 
-  it('drops an in-band ABORTED the SDK raises as non-retryable, like the reference', async () => {
+  it('drops an in-band CANCELLED the SDK raises as non-retryable', async () => {
     const {processor, requests} = sdkProcessor({
-      firstError: {code: GRPC_CODE.ABORTED, message: 'aborted'},
+      firstError: {code: GRPC_CODE.CANCELLED, message: 'cancelled'},
     });
     processor.append(row('e1'));
     await processor.flush();

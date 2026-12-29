@@ -319,16 +319,78 @@ describe('BatchProcessor drop accounting', () => {
     await processor.close();
   });
 
-  it('retries a retryable in-band error and then writes the batch', async () => {
-    const {appender, calls} = fakeAppender((_call, index) =>
-      index === 1 ? inBand(GRPC_CODE.INTERNAL, 'internal') : ok,
+  it.each([
+    GRPC_CODE.DEADLINE_EXCEEDED,
+    GRPC_CODE.RESOURCE_EXHAUSTED,
+    GRPC_CODE.ABORTED,
+    GRPC_CODE.INTERNAL,
+    GRPC_CODE.UNAVAILABLE,
+  ])(
+    'retries a retryable in-band code %i and then writes the batch',
+    async (code) => {
+      const {appender, calls} = fakeAppender((_call, index) =>
+        index === 1 ? inBand(code, 'transient') : ok,
+      );
+      const processor = defaultProcessor(appender, {retryConfig: noDelay(1)});
+      processor.start();
+      processor.append(row('e0'));
+      await processor.flush();
+      expect(calls).toHaveLength(2);
+      expect(processor.droppedEventCount).toBe(0);
+      await processor.close();
+    },
+  );
+
+  it.each([GRPC_CODE.RESOURCE_EXHAUSTED, GRPC_CODE.ABORTED])(
+    'exhausts retries for persistent in-band code %i and counts retry_exhausted',
+    async (code) => {
+      const {appender, calls} = fakeAppender(() => inBand(code, 'transient'));
+      const processor = defaultProcessor(appender, {
+        retryConfig: noDelay(2),
+        batchSize: 2,
+      });
+      processor.start();
+      processor.append(row('e0'));
+      processor.append(row('e1'));
+      await processor.flush();
+      expect(calls).toHaveLength(3);
+      expect(nonZero(processor.getDropStats())).toEqual({retry_exhausted: 2});
+      await processor.close();
+    },
+  );
+
+  it.each([
+    GRPC_CODE.DEADLINE_EXCEEDED,
+    GRPC_CODE.RESOURCE_EXHAUSTED,
+    GRPC_CODE.ABORTED,
+    GRPC_CODE.INTERNAL,
+    GRPC_CODE.UNAVAILABLE,
+  ])(
+    'retries a raised gRPC code %i and then writes the batch',
+    async (code) => {
+      const {appender, calls} = fakeAppender((_call, index) =>
+        index === 1 ? Promise.reject(grpcError(code, 'transient')) : ok,
+      );
+      const processor = defaultProcessor(appender, {retryConfig: noDelay(1)});
+      processor.start();
+      processor.append(row('e0'));
+      await processor.flush();
+      expect(calls).toHaveLength(2);
+      expect(processor.droppedEventCount).toBe(0);
+      await processor.close();
+    },
+  );
+
+  it('drops in-band CANCELLED as non_retryable without retrying', async () => {
+    const {appender, calls} = fakeAppender(() =>
+      inBand(GRPC_CODE.CANCELLED, 'cancelled'),
     );
-    const processor = defaultProcessor(appender, {retryConfig: noDelay(1)});
+    const processor = defaultProcessor(appender, {retryConfig: noDelay(2)});
     processor.start();
     processor.append(row('e0'));
     await processor.flush();
-    expect(calls).toHaveLength(2);
-    expect(processor.droppedEventCount).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(nonZero(processor.getDropStats())).toEqual({non_retryable: 1});
     await processor.close();
   });
 
@@ -946,6 +1008,48 @@ describe('BatchProcessor exactly-once delivery', () => {
     expect(createStream).toHaveBeenCalledOnce();
     expect(calls).toHaveLength(1);
     expect(processor.getDropStats().offset_conflict).toBe(4);
+    await processor.close();
+  });
+
+  it.each([GRPC_CODE.RESOURCE_EXHAUSTED, GRPC_CODE.ABORTED])(
+    'retries in-band code %i at the same offset without desyncing the committed stream',
+    async (code) => {
+      const createStream = vi.fn(() => Promise.resolve(REPLACEMENT));
+      const {appender, calls, finalized} = fakeAppender((_call, index) =>
+        index === 1 ? inBand(code, 'transient') : ok,
+      );
+      const processor = started(
+        committedProcessor(appender, {createStream, maxRetries: 1}),
+      );
+      processor.append(row('e0'));
+      await processor.flush();
+      processor.append(row('e1'));
+      await processor.flush();
+      expect(calls.map((c) => c.offset)).toEqual([0, 0, 1]);
+      expect(createStream).not.toHaveBeenCalled();
+      expect(finalized).toHaveLength(0);
+      expect(nonZero(processor.getDropStats())).toEqual({});
+      await processor.close();
+    },
+  );
+
+  it('poisons and rotates the stream when raised ABORTED exhausts retries', async () => {
+    const createStream = vi.fn(() => Promise.resolve(REPLACEMENT));
+    const {appender, calls} = fakeAppender((_call, index) =>
+      index <= 2
+        ? Promise.reject(grpcError(GRPC_CODE.ABORTED, 'transport aborted'))
+        : ok,
+    );
+    const processor = started(
+      committedProcessor(appender, {createStream, maxRetries: 1}),
+    );
+    processor.append(row('e0'));
+    await processor.flush();
+    processor.append(row('e1'));
+    await processor.flush();
+    expect(calls.map((c) => c.offset)).toEqual([0, 0, 0]);
+    expect(nonZero(processor.getDropStats())).toEqual({retry_exhausted: 1});
+    expect(createStream).toHaveBeenCalledOnce();
     await processor.close();
   });
 
