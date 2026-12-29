@@ -50,9 +50,8 @@ export interface BigQueryLoggerConfig {
   tableId: string;
   clusteringFields: ReadonlyArray<string>;
   /**
-   * Whether `content_parts` is written. When false the column is empty and
-   * nothing is uploaded to GCS: text stays in `content` and binary parts are
-   * not stored.
+   * Whether `content_parts` is written. When false the column is empty, GCS
+   * offloading is off and text stays in `content`, up to `maxContentLength`.
    */
   logMultiModalContent: boolean;
   retryConfig: RetryConfig;
@@ -136,7 +135,11 @@ export function areContentPartsPersisted(
   config: Pick<BigQueryLoggerConfig, 'logMultiModalContent'>,
   deniedColumns: ReadonlySet<string>,
 ): boolean {
-  return config.logMultiModalContent && !deniedColumns.has('content_parts');
+  // Untyped callers can leave the flag null or undefined, which must not reach
+  // the parser: it would fall back to offloading.
+  return (
+    Boolean(config.logMultiModalContent) && !deniedColumns.has('content_parts')
+  );
 }
 
 function definedEntries<T extends object>(

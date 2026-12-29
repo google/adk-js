@@ -647,24 +647,28 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     expect(plugin.getDropStats()).not.toHaveProperty('content_parse_failed');
   });
 
-  it('stops offloading when logMultiModalContent is turned off at runtime', async () => {
-    const save = vi.fn(() => Promise.resolve());
-    const {plugin} = makePlugin(
-      {gcsBucketName: 'bucket'},
-      {storage: fakeStorage(save)},
-    );
-    await run({plugin, responses: [textResponse('Hello.')]});
-    appended.length = 0;
-    plugin.config.logMultiModalContent = false;
-    const prompt = 'a'.repeat(40 * 1024);
-    await run({plugin, responses: [textResponse('Hello.')], prompt});
-    await plugin.shutdown();
+  // Untyped callers can also leave the flag null or undefined.
+  it.each([false, null, undefined])(
+    'stops offloading when logMultiModalContent becomes %s at runtime',
+    async (value) => {
+      const save = vi.fn(() => Promise.resolve());
+      const {plugin} = makePlugin(
+        {gcsBucketName: 'bucket'},
+        {storage: fakeStorage(save)},
+      );
+      await run({plugin, responses: [textResponse('Hello.')]});
+      appended.length = 0;
+      plugin.config.logMultiModalContent = value as boolean;
+      const prompt = 'a'.repeat(40 * 1024);
+      await run({plugin, responses: [textResponse('Hello.')], prompt});
+      await plugin.shutdown();
 
-    const message = rowsOf('USER_MESSAGE_RECEIVED')[0];
-    expect(json(message, 'content')).toEqual({text_summary: prompt});
-    expect(message['content_parts']).toEqual([]);
-    expect(save).not.toHaveBeenCalled();
-  });
+      const message = rowsOf('USER_MESSAGE_RECEIVED')[0];
+      expect(json(message, 'content')).toEqual({text_summary: prompt});
+      expect(message['content_parts']).toEqual([]);
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps the parts of a row whose upload was running when logMultiModalContent is turned off', async () => {
     const save = vi.fn(async () => {
