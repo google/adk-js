@@ -85,4 +85,23 @@ describe('pythonJsonLoads and pythonJsonDumps', () => {
       nested: [1, null, null],
     });
   });
+
+  it('replaces lone UTF-16 surrogates with U+FFFD while preserving valid pairs', () => {
+    // Lone high surrogate at end and before BMP/ASCII
+    expect(pythonJsonDumps('\ud83d')).toBe(String.raw`"\ufffd"`);
+    expect(pythonJsonDumps('a\ud83db')).toBe(String.raw`"a\ufffdb"`);
+    // Lone low surrogate at start, middle, and reversed pair
+    expect(pythonJsonDumps('\ude00')).toBe(String.raw`"\ufffd"`);
+    expect(pythonJsonDumps('\ude00\ud83d')).toBe(String.raw`"\ufffd\ufffd"`);
+    // Lone high surrogate immediately before a valid surrogate pair
+    expect(pythonJsonDumps('\ud83d\ud83d\ude00')).toBe(
+      String.raw`"\ufffd\ud83d\ude00"`,
+    );
+    // Split emoji via UTF-16 .slice() in both object keys and nested values
+    const splitHigh = '😀'.slice(0, 1);
+    const splitLow = '😀'.slice(1, 2);
+    expect(pythonJsonDumps({[splitHigh]: [splitLow, '😀']})).toBe(
+      String.raw`{"\ufffd": ["\ufffd", "\ud83d\ude00"]}`,
+    );
+  });
 });

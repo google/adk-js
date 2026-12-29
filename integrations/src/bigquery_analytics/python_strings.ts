@@ -12,6 +12,34 @@ export interface UrlParts {
   fragment: string;
 }
 
+/**
+ * Replaces unpaired UTF-16 surrogates with U+FFFD while preserving valid
+ * surrogate pairs and all other code units.
+ */
+export function replaceLoneSurrogates(text: string): string {
+  let out = '';
+  let segmentStart = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      out += `${text.slice(segmentStart, index)}\ufffd`;
+      segmentStart = index + 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += `${text.slice(segmentStart, index)}\ufffd`;
+      segmentStart = index + 1;
+    }
+  }
+  if (segmentStart === 0) {
+    return text;
+  }
+  return out + text.slice(segmentStart);
+}
+
 /** Python `len`: a string's length in code points, not UTF-16 units. */
 export function codePointLength(text: string): number {
   let count = 0;
