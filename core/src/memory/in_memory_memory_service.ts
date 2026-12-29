@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {cloneDeep} from 'lodash-es';
+
 import {Event} from '../events/event.js';
 import {Session} from '../sessions/session.js';
 
@@ -41,9 +43,10 @@ export class InMemoryMemoryService implements BaseMemoryService {
     if (!this.sessionEvents[userKey]) {
       this.sessionEvents[userKey] = Object.create(null);
     }
-    this.sessionEvents[userKey][session.id] = session.events.filter(
+    const events = session.events.filter(
       (event) => (event.content?.parts?.length ?? 0) > 0,
     );
+    this.sessionEvents[userKey][session.id] = cloneDeep(events);
   }
 
   async searchMemory(req: SearchMemoryRequest): Promise<SearchMemoryResponse> {
@@ -79,7 +82,7 @@ export class InMemoryMemoryService implements BaseMemoryService {
         }
         if (matchQuery) {
           response.memories.push({
-            content: event.content,
+            content: cloneDeep(event.content),
             author: event.author,
             timestamp: formatTimestamp(event.timestamp),
           });
