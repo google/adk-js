@@ -96,4 +96,24 @@ describe('TruncatingContextCompactor', () => {
     expect(ctx.session.events[1].id).toBe('3');
     expect(ctx.session.events[2].id).toBe('4');
   });
+
+  it('allows an empty tail without removing the prefix or other scopes', () => {
+    const compactor = new TruncatingContextCompactor({
+      threshold: 0,
+      preserveLeadingEvents: 1,
+    });
+    const ctx = createDummyContext([
+      createDummyEvent('leading'),
+      {...createDummyEvent('hidden'), isolationScope: 'other'},
+      createDummyEvent('old'),
+    ]);
+
+    compactor.compact(ctx);
+
+    expect(ctx.session.events.map((event) => event.id)).toEqual([
+      'leading',
+      'hidden',
+    ]);
+    expect(compactor.shouldCompact(ctx)).toBe(false);
+  });
 });

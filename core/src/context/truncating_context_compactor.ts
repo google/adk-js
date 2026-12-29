@@ -6,63 +6,60 @@
 
 import {InvocationContext} from '../agents/invocation_context.js';
 import {BaseContextCompactor} from './base_context_compactor.js';
-import {isEventVisibleInIsolationScope} from './compaction_utils.js';
+import {
+  calculateRetainStartIndex,
+  isEventVisibleInIsolationScope,
+} from './compaction_utils.js';
 
 export interface TruncatingContextCompactorOptions {
-  /** The maximum number of events to retain in the session history. */
+  /** Target tail size. A retained tool response also keeps its matching call. */
   threshold: number;
   /** Keep the first X events in the history, which often act as the initial grounding prompt. */
   preserveLeadingEvents?: number;
 }
 
 /**
- * A simple context compactor that truncates the oldest events to get under
- * the given threshold limit.
+ * Truncates the oldest events without separating retained responses from their calls.
  */
 export class TruncatingContextCompactor implements BaseContextCompactor {
   private readonly threshold: number;
   private readonly preserveLeadingEvents: number;
 
   constructor(options: TruncatingContextCompactorOptions) {
-    this.threshold = options.threshold;
+    this.threshold = Math.ceil(options.threshold);
     this.preserveLeadingEvents = options.preserveLeadingEvents ?? 0;
   }
 
   shouldCompact(invocationContext: InvocationContext): boolean {
-    const visibleEventsLength = invocationContext.session.events.filter(
-      (event) =>
-        isEventVisibleInIsolationScope(event, invocationContext.isolationScope),
-    ).length;
-    return (
-      visibleEventsLength >
-      this.threshold + Math.max(0, this.preserveLeadingEvents)
-    );
+    return this.indicesToRemove(invocationContext).length > 0;
   }
 
   compact(invocationContext: InvocationContext): void {
+    const events = invocationContext.session.events;
+    for (const index of this.indicesToRemove(invocationContext).reverse()) {
+      events.splice(index, 1);
+    }
+  }
+
+  private indicesToRemove(invocationContext: InvocationContext): number[] {
     const events = invocationContext.session.events;
     const visibleIndices = events.flatMap((event, index) =>
       isEventVisibleInIsolationScope(event, invocationContext.isolationScope)
         ? [index]
         : [],
     );
-
-    // We only compact if we exceed the threshold considering the preserved events prefix.
-    const excess =
-      visibleIndices.length -
-      this.threshold -
-      Math.max(0, this.preserveLeadingEvents);
-    if (excess <= 0) {
-      return;
-    }
-
-    const preserveCount = Math.max(0, this.preserveLeadingEvents);
-    const indicesToRemove = visibleIndices.slice(
-      preserveCount,
-      preserveCount + excess,
+    const candidates = visibleIndices.slice(
+      Math.max(0, this.preserveLeadingEvents),
     );
-    for (const index of indicesToRemove.reverse()) {
-      events.splice(index, 1);
-    }
+    if (candidates.length <= this.threshold) return [];
+
+    // With no retained tail there are no responses to protect.
+    if (this.threshold <= 0) return candidates;
+
+    const split = calculateRetainStartIndex(
+      candidates.map((index) => events[index]),
+      this.threshold,
+    );
+    return candidates.slice(0, split);
   }
 }
