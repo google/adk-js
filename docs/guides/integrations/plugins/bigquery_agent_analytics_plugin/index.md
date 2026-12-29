@@ -6,7 +6,7 @@
 
 The plugin records user messages, LLM requests and responses, tool calls, agent lifecycle events, workflow nodes and human-in-the-loop events. It writes them to BigQuery through the Storage Write API.
 
-It is a port of adk-python's `BigQueryAgentAnalyticsPlugin`. It writes the same table schema, schema version, JSON payloads and views, so Python and TypeScript agents can log into one `agent_events` table and share its views. The view SQL is pinned to adk-python at commit `3640e7d0`.
+It is a port of adk-python's `BigQueryAgentAnalyticsPlugin`. It writes the same table schema, schema version, JSON payloads and views, so Python and TypeScript agents can log into one `agent_events` table and share its views. The view SQL is based on adk-python at commit `3640e7d0` with the tool event and metric changes from [`10b71623`](https://github.com/google/adk-python/commit/10b716235500c12bb439fd10e57267da1e7d0dad).
 
 The plugin runs on Node.js only. The `@google-cloud/*` clients load lazily, the first time the plugin needs them.
 
@@ -104,6 +104,14 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 2. **Callbacks**: each plugin callback builds a row with the event type, agent, session, user, invocation, trace and span ids, latency and a JSON payload. Content is sanitized for credentials and truncated or offloaded to Cloud Storage.
 3. **Batching**: rows go to an in-memory queue. One worker writes batches through the Storage Write API and retries transient failures with backoff. Rows that cannot be written are dropped and counted by reason.
 4. **Shutdown**: `shutdown()` and `close()` (which delegates to `shutdown()` and implements `BasePlugin.close()` for `runner.pluginManager.close()`) flush the queue and close the write streams and any clients the plugin created.
+
+## Tool calls in evaluation views
+
+When you enable `createEvalViews` in the default `full` mode, include `TOOL_ERROR` in any event allowlist and remove it from the denylist. The `conversation_only` mode still requires only conversation events.
+
+A failed tool call gets a `function_response` with the logged error message or `Tool execution failed` if the message is missing or empty. Tool rows without a name add no trace event, but an unnamed error still counts toward `tool_error_count`.
+
+Transfers and requests for human input have their own trace events and do not count as tool calls or tool errors. A request for human input breaks a run of identical calls, even if the agent resumes with the same invocation ID.
 
 ## Differences from adk-python
 
