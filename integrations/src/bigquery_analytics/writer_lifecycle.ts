@@ -180,11 +180,17 @@ export class WriterLifecycle {
     if (this.parserState === null) {
       let offloader: GcsOffloader | null = null;
       if (config.gcsBucketName !== null) {
-        if (deniedColumns.has('content_parts')) {
+        // The object reference lives in `content_parts`; uploading when that
+        // column is not persisted would orphan the object and lose the text.
+        const reason = deniedColumns.has('content_parts')
+          ? "payloadColumnDenylist drops 'content_parts', which holds the offloaded object reference"
+          : !config.logMultiModalContent
+            ? "logMultiModalContent is false, so 'content_parts', which holds the offloaded object reference, is not persisted"
+            : null;
+        if (reason !== null) {
           logger.warn(
-            "GCS offload disabled: payloadColumnDenylist drops 'content_parts', which holds the offloaded " +
-              'object reference; large/binary content is kept inline (truncated) instead of being uploaded to ' +
-              `${config.gcsBucketName}.`,
+            `GCS offload disabled: ${reason}; large text is kept inline (truncated) in 'content' and ` +
+              `binary parts are not stored instead of being uploaded to ${config.gcsBucketName}.`,
           );
         } else {
           offloader = new GcsOffloader({

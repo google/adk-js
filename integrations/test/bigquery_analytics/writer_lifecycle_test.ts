@@ -6,6 +6,7 @@
 
 import {type BigQuery, type Query} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
+import {type Storage} from '@google-cloud/storage';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {BatchProcessor} from '../../src/bigquery_analytics/batch_processor.js';
 import {
@@ -86,14 +87,24 @@ function fakeBigQuery(
   };
 }
 
+function fakeStorage() {
+  const save = vi.fn(() => Promise.resolve());
+  const bucket = (name: string) => ({name, file: () => ({save})});
+  return {storage: {bucket} as unknown as Storage, save};
+}
+
 function lifecycle({
   bigQuery,
   config = {},
+  deniedColumns = new Set(),
+  storage = null,
   writeClient = null,
   location,
 }: {
   bigQuery: BigQuery;
   config?: Partial<BigQueryLoggerConfig>;
+  deniedColumns?: ReadonlySet<string>;
+  storage?: Storage | null;
   writeClient?: managedwriter.WriterClient | null;
   location?: string;
 }): WriterLifecycle {
@@ -103,9 +114,9 @@ function lifecycle({
     tableId: 't',
     location,
     config: resolveLoggerConfig({createViews: false, ...config}),
-    deniedColumns: new Set(),
+    deniedColumns,
     bigQuery,
-    storage: null,
+    storage,
     writeClient,
   });
 }
@@ -178,6 +189,56 @@ describe('WriterLifecycle', () => {
     await writer.flush();
     await writer.shutdown({onReleased});
     expect(fake.createTable).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    {
+      name: 'logMultiModalContent is false',
+      config: {logMultiModalContent: false},
+      deniedColumns: new Set<string>(),
+    },
+    {
+      name: 'content_parts is denied',
+      config: {},
+      deniedColumns: new Set(['content_parts']),
+    },
+  ])(
+    'keeps large text inline instead of uploading it when $name',
+    async ({config, deniedColumns}) => {
+      const {storage, save} = fakeStorage();
+      const writer = lifecycle({
+        bigQuery: fakeBigQuery().bigQuery,
+        config: {gcsBucketName: 'bucket', ...config},
+        deniedColumns,
+        storage,
+      });
+      await writer.ensureStarted();
+      const text = 'a'.repeat(40 * 1024);
+      const parsed = await writer.parser?.parse(
+        {role: 'user', parts: [{text}]},
+        {kind: 'content'},
+      );
+      expect(parsed?.payload).toEqual({text_summary: text});
+      expect(save).not.toHaveBeenCalled();
+      await writer.shutdown({onReleased});
+    },
+  );
+
+  it('offloads large text when content_parts is persisted', async () => {
+    const {storage, save} = fakeStorage();
+    const writer = lifecycle({
+      bigQuery: fakeBigQuery().bigQuery,
+      config: {gcsBucketName: 'bucket'},
+      storage,
+    });
+    await writer.ensureStarted();
+    const parsed = await writer.parser?.parse(
+      {role: 'user', parts: [{text: 'a'.repeat(40 * 1024)}]},
+      {kind: 'content'},
+    );
+    expect(parsed?.parts[0]).toMatchObject({storage_mode: 'GCS_REFERENCE'});
+    expect(save).toHaveBeenCalledOnce();
+    await writer.shutdown({onReleased});
   });
 
   it('never restarts after shutdown', async () => {

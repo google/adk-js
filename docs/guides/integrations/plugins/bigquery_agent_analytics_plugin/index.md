@@ -90,7 +90,7 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 | `shutdownTimeout`     | `10`                                 | Seconds `shutdown()` waits for queued rows.                                                   |
 | `flushOnRunEnd`       | `true`                               | Wait, up to `shutdownTimeout`, for a run's rows when the run ends.                            |
 | `maxContentLength`    | `512000`                             | Code points of text kept per field before it is truncated or offloaded. `-1` keeps all of it. |
-| `gcsBucketName`       | `null`                               | Bucket for large text and binary content parts.                                               |
+| `gcsBucketName`       | `null`                               | Bucket for large text and binary parts. Unused if `logMultiModalContent` is `false`.          |
 | `clusteringFields`    | `['event_type', 'agent', 'user_id']` | Clustering of a newly created table.                                                          |
 | `autoSchemaUpgrade`   | `true`                               | Add missing columns to an existing table.                                                     |
 | `createViews`         | `true`                               | Create one view per event type, named with `viewPrefix` (`'v'`).                              |
