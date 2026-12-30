@@ -1420,4 +1420,98 @@ describe('ModelConsultTool', () => {
     expect(handoffText).toContain('12345');
     expect(handoffText).toContain('67890');
   });
+
+  it('propagates invocation cancellation from advisor call and releases budget reservation', async () => {
+    const abortController = new AbortController();
+    const cancelReason = new DOMException('Invocation cancelled', 'AbortError');
+    const llm = new FakeAdvisorLlm({
+      errors: [cancelReason, null],
+      responses: [textResponse('recovered after non-cancelled call')],
+    });
+    const tool = new ModelConsultTool({
+      model: llm,
+      maxUses: 1,
+      sessionMaxUses: 1,
+    });
+    const session = createSession({
+      id: 'session-cancel',
+      appName: 'test-app',
+      userId: 'user-1',
+      state: {},
+      events: [userEvent('go')],
+    });
+    const invCtx = new InvocationContext({
+      sessionService: new InMemorySessionService(),
+      invocationId: 'inv-cancel',
+      agent: new LlmAgent({name: 'executor', model: 'gemini-2.5-flash'}),
+      session,
+      pluginManager: new PluginManager(),
+      abortSignal: abortController.signal,
+    });
+    const cancelledCtx = new Context({
+      invocationContext: invCtx,
+      functionCallId: 'fc-cancel',
+    });
+
+    abortController.abort(cancelReason);
+
+    await expect(
+      runConsult(tool, cancelledCtx, {question: 'What next?'}),
+    ).rejects.toBe(cancelReason);
+
+    // Budget reservation must have been released so a new non-cancelled run
+    // in the same session still has full budget.
+    const nextCtx = makeToolContext([userEvent('retry')], {
+      session,
+      invocationId: 'inv-next',
+      functionCallId: 'fc-next',
+    });
+    const nextRes = await runConsult(tool, nextCtx, {question: 'Proceed?'});
+    expect(nextRes.status).toBe('ok');
+    expect(
+      (nextRes.consults as Record<string, unknown>).used_this_session,
+    ).toBe(1);
+  });
+
+  it('propagates invocation cancellation from agent instruction and tool callbacks', async () => {
+    const abortController = new AbortController();
+    const cancelReason = new DOMException(
+      'Cancelled during prep',
+      'AbortError',
+    );
+    const llm = new FakeAdvisorLlm();
+    const tool = new ModelConsultTool({model: llm});
+    const session = createSession({
+      id: 'session-prep-cancel',
+      appName: 'test-app',
+      userId: 'user-1',
+      state: {},
+      events: [userEvent('go')],
+    });
+    const agent = new LlmAgent({
+      name: 'executor',
+      model: 'gemini-2.5-flash',
+      instruction: async () => {
+        abortController.abort(cancelReason);
+        throw cancelReason;
+      },
+    });
+    const invCtx = new InvocationContext({
+      sessionService: new InMemorySessionService(),
+      invocationId: 'inv-prep-cancel',
+      agent,
+      session,
+      pluginManager: new PluginManager(),
+      abortSignal: abortController.signal,
+    });
+    const ctx = new Context({
+      invocationContext: invCtx,
+      functionCallId: 'fc-prep-cancel',
+    });
+
+    await expect(
+      runConsult(tool, ctx, {question: 'Should we stop?'}),
+    ).rejects.toBe(cancelReason);
+    expect(llm.requests).toHaveLength(0);
+  });
 });

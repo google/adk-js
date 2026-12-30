@@ -25,6 +25,7 @@ import {BaseLlm, isBaseLlm} from '../../models/base_llm.js';
 import {LlmRequest} from '../../models/llm_request.js';
 import {LlmResponse} from '../../models/llm_response.js';
 import {LLMRegistry} from '../../models/registry.js';
+import {isInvocationCancellation} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
 import {ADVISOR_SYSTEM_INSTRUCTION, DEFAULT_ADVISOR_MODEL} from './prompts.js';
 
@@ -522,6 +523,9 @@ export async function callAdvisor(
     modelVersion = attemptResult.modelVersion;
     hitMaxTokens = attemptResult.hitMaxTokens;
   } catch (exc) {
+    if (isInvocationCancellation(exc, options.abortSignal)) {
+      throw exc;
+    }
     if (exc instanceof AdvisorTimeoutError) {
       throw new AdvisorError(
         `Advisor model '${llm.model}' timed out after ${timeoutSeconds}s.`,
@@ -552,6 +556,9 @@ export async function callAdvisor(
         hitMaxTokens = fallbackResult.hitMaxTokens;
         effectiveThinking = undefined;
       } catch (retryExc) {
+        if (isInvocationCancellation(retryExc, options.abortSignal)) {
+          throw retryExc;
+        }
         if (retryExc instanceof AdvisorTimeoutError) {
           throw new AdvisorError(
             `Advisor model '${llm.model}' timed out after ${timeoutSeconds}s.`,
