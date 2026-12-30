@@ -186,13 +186,13 @@ function buildResponseSchema(questions: Record<string, Question>): Schema {
 function toUserContent(input: ClassifierInput): Content {
   const validated = validateClassifierInput(input);
   if (isClassifierContentInput(validated)) {
-    const parts = validated.parts ?? [];
+    const parts = (validated.parts ?? []).filter((part) => !part.thought);
     if (parts.length === 0) {
       throw new Error('Content input has no parts.');
     }
     return {
       role: 'user',
-      parts: [...parts],
+      parts,
     };
   }
   return {

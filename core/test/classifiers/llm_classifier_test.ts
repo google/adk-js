@@ -288,6 +288,33 @@ describe('LlmClassifier', () => {
     expect(llm.requests[2].contents[0].parts).toEqual([functionResponsePart]);
   });
 
+  it('omits thought parts from input and preserves visible modalities', async () => {
+    const {classifier, llm} = buildClassifier({risky: {probability: 0.5}});
+    const image = {inlineData: {data: 'cG5n', mimeType: 'image/png'}};
+    const text = {text: 'visible', thoughtSignature: 'c2ln'};
+    const thought = {text: 'internal note', thought: true};
+    const input = {role: 'model', parts: [text, thought, image]};
+
+    await classifier.classify({input, questions: {risky: createBinary()}});
+
+    expect(llm.requests[0].contents[0]).toEqual({
+      role: 'user',
+      parts: [text, image],
+    });
+    expect(input.parts).toEqual([text, thought, image]);
+  });
+
+  it('rejects input with only thought parts before calling the model', async () => {
+    const {classifier, llm} = buildClassifier({risky: {probability: 0.5}});
+    await expect(
+      classifier.classify({
+        input: {role: 'model', parts: [{text: 'internal note', thought: true}]},
+        questions: {risky: createBinary()},
+      }),
+    ).rejects.toThrow('Content input has no parts.');
+    expect(llm.requests).toHaveLength(0);
+  });
+
   it('clones generateContentConfig (including httpOptions.fetch and abortSignal) without mutating the caller config', async () => {
     const llm = new FakeLlm({reply: {risky: {probability: 0.5}}});
     const customFetch: typeof fetch = async () => new Response('{}');
