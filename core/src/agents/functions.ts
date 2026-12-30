@@ -257,37 +257,42 @@ function buildFunctionResponse({
   tool,
   id,
   response,
+  isLive = false,
 }: {
   tool: BaseTool;
   id: string | undefined;
   response: Record<string, unknown> | undefined;
+  isLive?: boolean;
 }): FunctionResponse {
+  let functionResponse: FunctionResponse = {id, name: tool.name, response};
   const image = isComputerUseTool(tool) ? response?.['image'] : undefined;
-  if (typeof image !== 'object' || image === null || !('data' in image)) {
-    return {id, name: tool.name, response};
+  if (typeof image === 'object' && image !== null && 'data' in image) {
+    const data = image.data;
+    const mimeType =
+      'mimeType' in image && typeof image.mimeType === 'string'
+        ? image.mimeType
+        : 'mimetype' in image && typeof image.mimetype === 'string'
+          ? image.mimetype
+          : undefined;
+    if (
+      typeof data === 'string' &&
+      mimeType !== undefined &&
+      BASE64.test(data)
+    ) {
+      const rest = {...response};
+      delete rest['image'];
+      functionResponse = {
+        id,
+        name: tool.name,
+        response: rest,
+        parts: [{inlineData: {data, mimeType}}],
+      };
+    }
   }
-  const data = image.data;
-  const mimeType =
-    'mimeType' in image && typeof image.mimeType === 'string'
-      ? image.mimeType
-      : 'mimetype' in image && typeof image.mimetype === 'string'
-        ? image.mimetype
-        : undefined;
-  if (
-    typeof data !== 'string' ||
-    mimeType === undefined ||
-    !BASE64.test(data)
-  ) {
-    return {id, name: tool.name, response};
+  if (isLive && tool.responseScheduling !== undefined) {
+    functionResponse.scheduling = tool.responseScheduling;
   }
-  const rest = {...response};
-  delete rest['image'];
-  return {
-    id,
-    name: tool.name,
-    response: rest,
-    parts: [{inlineData: {data, mimeType}}],
-  };
+  return functionResponse;
 }
 
 function buildResponseEvent(
@@ -828,6 +833,7 @@ async function executeSingleFunctionCall({
         tool,
         id: toolContext.functionCallId,
         response: functionResponse,
+        isLive,
       }),
     }),
     actions: toolContext.actions,

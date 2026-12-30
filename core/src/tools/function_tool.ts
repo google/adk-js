@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FunctionDeclaration, Schema, Type} from '@google/genai';
+import {
+  Behavior,
+  FunctionDeclaration,
+  FunctionResponseScheduling,
+  Schema,
+  Type,
+} from '@google/genai';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
@@ -124,6 +130,24 @@ export type ToolOptions<TParameters extends ToolInputParameters> = {
    * `FunctionTool(require_confirmation=...)`.
    */
   requireConfirmation?: RequireConfirmation<TParameters>;
+  /**
+   * Optional Live API execution behavior (`BLOCKING` or `NON_BLOCKING`)
+   * applied to this tool's `FunctionDeclaration` in live mode
+   * (`BidiGenerateContent`). Ignored in non-live requests. Note:
+   * `NON_BLOCKING` only tells the model not to wait for the response; ADK
+   * still awaits tool execution in the live receive loop, so a slow tool
+   * delays processing of subsequent model messages.
+   */
+  behavior?: Behavior;
+  /**
+   * Optional Live API scheduling policy for this tool's function responses
+   * (`SILENT`, `WHEN_IDLE`, or `INTERRUPT`). Applied to `FunctionResponse` in
+   * live mode; when `behavior` is omitted, live preprocessing marks the
+   * declaration `NON_BLOCKING`. Note: for async-generator streaming tools,
+   * this applies only to the initial pending response; subsequent streamed
+   * outputs are sent as plain user text.
+   */
+  responseScheduling?: FunctionResponseScheduling;
 };
 
 /**
@@ -254,6 +278,8 @@ export class FunctionTool<
       description: options.description,
       isLongRunning: options.isLongRunning,
       customMetadata: options.customMetadata,
+      behavior: options.behavior,
+      responseScheduling: options.responseScheduling,
     });
     this.execute = options.execute;
     this.parameters = options.parameters;

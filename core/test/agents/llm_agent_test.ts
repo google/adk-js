@@ -80,9 +80,11 @@ import {
   type SingleOnToolErrorCallback,
 } from '@google/adk';
 import {
+  Behavior,
   Content,
   ContentUnion,
   FinishReason,
+  FunctionResponseScheduling,
   Modality,
   Part,
   Schema,
@@ -12031,5 +12033,281 @@ describe('LlmAgent onModelErrorCallback', () => {
       }).catch((e: unknown) => e),
     ).toBe(postVal);
     expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('LlmAgent live tool behavior and responseScheduling', () => {
+  it('applies declaration behavior in live mode, respects explicit BLOCKING over responseScheduling, and sends scheduling on FunctionResponse', async () => {
+    const endCallTool = new FunctionTool({
+      name: 'end_call',
+      description: 'Ends the call.',
+      execute: () => ({ended: true}),
+      behavior: Behavior.NON_BLOCKING,
+      responseScheduling: FunctionResponseScheduling.SILENT,
+    });
+    const lookupTool = new FunctionTool({
+      name: 'lookup_order',
+      description: 'Looks up an order.',
+      execute: () => ({status: 'shipped'}),
+      behavior: Behavior.BLOCKING,
+    });
+    const explicitBlockingWithSchedTool = new FunctionTool({
+      name: 'strict_blocking',
+      description: 'Explicitly blocking even though responseScheduling is set.',
+      execute: () => ({strict: true}),
+      behavior: Behavior.BLOCKING,
+      responseScheduling: FunctionResponseScheduling.SILENT,
+    });
+    const alertTool = new FunctionTool({
+      name: 'send_alert',
+      description: 'Sends an alert.',
+      execute: () => ({sent: true}),
+      responseScheduling: FunctionResponseScheduling.INTERRUPT,
+    });
+    const cachedDecl = {
+      name: 'cached_scheduled',
+      description: 'Uses a cached declaration object.',
+      parameters: {type: Type.OBJECT, properties: {}},
+    };
+    class CachedDeclTool extends BaseTool {
+      constructor() {
+        super({
+          name: 'cached_scheduled',
+          description: 'Uses a cached declaration object.',
+          responseScheduling: FunctionResponseScheduling.WHEN_IDLE,
+        });
+      }
+      override _getDeclaration() {
+        return cachedDecl;
+      }
+      override async runAsync() {
+        return {ok: true};
+      }
+    }
+    const cachedTool = new CachedDeclTool();
+    class ExplicitDeclBehaviorTool extends BaseTool {
+      constructor() {
+        super({
+          name: 'decl_behavior_tool',
+          description: 'Sets behavior directly on its declaration.',
+          behavior: Behavior.NON_BLOCKING,
+        });
+      }
+      override _getDeclaration() {
+        return {
+          name: 'decl_behavior_tool',
+          description: 'Sets behavior directly on its declaration.',
+          parameters: {type: Type.OBJECT, properties: {}},
+          behavior: Behavior.BLOCKING,
+        };
+      }
+      override async runAsync() {
+        return {ok: true};
+      }
+    }
+    const declBehaviorTool = new ExplicitDeclBehaviorTool();
+
+    let capturedRequest: LlmRequest | undefined;
+    const sentContents: Content[] = [];
+    const liveQueue = new LiveRequestQueue();
+
+    class ScriptedLiveLlm extends BaseLlm {
+      constructor() {
+        super({model: 'scripted-live'});
+      }
+      override async *generateContentAsync(): AsyncGenerator<
+        LlmResponse,
+        void
+      > {
+        yield {content: {role: 'model', parts: [{text: 'unused'}]}};
+      }
+      override async connect(
+        llmRequest: LlmRequest,
+      ): Promise<BaseLlmConnection> {
+        capturedRequest = llmRequest;
+        const responseQueue = new AsyncQueue<LlmResponse>();
+        responseQueue.push({
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {id: 'fc-end', name: 'end_call', args: {}}},
+              {
+                functionCall: {
+                  id: 'fc-lookup',
+                  name: 'lookup_order',
+                  args: {},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-alert',
+                  name: 'send_alert',
+                  args: {},
+                },
+              },
+            ],
+          },
+          turnComplete: true,
+        });
+        return {
+          sendHistory: async () => {},
+          sendContent: async (content: Content) => {
+            sentContents.push(content);
+            responseQueue.close();
+            liveQueue.close();
+          },
+          sendRealtime: async () => {},
+          receive: async function* (): AsyncGenerator<LlmResponse, void, void> {
+            yield* responseQueue;
+          },
+          close: async () => {
+            responseQueue.close();
+          },
+        };
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'live_tool_agent',
+      model: new ScriptedLiveLlm(),
+      tools: [
+        endCallTool,
+        lookupTool,
+        explicitBlockingWithSchedTool,
+        alertTool,
+        cachedTool,
+        declBehaviorTool,
+      ],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'live_app',
+      userId: 'user-1',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-live-sched',
+      agent,
+      session,
+      sessionService,
+      liveRequestQueue: liveQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runLive(invocationContext)) {
+      events.push(event);
+    }
+
+    const decls = (
+      capturedRequest?.config?.tools?.[0] as {
+        functionDeclarations?: Array<{name?: string; behavior?: Behavior}>;
+      }
+    )?.functionDeclarations;
+    expect(decls).toBeDefined();
+    const byName = Object.fromEntries(decls!.map((d) => [d.name, d]));
+    expect(byName['end_call']?.behavior).toBe(Behavior.NON_BLOCKING);
+    expect(byName['lookup_order']?.behavior).toBe(Behavior.BLOCKING);
+    expect(byName['strict_blocking']?.behavior).toBe(Behavior.BLOCKING);
+    expect(byName['send_alert']?.behavior).toBe(Behavior.NON_BLOCKING);
+    expect(byName['cached_scheduled']?.behavior).toBe(Behavior.NON_BLOCKING);
+    expect(byName['decl_behavior_tool']?.behavior).toBe(Behavior.BLOCKING);
+
+    // Applying live behavior must not mutate tool declarations or cached objects.
+    expect('behavior' in alertTool._getDeclaration()).toBe(false);
+    expect('behavior' in cachedDecl).toBe(false);
+
+    // Verify FunctionResponse scheduling reached both the yielded event and connection.sendContent.
+    const fnRespEvent = events.find((e) => getFunctionResponses(e).length > 0);
+    expect(fnRespEvent).toBeDefined();
+    const responses = getFunctionResponses(fnRespEvent!);
+    expect(responses).toHaveLength(3);
+    expect(responses[0]).toEqual({
+      id: 'fc-end',
+      name: 'end_call',
+      response: {ended: true},
+      scheduling: FunctionResponseScheduling.SILENT,
+    });
+    expect(responses[1]).toEqual({
+      id: 'fc-lookup',
+      name: 'lookup_order',
+      response: {status: 'shipped'},
+    });
+    expect('scheduling' in responses[1]).toBe(false);
+    expect(responses[2]).toEqual({
+      id: 'fc-alert',
+      name: 'send_alert',
+      response: {sent: true},
+      scheduling: FunctionResponseScheduling.INTERRUPT,
+    });
+
+    expect(sentContents).toHaveLength(1);
+    const sentResponses = sentContents[0].parts
+      ?.map((p) => p.functionResponse)
+      .filter((fr) => fr !== undefined);
+    expect(sentResponses).toEqual(responses);
+  });
+
+  it('does not attach live-only behavior to declarations in non-live runAsync requests', async () => {
+    const endCallTool = new FunctionTool({
+      name: 'end_call',
+      description: 'Ends the call.',
+      execute: () => ({ended: true}),
+      behavior: Behavior.NON_BLOCKING,
+      responseScheduling: FunctionResponseScheduling.SILENT,
+    });
+    const lookupTool = new FunctionTool({
+      name: 'lookup_order',
+      description: 'Looks up an order.',
+      execute: () => ({status: 'shipped'}),
+      behavior: Behavior.BLOCKING,
+    });
+
+    let capturedRequest: LlmRequest | undefined;
+    class CapturingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'capturing-non-live'});
+      }
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        capturedRequest = llmRequest;
+        yield {
+          content: {role: 'model', parts: [{text: 'done'}]},
+          turnComplete: true,
+        };
+      }
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('not used');
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'non_live_tool_agent',
+      model: new CapturingLlm(),
+      tools: [endCallTool, lookupTool],
+    });
+    const runner = new InMemoryRunner({agent, appName: 'non_live_app'});
+    const session = await runner.sessionService.createSession({
+      appName: 'non_live_app',
+      userId: 'user-1',
+    });
+
+    for await (const _event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume stream
+    }
+
+    const decls = (
+      capturedRequest?.config?.tools?.[0] as {
+        functionDeclarations?: Array<{name?: string; behavior?: Behavior}>;
+      }
+    )?.functionDeclarations;
+    expect(decls).toHaveLength(2);
+    for (const decl of decls!) {
+      expect('behavior' in decl).toBe(false);
+    }
   });
 });
