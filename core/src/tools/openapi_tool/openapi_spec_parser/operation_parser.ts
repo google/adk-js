@@ -45,6 +45,30 @@ function isSchemaObject(
   return isObject(value) && !isReferenceObject(value);
 }
 
+const RESERVED_HEADER_PARAMETERS = new Set([
+  'accept',
+  'content-type',
+  'authorization',
+]);
+
+/**
+ * Whether a parameter is a header whose definition OpenAPI says to ignore.
+ *
+ * The Parameter Object says a header parameter named `Accept`, `Content-Type`
+ * or `Authorization` "SHALL be ignored": the request body's media type sets
+ * `Content-Type` and a security scheme sets `Authorization`. Header names are
+ * case insensitive. Kept as an argument, such a parameter asks the model for
+ * a credential or a media type, and a model-supplied `Content-Type` replaces
+ * the multipart boundary that `fetch` writes for a form body.
+ */
+function isReservedHeaderParameter(location: string, name: unknown): boolean {
+  return (
+    location === 'header' &&
+    typeof name === 'string' &&
+    RESERVED_HEADER_PARAMETERS.has(name.toLowerCase())
+  );
+}
+
 /**
  * Returns the scheme name a security list requires, or `''` if it requires none.
  *
@@ -166,6 +190,9 @@ export class OperationParser {
         const originalName = param.name;
         const description = param.description || '';
         const location = param.in || '';
+        if (isReservedHeaderParameter(location, originalName)) {
+          continue;
+        }
         const schema = (param.schema as OpenAPIV3.SchemaObject) || {};
 
         this.params.push({

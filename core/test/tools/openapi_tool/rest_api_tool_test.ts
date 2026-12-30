@@ -3192,3 +3192,63 @@ describe('RestApiTool required parameter defaults', () => {
     );
   });
 });
+
+describe('RestApiTool reserved header parameters', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('does not let a Content-Type parameter replace the multipart boundary', async () => {
+    const tool = new RestApiTool(
+      'uploadNote',
+      'Uploads a note.',
+      {baseUrl: 'https://example.com', path: '/notes', method: 'POST'},
+      {
+        parameters: [
+          {
+            name: 'Content-Type',
+            in: 'header',
+            required: true,
+            schema: {type: 'string'},
+          },
+          {name: 'Authorization', in: 'header', schema: {type: 'string'}},
+        ],
+        requestBody: {
+          content: {
+            'multipart/form-data': {
+              schema: {type: 'object', properties: {note: {type: 'string'}}},
+            },
+          },
+        },
+        responses: {},
+      },
+    );
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response('{}'));
+
+    await tool.runAsync({
+      args: {
+        content_type: 'multipart/form-data',
+        authorization: 'Bearer from-the-model',
+        note: 'hello',
+      },
+      toolContext: createParityToolContext(),
+    });
+
+    const init = fetchSpy.mock.calls[0][1] ?? {};
+    const headerNames = Object.keys(init.headers as Record<string, string>).map(
+      (name) => name.toLowerCase(),
+    );
+    expect(init.body).toBeInstanceOf(FormData);
+    expect(headerNames).not.toContain('content-type');
+    expect(headerNames).not.toContain('authorization');
+    expect(
+      new Request('https://example.com/notes', {
+        method: 'POST',
+        headers: init.headers,
+        body: init.body,
+      }).headers.get('content-type'),
+    ).toMatch(/^multipart\/form-data; boundary=/);
+  });
+});
