@@ -15,6 +15,7 @@ import {LlmRequest} from '../../models/llm_request.js';
 import {
   getCompactionEndTimestamp,
   getCompactionStartTimestamp,
+  isCompleteSummaryFinishReason,
   isEventCompaction,
 } from '../compaction_utils.js';
 import {BaseSummarizer} from './base_summarizer.js';
@@ -72,7 +73,8 @@ export class LlmSummarizer implements BaseSummarizer {
    *
    * @param events - The events to summarize. Must be non-empty.
    * @returns A promise resolving to the compacted representation.
-   * @throws {Error} If `events` is empty or the LLM returns no content.
+   * @throws {Error} If `events` is empty, or the LLM returns no summary text or
+   *   an incomplete summary (for example one cut off at `MAX_TOKENS`).
    */
   async summarize(events: Event[]): Promise<CompactedEvent> {
     if (events.length === 0) {
@@ -107,13 +109,18 @@ export class LlmSummarizer implements BaseSummarizer {
       request,
       false,
     )) {
+      if (!isCompleteSummaryFinishReason(response.finishReason)) {
+        throw new Error(
+          `LLM returned an incomplete summary (finish reason: ${response.finishReason}).`,
+        );
+      }
       for (const part of response.content?.parts ?? []) {
         if (part.text && !part.thought) {
           compactedContent += part.text;
         }
       }
     }
-    if (!compactedContent) {
+    if (!compactedContent.trim()) {
       throw new Error('LLM failed to return a valid summary.');
     }
 

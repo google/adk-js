@@ -14,6 +14,7 @@ import {
   createEvent,
   createEventActions,
 } from '@google/adk';
+import {FinishReason} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {createCompactedEvent} from '../../../src/events/compacted_event.js';
 
@@ -137,6 +138,70 @@ describe('LlmSummarizer', () => {
     await expect(summarizer.summarize(events)).rejects.toThrow(
       'LLM failed to return a valid summary.',
     );
+  });
+
+  it.each([FinishReason.MAX_TOKENS, FinishReason.SAFETY, FinishReason.OTHER])(
+    'rejects a summary that ended with %s',
+    async (finishReason) => {
+      const summarizer = new LlmSummarizer({
+        llm: new MockLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [{text: 'The delivery address is'}],
+            },
+            finishReason,
+          },
+        ]),
+      });
+
+      await expect(
+        summarizer.summarize([createEvent({author: 'user', timestamp: 1000})]),
+      ).rejects.toThrow(
+        `LLM returned an incomplete summary (finish reason: ${finishReason}).`,
+      );
+    },
+  );
+
+  it('rejects a summary when a later response without content is cut off', async () => {
+    const summarizer = new LlmSummarizer({
+      llm: new MockLlm([
+        {content: {role: 'model', parts: [{text: 'The delivery address is'}]}},
+        {finishReason: FinishReason.MAX_TOKENS},
+      ]),
+    });
+
+    await expect(
+      summarizer.summarize([createEvent({author: 'user', timestamp: 1000})]),
+    ).rejects.toThrow('LLM returned an incomplete summary');
+  });
+
+  it.each([
+    undefined,
+    FinishReason.STOP,
+    FinishReason.FINISH_REASON_UNSPECIFIED,
+  ])('keeps a summary that ended with %s', async (finishReason) => {
+    const summarizer = new LlmSummarizer({
+      llm: new MockLlm([
+        {content: {role: 'model', parts: [{text: 'Summary'}]}, finishReason},
+      ]),
+    });
+
+    const compactedEvent = await summarizer.summarize([
+      createEvent({author: 'user', timestamp: 1000}),
+    ]);
+
+    expect(compactedEvent.compactedContent).toBe('Summary');
+  });
+
+  it('rejects a summary with only whitespace', async () => {
+    const summarizer = new LlmSummarizer({
+      llm: new MockLlm([{content: {role: 'model', parts: [{text: ' \n'}]}}]),
+    });
+
+    await expect(
+      summarizer.summarize([createEvent({author: 'user', timestamp: 1000})]),
+    ).rejects.toThrow('LLM failed to return a valid summary.');
   });
 
   it('should throw an error when called with empty events list', async () => {

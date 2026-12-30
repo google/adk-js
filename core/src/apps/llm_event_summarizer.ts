@@ -10,6 +10,7 @@ import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../agents/framework_functio
 import {
   getCompactionEndTimestamp,
   getCompactionStartTimestamp,
+  isCompleteSummaryFinishReason,
   isEventCompaction,
 } from '../context/compaction_utils.js';
 import {
@@ -23,6 +24,7 @@ import {type BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import type {LlmRequest} from '../models/llm_request.js';
 import type {LlmResponse} from '../models/llm_response.js';
 import {Aclosing} from '../utils/context_utils.js';
+import {logger} from '../utils/logger.js';
 import {BaseEventsSummarizer} from './base_events_summarizer.js';
 
 const DEFAULT_PROMPT_TEMPLATE =
@@ -262,7 +264,8 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
    * @param events Events to summarize.
    * @param abortSignal Optional signal to cancel the model call.
    * @returns The compacted summary event, or `undefined` when `events` is
-   *   empty, aborted, or the model returns no summary text.
+   *   empty, aborted, or the model returns an incomplete summary (for example
+   *   one cut off at `MAX_TOKENS`) or no summary text.
    */
   override async maybeSummarizeEvents(
     events: readonly Event[],
@@ -287,6 +290,7 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
 
     let summaryContent: Content | undefined;
     let usageMetadata: LlmResponse['usageMetadata'];
+    let finishReason: LlmResponse['finishReason'];
     for await (const llmResponse of new Aclosing(
       this.llm.generateContentAsync(llmRequest, false, abortSignal),
     )) {
@@ -296,11 +300,19 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       if (llmResponse.content) {
         summaryContent = llmResponse.content;
         usageMetadata = llmResponse.usageMetadata;
+        finishReason = llmResponse.finishReason;
         break;
       }
     }
 
     if (summaryContent === undefined || abortSignal?.aborted) {
+      return undefined;
+    }
+
+    if (!isCompleteSummaryFinishReason(finishReason)) {
+      logger.warn(
+        `Discarding a summary that ended with finish reason ${finishReason}; keeping the uncompacted history.`,
+      );
       return undefined;
     }
 
@@ -311,7 +323,10 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       .filter((part) => !part.thought && Boolean(part.text))
       .map((part) => part.text ?? '')
       .join('');
-    if (compactedContent.length === 0) {
+    if (compactedContent.trim().length === 0) {
+      logger.warn(
+        'Discarding a summary without text; keeping the uncompacted history.',
+      );
       return undefined;
     }
 

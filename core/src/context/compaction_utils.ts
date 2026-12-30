@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Content, Part} from '@google/genai';
+import {type Content, FinishReason, type Part} from '@google/genai';
 
 import {isCompactedEvent} from '../events/compacted_event.js';
 import {
@@ -17,6 +17,24 @@ import {isLiveArtifactPart} from '../utils/content_utils.js';
 
 const LEGACY_COMPACTION_MODE_METADATA_KEY = 'adkCompactionMode';
 const LEGACY_RANGE_COMPACTION_MODE = 'range';
+
+/**
+ * Returns whether a model response that ended with `finishReason` can hold a
+ * complete summary. Any other reason, such as `MAX_TOKENS` or `SAFETY`, means
+ * the text may be cut off, so it must not replace the events it summarizes.
+ *
+ * @param finishReason The finish reason of the summarizer's model response.
+ * @returns True for `STOP` or when the model reported no reason.
+ */
+export function isCompleteSummaryFinishReason(
+  finishReason: FinishReason | undefined,
+): boolean {
+  return (
+    finishReason === undefined ||
+    finishReason === FinishReason.STOP ||
+    finishReason === FinishReason.FINISH_REASON_UNSPECIFIED
+  );
+}
 
 function isValidCompactedContent(value: unknown): value is Content {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
