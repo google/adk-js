@@ -190,6 +190,7 @@ export class WebMCPTool extends BaseTool {
     // parse failure means the tool never ran, so the retry cannot double-apply
     // a side effect.
     let firstResult: unknown;
+    let firstThrew = false;
     try {
       firstResult = await invoke('object');
       if (!isArgParseFailure(firstResult)) {
@@ -199,11 +200,22 @@ export class WebMCPTool extends BaseTool {
     } catch (err) {
       if (!isArgParseFailure(err)) throw err;
       firstResult = err;
+      firstThrew = true;
     }
 
-    const retried = await invoke('json-string');
+    let retried: unknown;
+    try {
+      retried = await invoke('json-string');
+    } catch (err) {
+      if (isArgParseFailure(err)) {
+        if (firstThrew) throw firstResult;
+        return firstResult;
+      }
+      throw err;
+    }
     if (isArgParseFailure(retried)) {
       // Neither encoding worked; surface the original complaint.
+      if (firstThrew) throw firstResult;
       return firstResult;
     }
     argEncodingByContext.set(modelContext, 'json-string');
