@@ -585,11 +585,13 @@ function toolUsesEqual(
 }
 
 function computeRouge1FMeasure(target: string, prediction: string): number {
-  const targetTokens = target.toLowerCase().match(/[a-z0-9]+/g) ?? [];
-  const predictionTokens = prediction.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const words = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
+  const targetTokens = target.toLowerCase().normalize().match(words) ?? [];
+  const predictionTokens =
+    prediction.toLowerCase().normalize().match(words) ?? [];
 
   if (targetTokens.length === 0 && predictionTokens.length === 0) {
-    return 1.0;
+    return target.trim().normalize() === prediction.trim().normalize() ? 1 : 0;
   }
   if (targetTokens.length === 0 || predictionTokens.length === 0) {
     return 0.0;
