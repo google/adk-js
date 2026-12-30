@@ -661,28 +661,32 @@ export function prepareRequestBody(
     // Process only the first mime type
     const mimeType = Object.keys(content)[0];
     if (mimeType && finalData !== undefined) {
-      if (mimeType === 'application/json' || mimeType.endsWith('+json')) {
+      // Media types are case-insensitive and may carry parameters, such as
+      // `application/json; charset=utf-8`. Pick the encoding from the bare
+      // type and keep the declared value for the Content-Type header.
+      const baseType = mimeType.split(';')[0].trim().toLowerCase();
+      if (baseType === 'application/json' || baseType.endsWith('+json')) {
         setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return typeof finalData === 'string'
           ? finalData
           : JSON.stringify(finalData);
-      } else if (mimeType === 'application/x-www-form-urlencoded') {
+      } else if (baseType === 'application/x-www-form-urlencoded') {
         if (isFormFields(finalData)) {
           const formParams = new URLSearchParams();
           appendFormFields(formParams, finalData);
           return formParams;
         }
         return new URLSearchParams(finalData as Record<string, string>);
-      } else if (mimeType === 'multipart/form-data') {
+      } else if (baseType === 'multipart/form-data') {
         const formData = new FormData();
         if (typeof finalData === 'object' && finalData !== null) {
           appendFormFields(formData, finalData as Record<string, unknown>);
         }
         return formData;
-      } else if (mimeType === 'application/octet-stream') {
+      } else if (baseType === 'application/octet-stream') {
         setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return isRawBody(finalData) ? finalData : String(finalData);
-      } else if (mimeType === 'text/plain') {
+      } else if (baseType === 'text/plain') {
         setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return String(finalData);
       }
