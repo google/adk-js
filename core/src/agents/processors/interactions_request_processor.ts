@@ -8,6 +8,7 @@ import {Event} from '../../events/event.js';
 import {RESTORED_EVENT_KEY} from '../../events/internal_metadata.js';
 import {isBaseLlm} from '../../models/base_llm.js';
 import {isGemini} from '../../models/google_llm.js';
+import {canContinueInteraction} from '../../models/interaction_outcome.js';
 import {LlmRequest} from '../../models/llm_request.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
@@ -31,7 +32,7 @@ function findPreviousInteractionId({
       return undefined;
     }
     if (event.interactionId) {
-      return event.interactionId;
+      return canContinueInteraction(event) ? event.interactionId : undefined;
     }
   }
   return undefined;
