@@ -17,6 +17,7 @@ import {
 } from '@google/adk';
 import type {FunctionDeclaration} from '@google/genai';
 
+import {normalizeSchemaForGemini} from '../utils/gemini_schema_compat.js';
 import {cloneSchemaRecord} from '../utils/schema_clone.js';
 
 /**
@@ -479,6 +480,14 @@ export class LangchainTool extends FunctionTool<ToolInputParameters> {
    * Builds the `FunctionDeclaration` for the wrapped LangChain tool.
    */
   override _getDeclaration(): FunctionDeclaration {
+    const declaration = this.buildDeclaration();
+    if (declaration.parameters !== undefined) {
+      normalizeSchemaForGemini(declaration.parameters);
+    }
+    return declaration;
+  }
+
+  private buildDeclaration(): FunctionDeclaration {
     try {
       if (isStructuredLangchainTool(this.tool)) {
         // Third-party schemas are always normalized to the non-Vertex form,
