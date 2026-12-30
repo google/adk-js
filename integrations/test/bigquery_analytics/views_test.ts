@@ -202,6 +202,63 @@ describe('eval view SQL', () => {
     expect(session).toContain("'turn_index', turn_index,");
   });
 
+  it('ignores truncated LLM_REQUEST history when the trace events are intact', () => {
+    const sql = buildEvalTurnViewSql({fullTableId: 'p.d.t'}).replace(
+      /\s+/g,
+      ' ',
+    );
+    // A request can repeat a long message from a previous turn. Only rows
+    // included in this turn's events can make its trace incomplete.
+    const eventContent = sql
+      .split('END AS event_author, ')[1]
+      ?.split(' END AS event_content')[0];
+    expect(eventContent).toContain("event_type = 'USER_MESSAGE_RECEIVED'");
+    expect(eventContent).not.toContain('LLM_REQUEST');
+    expect(sql).toContain(
+      'LOGICAL_OR(event_content IS NOT NULL AND COALESCE(is_truncated, FALSE)) AS has_truncated_content',
+    );
+  });
+
+  it('blocks a truncated turn even when it has a complete reply', () => {
+    const turn = buildEvalTurnViewSql({fullTableId: 'p.d.t'}).replace(
+      /\s+/g,
+      ' ',
+    );
+    expect(turn).toContain(
+      'has_user_message AND is_complete AND NOT COALESCE(has_truncated_content, FALSE)',
+    );
+  });
+
+  it('applies the session truncation check even after a tool resumes a paused turn', () => {
+    const session = buildEvalSessionViewSql({fullTableId: 'p.d.t'}).replace(
+      /\s+/g,
+      ' ',
+    );
+    // A function response can replace the user message on resumption, but
+    // the result still has to be intact for the session to be ready.
+    expect(session).toContain("event_type = 'TOOL_COMPLETED'");
+    expect(session).toContain(
+      'has_function_response AND COALESCE( LAG(is_paused)',
+    );
+    expect(session).toContain(
+      'AND NOT COALESCE(has_truncated_content, FALSE) AND COALESCE(ARRAY_LENGTH(events), 0) > 0 ) AS session_turn_eval_ready',
+    );
+    expect(session).toContain(
+      'LOGICAL_AND(session_turn_eval_ready) AS eval_ready',
+    );
+  });
+
+  it.each(['is_truncated', 'session_id'])(
+    'rejects denying %s in either eval view',
+    (column) => {
+      for (const build of [buildEvalSessionViewSql, buildEvalTurnViewSql]) {
+        expect(() =>
+          build({fullTableId: 'p.d.t', denied: new Set([column])}),
+        ).toThrow(`got ['${column}']`);
+      }
+    },
+  );
+
   it('reads denied payload columns as empty or NULL', () => {
     const sql = buildEvalTurnViewSql({
       fullTableId: 'p.d.t',

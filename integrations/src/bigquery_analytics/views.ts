@@ -10,7 +10,7 @@ import {
   EVAL_TURN_VIEW_SQL_TEMPLATE,
   EVAL_VIEW_CTES_SQL,
 } from './eval_view_sql.js';
-import {pythonList} from './schema.js';
+import {pythonList, validatePayloadColumnDenylist} from './schema.js';
 
 /** Columns included in every per-event-type view. */
 const VIEW_COMMON_COLUMNS: ReadonlyArray<string> = [
@@ -367,6 +367,7 @@ function evalViewDatasetRef({
   fullTableId: string;
   denied: ReadonlySet<string>;
 }): string {
+  validatePayloadColumnDenylist([...denied]);
   if (denied.has('content')) {
     throw new RangeError(
       "Cannot build eval view SQL when 'content' is in payload_column_denylist.",
@@ -424,7 +425,8 @@ export interface EvalViewParams {
 /**
  * Builds the `{viewPrefix}_eval_session` view: one row per session, whose
  * `trace` column is an `AgentData` object holding every turn of the session,
- * numbered from 0 in start order.
+ * numbered from 0 in start order. A truncated event in any turn's trace
+ * makes the session ineligible for evaluation.
  */
 export function buildEvalSessionViewSql({
   fullTableId,
@@ -449,7 +451,8 @@ export function buildEvalSessionViewSql({
 /**
  * Builds the `{viewPrefix}_eval_turn` view: one row per turn, whose `trace`
  * holds only that turn with `turn_index` 0, as single-turn metrics require; the
- * `turn_index` column keeps its position in the session.
+ * `turn_index` column keeps its position in the session. A truncated event
+ * blocks evaluation of its own turn even if that turn is complete.
  */
 export function buildEvalTurnViewSql({
   fullTableId,
