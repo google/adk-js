@@ -962,8 +962,11 @@ describe('AgentTool', () => {
             parts: [
               {executableCode: {code: 'print(2)'}},
               {codeExecutionResult: {output: '2\n'}},
-              {text: '{"status": "ok",'},
-              {text: '"count": 2}'},
+              {text: '{"status": "o'},
+              {text: 'reasoning', thought: true},
+              {text: 'k",'},
+              {text: '"count": 1'},
+              {text: '2}'},
             ],
           },
         });
@@ -977,7 +980,7 @@ describe('AgentTool', () => {
         args: {request: 'combine json'},
         toolContext,
       });
-      expect(schemaResult).toEqual({status: 'ok', count: 2});
+      expect(schemaResult).toEqual({status: 'ok', count: 12});
     });
   });
 
