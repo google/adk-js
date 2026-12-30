@@ -45,6 +45,7 @@ import {
   WorkflowObservations,
 } from './callback_support.js';
 import {
+  areContentPartsPersisted,
   type BigQueryLoggerConfig,
   resolveLoggerConfig,
   validateRuntimeConfig,
@@ -351,6 +352,12 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
       logger.warn(`Parser not initialized; skipping event ${eventType}.`);
       return;
     }
+    // `config` can change while parsing awaits an upload, so parsing and row
+    // building share one decision.
+    const contentPartsPersisted = areContentPartsPersisted(
+      this.config,
+      this.rowSettings.deniedColumns,
+    );
     const parsed = await parseContent({
       eventType,
       content: prepared.content,
@@ -358,6 +365,7 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
       contentKind: prepared.content === rawContent ? contentKind : undefined,
       ids,
       parser,
+      contentPartsPersisted,
       settings: this.rowSettings,
     });
     if (parsed.parseFailed) {
@@ -370,6 +378,7 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
       ids,
       prepared,
       parsed,
+      contentPartsPersisted,
       settings: this.rowSettings,
     });
     if (!this.lifecycle.append(row)) {

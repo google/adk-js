@@ -49,6 +49,10 @@ export interface BigQueryLoggerConfig {
   maxContentLength: number;
   tableId: string;
   clusteringFields: ReadonlyArray<string>;
+  /**
+   * Whether `content_parts` is written. When false the column is empty, GCS
+   * offloading is off and text stays in `content`, up to `maxContentLength`.
+   */
   logMultiModalContent: boolean;
   retryConfig: RetryConfig;
   batchSize: number;
@@ -56,6 +60,10 @@ export interface BigQueryLoggerConfig {
   shutdownTimeout: number;
   queueMaxSize: number;
   contentFormatter: ContentFormatter | null;
+  /**
+   * Bucket for large text and binary parts. Unused unless `content_parts`,
+   * which holds the object references, is persisted.
+   */
   gcsBucketName: string | null;
   /** `location.connection_id`, the authorizer for ObjectRef columns. */
   connectionId: string | null;
@@ -121,6 +129,18 @@ export const DEFAULT_LOGGER_CONFIG: BigQueryLoggerConfig = {
   evalViewMode: 'full',
   maxObservationSummariesPerSegment: 200,
 };
+
+/** Whether `content_parts`, which holds GCS object references, is persisted. */
+export function areContentPartsPersisted(
+  config: Pick<BigQueryLoggerConfig, 'logMultiModalContent'>,
+  deniedColumns: ReadonlySet<string>,
+): boolean {
+  // Untyped callers can leave the flag null or undefined, which must not reach
+  // the parser: it would fall back to offloading.
+  return (
+    Boolean(config.logMultiModalContent) && !deniedColumns.has('content_parts')
+  );
+}
 
 function definedEntries<T extends object>(
   value: Partial<T> | undefined,

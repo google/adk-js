@@ -12,14 +12,14 @@ import {
   type InvocationContext,
 } from '@google/adk';
 import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
   resolveModelName,
   snakeCaseSchema,
   strictAncestorNodePaths,
 } from '../../src/bigquery_analytics/callback_support.js';
 import {resolveLoggerConfig} from '../../src/bigquery_analytics/config.js';
-import {type HybridContentParser} from '../../src/bigquery_analytics/content_parser.js';
+import {HybridContentParser} from '../../src/bigquery_analytics/content_parser.js';
 import {
   buildEventRow,
   nodeRunIds,
@@ -97,6 +97,7 @@ describe('node paths', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: settings(),
     });
     const adk = (row.attributes as {adk: {scope: unknown}}).adk;
@@ -115,6 +116,7 @@ describe('buildEventRow', () => {
         ids: {traceId: null, spanId: null, parentSpanId: null},
         prepared: PREPARED,
         parsed: PARSED,
+        contentPartsPersisted: true,
         settings: settings(),
       }).agent;
     expect(build('sub_agent')).toBe('sub_agent');
@@ -131,6 +133,7 @@ describe('buildEventRow', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: settings(),
     });
     expect(row.user_id).toBeNull();
@@ -169,6 +172,7 @@ describe('buildEventRow', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: {
         ...baseSettings,
         config: {...baseSettings.config, logSessionMetadata: true},
@@ -198,6 +202,7 @@ describe('buildEventRow', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: {
         ...baseSettings,
         config: {...baseSettings.config, logSessionMetadata: true},
@@ -227,6 +232,7 @@ describe('buildEventRow', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: {
         ...baseSettings,
         customMetadata: {
@@ -280,6 +286,7 @@ describe('buildEventRow', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: settings(),
     });
 
@@ -319,6 +326,7 @@ describe('buildEventRow', () => {
       ids: {traceId: null, spanId: null, parentSpanId: null},
       prepared: PREPARED,
       parsed: PARSED,
+      contentPartsPersisted: true,
       settings: settings(),
     });
 
@@ -358,11 +366,49 @@ describe('parseContent', () => {
       content: null,
       ids: {traceId: 't', spanId: 's', parentSpanId: null},
       parser,
+      contentPartsPersisted: true,
       settings: settings(),
     });
     expect(parsed.parts[0]?.object_ref?.details).toEqual({
       access_token: '[REDACTED]',
       size: 10,
+    });
+  });
+
+  it('still parses when content is denied but content_parts is persisted', async () => {
+    const parser = new HybridContentParser({
+      offloader: null,
+      traceId: 't',
+      spanId: 's',
+    });
+    const {parts} = await parseContent({
+      eventType: 'USER_MESSAGE_RECEIVED',
+      content: {role: 'user', parts: [{text: 'hello'}]},
+      contentKind: 'content',
+      ids: {traceId: 't', spanId: 's', parentSpanId: null},
+      parser,
+      contentPartsPersisted: true,
+      settings: {...settings(), deniedColumns: new Set(['content'])},
+    });
+    expect(parts).toEqual([expect.objectContaining({text: 'hello'})]);
+  });
+
+  it('skips parsing when neither payload column is persisted', async () => {
+    const parse = vi.fn();
+    const parsed = await parseContent({
+      eventType: 'USER_MESSAGE_RECEIVED',
+      content: 'text',
+      ids: {traceId: 't', spanId: 's', parentSpanId: null},
+      parser: {parse} as unknown as HybridContentParser,
+      contentPartsPersisted: false,
+      settings: {...settings(), deniedColumns: new Set(['content'])},
+    });
+    expect(parse).not.toHaveBeenCalled();
+    expect(parsed).toEqual({
+      content: null,
+      parts: [],
+      isTruncated: false,
+      parseFailed: false,
     });
   });
 });

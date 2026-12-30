@@ -9,7 +9,7 @@ import {type managedwriter} from '@google-cloud/bigquery-storage';
 import type {Storage} from '@google-cloud/storage';
 import {logger} from '@google/adk';
 import {BatchProcessor} from './batch_processor.js';
-import {type BigQueryLoggerConfig} from './config.js';
+import {areContentPartsPersisted, type BigQueryLoggerConfig} from './config.js';
 import {HybridContentParser} from './content_parser.js';
 import {GcsOffloader} from './gcs_offloader.js';
 import {getEventsSchema, projectSchema} from './schema.js';
@@ -180,11 +180,15 @@ export class WriterLifecycle {
     if (this.parserState === null) {
       let offloader: GcsOffloader | null = null;
       if (config.gcsBucketName !== null) {
-        if (deniedColumns.has('content_parts')) {
+        // The object reference lives in `content_parts`; uploading when that
+        // column is not persisted would orphan the object and lose the text.
+        if (!areContentPartsPersisted(config, deniedColumns)) {
+          const reason = deniedColumns.has('content_parts')
+            ? "payloadColumnDenylist drops 'content_parts', which holds the offloaded object reference"
+            : "logMultiModalContent is false, so 'content_parts', which holds the offloaded object reference, is not persisted";
           logger.warn(
-            "GCS offload disabled: payloadColumnDenylist drops 'content_parts', which holds the offloaded " +
-              'object reference; large/binary content is kept inline (truncated) instead of being uploaded to ' +
-              `${config.gcsBucketName}.`,
+            `GCS offload disabled: ${reason}; large text is kept inline (truncated) in 'content' and ` +
+              `binary parts are not stored instead of being uploaded to ${config.gcsBucketName}.`,
           );
         } else {
           offloader = new GcsOffloader({
