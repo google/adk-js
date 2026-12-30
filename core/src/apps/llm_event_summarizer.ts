@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Part} from '@google/genai';
+import type {Content, Part} from '@google/genai';
 
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../agents/framework_function_calls.js';
 import {
@@ -288,7 +288,8 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       liveConnectConfig: {},
     };
 
-    let summaryResponse: LlmResponse | undefined;
+    let summaryContent: Content | undefined;
+    let usageMetadata: LlmResponse['usageMetadata'];
     for await (const llmResponse of new Aclosing(
       this.llm.generateContentAsync(llmRequest, false, abortSignal),
     )) {
@@ -296,20 +297,19 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
         return undefined;
       }
       if (llmResponse.content) {
-        summaryResponse = llmResponse;
+        if (!isCompleteSummaryResponse(llmResponse)) {
+          logger.warn(
+            `Discarding an incomplete summary (finish reason: ${llmResponse.finishReason ?? 'none'}); keeping the uncompacted history.`,
+          );
+          return undefined;
+        }
+        summaryContent = llmResponse.content;
+        usageMetadata = llmResponse.usageMetadata;
         break;
       }
     }
 
-    const summaryContent = summaryResponse?.content;
-    if (!summaryResponse || !summaryContent || abortSignal?.aborted) {
-      return undefined;
-    }
-
-    if (!isCompleteSummaryResponse(summaryResponse)) {
-      logger.warn(
-        `Discarding an incomplete summary (finish reason: ${summaryResponse.finishReason ?? 'none'}); keeping the uncompacted history.`,
-      );
+    if (summaryContent === undefined || abortSignal?.aborted) {
       return undefined;
     }
 
@@ -349,9 +349,7 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       startTime,
       endTime,
       compactedContent,
-      ...(summaryResponse.usageMetadata !== undefined
-        ? {usageMetadata: summaryResponse.usageMetadata}
-        : {}),
+      ...(usageMetadata !== undefined ? {usageMetadata} : {}),
     });
   }
 }

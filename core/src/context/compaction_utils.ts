@@ -24,10 +24,9 @@ const LEGACY_RANGE_COMPACTION_MODE = 'range';
  * A cut-off summary must not replace the events it summarizes.
  *
  * @param response The summarizer's model response.
- * @returns False when the response ended with a finish reason other than
- *   `STOP`, such as `MAX_TOKENS` or `SAFETY`, or is explicitly not complete.
- *   The Interactions API reports an incomplete response that way, without a
- *   finish reason. True when the model reported neither.
+ * @returns False when `turnComplete` is false, which is how an incomplete
+ *   Interactions API response is reported, or when the finish reason is
+ *   anything other than `STOP`, `FINISH_REASON_UNSPECIFIED` or omitted.
  */
 export function isCompleteSummaryResponse({
   finishReason,

@@ -145,6 +145,10 @@ describe('LlmSummarizer', () => {
     ['finish reason SAFETY', {finishReason: FinishReason.SAFETY}],
     ['finish reason CONTINUATION', {finishReason: FinishReason.CONTINUATION}],
     ['turnComplete false', {turnComplete: false}],
+    [
+      'turnComplete false and finish reason STOP',
+      {turnComplete: false, finishReason: FinishReason.STOP},
+    ],
   ])('rejects an incomplete summary with %s', async (_name, metadata) => {
     const summarizer = new LlmSummarizer({
       llm: new MockLlm([
