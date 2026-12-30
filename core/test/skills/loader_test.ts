@@ -431,6 +431,43 @@ Instructions`,
       await fs.rm(tempDir, {recursive: true, force: true});
     });
 
+    it('ignores .DS_Store and compiled files in every resource folder', async () => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skill-test-'));
+      try {
+        const skillDir = path.join(tmpDir, 'my-skill');
+        await fs.mkdir(skillDir);
+        await fs.writeFile(
+          path.join(skillDir, 'SKILL.md'),
+          '---\nname: my-skill\ndescription: A test skill\n---\nBody',
+        );
+        for (const folder of ['references', 'assets', 'scripts']) {
+          const nested = path.join(skillDir, folder, 'nested');
+          await fs.mkdir(nested, {recursive: true});
+          await fs.writeFile(path.join(nested, 'keep.txt'), 'keep');
+          await fs.writeFile(path.join(nested, 'old.pyc'), 'compiled');
+          await fs.writeFile(path.join(nested, '.DS_Store'), 'finder');
+          await fs.writeFile(
+            path.join(skillDir, folder, '.DS_Store'),
+            'finder',
+          );
+        }
+
+        const {resources} = await loadSkillFromDir(skillDir);
+
+        expect(Object.keys(resources?.references ?? {})).toEqual([
+          'nested/keep.txt',
+        ]);
+        expect(Object.keys(resources?.assets ?? {})).toEqual([
+          'nested/keep.txt',
+        ]);
+        expect(Object.keys(resources?.scripts ?? {})).toEqual([
+          'nested/keep.txt',
+        ]);
+      } finally {
+        await fs.rm(tmpDir, {recursive: true, force: true});
+      }
+    });
+
     it('keeps non-UTF-8 binary assets as Buffer', async () => {
       tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-skill-test-'));
       const skillDir = path.join(tempDir, 'test-skill');
@@ -950,6 +987,21 @@ Instruction body`;
       expect(skill.resources?.references?.['ref1.md']).toBe('ref content');
       expect(skill.resources?.assets?.['a.txt']).toBe('asset content');
       expect(skill.resources?.scripts?.['run.sh']?.src).toBe('echo hello');
+    });
+
+    it('ignores .DS_Store and compiled files in the archive', () => {
+      const zip = new AdmZip();
+      zip.addFile('SKILL.md', Buffer.from(validSkillMd, 'utf-8'));
+      zip.addFile('references/ref1.md', Buffer.from('ref content', 'utf-8'));
+      zip.addFile('references/.DS_Store', Buffer.from('finder', 'utf-8'));
+      zip.addFile('assets/nested/.DS_Store', Buffer.from('finder', 'utf-8'));
+      zip.addFile('scripts/old.pyc', Buffer.from('compiled', 'utf-8'));
+
+      const {resources} = loadSkillFromZipBuffer(zip.toBuffer());
+
+      expect(Object.keys(resources?.references ?? {})).toEqual(['ref1.md']);
+      expect(Object.keys(resources?.assets ?? {})).toEqual([]);
+      expect(Object.keys(resources?.scripts ?? {})).toEqual([]);
     });
 
     it('keeps non-UTF-8 binary assets as Buffer', () => {
