@@ -175,6 +175,11 @@ async function serializeBodyForPinnedTransport(
     return body;
   }
   if (body instanceof URLSearchParams) {
+    setHeaderIfMissing(
+      headers,
+      'content-type',
+      'application/x-www-form-urlencoded;charset=UTF-8',
+    );
     return body.toString();
   }
   if (body instanceof Uint8Array) {
@@ -232,7 +237,8 @@ export async function fetchWithPinnedAddresses(
     throw new TypeError(`Unsupported URL protocol: ${target.protocol}`);
   }
   const pinned = addresses[0];
-  const family = pinned.includes(':') ? 6 : 4;
+  const familyFor = (ip: string): number => (ip.includes(':') ? 6 : 4);
+  const family = familyFor(pinned);
   const isHttps = target.protocol === 'https:';
   const transport = (
     isHttps ? await import(HTTPS_MODULE) : await import(HTTP_MODULE)
@@ -244,7 +250,8 @@ export async function fetchWithPinnedAddresses(
     // `lookup` with `{all: true}`, expecting the callback in
     // `(err, addresses: [{address, family}])` form. A single-address callback
     // there throws `ERR_INVALID_IP_ADDRESS` before connecting. Serve both
-    // overloads from the validated address.
+    // overloads from the validated addresses: the full list when all are
+    // requested, otherwise the first (highest-priority) address.
     const lookup = (
       _hostname: string,
       options: unknown,
@@ -259,7 +266,13 @@ export async function fetchWithPinnedAddresses(
         options !== null &&
         (options as {all?: unknown}).all === true;
       if (requestAll) {
-        callback(null, [{address: pinned, family}]);
+        callback(
+          null,
+          addresses.map((address) => ({
+            address,
+            family: familyFor(address),
+          })),
+        );
       } else {
         callback(null, pinned, family);
       }

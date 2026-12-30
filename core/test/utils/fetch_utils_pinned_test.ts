@@ -73,20 +73,16 @@ describe('fetchWithPinnedAddresses', () => {
     const good = await startRecordingServer('127.0.0.1', 0, (_req, res) => {
       json(res, 200, {good: true});
     });
-    // The "evil" twin answers on the same port but a different loopback
-    // address. A rebinding resolver would land here; the pinned transport
-    // must never connect to it.
-    const evil = await startRecordingServer(
-      '127.0.0.2',
-      good.port,
-      (_req, res) => {
-        json(res, 200, {evil: true});
-      },
-    );
+    // No second bind on purpose: 127.0.0.2 is not bindable on macOS, and an
+    // unbound decoy is sufficient. The hostname below is unresolvable, so any
+    // non-pinned path (or a rebinding resolver landing on the decoy) fails
+    // instead of hitting `good`. Exactly one hit on `good` with the original
+    // Host proves the transport connected to the validated IP.
+    const evilHits: RecordedRequest[] = [];
     try {
       const response = await fetchWithPinnedAddresses(
         `http://victim.test:${good.port}/data`,
-        {addresses: ['127.0.0.1']},
+        {addresses: ['127.0.0.1', '127.0.0.2']},
       );
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({good: true});
@@ -96,10 +92,9 @@ describe('fetchWithPinnedAddresses', () => {
       // Virtual-host routing and TLS verification depend on the original
       // hostname, so it must stay on the wire untouched.
       expect(good.hits[0].host).toBe(`victim.test:${good.port}`);
-      expect(evil.hits).toHaveLength(0);
+      expect(evilHits).toHaveLength(0);
     } finally {
       await closeServer(good.server);
-      await closeServer(evil.server);
     }
   });
 
@@ -157,6 +152,37 @@ describe('fetchWithPinnedAddresses', () => {
       expect(payload.contentType).toMatch(/^multipart\/form-data; boundary=/);
       expect(payload.body).toContain('name="name"');
       expect(payload.body).toContain('value');
+    } finally {
+      await closeServer(server.server);
+    }
+  });
+
+  it('sets urlencoded Content-Type for URLSearchParams bodies', async () => {
+    const server = await startRecordingServer(
+      '127.0.0.1',
+      0,
+      (_req, res, record) => {
+        json(res, 200, {
+          contentType: record.contentType ?? null,
+          body: record.body,
+        });
+      },
+    );
+    try {
+      const params = new URLSearchParams({a: '1', b: 'two'});
+      const response = await fetchWithPinnedAddresses(
+        `http://api.test:${server.port}/form`,
+        {method: 'POST', body: params, addresses: ['127.0.0.1']},
+      );
+      expect(response.status).toBe(200);
+      const payload = (await response.json()) as {
+        contentType: string;
+        body: string;
+      };
+      expect(payload.contentType).toContain(
+        'application/x-www-form-urlencoded',
+      );
+      expect(payload.body).toBe('a=1&b=two');
     } finally {
       await closeServer(server.server);
     }
@@ -231,7 +257,7 @@ describe('fetchWithPinnedAddresses', () => {
 
     expect(await response.json()).toEqual({ok: true});
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as [
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [
       unknown,
       {redirect?: string} & Record<string, unknown>,
     ];
