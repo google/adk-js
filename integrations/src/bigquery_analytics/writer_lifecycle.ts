@@ -94,6 +94,10 @@ export class WriterLifecycle {
     return this.shuttingDown;
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   get parser(): HybridContentParser | null {
     return this.parserState;
   }
@@ -127,7 +131,7 @@ export class WriterLifecycle {
    */
   append(row: EventRow): boolean {
     const writer = this.writer;
-    if (writer === null || this.shuttingDown) {
+    if (writer === null || this.shuttingDown || this.closed) {
       return false;
     }
     writer.batchProcessor.append(row);
@@ -402,9 +406,9 @@ export class WriterLifecycle {
 
   /**
    * Tears down for good within `timeoutSeconds` (default `shutdownTimeout`),
-   * transport close included. Concurrent callers share one teardown;
-   * `onReleased` runs once the writer is released, and a teardown failure is
-   * rethrown.
+   * transport close included. Concurrent callers share one teardown, and calls
+   * after close completes resolve as no-ops; `onReleased` runs once the writer
+   * is released, and a teardown failure is rethrown.
    */
   shutdown({
     timeoutSeconds,
@@ -415,6 +419,9 @@ export class WriterLifecycle {
   }): Promise<void> {
     if (this.shutdownPromise !== null) {
       return this.shutdownPromise;
+    }
+    if (this.closed) {
+      return Promise.resolve();
     }
     const deadline =
       monotonicSeconds() +

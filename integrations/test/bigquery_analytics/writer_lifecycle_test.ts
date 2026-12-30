@@ -187,8 +187,48 @@ describe('WriterLifecycle', () => {
     await writer.shutdown({onReleased});
     await expect(writer.ensureStarted()).resolves.toBe('aborted');
     expect(writer.started).toBe(false);
+    expect(writer.isClosed).toBe(true);
     expect(writer.append(row('late'))).toBe(false);
     expect(fake.createTable).toHaveBeenCalledOnce();
+  });
+
+  it('shares an in-flight shutdown and treats post-close shutdown calls as no-ops', async () => {
+    let closeStarted!: () => void;
+    const closeInFlight = new Promise<void>((resolve) => {
+      closeStarted = resolve;
+    });
+    let finishClose: (() => void) | undefined;
+    transport.transportClose = () => {
+      closeStarted();
+      return new Promise<void>((resolve) => {
+        finishClose = resolve;
+      });
+    };
+    const released = vi.fn();
+    const writer = lifecycle({bigQuery: fakeBigQuery().bigQuery});
+    await writer.ensureStarted();
+    writer.countLocalDrop('queue_full', 2);
+
+    const first = writer.shutdown({onReleased: released});
+    const second = writer.shutdown({onReleased: released});
+    try {
+      expect(second).toBe(first);
+      expect(writer.isShuttingDown).toBe(true);
+      expect(writer.isClosed).toBe(true);
+      expect(writer.append(row('during-shutdown'))).toBe(false);
+      await closeInFlight;
+    } finally {
+      finishClose?.();
+      await Promise.all([first, second]);
+    }
+    expect(released).toHaveBeenCalledOnce();
+    expect(writer.isShuttingDown).toBe(false);
+    expect(writer.isClosed).toBe(true);
+
+    await writer.shutdown({onReleased: released});
+    expect(released).toHaveBeenCalledOnce();
+    expect(writer.append(row('after-close'))).toBe(false);
+    expect(writer.getDropStats()).toMatchObject({queue_full: 2});
   });
 
   it('closes the appender on shutdown when the write client is supplied', async () => {
@@ -223,6 +263,11 @@ describe('WriterLifecycle', () => {
     await expect(writer.shutdown({onReleased: released})).rejects.toThrow(
       'stuck',
     );
+    expect(released).toHaveBeenCalledOnce();
+    expect(writer.isClosed).toBe(true);
+    await expect(
+      writer.shutdown({onReleased: released}),
+    ).resolves.toBeUndefined();
     expect(released).toHaveBeenCalledOnce();
   });
 
