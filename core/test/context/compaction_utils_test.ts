@@ -27,12 +27,15 @@ import {
   type EventCompaction,
 } from '../../src/events/event_actions.js';
 
-type Tags = Pick<Event, 'branch' | 'isolationScope'>;
+type Tags = Pick<Event, 'branch' | 'isolationScope'> & {timestamp?: number};
+
+let nextEventTimestamp = 1;
 
 function text(id: string, tags: Tags = {}): Event {
   return createEvent({
     id,
     author: 'user',
+    timestamp: nextEventTimestamp++,
     content: {role: 'user', parts: [{text: id}]},
     ...tags,
   });
@@ -46,6 +49,7 @@ function call(
   return createEvent({
     id,
     author: 'agent',
+    timestamp: nextEventTimestamp++,
     content: {
       role: 'model',
       parts: callIds.map((callId) => ({
@@ -64,6 +68,7 @@ function response(
   return createEvent({
     id,
     author: 'user',
+    timestamp: nextEventTimestamp++,
     content: {
       role: 'user',
       parts: responseIds.map((responseId) => ({
@@ -82,6 +87,7 @@ function state(id: string, tags: Tags = {}): Event {
   return createEvent({
     id,
     author: 'agent',
+    timestamp: nextEventTimestamp++,
     actions: {stateDelta: {audit: true}},
     ...tags,
   });
@@ -219,6 +225,119 @@ describe('calculateRetainStartIndex', () => {
         2,
       ),
     ).toBe(1);
+  });
+
+  it('moves the split earlier when the boundary shares a millisecond with a retained event', () => {
+    expect(
+      calculateRetainStartIndex(
+        [
+          text('e1', {timestamp: 100}),
+          text('e2', {timestamp: 101}),
+          text('e3', {timestamp: 101}),
+          text('e4', {timestamp: 102}),
+        ],
+        2,
+      ),
+    ).toBe(1);
+  });
+
+  it('returns 0 when every event shares the same millisecond', () => {
+    expect(
+      calculateRetainStartIndex(
+        [
+          text('e1', {timestamp: 100}),
+          text('e2', {timestamp: 100}),
+          text('e3', {timestamp: 100}),
+        ],
+        1,
+      ),
+    ).toBe(0);
+  });
+
+  it('re-checks tool call dependencies exposed after backing up across a timestamp tie', () => {
+    // Initial split at index 3 (e4 @ 102) backs up across the 102 tie to index 1
+    // (state + response @ 102), which exposes response(c1) whose call is at index 0.
+    expect(
+      calculateRetainStartIndex(
+        [
+          call('c1', ['c1'], {timestamp: 100}),
+          state('s1', {timestamp: 102}),
+          response('r1', ['c1'], {timestamp: 102}),
+          text('e4', {timestamp: 102}),
+        ],
+        1,
+      ),
+    ).toBe(0);
+
+    // Chained multi-pass: backing up over a 103 tie exposes response(c1) -> pulls
+    // in call(c1) @ 101 -> which ties with e2 @ 101 -> stops cleanly after e1 @ 100.
+    expect(
+      calculateRetainStartIndex(
+        [
+          text('e1', {timestamp: 100}),
+          text('e2', {timestamp: 101}),
+          call('c1', ['c1'], {timestamp: 101}),
+          state('s1', {timestamp: 102}),
+          response('r1', ['c1'], {timestamp: 103}),
+          text('e5', {timestamp: 103}),
+        ],
+        1,
+      ),
+    ).toBe(1);
+  });
+
+  it('moves the split earlier when a backwards clock step places a retained event at or before the boundary', () => {
+    expect(
+      calculateRetainStartIndex(
+        [
+          text('e1', {timestamp: 100}),
+          text('e2', {timestamp: 105}),
+          text('e3', {timestamp: 102}),
+          text('e4', {timestamp: 101}),
+        ],
+        1,
+      ),
+    ).toBe(1);
+  });
+
+  it('moves the split earlier when a backwards clock step occurs earlier in the compacted prefix', () => {
+    expect(
+      calculateRetainStartIndex(
+        [
+          text('e1', {timestamp: 10}),
+          text('e2', {timestamp: 200}),
+          text('e3', {timestamp: 50}),
+          text('e4', {timestamp: 150}),
+        ],
+        1,
+      ),
+    ).toBe(1);
+
+    expect(
+      calculateRetainStartIndex(
+        [
+          text('e1', {timestamp: 200}),
+          text('e2', {timestamp: 50}),
+          text('e3', {timestamp: 100}),
+        ],
+        1,
+      ),
+    ).toBe(0);
+  });
+
+  it('handles edge-case eventRetentionSize values cleanly', () => {
+    const events = [
+      text('e1', {timestamp: 100}),
+      text('e2', {timestamp: 101}),
+      text('e3', {timestamp: 102}),
+    ];
+
+    expect(calculateRetainStartIndex(events, 0)).toBe(3);
+    expect(calculateRetainStartIndex(events, -2)).toBe(3);
+    expect(calculateRetainStartIndex(events, Number.NaN)).toBe(0);
+    expect(calculateRetainStartIndex(events, 3)).toBe(0);
+    expect(calculateRetainStartIndex(events, 5)).toBe(0);
+    expect(calculateRetainStartIndex(events, 1.5)).toBe(1);
   });
 });
 

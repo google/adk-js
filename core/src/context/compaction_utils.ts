@@ -578,10 +578,10 @@ export function isEventVisibleInIsolationScope(
 
 /**
  * Determines the baseline index to retain from active raw events,
- * ensuring we don't split between a function call and its response.
+ * ensuring we don't split between a function call and its response or leave a
+ * retained event hidden behind the compacted timestamp boundary.
  *
- * Two checks protect a pair, mirroring the two places that can otherwise
- * observe half of it:
+ * Three checks protect the split:
  * - Adjacent pairs: while the event before the split contains a function call
  *   and the event at the split contains a function response, move the split
  *   earlier.
@@ -590,6 +590,13 @@ export function isEventVisibleInIsolationScope(
  *   extension exposes. This matches the content builder, which pairs calls and
  *   responses by ID alone after filtering by scope and branch, so a call on a
  *   sub-agent branch answered by an unbranched user response is still kept.
+ * - Timestamp boundary: because `applyCompactionRanges` hides raw events with
+ *   `startTime <= timestamp <= endTime`, move the split earlier while any event
+ *   before the split has a finite timestamp greater than or equal to the
+ *   earliest finite timestamp in the retained suffix.
+ *
+ * The checks repeat until a pass makes no further adjustment so moving the
+ * split for a timestamp tie cannot orphan a newly exposed function response.
  *
  * @param rawEvents The active raw events to consider for compaction. They are
  *   already filtered to the caller's isolation scope.
@@ -600,22 +607,19 @@ export function calculateRetainStartIndex(
   rawEvents: Event[],
   eventRetentionSize: number,
 ): number {
-  let retainStartIndex = Math.max(0, rawEvents.length - eventRetentionSize);
+  if (Number.isNaN(eventRetentionSize)) {
+    return 0;
+  }
 
-  // Prevent splitting between an adjacent tool call and its response.
-  while (retainStartIndex > 0) {
-    const eventToRetain = rawEvents[retainStartIndex];
-    const previousEvent = rawEvents[retainStartIndex - 1];
-
-    if (
-      getFunctionResponses(eventToRetain).length > 0 &&
-      getFunctionCalls(previousEvent).length > 0
-    ) {
-      retainStartIndex--;
-    } else {
-      // No conflict, safe to split here.
-      break;
-    }
+  let retainStartIndex = Math.max(
+    0,
+    Math.floor(rawEvents.length - eventRetentionSize),
+  );
+  if (retainStartIndex === 0) {
+    return 0;
+  }
+  if (retainStartIndex >= rawEvents.length) {
+    return rawEvents.length;
   }
 
   // State-only events can separate a call from its response. Pair by response
@@ -643,13 +647,88 @@ export function calculateRetainStartIndex(
     return earliestCall;
   });
 
-  // Extending the retained tail may expose more responses whose calls also
-  // need to be retained, including when the original split was a state event.
-  // The loop bound shrinks as `retainStartIndex` moves backwards; that is
-  // intentional, and is what follows chained dependencies exposed by the
-  // extension (a newly retained call may itself answer an earlier response).
-  for (let index = rawEvents.length - 1; index >= retainStartIndex; index--) {
-    retainStartIndex = Math.min(retainStartIndex, callDependencies[index]);
+  // Track the maximum finite timestamp in every compacted prefix so a backwards
+  // clock step earlier in the prefix cannot overlap the retained suffix even
+  // when a summarizer derives endTime from the maximum timestamp.
+  const prefixMaxTimestamp: number[] = new Array(rawEvents.length);
+  let runningMaxTimestamp = -Infinity;
+  for (let i = 0; i < rawEvents.length; i++) {
+    const ts = rawEvents[i].timestamp;
+    if (Number.isFinite(ts) && ts > runningMaxTimestamp) {
+      runningMaxTimestamp = ts;
+    }
+    prefixMaxTimestamp[i] = runningMaxTimestamp;
+  }
+
+  let minRetainedTimestamp = Infinity;
+  let minTrackedFrom = rawEvents.length;
+  let depsScannedFrom = rawEvents.length;
+
+  const updateMinRetainedTimestamp = (fromIndex: number) => {
+    for (let i = fromIndex; i < minTrackedFrom; i++) {
+      const ts = rawEvents[i].timestamp;
+      if (Number.isFinite(ts) && ts < minRetainedTimestamp) {
+        minRetainedTimestamp = ts;
+      }
+    }
+    if (fromIndex < minTrackedFrom) {
+      minTrackedFrom = fromIndex;
+    }
+  };
+
+  while (retainStartIndex > 0) {
+    const startOfPass = retainStartIndex;
+
+    // Prevent splitting between an adjacent tool call and its response.
+    while (retainStartIndex > 0) {
+      const eventToRetain = rawEvents[retainStartIndex];
+      const previousEvent = rawEvents[retainStartIndex - 1];
+
+      if (
+        getFunctionResponses(eventToRetain).length > 0 &&
+        getFunctionCalls(previousEvent).length > 0
+      ) {
+        retainStartIndex--;
+      } else {
+        // No conflict, safe to split here.
+        break;
+      }
+    }
+
+    if (retainStartIndex === 0) {
+      break;
+    }
+
+    // Extending the retained tail may expose more responses whose calls also
+    // need to be retained, including when the original split was a state event.
+    // The loop bound shrinks as `retainStartIndex` moves backwards; that is
+    // intentional, and is what follows chained dependencies exposed by the
+    // extension (a newly retained call may itself answer an earlier response).
+    for (let index = depsScannedFrom - 1; index >= retainStartIndex; index--) {
+      retainStartIndex = Math.min(retainStartIndex, callDependencies[index]);
+    }
+    depsScannedFrom = Math.min(depsScannedFrom, retainStartIndex);
+
+    // Keep every compacted event's timestamp strictly earlier than every
+    // retained event's timestamp so `applyCompactionRanges` does not hide
+    // retained events that share the same millisecond (or fall behind a clock
+    // step) with the compacted prefix.
+    updateMinRetainedTimestamp(retainStartIndex);
+    while (
+      retainStartIndex > 0 &&
+      prefixMaxTimestamp[retainStartIndex - 1] >= minRetainedTimestamp
+    ) {
+      retainStartIndex--;
+      const ts = rawEvents[retainStartIndex].timestamp;
+      if (Number.isFinite(ts) && ts < minRetainedTimestamp) {
+        minRetainedTimestamp = ts;
+      }
+      minTrackedFrom = retainStartIndex;
+    }
+
+    if (retainStartIndex === startOfPass) {
+      break;
+    }
   }
 
   return retainStartIndex;
