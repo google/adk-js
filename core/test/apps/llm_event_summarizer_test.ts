@@ -161,23 +161,29 @@ describe('LlmEventSummarizer', () => {
     ).toBeUndefined();
   });
 
-  it.each([FinishReason.MAX_TOKENS, FinishReason.SAFETY, FinishReason.OTHER])(
-    'discards a summary that ended with %s',
-    async (finishReason) => {
-      const llm = new RecordingMockLlm([
-        {
-          content: {role: 'model', parts: [{text: 'The delivery address is'}]},
-          finishReason,
+  it.each<[string, Partial<LlmResponse>]>([
+    ['finish reason MAX_TOKENS', {finishReason: FinishReason.MAX_TOKENS}],
+    ['finish reason SAFETY', {finishReason: FinishReason.SAFETY}],
+    ['finish reason CONTINUATION', {finishReason: FinishReason.CONTINUATION}],
+    ['turnComplete false', {turnComplete: false}],
+  ])('discards an incomplete summary with %s', async (_name, metadata) => {
+    const llm = new RecordingMockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'The delivery '}, {text: 'address is'}],
         },
-      ]);
+        usageMetadata: {promptTokenCount: 12, candidatesTokenCount: 6},
+        ...metadata,
+      },
+    ]);
 
-      expect(
-        await new LlmEventSummarizer({llm}).maybeSummarizeEvents([
-          createTextEvent(100, 'The delivery address is 123 Maple Avenue.'),
-        ]),
-      ).toBeUndefined();
-    },
-  );
+    expect(
+      await new LlmEventSummarizer({llm}).maybeSummarizeEvents([
+        createTextEvent(100, 'The delivery address is 123 Maple Avenue.'),
+      ]),
+    ).toBeUndefined();
+  });
 
   it.each([
     undefined,

@@ -15,7 +15,7 @@ import {LlmRequest} from '../../models/llm_request.js';
 import {
   getCompactionEndTimestamp,
   getCompactionStartTimestamp,
-  isCompleteSummaryFinishReason,
+  isCompleteSummaryResponse,
   isEventCompaction,
 } from '../compaction_utils.js';
 import {BaseSummarizer} from './base_summarizer.js';
@@ -109,9 +109,9 @@ export class LlmSummarizer implements BaseSummarizer {
       request,
       false,
     )) {
-      if (!isCompleteSummaryFinishReason(response.finishReason)) {
+      if (!isCompleteSummaryResponse(response)) {
         throw new Error(
-          `LLM returned an incomplete summary (finish reason: ${response.finishReason}).`,
+          `LLM returned an incomplete summary (finish reason: ${response.finishReason ?? 'none'}).`,
         );
       }
       for (const part of response.content?.parts ?? []) {

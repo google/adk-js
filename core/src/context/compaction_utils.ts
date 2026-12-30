@@ -13,26 +13,31 @@ import {
   getFunctionResponses,
 } from '../events/event.js';
 import type {EventCompaction} from '../events/event_actions.js';
+import type {LlmResponse} from '../models/llm_response.js';
 import {isLiveArtifactPart} from '../utils/content_utils.js';
 
 const LEGACY_COMPACTION_MODE_METADATA_KEY = 'adkCompactionMode';
 const LEGACY_RANGE_COMPACTION_MODE = 'range';
 
 /**
- * Returns whether a model response that ended with `finishReason` can hold a
- * complete summary. Any other reason, such as `MAX_TOKENS` or `SAFETY`, means
- * the text may be cut off, so it must not replace the events it summarizes.
+ * Returns whether a summarizer's model response can hold a complete summary.
+ * A cut-off summary must not replace the events it summarizes.
  *
- * @param finishReason The finish reason of the summarizer's model response.
- * @returns True for `STOP` or when the model reported no reason.
+ * @param response The summarizer's model response.
+ * @returns False when the response ended with a finish reason other than
+ *   `STOP`, such as `MAX_TOKENS` or `SAFETY`, or is explicitly not complete.
+ *   The Interactions API reports an incomplete response that way, without a
+ *   finish reason. True when the model reported neither.
  */
-export function isCompleteSummaryFinishReason(
-  finishReason: FinishReason | undefined,
-): boolean {
+export function isCompleteSummaryResponse({
+  finishReason,
+  turnComplete,
+}: Pick<LlmResponse, 'finishReason' | 'turnComplete'>): boolean {
   return (
-    finishReason === undefined ||
-    finishReason === FinishReason.STOP ||
-    finishReason === FinishReason.FINISH_REASON_UNSPECIFIED
+    turnComplete !== false &&
+    (finishReason === undefined ||
+      finishReason === FinishReason.STOP ||
+      finishReason === FinishReason.FINISH_REASON_UNSPECIFIED)
   );
 }
 

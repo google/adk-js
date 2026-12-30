@@ -140,28 +140,29 @@ describe('LlmSummarizer', () => {
     );
   });
 
-  it.each([FinishReason.MAX_TOKENS, FinishReason.SAFETY, FinishReason.OTHER])(
-    'rejects a summary that ended with %s',
-    async (finishReason) => {
-      const summarizer = new LlmSummarizer({
-        llm: new MockLlm([
-          {
-            content: {
-              role: 'model',
-              parts: [{text: 'The delivery address is'}],
-            },
-            finishReason,
+  it.each<[string, Partial<LlmResponse>]>([
+    ['finish reason MAX_TOKENS', {finishReason: FinishReason.MAX_TOKENS}],
+    ['finish reason SAFETY', {finishReason: FinishReason.SAFETY}],
+    ['finish reason CONTINUATION', {finishReason: FinishReason.CONTINUATION}],
+    ['turnComplete false', {turnComplete: false}],
+  ])('rejects an incomplete summary with %s', async (_name, metadata) => {
+    const summarizer = new LlmSummarizer({
+      llm: new MockLlm([
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'The delivery '}, {text: 'address is'}],
           },
-        ]),
-      });
+          usageMetadata: {promptTokenCount: 12, candidatesTokenCount: 6},
+          ...metadata,
+        },
+      ]),
+    });
 
-      await expect(
-        summarizer.summarize([createEvent({author: 'user', timestamp: 1000})]),
-      ).rejects.toThrow(
-        `LLM returned an incomplete summary (finish reason: ${finishReason}).`,
-      );
-    },
-  );
+    await expect(
+      summarizer.summarize([createEvent({author: 'user', timestamp: 1000})]),
+    ).rejects.toThrow('incomplete summary');
+  });
 
   it('rejects a summary when a later response without content is cut off', async () => {
     const summarizer = new LlmSummarizer({
@@ -173,7 +174,7 @@ describe('LlmSummarizer', () => {
 
     await expect(
       summarizer.summarize([createEvent({author: 'user', timestamp: 1000})]),
-    ).rejects.toThrow('LLM returned an incomplete summary');
+    ).rejects.toThrow('incomplete summary');
   });
 
   it.each([

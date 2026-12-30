@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Content, Part} from '@google/genai';
+import type {Part} from '@google/genai';
 
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../agents/framework_function_calls.js';
 import {
   getCompactionEndTimestamp,
   getCompactionStartTimestamp,
-  isCompleteSummaryFinishReason,
+  isCompleteSummaryResponse,
   isEventCompaction,
 } from '../context/compaction_utils.js';
 import {
@@ -288,9 +288,7 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       liveConnectConfig: {},
     };
 
-    let summaryContent: Content | undefined;
-    let usageMetadata: LlmResponse['usageMetadata'];
-    let finishReason: LlmResponse['finishReason'];
+    let summaryResponse: LlmResponse | undefined;
     for await (const llmResponse of new Aclosing(
       this.llm.generateContentAsync(llmRequest, false, abortSignal),
     )) {
@@ -298,20 +296,19 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
         return undefined;
       }
       if (llmResponse.content) {
-        summaryContent = llmResponse.content;
-        usageMetadata = llmResponse.usageMetadata;
-        finishReason = llmResponse.finishReason;
+        summaryResponse = llmResponse;
         break;
       }
     }
 
-    if (summaryContent === undefined || abortSignal?.aborted) {
+    const summaryContent = summaryResponse?.content;
+    if (!summaryResponse || !summaryContent || abortSignal?.aborted) {
       return undefined;
     }
 
-    if (!isCompleteSummaryFinishReason(finishReason)) {
+    if (!isCompleteSummaryResponse(summaryResponse)) {
       logger.warn(
-        `Discarding a summary that ended with finish reason ${finishReason}; keeping the uncompacted history.`,
+        `Discarding an incomplete summary (finish reason: ${summaryResponse.finishReason ?? 'none'}); keeping the uncompacted history.`,
       );
       return undefined;
     }
@@ -352,7 +349,9 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       startTime,
       endTime,
       compactedContent,
-      ...(usageMetadata !== undefined ? {usageMetadata} : {}),
+      ...(summaryResponse.usageMetadata !== undefined
+        ? {usageMetadata: summaryResponse.usageMetadata}
+        : {}),
     });
   }
 }
