@@ -462,6 +462,362 @@ describe('zodObjectToSchema', () => {
       });
       expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
     });
+
+    it('declares an exclusive bound as an inclusive one', () => {
+      const schema = z.object({
+        positive: z.number().positive(),
+        negative: z.number().negative(),
+        above: z.number().gt(1),
+        below: z.number().lt(9),
+        between: z.number().gt(1).lt(9),
+      });
+
+      const jsonSchema = zodObjectToSchema(schema);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          positive: {type: Type.NUMBER, minimum: 0},
+          negative: {type: Type.NUMBER, maximum: 0},
+          above: {type: Type.NUMBER, minimum: 1},
+          below: {type: Type.NUMBER, maximum: 9},
+          between: {type: Type.NUMBER, minimum: 1, maximum: 9},
+        },
+        required: ['positive', 'negative', 'above', 'below', 'between'],
+      });
+    });
+
+    it('drops multipleOf, which the Gemini Schema has no field for', () => {
+      const schema = z.object({
+        step: z.number().multipleOf(5),
+        bounded: z.number().min(0).max(100).multipleOf(5),
+      });
+
+      const jsonSchema = zodObjectToSchema(schema);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          step: {type: Type.NUMBER},
+          bounded: {type: Type.NUMBER, minimum: 0, maximum: 100},
+        },
+        required: ['step', 'bounded'],
+      });
+    });
+
+    it('declares a tuple as an array of the union of its positions', () => {
+      const schema = z.object({
+        pair: z.tuple([z.number(), z.string()]),
+        withRest: z.tuple([z.number()]).rest(z.string()),
+      });
+
+      const jsonSchema = zodObjectToSchema(schema);
+
+      const numberOrString = {
+        anyOf: [{type: Type.NUMBER}, {type: Type.STRING}],
+      };
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          pair: {
+            type: Type.ARRAY,
+            items: numberOrString,
+            minItems: '2',
+            maxItems: '2',
+          },
+          withRest: {type: Type.ARRAY, items: numberOrString, minItems: '1'},
+        },
+        required: ['pair', 'withRest'],
+      });
+    });
+
+    it('keeps the constraint a dropped keyword stood next to', () => {
+      const schema = z.object({
+        count: z.number().int().positive().max(10).describe('How many'),
+      });
+
+      const jsonSchema = zodObjectToSchema(schema);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          count: {
+            type: Type.INTEGER,
+            minimum: 0,
+            maximum: 10,
+            description: 'How many',
+          },
+        },
+        required: ['count'],
+      });
+    });
+  });
+
+  describe('z3 keywords the Gemini Schema has no field for', () => {
+    it('drops uniqueItems from a set', () => {
+      const jsonSchema = zodObjectToSchema(
+        z3.object({tags: z3.set(z3.string())}),
+      );
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {tags: {type: Type.ARRAY, items: {type: Type.STRING}}},
+        required: ['tags'],
+      });
+    });
+  });
+
+  describe('z4 keywords the Gemini Schema has no field for', () => {
+    it('drops annotations set with meta() and keeps the ones Schema declares', () => {
+      const jsonSchema = zodObjectToSchema(
+        z4.object({
+          weight: z4.number().meta({
+            title: 'Weight',
+            description: 'In kilograms',
+            examples: [70],
+            deprecated: true,
+            unit: 'kg',
+            'x-ui': 'slider',
+          }),
+        }),
+      );
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          weight: {
+            type: Type.NUMBER,
+            title: 'Weight',
+            description: 'In kilograms',
+          },
+        },
+        required: ['weight'],
+      });
+    });
+
+    it('drops contentEncoding and contentMediaType and keeps the format', () => {
+      const jsonSchema = zodObjectToSchema(
+        z4.object({
+          image: z4.file().mime(['image/png']),
+        }),
+      );
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {image: {type: Type.STRING, format: 'binary'}},
+        required: ['image'],
+      });
+    });
+
+    it('keeps oneOf for a discriminated union', () => {
+      const jsonSchema = zodObjectToSchema(
+        z4.object({
+          contact: z4.discriminatedUnion('kind', [
+            z4.object({kind: z4.literal('email'), email: z4.string()}),
+            z4.object({kind: z4.literal('phone'), phone: z4.string()}),
+          ]),
+        }),
+      );
+
+      expect(jsonSchema.properties?.['contact']).toEqual({
+        oneOf: [
+          {
+            type: Type.OBJECT,
+            properties: {
+              kind: {type: Type.STRING, enum: ['email']},
+              email: {type: Type.STRING},
+            },
+            required: ['kind', 'email'],
+          },
+          {
+            type: Type.OBJECT,
+            properties: {
+              kind: {type: Type.STRING, enum: ['phone']},
+              phone: {type: Type.STRING},
+            },
+            required: ['kind', 'phone'],
+          },
+        ],
+      });
+    });
+  });
+
+  describe('z4 schemas emitted as $ref', () => {
+    it('inlines a schema registered with meta({id})', () => {
+      const category = z4.object({name: z4.string()}).meta({id: 'Category'});
+
+      const jsonSchema = zodObjectToSchema(
+        z4.object({primary: category, secondary: category}),
+      );
+
+      const expectedCategory = {
+        type: Type.OBJECT,
+        properties: {name: {type: Type.STRING}},
+        required: ['name'],
+      };
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {primary: expectedCategory, secondary: expectedCategory},
+        required: ['primary', 'secondary'],
+      });
+    });
+
+    it('degrades the recursive field of a lazy schema to an untyped object', () => {
+      interface Tree {
+        name: string;
+        children: Tree[];
+      }
+      const tree: z4.ZodType<Tree> = z4.lazy(() =>
+        z4.object({name: z4.string(), children: z4.array(tree)}),
+      );
+
+      const jsonSchema = zodObjectToSchema(
+        z4.object({root: tree, plain: z4.string()}),
+      );
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          root: {
+            type: Type.OBJECT,
+            properties: {
+              name: {type: Type.STRING},
+              children: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  description: expect.stringContaining('Circular ref'),
+                },
+              },
+            },
+            required: ['name', 'children'],
+          },
+          plain: {type: Type.STRING},
+        },
+        required: ['root', 'plain'],
+      });
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+      expect(JSON.stringify(jsonSchema)).not.toContain('definitions');
+    });
+
+    it('leaves a default that has a type key untouched while inlining', () => {
+      const shape = z4.object({type: z4.string()}).meta({id: 'Shape'});
+
+      const jsonSchema = zodObjectToSchema(
+        z4.object({
+          first: shape,
+          second: shape.default({type: 'circle'}),
+        }),
+      );
+
+      expect(jsonSchema.properties?.['second']).toEqual(
+        expect.objectContaining({default: {type: 'circle'}}),
+      );
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+    });
+
+    // The object passed in is the recursive one, so Zod points back at it with
+    // `"$ref": "#"` and emits no `definitions`.
+    it('inlines a getter recursion on the object itself', () => {
+      const node = z4.object({
+        name: z4.string(),
+        get children() {
+          return z4.array(node);
+        },
+      });
+
+      const jsonSchema = zodObjectToSchema(node);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          name: {type: Type.STRING},
+          children: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: {type: Type.STRING},
+                children: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    description: expect.stringContaining('Circular ref'),
+                  },
+                },
+              },
+              required: ['name', 'children'],
+            },
+          },
+        },
+        required: ['name', 'children'],
+      });
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+    });
+
+    it('inlines a lazy recursion on the object itself', () => {
+      interface Tree {
+        name: string;
+        child?: Tree;
+      }
+      const tree = z4.object({
+        name: z4.string(),
+        child: z4.lazy((): z4.ZodType<Tree> => tree).optional(),
+      });
+
+      const jsonSchema = zodObjectToSchema(tree);
+
+      expect(jsonSchema).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          name: {type: Type.STRING},
+          child: {
+            allOf: [
+              {
+                type: Type.OBJECT,
+                properties: {
+                  name: {type: Type.STRING},
+                  child: {
+                    allOf: [
+                      {
+                        type: Type.OBJECT,
+                        description: expect.stringContaining('Circular ref'),
+                      },
+                    ],
+                  },
+                },
+                required: ['name'],
+              },
+            ],
+          },
+        },
+        required: ['name'],
+      });
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+    });
+
+    it('inlines a recursion on the object itself next to a registered schema', () => {
+      const tag = z4.object({label: z4.string()}).meta({id: 'Tag'});
+      const node = z4.object({
+        tag,
+        other: tag,
+        get next() {
+          return node.optional();
+        },
+      });
+
+      const jsonSchema = zodObjectToSchema(node);
+
+      const inlinedTag = {
+        type: Type.OBJECT,
+        properties: {label: {type: Type.STRING}},
+        required: ['label'],
+      };
+      expect(jsonSchema.properties?.['tag']).toEqual(inlinedTag);
+      expect(jsonSchema.properties?.['other']).toEqual(inlinedTag);
+      expect(JSON.stringify(jsonSchema)).not.toContain('$ref');
+      expect(JSON.stringify(jsonSchema)).not.toContain('definitions');
+    });
   });
 
   describe('z3 recursive schemas', () => {
