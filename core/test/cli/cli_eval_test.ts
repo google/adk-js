@@ -6,6 +6,8 @@
 
 import {
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
   BaseTool,
   Context,
   type ConversationScenario,
@@ -16,6 +18,7 @@ import {
   DatabaseSessionService,
   type DatabaseSessionServiceOptions,
   DEFAULT_CRITERIA,
+  EVAL_CLIENT_LABEL,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -24,6 +27,7 @@ import {
   EvalSet,
   EvalStatus,
   Event,
+  getClientLabels,
   getEvaluationCriteriaOrDefault,
   getRegisteredEvalMetrics,
   getRootAgent,
@@ -36,6 +40,8 @@ import {
   type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
   loadEvalSetFromFile,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
@@ -53,6 +59,7 @@ import {
   type RunEvalResponse,
   runEvals,
   Runner,
+  runWithClientLabel,
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
@@ -737,6 +744,75 @@ describe('cli/cli_eval', () => {
           "EvalCase 'emptyCase' must provide a conversation to run with runEvals.",
         ),
       );
+    });
+
+    it('applies EVAL_CLIENT_LABEL during evaluation and preserves active outer client labels', async () => {
+      const recordedLabels: string[][] = [];
+      class LabelRecordingFakeLlm extends BaseLlm {
+        constructor() {
+          super({model: 'label-recording-fake-model'});
+        }
+
+        override async *generateContentAsync(
+          _llmRequest: LlmRequest,
+        ): AsyncGenerator<LlmResponse, void> {
+          recordedLabels.push(getClientLabels());
+          yield {
+            content: {role: 'model', parts: [{text: 'done'}]},
+            turnComplete: true,
+          };
+        }
+
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('Live connection is not supported.');
+        }
+      }
+
+      const evalAgent = new LlmAgent({
+        name: 'labelEvalAgent',
+        model: new LabelRecordingFakeLlm(),
+      });
+      const evalCasesByEvalSetId: Record<string, EvalEntry[]> = {
+        'label-eval-set': [
+          {
+            name: 'labelCase',
+            data: [
+              {
+                query: 'hello',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'done',
+              },
+            ],
+          },
+        ],
+      };
+
+      for await (const _res of runEvals({
+        evalCasesByEvalSetId,
+        rootAgent: evalAgent,
+      })) {
+        // Consume eval results.
+      }
+
+      expect(recordedLabels).toHaveLength(1);
+      expect(recordedLabels[0]).toContain(EVAL_CLIENT_LABEL);
+      expect(getClientLabels()).not.toContain(EVAL_CLIENT_LABEL);
+
+      await runWithClientLabel('custom-outer/1.0', async () => {
+        for await (const _res of runEvals({
+          evalCasesByEvalSetId,
+          rootAgent: evalAgent,
+        })) {
+          // Consume eval results.
+        }
+      });
+
+      expect(recordedLabels).toHaveLength(2);
+      expect(recordedLabels[1]).toContain('custom-outer/1.0');
+      expect(recordedLabels[1]).not.toContain(EVAL_CLIENT_LABEL);
+      expect(getClientLabels()).not.toContain('custom-outer/1.0');
+      expect(getClientLabels()).not.toContain(EVAL_CLIENT_LABEL);
     });
   });
 
