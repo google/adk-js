@@ -16,6 +16,7 @@ import {
   resolveToolSettings,
   resolveValidatedBigQueryConfig,
   validateApplicationName,
+  validateJobLabels,
 } from '../../src/bigquery/config.js';
 
 describe('BigQueryToolConfig and WriteMode', () => {
@@ -157,6 +158,7 @@ describe('BigQueryToolConfig and WriteMode', () => {
       {nonExistentField: 'some value'},
       {compute_project_id: 'my-compute-project'},
       {computeProjectID: 'my-compute-project'},
+      {job_labels: {environment: 'test'}},
       {nonExistentField: undefined},
       JSON.parse('{"__proto__":{"polluted":true}}'),
       JSON.parse('{"constructor":{}}'),
@@ -222,6 +224,88 @@ describe('BigQueryToolConfig and WriteMode', () => {
           settings: {maximumBytesBilled: invalidBytes},
         }),
       ).toThrow(`maximumBytesBilled ${message}`);
+    },
+  );
+
+  const nullProtoLabels: Record<string, string> = Object.create(null);
+  nullProtoLabels['environment'] = 'prod';
+  const makeLabels = (n: number) =>
+    Object.fromEntries(Array.from({length: n}, (_, i) => [`label-${i}`, 'v']));
+
+  it.each<[string, Readonly<Record<string, string>> | undefined]>([
+    ['undefined', undefined],
+    ['empty map', {}],
+    ['labels with empty value', {environment: 'test', team: 'data', empty: ''}],
+    ['null-prototype map', nullProtoLabels],
+    ['20 labels', makeLabels(20)],
+    ['non-leading reserved substring', {'team-adk-bigquery-owner': 'value'}],
+  ])('accepts valid jobLabels (%s)', (_label, jobLabels) => {
+    const config = new BigQueryToolConfig({jobLabels});
+    expect(config.jobLabels).toEqual(jobLabels ? {...jobLabels} : undefined);
+    if (jobLabels !== undefined) {
+      expect(Object.isFrozen(config.jobLabels)).toBe(true);
+    }
+  });
+
+  it('defaults jobLabels to undefined and stores a frozen defensive copy', () => {
+    expect(new BigQueryToolConfig().jobLabels).toBeUndefined();
+    const caller: Record<string, string> = {environment: 'test', team: 'data'};
+    const config = new BigQueryToolConfig({jobLabels: caller});
+    caller['team'] = 'mutated';
+    caller['extra'] = 'added';
+    expect(config.jobLabels).toEqual({environment: 'test', team: 'data'});
+    expect(Object.isFrozen(config.jobLabels)).toBe(true);
+  });
+
+  it.each<[string, Record<string, string>, string]>([
+    ['empty key', {'': 'value'}, 'Label keys cannot be empty.'],
+    [
+      'reserved prefix',
+      {'adk-bigquery-test': 'value'},
+      'Label key cannot start with "adk-bigquery-" as it is reserved for internal usage, found "adk-bigquery-test".',
+    ],
+    [
+      'reserved tool key',
+      {'adk-bigquery-tool': 'custom'},
+      'Label key cannot start with "adk-bigquery-" as it is reserved for internal usage, found "adk-bigquery-tool".',
+    ],
+    [
+      'more than 20 labels',
+      makeLabels(21),
+      'Only up to 20 job labels can be provided.',
+    ],
+  ])('rejects invalid jobLabels (%s)', (_label, jobLabels, message) => {
+    expect(() => new BigQueryToolConfig({jobLabels})).toThrow(
+      InputValidationError,
+    );
+    expect(() =>
+      resolveValidatedBigQueryConfig({settings: {jobLabels}}),
+    ).toThrow(message);
+  });
+});
+
+describe('validateJobLabels', () => {
+  it.each<unknown>([
+    'invalid',
+    null,
+    ['a'],
+    123,
+    new Date(),
+    new Map([['a', 'b']]),
+  ])('throws TypeError for non-plain-object %j', (input) => {
+    expect(() => validateJobLabels(input)).toThrow(
+      new TypeError(
+        'jobLabels must be a plain object mapping string keys to string values.',
+      ),
+    );
+  });
+
+  it.each<unknown>([{key: 123}, {key: null}, {key: undefined}])(
+    'throws TypeError for non-string value %j',
+    (input) => {
+      expect(() => validateJobLabels(input)).toThrow(
+        new TypeError('Label value for key "key" must be a string.'),
+      );
     },
   );
 });
