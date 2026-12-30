@@ -188,15 +188,15 @@ export class OAuth2DiscoveryManager {
     }
 
     const baseUrl = `${url.protocol}//${url.host}`;
-    const path = url.pathname;
+    const normalizedPath = url.pathname.replace(/\/+$/, '');
 
     const endpointsToTry: string[] = [];
 
-    if (path && path !== '/') {
+    if (normalizedPath) {
       endpointsToTry.push(
-        `${baseUrl}/.well-known/oauth-authorization-server${path}`,
-        `${baseUrl}/.well-known/openid-configuration${path}`,
-        `${baseUrl}${path}/.well-known/openid-configuration`,
+        `${baseUrl}/.well-known/oauth-authorization-server${normalizedPath}`,
+        `${baseUrl}/.well-known/openid-configuration${normalizedPath}`,
+        `${baseUrl}${normalizedPath}/.well-known/openid-configuration`,
       );
     } else {
       endpointsToTry.push(
@@ -228,7 +228,8 @@ export class OAuth2DiscoveryManager {
 
         // Validate issuer to defend against MIX-UP attacks
         if (
-          metadata.issuer.replace(/\/+$/, '') !== issuerUrl.replace(/\/+$/, '')
+          metadata.issuer.replace(/\/+$/, '') !==
+          issuerUrl.trim().replace(/\/+$/, '')
         ) {
           logger.warn(
             `Issuer in metadata ${metadata.issuer} does not match issuerUrl ${issuerUrl}`,
@@ -272,11 +273,11 @@ export class OAuth2DiscoveryManager {
     }
 
     const baseUrl = `${url.protocol}//${url.host}`;
-    const path = url.pathname;
+    const normalizedPath = url.pathname.replace(/\/+$/, '');
 
     let wellKnownEndpoint: string;
-    if (path && path !== '/') {
-      wellKnownEndpoint = `${baseUrl}/.well-known/oauth-protected-resource${path}`;
+    if (normalizedPath) {
+      wellKnownEndpoint = `${baseUrl}/.well-known/oauth-protected-resource${normalizedPath}`;
     } else {
       wellKnownEndpoint = `${baseUrl}/.well-known/oauth-protected-resource`;
     }
@@ -303,7 +304,7 @@ export class OAuth2DiscoveryManager {
 
       if (
         metadata.resource.replace(/\/+$/, '') ===
-        resourceUrl.replace(/\/+$/, '')
+        resourceUrl.trim().replace(/\/+$/, '')
       ) {
         return metadata;
       } else {
