@@ -5,6 +5,7 @@
  */
 
 import {describe, expect, it} from 'vitest';
+import {HITL_EVENT_MAP} from '../../src/bigquery_analytics/callback_support.js';
 import {DEFAULT_LOGGER_CONFIG} from '../../src/bigquery_analytics/config.js';
 import {
   EVAL_VIEW_REQUIRED_EVENTS,
@@ -227,6 +228,63 @@ describe('eval view SQL', () => {
   });
 });
 
+describe('tool events in eval views', () => {
+  // The turn and session views share the trace and tool metric CTEs.
+  const sql = buildEvalTurnViewSql({fullTableId: 'p.d.t'}).replace(/\s+/g, ' ');
+  const eventContent = sql.match(
+    /END AS event_author, (.+?) END AS event_content/,
+  )?.[1];
+
+  it('orders errors with completions after calls at the same timestamp', () => {
+    expect(sql).toMatch(/'TOOL_COMPLETED', 'TOOL_ERROR', [^)]*\) THEN 4/);
+    expect(sql).toContain('ORDER BY timestamp, event_seq, event_id');
+  });
+
+  it('answers a failed call with its logged error or a fallback message', () => {
+    const failure = eventContent
+      ?.split("WHEN event_type = 'TOOL_ERROR' ")[1]
+      ?.split(' WHEN ')[0];
+    expect(failure).toContain("'role', 'user'");
+    expect(failure).toContain(
+      "'function_response', JSON_OBJECT( 'name', tool_name, 'response', JSON_OBJECT( 'error', COALESCE(NULLIF(error_message, ''), 'Tool execution failed')",
+    );
+  });
+
+  it('skips unnamed tool events but still counts unnamed errors', () => {
+    expect(sql).toContain(
+      "event_type = 'TOOL_STARTING' AND NULLIF(tool_name, '') IS NOT NULL AND NOT is_framework_tool ) AS is_tool_call",
+    );
+    for (const event of ['TOOL_COMPLETED', 'TOOL_ERROR']) {
+      expect(eventContent).toContain(
+        `event_type = '${event}' AND NULLIF(tool_name, '') IS NOT NULL AND NOT is_framework_tool`,
+      );
+    }
+    expect(sql).toContain(
+      "COUNTIF(event_type = 'TOOL_ERROR' AND NOT is_framework_tool) AS tool_error_count",
+    );
+  });
+
+  it('excludes the same framework tools that the plugin logs separately', () => {
+    const tools = ['transfer_to_agent', ...HITL_EVENT_MAP.keys()];
+    expect(sql).toContain(
+      `COALESCE(JSON_VALUE(content, '$.tool'), '') IN ( '${tools.join("', '")}' ) AS is_framework_tool`,
+    );
+  });
+
+  it('breaks runs of identical calls at each request for human input', () => {
+    const requests = [...HITL_EVENT_MAP.values()];
+    expect(sql).toContain(
+      `COUNTIF( event_type IN ( '${requests.join("', '")}' ) ) OVER ( PARTITION BY session_id, invocation_id`,
+    );
+    expect(sql).toContain(
+      'ORDER BY timestamp, event_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW ) AS hitl_request_count',
+    );
+    expect(sql).toContain(
+      'tool_name, tool_args_json, hitl_request_count ORDER BY timestamp, event_id ) AS tool_call_island',
+    );
+  });
+});
+
 describe('validateEvalViewConfig', () => {
   const pauseEvents = [
     'TOOL_PAUSED',
@@ -243,6 +301,7 @@ describe('validateEvalViewConfig', () => {
     'LLM_REQUEST',
     'TOOL_STARTING',
     'TOOL_COMPLETED',
+    'TOOL_ERROR',
     'AGENT_TRANSFER',
     'AGENT_RESPONSE',
     'INVOCATION_COMPLETED',
@@ -296,6 +355,7 @@ describe('validateEvalViewConfig', () => {
     for (const missing of [
       ['AGENT_STARTING'],
       ['AGENT_TRANSFER'],
+      ['TOOL_ERROR'],
       pauseEvents,
     ]) {
       expect(() =>
@@ -332,7 +392,7 @@ describe('validateEvalViewConfig', () => {
     expect(() =>
       validate({
         evalViewMode: 'conversation_only',
-        eventDenylist: ['TOOL_STARTING'],
+        eventDenylist: ['TOOL_STARTING', 'TOOL_ERROR'],
       }),
     ).not.toThrow();
   });

@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Templates use Python `str.format` syntax (`{name}`, `{{` for a literal brace)
-// so the SQL stays byte-identical to adk-python's; render them with
-// `formatSqlTemplate` from `./views`.
+// Render these templates with `formatSqlTemplate` from `./views`, using
+// adk-python's `str.format` syntax (`{name}`, `{{` for a literal brace).
 
 export const EVAL_VIEW_CTES_SQL = `WITH
   raw_events AS (
@@ -38,6 +37,13 @@ export const EVAL_VIEW_CTES_SQL = `WITH
         agent, JSON_VALUE(attributes, '$.root_agent_name'), 'root_agent'
       ) AS author,
       JSON_VALUE(content, '$.tool') AS tool_name,
+      -- Transfer and human input have their own trace events.
+      COALESCE(JSON_VALUE(content, '$.tool'), '') IN (
+        'transfer_to_agent',
+        'adk_request_credential',
+        'adk_request_confirmation',
+        'adk_request_input'
+      ) AS is_framework_tool,
       TO_JSON_STRING(JSON_QUERY(content, '$.args')) AS tool_args_json,
       CASE
         WHEN event_type != 'USER_MESSAGE_RECEIVED' THEN NULL
@@ -128,8 +134,22 @@ export const EVAL_VIEW_CTES_SQL = `WITH
       *,
       (
         event_type = 'TOOL_STARTING'
-        AND COALESCE(tool_name, '') != 'transfer_to_agent'
+        AND NULLIF(tool_name, '') IS NOT NULL
+        AND NOT is_framework_tool
       ) AS is_tool_call,
+      -- A resumed turn can keep its invocation ID. Each request for human
+      -- input breaks a run of otherwise identical tool calls.
+      COUNTIF(
+        event_type IN (
+          'HITL_CREDENTIAL_REQUEST',
+          'HITL_CONFIRMATION_REQUEST',
+          'HITL_INPUT_REQUEST'
+        )
+      ) OVER (
+        PARTITION BY session_id, invocation_id
+        ORDER BY timestamp, event_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS hitl_request_count,
       CASE
         WHEN
           REGEXP_CONTAINS(formatted_response, r"(?s)^text: '.*'$")
@@ -171,7 +191,12 @@ export const EVAL_VIEW_CTES_SQL = `WITH
         ORDER BY timestamp, event_id
       ) - ROW_NUMBER() OVER (
         PARTITION BY
-          session_id, invocation_id, is_tool_call, tool_name, tool_args_json
+          session_id,
+          invocation_id,
+          is_tool_call,
+          tool_name,
+          tool_args_json,
+          hitl_request_count
         ORDER BY timestamp, event_id
       ) AS tool_call_island
     FROM
@@ -194,7 +219,8 @@ export const EVAL_VIEW_CTES_SQL = `WITH
       response_text,
       is_function_response,
       is_tool_call,
-      IF(is_tool_call, NULLIF(tool_name, ''), NULL) AS invoked_tool_name,
+      is_framework_tool,
+      IF(is_tool_call, tool_name, NULL) AS invoked_tool_name,
       IF(
         is_tool_call,
         COUNT(*) OVER (
@@ -230,6 +256,7 @@ export const EVAL_VIEW_CTES_SQL = `WITH
         WHEN
           event_type IN (
             'TOOL_COMPLETED',
+            'TOOL_ERROR',
             'HITL_CREDENTIAL_REQUEST_COMPLETED',
             'HITL_CONFIRMATION_REQUEST_COMPLETED',
             'HITL_INPUT_REQUEST_COMPLETED'
@@ -250,14 +277,7 @@ export const EVAL_VIEW_CTES_SQL = `WITH
             'parts', JSON_ARRAY(JSON_OBJECT('text', message_text))
           )
         WHEN
-          (
-            is_tool_call
-            AND COALESCE(tool_name, '') NOT IN (
-              'adk_request_credential',
-              'adk_request_confirmation',
-              'adk_request_input'
-            )
-          )
+          is_tool_call
           OR event_type IN (
             'HITL_CREDENTIAL_REQUEST',
             'HITL_CONFIRMATION_REQUEST',
@@ -296,12 +316,8 @@ export const EVAL_VIEW_CTES_SQL = `WITH
         WHEN
           (
             event_type = 'TOOL_COMPLETED'
-            AND COALESCE(tool_name, '') NOT IN (
-              'transfer_to_agent',
-              'adk_request_credential',
-              'adk_request_confirmation',
-              'adk_request_input'
-            )
+            AND NULLIF(tool_name, '') IS NOT NULL
+            AND NOT is_framework_tool
           )
           OR event_type IN (
             'HITL_CREDENTIAL_REQUEST_COMPLETED',
@@ -318,6 +334,24 @@ export const EVAL_VIEW_CTES_SQL = `WITH
                     JSON_TYPE(JSON_QUERY(content, '$.result')) = 'object',
                     JSON_QUERY(content, '$.result'),
                     JSON_OBJECT('result', JSON_QUERY(content, '$.result'))
+                  )
+                )
+              )
+            )
+          )
+        WHEN
+          event_type = 'TOOL_ERROR'
+          AND NULLIF(tool_name, '') IS NOT NULL
+          AND NOT is_framework_tool
+          THEN JSON_OBJECT(
+            'role', 'user',
+            'parts', JSON_ARRAY(
+              JSON_OBJECT(
+                'function_response', JSON_OBJECT(
+                  'name', tool_name,
+                  'response', JSON_OBJECT(
+                    'error',
+                    COALESCE(NULLIF(error_message, ''), 'Tool execution failed')
                   )
                 )
               )
@@ -348,7 +382,8 @@ export const EVAL_VIEW_CTES_SQL = `WITH
       MIN(timestamp) AS turn_start_timestamp,
       MAX(timestamp) AS turn_end_timestamp,
       COUNTIF(is_tool_call) AS tool_call_count,
-      COUNTIF(event_type = 'TOOL_ERROR') AS tool_error_count,
+      COUNTIF(event_type = 'TOOL_ERROR' AND NOT is_framework_tool)
+        AS tool_error_count,
       COUNTIF(event_type = 'LLM_ERROR') AS llm_error_count,
       COUNTIF(event_type = 'AGENT_ERROR') AS agent_error_count,
       COALESCE(
