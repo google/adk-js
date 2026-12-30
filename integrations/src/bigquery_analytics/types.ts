@@ -58,6 +58,7 @@ export type EventStatus = 'OK' | 'ERROR';
 export const DROP_REASONS = [
   'queue_full',
   'arrow_prep_failed',
+  'row_too_large',
   'retry_exhausted',
   'non_retryable',
   'unexpected_error',

@@ -102,7 +102,7 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 
 1. **Setup**: on first use the plugin creates the events table in the dataset (day-partitioned and clustered), upgrades an older schema additively and creates the views. A failed view does not stop rows from being written.
 2. **Callbacks**: each plugin callback builds a row with the event type, agent, session, user, invocation, trace and span ids, latency and a JSON payload. Content is sanitized for credentials and truncated or offloaded to Cloud Storage.
-3. **Batching**: rows go to an in-memory queue. One worker writes batches through the Storage Write API and retries transient failures with backoff. Rows that cannot be written are dropped and counted by reason.
+3. **Batching**: rows go to an in-memory queue. One worker writes batches through the Storage Write API and retries transient failures with backoff. Batches estimated at over 9 MiB are split across several requests. Rows that cannot be written are dropped and counted by reason. A row whose request alone would reach BigQuery's 20 MB limit (`row_too_large`) or one that cannot be encoded (`arrow_prep_failed`) is dropped without dropping the rest of its batch.
 4. **Shutdown**: `shutdown()` and `close()` (which delegates to `shutdown()` and implements `BasePlugin.close()` for `runner.pluginManager.close()`) flush the queue and close the write streams and any clients the plugin created.
 
 ## Differences from adk-python

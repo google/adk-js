@@ -22,6 +22,7 @@ import {
   type EncodedRow,
   type EncodedValue,
   GRPC_CODE,
+  RequestTooLargeError,
   type RowAppender,
   RowEncodingError,
   WRITER_TRACE_ID,
@@ -32,6 +33,15 @@ const ROTATION_BACKOFF_SECONDS = 30;
 const FINALIZE_TIMEOUT_SECONDS = 30;
 /** Stream connections idle this long are closed so the process can exit. */
 const IDLE_CONNECTION_SECONDS = 10;
+/**
+ * Rows are split across AppendRows requests whose estimated row data stays
+ * within this size, well below BigQuery's 20 MB request limit.
+ */
+const MAX_REQUEST_BYTES = 9 * 1024 * 1024;
+/** Upper bound on a protobuf field's tag and length prefix. */
+const FIELD_OVERHEAD_BYTES = 10;
+/** Upper bound on an encoded number, boolean or date. */
+const SCALAR_BYTES = 32;
 
 /** Rows that always keep reserved queue capacity, so a turn can complete. */
 const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set([
@@ -198,6 +208,23 @@ function encodeRecord(
       }
       return [[name, encodeField(field, value[name])]];
     }),
+  );
+}
+
+/** An upper bound on the protobuf size of `value`, without encoding it. */
+function encodedSize(value: EncodedValue): number {
+  if (value === null) {
+    return 0;
+  }
+  if (typeof value === 'string') {
+    return FIELD_OVERHEAD_BYTES + Buffer.byteLength(value, 'utf8');
+  }
+  if (typeof value !== 'object' || value instanceof Date) {
+    return FIELD_OVERHEAD_BYTES + SCALAR_BYTES;
+  }
+  return Object.values(value).reduce<number>(
+    (total, item: EncodedValue) => total + encodedSize(item),
+    FIELD_OVERHEAD_BYTES,
   );
 }
 
@@ -380,6 +407,8 @@ export class BatchProcessor {
   private readonly createStream: (() => Promise<string>) | undefined;
 
   private nextOffset = 0;
+  /** Rows of the current batch that are neither written nor dropped yet. */
+  private unsettledRows = 0;
   private offsetDesynced = false;
   private rotationRetryAt = 0;
   private streamFinalized = false;
@@ -480,8 +509,9 @@ export class BatchProcessor {
 
   /**
    * Dropped-row counts keyed by reason, the canonical signal that data was
-   * lost. `arrow_prep_failed` keeps adk-python's name and means the batch could
-   * not be encoded for the table schema.
+   * lost. `arrow_prep_failed` keeps adk-python's name and counts rows that
+   * could not be encoded for the table schema. `row_too_large` counts rows
+   * over BigQuery's request size limit on their own.
    */
   getDropStats(): DropStats {
     return Object.fromEntries(this.dropped);
@@ -585,17 +615,17 @@ export class BatchProcessor {
           batch.push(item);
         }
         try {
-          await this.writeRowsWithRetry(batch);
+          await this.writeBatch(batch);
         } finally {
           this.connectionIdleSince = monotonicSeconds();
           batch.forEach(() => this.taskDone());
         }
       } catch (error) {
         if (error instanceof WorkerCancelledError) {
-          if (batch.length > 0) {
-            this.recordDrop('shutdown_timeout', batch.length);
+          if (this.unsettledRows > 0) {
+            this.recordDrop('shutdown_timeout', this.unsettledRows);
             logger.warn(
-              `${batch.length} in-flight row(s) dropped by shutdown cancellation.`,
+              `${this.unsettledRows} in-flight row(s) dropped by shutdown cancellation.`,
             );
           }
           logger.info('Batch writer task cancelled.');
@@ -774,8 +804,48 @@ export class BatchProcessor {
     });
   }
 
-  private encodeBatch(rows: ReadonlyArray<EventRow>): Array<EncodedRow> {
-    return rows.map((row) => encodeRecord(this.schema, row));
+  /**
+   * Encodes rows and groups them, in order, into requests of at most
+   * `MAX_REQUEST_BYTES` by estimate. A larger row gets a request of its own; a
+   * row that cannot be encoded is dropped by itself.
+   */
+  private planRequests(
+    rows: ReadonlyArray<EventRow>,
+  ): Array<Array<EncodedRow>> {
+    const requests: Array<Array<EncodedRow>> = [];
+    let requestBytes = Infinity;
+    for (const row of rows) {
+      let encoded: EncodedRow;
+      try {
+        encoded = encodeRecord(this.schema, row);
+      } catch (error) {
+        this.dropUnencodable(1, errorText(error));
+        continue;
+      }
+      const rowBytes = encodedSize(encoded);
+      if (requestBytes + rowBytes > MAX_REQUEST_BYTES) {
+        requests.push([]);
+        requestBytes = 0;
+      }
+      requests.at(-1)?.push(encoded);
+      requestBytes += rowBytes;
+    }
+    return requests;
+  }
+
+  private async writeBatch(rows: ReadonlyArray<EventRow>): Promise<void> {
+    const requests = this.planRequests(rows);
+    this.unsettledRows = requests.flat().length;
+    for (
+      let request = requests.shift();
+      request !== undefined;
+      request = requests.shift()
+    ) {
+      const laterRows = this.unsettledRows - request.length;
+      const split = await this.writeRowsWithRetry(request);
+      requests.unshift(...split);
+      this.unsettledRows = laterRows + split.flat().length;
+    }
   }
 
   /**
@@ -894,11 +964,17 @@ export class BatchProcessor {
     }
   }
 
+  /**
+   * Writes or drops the rows of one request. When a request of several rows
+   * cannot be encoded or is too large, nothing is sent and its halves are
+   * returned to be written separately, which narrows the failure down to the
+   * offending rows.
+   */
   private async writeRowsWithRetry(
-    rows: ReadonlyArray<EventRow>,
-  ): Promise<void> {
+    rows: Array<EncodedRow>,
+  ): Promise<Array<Array<EncodedRow>>> {
     if (!(await this.ensureWritableStream(rows.length))) {
-      return;
+      return [];
     }
     let attempt = 0;
     let delay = this.retryConfig.initialDelay;
@@ -906,14 +982,7 @@ export class BatchProcessor {
     let hadAmbiguousSend = false;
     let resent = false;
 
-    let encoded: Array<EncodedRow>;
-    try {
-      encoded = this.encodeBatch(rows);
-    } catch (error) {
-      this.dropUnencodable(rows.length, errorText(error));
-      return;
-    }
-
+    let encoded = rows;
     while (attempt <= this.retryConfig.maxRetries) {
       const rowCount = encoded.length;
       let requestSent = false;
@@ -931,12 +1000,13 @@ export class BatchProcessor {
           canResend: !resent,
         });
         if (rejected === undefined) {
-          return;
+          return [];
         }
         // BigQuery rejects the whole request when any row fails; the rows it
         // did not name are resent once.
         resent = true;
         encoded = encoded.filter((_row, index) => !rejected.has(index));
+        this.unsettledRows -= rejected.size;
         logger.warn(
           `Resending ${encoded.length} row(s) rejected only alongside invalid rows.`,
         );
@@ -945,9 +1015,27 @@ export class BatchProcessor {
         if (error instanceof WorkerCancelledError) {
           throw error;
         }
-        if (error instanceof RowEncodingError) {
-          this.dropUnencodable(rowCount, errorText(error));
-          return;
+        if (
+          error instanceof RowEncodingError ||
+          error instanceof RequestTooLargeError
+        ) {
+          if (this.exactlyOnceDelivery && hadAmbiguousSend) {
+            // An earlier attempt may have committed these rows, so resending
+            // any of them could duplicate it.
+            this.desyncStream();
+          } else if (rowCount > 1) {
+            const middle = Math.ceil(rowCount / 2);
+            return [encoded.slice(0, middle), encoded.slice(middle)];
+          }
+          if (error instanceof RequestTooLargeError) {
+            const total = this.recordDrop('row_too_large', rowCount);
+            logger.error(
+              `${errorText(error)} (Data Loss). Total rows dropped (row too large): ${total}`,
+            );
+          } else {
+            this.dropUnencodable(rowCount, errorText(error));
+          }
+          return [];
         }
         const code = grpcCode(error);
         const retryable =
@@ -959,13 +1047,13 @@ export class BatchProcessor {
         if (code === GRPC_CODE.ALREADY_EXISTS) {
           if (this.exactlyOnceDelivery) {
             this.handleAlreadyExists({offset, rowCount, hadAmbiguousSend});
-            return;
+            return [];
           }
           this.recordDrop('unexpected_error', rowCount);
           logger.error(
             `Unexpected BigQuery Write API error: ${errorText(error)}`,
           );
-          return;
+          return [];
         }
         if (code === GRPC_CODE.PERMISSION_DENIED) {
           if (this.exactlyOnceDelivery && hadAmbiguousSend) {
@@ -975,7 +1063,7 @@ export class BatchProcessor {
           logger.error(
             `BigQuery Write API permission denied (Dropping batch): ${errorText(error)}`,
           );
-          return;
+          return [];
         }
         if (code === GRPC_CODE.NOT_FOUND || code === GRPC_CODE.OUT_OF_RANGE) {
           if (this.exactlyOnceDelivery) {
@@ -984,20 +1072,20 @@ export class BatchProcessor {
             logger.warn(
               `BigQuery committed stream rejected offset ${String(offset)}: ${errorText(error)}`,
             );
-            return;
+            return [];
           }
           if (code === GRPC_CODE.NOT_FOUND) {
             this.recordDrop('not_found', rowCount);
             logger.error(
               `BigQuery Write API stream or table not found (Dropping batch): ${errorText(error)}`,
             );
-            return;
+            return [];
           }
           this.recordDrop('unexpected_error', rowCount);
           logger.error(
             `Unexpected BigQuery Write API error: ${errorText(error)}`,
           );
-          return;
+          return [];
         }
         if (retryable) {
           if (requestSent && !definitiveRejection) {
@@ -1012,7 +1100,7 @@ export class BatchProcessor {
             logger.error(
               `BigQuery Batch Dropped after ${this.retryConfig.maxRetries + 1} attempts. Last error: ${errorText(error)}. Total rows dropped (retry exhausted): ${total}`,
             );
-            return;
+            return [];
           }
           const sleepTime = Math.min(
             delay * (1 + Math.random()),
@@ -1053,7 +1141,7 @@ export class BatchProcessor {
             this.desyncStream();
           }
           this.recordDrop('non_retryable', rowCount);
-          return;
+          return [];
         }
         const totalDropped = this.recordDrop('unexpected_error', rowCount);
         if (requestSent && !definitiveRejection) {
@@ -1065,15 +1153,16 @@ export class BatchProcessor {
         logger.error(
           `Unexpected BigQuery Write API error (Dropping batch): ${errorText(error)}. Total rows dropped (unexpected error): ${totalDropped}`,
         );
-        return;
+        return [];
       }
     }
+    return [];
   }
 
   private dropUnencodable(rowCount: number, reason: string): void {
     const total = this.recordDrop('arrow_prep_failed', rowCount);
     logger.error(
-      `Failed to prepare BigQuery batch (Data Loss): ${reason}. Total rows dropped (arrow prep failed): ${total}`,
+      `Failed to prepare ${rowCount} BigQuery row(s) (Data Loss): ${reason}. Total rows dropped (arrow prep failed): ${total}`,
     );
   }
 
