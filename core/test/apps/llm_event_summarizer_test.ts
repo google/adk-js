@@ -18,6 +18,7 @@ import {
   type LlmResponse,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
 } from '@google/adk';
+import {FinishReason, type Part} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {formatEventsForPrompt} from '../../src/apps/llm_event_summarizer.js';
 import {createCompactedEvent} from '../../src/events/compacted_event.js';
@@ -157,6 +158,65 @@ describe('LlmEventSummarizer', () => {
       await new LlmEventSummarizer({llm: thoughtOnlyLlm}).maybeSummarizeEvents(
         events,
       ),
+    ).toBeUndefined();
+  });
+
+  it.each<[string, Partial<LlmResponse>]>([
+    ['finish reason MAX_TOKENS', {finishReason: FinishReason.MAX_TOKENS}],
+    ['finish reason SAFETY', {finishReason: FinishReason.SAFETY}],
+    ['finish reason CONTINUATION', {finishReason: FinishReason.CONTINUATION}],
+    ['turnComplete false', {turnComplete: false}],
+    [
+      'turnComplete false and finish reason STOP',
+      {turnComplete: false, finishReason: FinishReason.STOP},
+    ],
+  ])('discards an incomplete summary with %s', async (_name, metadata) => {
+    const llm = new RecordingMockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'The delivery '}, {text: 'address is'}],
+        },
+        usageMetadata: {promptTokenCount: 12, candidatesTokenCount: 6},
+        ...metadata,
+      },
+    ]);
+
+    expect(
+      await new LlmEventSummarizer({llm}).maybeSummarizeEvents([
+        createTextEvent(100, 'The delivery address is 123 Maple Avenue.'),
+      ]),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    undefined,
+    FinishReason.STOP,
+    FinishReason.FINISH_REASON_UNSPECIFIED,
+  ])('keeps a summary that ended with %s', async (finishReason) => {
+    const llm = new RecordingMockLlm([
+      {content: {role: 'model', parts: [{text: 'Summary'}]}, finishReason},
+    ]);
+
+    const compacted = await new LlmEventSummarizer({llm}).maybeSummarizeEvents([
+      createTextEvent(100, 'Hello'),
+    ]);
+
+    expect(compacted?.compactedContent).toBe('Summary');
+  });
+
+  it.each<[string, Part[]]>([
+    ['whitespace only', [{text: ' \n'}]],
+    ['a function call only', [{functionCall: {name: 'lookup', args: {}}}]],
+  ])('discards a summary with %s', async (_name, parts) => {
+    const llm = new RecordingMockLlm([
+      {content: {role: 'model', parts}, finishReason: FinishReason.STOP},
+    ]);
+
+    expect(
+      await new LlmEventSummarizer({llm}).maybeSummarizeEvents([
+        createTextEvent(100, 'Hello'),
+      ]),
     ).toBeUndefined();
   });
 

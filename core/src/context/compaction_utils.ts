@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Content, Part} from '@google/genai';
+import {type Content, FinishReason, type Part} from '@google/genai';
 
 import {isCompactedEvent} from '../events/compacted_event.js';
 import {
@@ -13,10 +13,32 @@ import {
   getFunctionResponses,
 } from '../events/event.js';
 import type {EventCompaction} from '../events/event_actions.js';
+import type {LlmResponse} from '../models/llm_response.js';
 import {isLiveArtifactPart} from '../utils/content_utils.js';
 
 const LEGACY_COMPACTION_MODE_METADATA_KEY = 'adkCompactionMode';
 const LEGACY_RANGE_COMPACTION_MODE = 'range';
+
+/**
+ * Returns whether a summarizer's model response can hold a complete summary.
+ * A cut-off summary must not replace the events it summarizes.
+ *
+ * @param response The summarizer's model response.
+ * @returns False when `turnComplete` is false, which is how an incomplete
+ *   Interactions API response is reported, or when the finish reason is
+ *   anything other than `STOP`, `FINISH_REASON_UNSPECIFIED` or omitted.
+ */
+export function isCompleteSummaryResponse({
+  finishReason,
+  turnComplete,
+}: Pick<LlmResponse, 'finishReason' | 'turnComplete'>): boolean {
+  return (
+    turnComplete !== false &&
+    (finishReason === undefined ||
+      finishReason === FinishReason.STOP ||
+      finishReason === FinishReason.FINISH_REASON_UNSPECIFIED)
+  );
+}
 
 function isValidCompactedContent(value: unknown): value is Content {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
