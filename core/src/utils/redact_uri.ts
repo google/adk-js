@@ -75,8 +75,9 @@ export function redactUriPassword(uri: string): string {
     return redacted ? url.toString() : uri;
   } catch {
     const schemeEnd = uri.indexOf('://');
-    return schemeEnd === -1
-      ? '<unparseable URI, redacted>'
-      : `${uri.slice(0, schemeEnd)}://<unparseable URI, redacted>`;
+    const scheme = schemeEnd === -1 ? '' : uri.slice(0, schemeEnd);
+    return /^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)
+      ? `${scheme}://<unparseable URI, redacted>`
+      : '<unparseable URI, redacted>';
   }
 }

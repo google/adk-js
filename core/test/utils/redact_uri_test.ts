@@ -76,6 +76,12 @@ describe('redactUriPassword', () => {
     expect(out).not.toContain('hunter2');
   });
 
+  it('does not leak credentials appearing before :// in unparseable input', () => {
+    const out = redactUriPassword('not a url user:hunter2@host://db.host/mydb');
+    expect(out).not.toContain('hunter2');
+    expect(out).toBe('<unparseable URI, redacted>');
+  });
+
   it('says the value was redacted rather than looking empty', () => {
     expect(redactUriPassword('postgres//db.host/mydb')).toBe(
       '<unparseable URI, redacted>',
