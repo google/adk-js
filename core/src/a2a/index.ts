@@ -22,6 +22,7 @@ export type {
 export type {A2AEvent} from './a2a_event.js';
 export {AGENT_CARD_PATH, RemoteA2AAgent} from './a2a_remote_agent.js';
 export type {
+  A2ARequestMetaProvider,
   A2AStreamEventData,
   AfterA2ARequestCallback,
   BeforeA2ARequestCallback,
