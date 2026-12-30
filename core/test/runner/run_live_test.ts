@@ -358,6 +358,75 @@ describe('Runner.runLive', () => {
     expect(hasTranscription).toBe(true);
   });
 
+  it('persists non-partial finished and unfinished transcriptions while skipping partial transcriptions', async () => {
+    const llm = new FakeLiveLlm([
+      {
+        inputTranscription: {text: 'finished in', finished: true},
+        partial: false,
+      },
+      {
+        inputTranscription: {text: 'unfinished in', finished: false},
+        partial: false,
+      },
+      {
+        inputTranscription: {text: 'partial in', finished: false},
+        partial: true,
+      },
+      {
+        outputTranscription: {text: 'unfinished out', finished: false},
+        partial: false,
+      },
+      {
+        outputTranscription: {text: 'partial out', finished: false},
+        partial: true,
+      },
+      {turnComplete: true},
+    ]);
+    const agent = new LlmAgent({name: 'agent', model: llm});
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+      artifactService,
+    });
+
+    const queue = new LiveRequestQueue();
+    queue.close();
+    const yielded: Event[] = [];
+    for await (const event of runner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+      liveRequestQueue: queue,
+    })) {
+      yielded.push(event);
+    }
+
+    expect(
+      yielded.some((e) => e.inputTranscription?.text === 'partial in'),
+    ).toBe(true);
+    expect(
+      yielded.some((e) => e.outputTranscription?.text === 'partial out'),
+    ).toBe(true);
+
+    const session = await sessionService.getSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+    });
+    const persisted = session?.events ?? [];
+    expect(
+      persisted.map((e) => e.inputTranscription).filter((t) => t !== undefined),
+    ).toEqual([
+      {text: 'finished in', finished: true},
+      {text: 'unfinished in', finished: false},
+    ]);
+    expect(
+      persisted
+        .map((e) => e.outputTranscription)
+        .filter((t) => t !== undefined),
+    ).toEqual([{text: 'unfinished out', finished: false}]);
+  });
+
   it('skips inline video/image media and media in non-first parts', async () => {
     const videoPart: Content = {
       role: 'model',

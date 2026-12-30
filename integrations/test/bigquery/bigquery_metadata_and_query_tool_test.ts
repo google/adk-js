@@ -2940,7 +2940,7 @@ describe('executeSql query tool', () => {
     ]);
   });
 
-  it('forwards maximumBytesBilled to query execution only and labels jobs with applicationName', async () => {
+  it('forwards maximumBytesBilled to query execution only and labels jobs with applicationName and jobLabels', async () => {
     const dryRunSpy = vi
       .spyOn(BigQueryClient.prototype, 'dryRun')
       .mockResolvedValue({statementType: 'SELECT'});
@@ -2971,6 +2971,23 @@ describe('executeSql query tool', () => {
       maximumBytesBilled: 11_000_000,
       labels,
     });
+
+    const jobLabels = {environment: 'test', team: 'data'};
+    await executeSql({
+      project_id: 'my-project',
+      query: 'SELECT 123 AS num',
+      credentials: mockCredentials,
+      settings: {applicationName: 'test-app', jobLabels},
+    });
+    expect(dryRunSpy.mock.lastCall?.[0].labels).toEqual({
+      ...jobLabels,
+      ...labels,
+    });
+    expect(querySpy.mock.lastCall?.[0].labels).toEqual({
+      ...jobLabels,
+      ...labels,
+    });
+    expect(jobLabels).toEqual({environment: 'test', team: 'data'});
   });
 });
 
@@ -3580,6 +3597,11 @@ describe('settings support, GoogleTool config protection, and cancellation', () 
       settings: {location: 'bad loc'},
       expected: /Invalid location/,
     },
+    {
+      label: 'invalid jobLabels',
+      settings: {jobLabels: {'adk-bigquery-custom': 'value'}},
+      expected: /adk-bigquery-/,
+    },
   ])(
     'returns ERROR in executeSql before calling BigQueryClient when settings has $label',
     async ({settings, expected}) => {
@@ -4039,6 +4061,73 @@ describe('settings support, GoogleTool config protection, and cancellation', () 
         ),
       ),
     ).rejects.toBe(queryReason);
+  });
+
+  it('forwards jobLabels across subquery dry runs and queries in ML tools', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (o) => ({
+        statementType: o.query.includes('TEMP MODEL')
+          ? 'CREATE_MODEL'
+          : 'SELECT',
+        ...(o.createSession ? {sessionInfo: {sessionId: 'sess-lbl'}} : {}),
+        destinationTable: {datasetId: '_anonymous_dataset'},
+      }));
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([]);
+    const jobLabels = {environment: 'prod', team: 'ml'};
+    const base = {
+      project_id: 'p',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        writeMode: WriteMode.ALLOWED,
+        jobLabels,
+      }),
+    };
+    const q = 'SELECT * FROM `d.t`';
+    const results = await Promise.all([
+      forecast({...base, history_data: q, timestamp_col: 'ts', data_col: 'v'}),
+      analyzeContribution(
+        {
+          ...base,
+          input_data: q,
+          dimension_id_cols: ['d1'],
+          contribution_metric: 'SUM(m)',
+          is_test_col: 't',
+        },
+        createSessionToolContext('ml-ac'),
+      ),
+      detectAnomalies(
+        {
+          ...base,
+          history_data: q,
+          target_data: q,
+          times_series_timestamp_col: 'ts',
+          times_series_data_col: 'v',
+        },
+        createSessionToolContext('ml-da'),
+      ),
+    ]);
+    expect(results.every((r) => r.status === 'SUCCESS')).toBe(true);
+    for (const spy of [dryRunSpy, querySpy]) {
+      expect(
+        spy.mock.calls.map(([o]) => o.labels?.['adk-bigquery-tool']),
+      ).toEqual(
+        expect.arrayContaining([
+          'forecast',
+          'analyze_contribution',
+          'detect_anomalies',
+        ]),
+      );
+      for (const [o] of spy.mock.calls) {
+        expect(o.labels).toEqual({
+          ...jobLabels,
+          'adk-bigquery-tool': expect.any(String),
+        });
+      }
+    }
+    expect(base.settings.jobLabels).toEqual(jobLabels);
   });
 });
 

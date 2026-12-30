@@ -109,6 +109,27 @@ export type AfterA2ARequestCallback = (
 ) => Promise<void> | void;
 
 /**
+ * Provides request-level metadata for an outgoing A2A request from the active
+ * {@link InvocationContext} and constructed A2A `Message`; avoid returning
+ * unredacted secrets because request metadata is logged in full at `debug`
+ * level.
+ *
+ * @param ctx - The current invocation context, providing access to session
+ *   state, agent metadata, and services.
+ * @param message - The outgoing A2A `Message` built for the request.
+ * @returns A metadata record (or a Promise resolving to one) to attach to
+ *   `MessageSendParams.metadata`, or `undefined` to fall back to
+ *   {@link RemoteA2AAgentConfig.metadata} or `context.a2aMetadata`.
+ */
+export type A2ARequestMetaProvider = (
+  ctx: InvocationContext,
+  message: Message,
+) =>
+  | Record<string, unknown>
+  | undefined
+  | Promise<Record<string, unknown> | undefined>;
+
+/**
  * Configuration for the A2ARemoteAgent.
  */
 export interface RemoteA2AAgentConfig extends BaseAgentConfig {
@@ -154,8 +175,18 @@ export interface RemoteA2AAgentConfig extends BaseAgentConfig {
    */
   afterRequestCallbacks?: AfterA2ARequestCallback[];
   /**
-   * Optional request-level metadata to include in the A2A message send request.
-   * If omitted, defaults to `context.a2aMetadata` from the current invocation context.
+   * Optional provider invoked per request with `(ctx, message)` to compute
+   * `MessageSendParams.metadata` before
+   * {@link RemoteA2AAgentConfig.beforeRequestCallbacks} run, taking precedence
+   * over {@link RemoteA2AAgentConfig.metadata} and `context.a2aMetadata` when
+   * it returns a defined value.
+   */
+  a2aRequestMetaProvider?: A2ARequestMetaProvider;
+  /**
+   * Optional request-level metadata to include in the A2A message send request
+   * when {@link RemoteA2AAgentConfig.a2aRequestMetaProvider} is omitted or
+   * returns `undefined`, falling back to `context.a2aMetadata` when also
+   * omitted.
    */
   metadata?: Record<string, unknown>;
   /**
@@ -471,12 +502,18 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
       if (taskId) message.taskId = taskId;
       if (contextId) message.contextId = contextId;
 
-      const metadata = this.a2aConfig.metadata ?? context.a2aMetadata;
       params = {
         message,
         configuration: this.a2aConfig.messageSendConfig,
-        ...(metadata ? {metadata} : {}),
       };
+      const providedMetadata = this.a2aConfig.a2aRequestMetaProvider
+        ? await this.a2aConfig.a2aRequestMetaProvider(context, message)
+        : undefined;
+      const metadata =
+        providedMetadata ?? this.a2aConfig.metadata ?? context.a2aMetadata;
+      if (metadata) {
+        params.metadata = metadata;
+      }
 
       const processor = new A2ARemoteAgentRunProcessor(params);
 

@@ -31,7 +31,7 @@ Run the self-contained script directly to see state initialization, session-to-e
 npx tsx samples/cli/agent.ts
 ```
 
-Or run the exported `rootAgent` interactively through the ADK CLI after building the workspace:
+Or run the exported `rootAgent` interactively through the ADK CLI after building the workspace (persisting sessions and artifacts under `.adk/` when writable; pass `--session_service_uri memory://` and `--artifact_service_uri memory://` to keep runs in memory):
 
 ```bash
 npm run build
@@ -42,6 +42,13 @@ To use the browser UI instead, serve the file with `adk web`:
 
 ```bash
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts
+```
+
+To persist sessions locally with SQLite (`SqliteSessionService` when Node's built-in `node:sqlite` is available on Node 22.13+ or 22.5+ with `--experimental-sqlite`, falling back to `DatabaseSessionService` otherwise), pass `--session_service_uri`:
+
+```bash
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts \
+  --session_service_uri sqlite://./sessions.db
 ```
 
 Add `--reload_agents` to pick up edits to `agent.ts` without a server restart. The server loads the changed agent again on the next request:
@@ -56,9 +63,15 @@ Attach extra plugins globally across every `Runner` created by `adk web` or `adk
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --extra_plugins @google/adk#LoggingPlugin
 ```
 
-Once a session exists, you can patch its state directly without running the agent via `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, resume a paused resumable invocation via `invocationId`, or ingest its events into the server's memory service via `PATCH /apps/:appName/users/:userId/memory`:
+Once a session exists, you can list detailed app metadata via `GET /list-apps?detailed=true`, upload an artifact via `POST /apps/:appName/users/:userId/sessions/:sessionId/artifacts`, patch its state directly without running the agent via `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, resume a paused resumable invocation via `invocationId`, or ingest its events into the server's memory service via `PATCH /apps/:appName/users/:userId/memory`:
 
 ```bash
+curl 'http://localhost:8000/list-apps?detailed=true'
+
+curl -X POST http://localhost:8000/apps/agent/users/user-1/sessions/<session-id>/artifacts \
+  -H 'Content-Type: application/json' \
+  -d '{"filename":"note.txt","artifact":{"text":"hello world"}}'
+
 curl -X PATCH http://localhost:8000/apps/agent/users/user-1/sessions/<session-id> \
   -H 'Content-Type: application/json' \
   -d '{"stateDelta":{"locale":"fr-FR"}}'
@@ -131,4 +144,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), reverse-proxy `--url_prefix` (`ServerOptions.urlPrefix`), `ADK_DISABLE_LOAD_DOTENV`, session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `ServiceRegistry` (`isServiceRegistry`, `getServiceRegistry`), `getEvalSetsManager`, `adk eval_set`, `ConversationScenario`, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.
+- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), reverse-proxy `--url_prefix` (`ServerOptions.urlPrefix`), `ADK_DISABLE_LOAD_DOTENV`, session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `ServiceRegistry` (`isServiceRegistry`, `getServiceRegistry`, `loadServicesModule`, and automatic `services.yaml` / `services.ts` registration), `getEvalSetsManager`, `adk eval_set`, `ConversationScenario`, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.

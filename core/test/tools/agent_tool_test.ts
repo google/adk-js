@@ -979,6 +979,23 @@ describe('AgentTool', () => {
       });
       expect(schemaResult).toEqual({status: 'ok', count: 2});
     });
+
+    it('uses the agent description in the declaration when inputSchema is configured', () => {
+      const agentDescription =
+        'This is the agent description that should be used';
+      const toolAgent = new LlmAgent({
+        name: 'describedSchemaAgent',
+        description: agentDescription,
+        inputSchema: z
+          .object({customInput: z.string()})
+          .describe('Schema description'),
+      });
+
+      const declaration = new AgentTool({agent: toolAgent})._getDeclaration();
+
+      expect(declaration.name).toBe('describedSchemaAgent');
+      expect(declaration.description).toBe(agentDescription);
+    });
   });
 
   describe('_getDeclaration response schema', () => {
@@ -2238,8 +2255,19 @@ describe('AgentTool', () => {
       }
     }
 
+    class TrackingPlugin extends BasePlugin {
+      readonly closeSpy = vi.fn<() => Promise<void>>().mockResolvedValue();
+      constructor() {
+        super('parentPlugin');
+      }
+      override async close(): Promise<void> {
+        await this.closeSpy();
+      }
+    }
+
     async function createParentContext(
       abortSignal?: AbortSignal,
+      plugins?: BasePlugin[],
     ): Promise<Context> {
       const sessionService = new InMemorySessionService();
       const session = await sessionService.createSession({
@@ -2251,7 +2279,7 @@ describe('AgentTool', () => {
           invocationId: 'inv-cleanup',
           agent: new LlmAgent({name: 'parentAgent'}),
           session,
-          pluginManager: new PluginManager(),
+          pluginManager: new PluginManager(plugins),
           sessionService,
           abortSignal,
         }),
@@ -2270,8 +2298,13 @@ describe('AgentTool', () => {
       onCreateRunner?: (runner: Runner) => void;
       expected?: unknown;
       expectedError?: Error;
+      expectedToolCloseCount: number;
     }>([
-      {name: 'normal completion', expected: 'done'},
+      {
+        name: 'normal completion',
+        expected: 'done',
+        expectedToolCloseCount: 2,
+      },
       {
         name: 'non-closing runAsync',
         onCreateRunner: (runner) => {
@@ -2283,6 +2316,7 @@ describe('AgentTool', () => {
           });
         },
         expected: '',
+        expectedToolCloseCount: 1,
       },
       {
         name: 'createSession rejection',
@@ -2292,13 +2326,26 @@ describe('AgentTool', () => {
           );
         },
         expectedError: sessionError,
+        expectedToolCloseCount: 1,
       },
-      {name: 'mid-run abort', abortMidRun: true, expected: undefined},
+      {
+        name: 'mid-run abort',
+        abortMidRun: true,
+        expected: undefined,
+        expectedToolCloseCount: 2,
+      },
     ])(
-      'closes child toolsets once on $name',
-      async ({abortMidRun, onCreateRunner, expected, expectedError}) => {
+      'closes child toolsets without closing inherited parent plugins on $name',
+      async ({
+        abortMidRun,
+        onCreateRunner,
+        expected,
+        expectedError,
+        expectedToolCloseCount,
+      }) => {
         await runWithRealRunner(async () => {
           const toolset = new TrackingToolset();
+          const parentPlugin = new TrackingPlugin();
           const controller = abortMidRun ? new AbortController() : undefined;
           const agent = new LlmAgent({
             name: 'cleanupChild',
@@ -2313,14 +2360,19 @@ describe('AgentTool', () => {
           });
           const run = new AgentTool({agent}).runAsync({
             args: {request: 'run'},
-            toolContext: await createParentContext(controller?.signal),
+            toolContext: await createParentContext(controller?.signal, [
+              parentPlugin,
+            ]),
           });
           if (expectedError) {
             await expect(run).rejects.toBe(expectedError);
           } else {
             await expect(run).resolves.toBe(expected);
           }
-          expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+          expect(toolset.closeSpy).toHaveBeenCalledTimes(
+            expectedToolCloseCount,
+          );
+          expect(parentPlugin.closeSpy).not.toHaveBeenCalled();
         }, onCreateRunner);
       },
     );
