@@ -580,13 +580,13 @@ export function prepareRequestParams(
   let url = `${baseUrl}${resolvedPath}`;
 
   // Extract query parameters from path if any
-  const urlParts = url.split('?');
-  if (urlParts.length > 1) {
-    const pathQueryParams = new URLSearchParams(urlParts[1]);
+  const queryStart = url.indexOf('?');
+  if (queryStart !== -1) {
+    const pathQueryParams = new URLSearchParams(url.slice(queryStart + 1));
     for (const [key, value] of pathQueryParams.entries()) {
       queryParams.append(key, value);
     }
-    url = urlParts[0];
+    url = url.slice(0, queryStart);
   }
 
   // Append query parameters

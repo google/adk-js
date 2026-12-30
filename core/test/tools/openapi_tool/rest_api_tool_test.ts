@@ -970,6 +970,19 @@ describe('RestApiTool Utilities', () => {
   });
 
   describe('prepareRequestParams', () => {
+    it('preserves question marks inside query values and subsequent parameters', () => {
+      const endpoint = {
+        baseUrl: 'http://api.example.com',
+        path: '/test?next=/search?q=books&page=2',
+        method: 'GET',
+      };
+
+      const {url} = prepareRequestParams(endpoint, [], {});
+      const params = new URL(url).searchParams;
+      expect(params.get('next')).toBe('/search?q=books');
+      expect(params.get('page')).toBe('2');
+    });
+
     it('should map query, path, and header parameters correctly', () => {
       const endpoint = {
         baseUrl: 'http://api.example.com',
