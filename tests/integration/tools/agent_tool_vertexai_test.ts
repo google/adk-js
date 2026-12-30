@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
-import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
+import {Client} from '@google-cloud/agentplatform';
+import {Sessions} from '@google-cloud/agentplatform/build/src/sessions.js';
 import {
   AgentTool,
   LlmAgent,
@@ -151,12 +151,9 @@ describe('AgentTool (Vertex AI)', () => {
           };
         },
       },
-      agentEnginesInternal: {
-        memories: {
-          createInternal: vi.fn().mockResolvedValue({done: true}),
-          generateInternal: vi.fn().mockResolvedValue({done: true}),
-          retrieveInternal: vi.fn().mockResolvedValue({retrievedMemories: []}),
-        },
+      apiClient: {
+        isVertexAI: () => true,
+        request: vi.fn().mockResolvedValue({json: async () => ({done: true})}),
       },
     };
 

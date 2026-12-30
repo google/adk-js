@@ -4,16 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
-import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
   EventActions as ApiEventActions,
   AppendAgentEngineSessionEventConfig,
   AppendAgentEngineSessionEventRequestParameters,
+  Client,
   EventMetadata,
   Session as VertexAiSession,
   SessionEvent as VertexAiSessionEvent,
-} from '@google-cloud/vertexai/build/src/genai/types.js';
+} from '@google-cloud/agentplatform';
+import {Sessions} from '@google-cloud/agentplatform/build/src/sessions.js';
 import {
   Content,
   GenerateContentResponseUsageMetadata,
@@ -566,8 +566,9 @@ export class VertexAiSessionService extends BaseSessionService {
       // gRPC transports report NOT_FOUND as a numeric `code`; the
       // `@google/genai` `ApiClient` behind the Sessions client throws an
       // `ApiError` carrying a numeric `status` instead. Matched structurally,
-      // not with `instanceof`: `@google-cloud/vertexai` resolves its own copy
-      // of `@google/genai`, so its `ApiError` is a different class object.
+      // not with `instanceof`: an install can still resolve a separate copy of
+      // `@google/genai` for `@google-cloud/agentplatform`, whose `ApiError`
+      // would be a different class object.
       if (
         err.code === GRPC_NOT_FOUND ||
         err.code === HTTP_NOT_FOUND ||
@@ -767,10 +768,7 @@ export class VertexAiSessionService extends BaseSessionService {
     // both the wire content and the `rawEvent` blob it is stored under, so the
     // append is not rejected with 400 INVALID_ARGUMENT.
     const content = dropUnsupportedPartFields(event.content);
-    // @google-cloud/vertexai types Content with its own, older @google/genai,
-    // whose enums lack newer members such as ToolType.TOOL_TYPE_UNSPECIFIED.
-    // The wire format is the same, so only the type needs bridging.
-    config.content = content as AppendAgentEngineSessionEventConfig['content'];
+    config.content = content;
 
     config.eventMetadata = {
       ...partialCopy<EventMetadata>(event, [
@@ -1331,8 +1329,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     invocationId: apiEventObj.invocationId || '',
     author: apiEventObj.author,
     actions: eventActions,
-    // @google-cloud/vertexai uses an older @google/genai Content type; narrow
-    // out corrupted primitive values before bridging to the local SDK type.
+    // Drop corrupted primitive values.
     content: isPlainRecord(apiEventObj.content)
       ? (apiEventObj.content as Content)
       : undefined,

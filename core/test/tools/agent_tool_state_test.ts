@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
+import type {Sessions} from '@google-cloud/agentplatform/build/src/sessions.js';
 import {
   AgentTool,
   type AppendEventRequest,

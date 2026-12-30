@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
+import {Client} from '@google-cloud/agentplatform';
 import {AgentEngineSandboxCodeExecutor, LlmAgent} from '@google/adk';
 import {responseProcessor} from '@google/adk/agents/processors/code_execution_request_processor.js';
 import {FinishReason} from '@google/genai';

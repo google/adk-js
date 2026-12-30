@@ -186,7 +186,7 @@ export interface RagApiClient {
  * A {@link RagApiClient} over the Vertex AI RAG Engine REST API.
  *
  * The calls go to the REST API directly because neither
- * `@google-cloud/vertexai` nor `@google/genai` ships a RAG client. Requests
+ * `@google-cloud/agentplatform` nor `@google/genai` ships a RAG client. Requests
  * carry Application Default Credentials.
  */
 export class VertexRagApiClient implements RagApiClient {

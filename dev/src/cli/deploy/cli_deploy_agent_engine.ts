@@ -6,7 +6,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
-import {Client} from '@google-cloud/vertexai';
+import {Client} from '@google-cloud/agentplatform';
 import {InputValidationError, validatePathSegment} from '@google/adk';
 import {
   assertSafeGcpLocation,

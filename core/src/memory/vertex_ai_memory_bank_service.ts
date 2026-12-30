@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Client} from '@google-cloud/vertexai';
-import {Memories} from '@google-cloud/vertexai/build/src/genai/memories.js';
 import {
-  AgentEngineMemoryConfig,
-  GenerateAgentEngineMemoriesConfig,
+  Client,
+  GenerateMemoriesConfig,
   GenerateMemoriesRequestDirectContentsSourceEvent,
+  MemoryConfig,
   MemoryMetadataValue,
-} from '@google-cloud/vertexai/build/src/genai/types.js';
+} from '@google-cloud/agentplatform';
+import {Memories} from '@google-cloud/agentplatform/build/src/memories.js';
 import {Content, createUserContent} from '@google/genai';
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../agents/framework_function_calls.js';
 import {Event} from '../events/event.js';
@@ -176,6 +176,21 @@ function toVertexMetadataValue(
   return {stringValue: String(value)};
 }
 
+/**
+ * Builds the Memory Bank API module on top of `client`'s own `ApiClient`.
+ *
+ * `Client` does not expose `Memories`, and declares `apiClient` as protected.
+ *
+ * TODO: use a public accessor once one exists, see
+ * https://github.com/googleapis/nodejs-agentplatform/issues/675.
+ */
+function memoriesFor(client: Client): Memories {
+  const {apiClient} = client as unknown as {
+    apiClient: ConstructorParameters<typeof Memories>[0];
+  };
+  return new Memories(apiClient);
+}
+
 export interface VertexAiMemoryBankServiceOptions {
   projectId?: string;
   location?: string;
@@ -221,7 +236,7 @@ export class VertexAiMemoryBankService implements BaseMemoryService {
     if (options.client) {
       this.projectId = explicitProjectId;
       this.location = explicitLocation;
-      this.memories = options.client.agentEnginesInternal.memories;
+      this.memories = memoriesFor(options.client);
     } else {
       if (this.expressModeApiKey && (!explicitProjectId || !explicitLocation)) {
         throw new Error(EXPRESS_MODE_UNSUPPORTED_MESSAGE);
@@ -242,7 +257,7 @@ export class VertexAiMemoryBankService implements BaseMemoryService {
         project: this.projectId,
         location: this.location,
       });
-      this.memories = client.agentEnginesInternal.memories;
+      this.memories = memoriesFor(client);
     }
   }
 
@@ -465,7 +480,7 @@ function buildCreateMemoryConfig(params: {
   customMetadata?: Record<string, unknown>;
   memoryRevisionLabels?: Record<string, string>;
   memoryId?: string;
-}): AgentEngineMemoryConfig {
+}): MemoryConfig {
   const config: Record<string, unknown> = {waitForCompletion: false};
 
   if (params.customMetadata) {
@@ -541,7 +556,7 @@ function buildCreateMemoryConfig(params: {
     config['revisionLabels'] = revisionLabels;
   }
 
-  return config as AgentEngineMemoryConfig;
+  return config as MemoryConfig;
 }
 
 function extractRevisionLabels(
@@ -585,7 +600,7 @@ function buildVertexMetadata(
 
 function buildGenerateMemoriesConfig(
   customMetadata?: Record<string, unknown>,
-): GenerateAgentEngineMemoriesConfig {
+): GenerateMemoriesConfig {
   const config: Record<string, unknown> = {waitForCompletion: false};
   if (!customMetadata) {
     return config;
@@ -646,7 +661,7 @@ function buildGenerateMemoriesConfig(
       : convertedMetadata;
   }
 
-  return config as GenerateAgentEngineMemoriesConfig;
+  return config as GenerateMemoriesConfig;
 }
 
 function normalizeMemoriesForCreate(memories: MemoryEntry[]): MemoryEntry[] {
