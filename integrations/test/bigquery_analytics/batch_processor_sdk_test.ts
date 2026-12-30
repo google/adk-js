@@ -44,16 +44,18 @@ function sdkProcessor({
   firstError,
   exactlyOnceDelivery = false,
   batchSize = 1,
+  respond = (duplex, index) => {
+    duplex.push(
+      index === 1 && firstError ? {error: firstError} : {appendResult: {}},
+    );
+  },
 }: {
   firstError?: {code: number; message: string};
   exactlyOnceDelivery?: boolean;
   batchSize?: number;
+  respond?: Parameters<typeof fakeClient>[1];
 } = {}) {
-  const fake = fakeClient({appendResult: {}}, (duplex, index) => {
-    duplex.push(
-      index === 1 && firstError ? {error: firstError} : {appendResult: {}},
-    );
-  });
+  const fake = fakeClient({appendResult: {}}, respond);
   const processor = new BatchProcessor({
     writeClient: fake.client,
     schema: SCHEMA,
@@ -262,6 +264,34 @@ describe('BatchProcessor over the managedwriter SDK', () => {
       await processor.shutdown();
     },
   );
+
+  it('treats ALREADY_EXISTS after a lost response as written', async () => {
+    const {processor, requests} = sdkProcessor({
+      exactlyOnceDelivery: true,
+      batchSize: 2,
+      respond: (duplex, index) => {
+        if (index === 1) {
+          duplex.destroy();
+          return;
+        }
+        duplex.push(
+          index === 2
+            ? {error: {code: GRPC_CODE.ALREADY_EXISTS, message: 'exists'}}
+            : {appendResult: {}},
+        );
+      },
+    });
+    processor.append(row('e0'));
+    processor.append(row('e1'));
+    await processor.flush();
+    processor.append(row('e2'));
+    await processor.flush();
+    expect(requests.map((request) => Number(request.offset?.value))).toEqual([
+      0, 0, 2,
+    ]);
+    expect(nonZero(processor.getDropStats())).toEqual({});
+    await processor.shutdown();
+  });
 
   it('writes the other rows when the SDK cannot encode one', async () => {
     const {processor, requests} = sdkProcessor({batchSize: 3});
