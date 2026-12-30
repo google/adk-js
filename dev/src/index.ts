@@ -77,6 +77,8 @@ export {
 } from './server/adk_api_server.js';
 export type {
   ApiCreateSessionRequest,
+  ApiSaveArtifactRequest,
+  ListAppsResponse,
   ServerOptions,
   UpdateMemoryRequest,
   UpdateSessionRequest,
@@ -89,7 +91,21 @@ export type {
 export {AgentFile, AgentLoader, FileModuleType} from './utils/agent_loader.js';
 export type {AgentFileOptions, AgentLoadFailure} from './utils/agent_loader.js';
 export {BaseAgentLoader, isBaseAgentLoader} from './utils/base_agent_loader.js';
-export type {AgentFileHandle} from './utils/base_agent_loader.js';
+export type {
+  AgentFileHandle,
+  AppInfo,
+  AppLanguage,
+} from './utils/base_agent_loader.js';
+export {
+  createArtifactServiceFromOptions,
+  createMemoryServiceFromOptions,
+  createSessionServiceFromOptions,
+} from './utils/service_factory.js';
+export type {
+  CreateArtifactServiceFromOptionsParams,
+  CreateMemoryServiceFromOptionsParams,
+  CreateSessionServiceFromOptionsParams,
+} from './utils/service_factory.js';
 export {SharedValue, isSharedValue} from './utils/shared_value.js';
 export type {SharedValueOptions} from './utils/shared_value.js';
 export {version} from './version.js';

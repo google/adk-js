@@ -6,8 +6,8 @@
 
 import {
   DatabaseSessionService,
-  type DatabaseSessionServiceOptions,
   type EvalResult,
+  FileArtifactService,
   GcsArtifactService,
   InMemoryArtifactService,
   InMemoryMemoryService,
@@ -30,6 +30,8 @@ import {
 import {
   ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
   ADK_EVAL_STORAGE_URI_ENV,
+  PerAgentDatabaseSessionService,
+  PerAgentFileArtifactService,
 } from '@google/adk/internal';
 import {Command, CommanderError} from 'commander';
 import * as fs from 'node:fs';
@@ -41,8 +43,6 @@ import {
   adkServicesOptions,
   createProgram,
   evalOptions,
-  getMemoryServiceFromOptions,
-  getSessionServiceFromOptions,
   webOptions,
 } from '../../src/cli/cli.js';
 import {createAgent} from '../../src/cli/cli_create.js';
@@ -61,6 +61,7 @@ import {
   type ServerOptions,
 } from '../../src/server/adk_api_server.js';
 import {AdkLogger} from '../../src/utils/logger.js';
+import {closeClosableService} from '../../src/utils/service_factory.js';
 import {version} from '../../src/version.js';
 
 vi.mock('../../src/server/adk_api_server', async (importOriginal) => ({
@@ -116,7 +117,6 @@ const {
   createEvalManagersOverride,
   getEvalSetsManagerCalls,
   getEvalSetsManagerOverride,
-  getSessionServiceFromUriCalls,
   getEvaluationCriteriaOrDefaultCalls,
   runEvalsCalls,
   runEvalsOverride,
@@ -150,7 +150,6 @@ const {
         ) => ReturnType<typeof import('@google/adk').getEvalSetsManager>)
       | undefined,
   },
-  getSessionServiceFromUriCalls: vi.fn(),
   getEvaluationCriteriaOrDefaultCalls: vi.fn(),
   runEvalsCalls: vi.fn(),
   runEvalsOverride: {
@@ -288,12 +287,6 @@ vi.mock('@google/adk', async (importOriginal) => {
         return getEvalSetsManagerOverride.current(...args);
       }
       return actual.getEvalSetsManager(...args);
-    },
-    getSessionServiceFromUri: (
-      ...args: Parameters<typeof actual.getSessionServiceFromUri>
-    ) => {
-      getSessionServiceFromUriCalls(...args);
-      return actual.getSessionServiceFromUri(...args);
     },
     getEvaluationCriteriaOrDefault: (
       ...args: Parameters<typeof actual.getEvaluationCriteriaOrDefault>
@@ -880,6 +873,117 @@ describe('CLI Entrypoint', () => {
 
       const runCall = (runAgent as unknown as Mock).mock.calls[0][0];
       expect(runCall.memoryService).toBeInstanceOf(VertexAiRagMemoryService);
+    });
+
+    describe('CLI service factory and local storage wiring', () => {
+      let tempDir: string;
+      let agentFile: string;
+      const runOpts = () => vi.mocked(runAgent).mock.calls[0]?.[0];
+      const srvOpts = () => vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      const isInst = (v: unknown, c: abstract new (...a: never[]) => unknown) =>
+        expect(v).toBeInstanceOf(c);
+      const parseFresh = async (args: string[]) => {
+        vi.clearAllMocks();
+        program = createProgram();
+        program.exitOverride();
+        await parse(args);
+      };
+
+      const envVars = [
+        'ADK_DISABLE_LOCAL_STORAGE',
+        'ADK_FORCE_LOCAL_STORAGE',
+        'K_SERVICE',
+        'KUBERNETES_SERVICE_HOST',
+        'DATABASE_URL',
+        ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
+      ];
+
+      beforeEach(() => {
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-svc-'));
+        agentFile = path.join(tempDir, 'agent.ts');
+        fs.writeFileSync(agentFile, 'export const rootAgent = {};\n', 'utf-8');
+        envVars.forEach((k) => vi.stubEnv(k, undefined));
+      });
+
+      afterEach(() => fs.rmSync(tempDir, {recursive: true, force: true}));
+
+      it('wires memory://, local defaults + close, strict artifact URI, and .env DATABASE_URL', async () => {
+        const sUri = '--session_service_uri';
+        const runArgs = ['run', agentFile];
+        await parse([
+          ...runArgs,
+          sUri,
+          'memory://',
+          '--artifact_service_uri',
+          'memory://',
+        ]);
+        isInst(runOpts()?.sessionService, InMemorySessionService);
+        isInst(runOpts()?.artifactService, InMemoryArtifactService);
+        expect(fs.existsSync(path.join(tempDir, '.adk'))).toBe(false);
+
+        const closeSpy = vi.spyOn(SqliteSessionService.prototype, 'close');
+        await parseFresh(runArgs);
+        isInst(runOpts()?.sessionService, SqliteSessionService);
+        isInst(runOpts()?.artifactService, FileArtifactService);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+
+        const closeFn = vi.fn().mockResolvedValue(undefined);
+        vi.spyOn(
+          getServiceRegistry(),
+          'createSessionService',
+        ).mockReturnValueOnce(
+          Object.assign(new InMemorySessionService(), {close: closeFn}),
+        );
+        vi.mocked(runAgent).mockRejectedValueOnce(new Error('boom'));
+        await parseFresh([...runArgs, sUri, 'custom://s']);
+        expect(closeFn).toHaveBeenCalledTimes(1);
+        expect(process.exitCode).toBe(1);
+
+        process.exitCode = undefined;
+        vi.spyOn(AdkLogger.prototype, 'error').mockImplementation(() => {});
+        await parseFresh([...runArgs, '--artifact_service_uri', 'gcs://u:s@b']);
+        expect(process.exitCode).toBe(1);
+        expect(runAgent).not.toHaveBeenCalled();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+
+        vi.mocked(AdkApiServer).mockImplementationOnce(function () {
+          throw new Error('listen failed');
+        });
+        vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw new Error('exit');
+        });
+        vi.stubEnv('ADK_FORCE_LOCAL_STORAGE', '1');
+        await expect(parseFresh(['web', agentFile])).rejects.toThrow('exit');
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        vi.stubEnv('ADK_FORCE_LOCAL_STORAGE', undefined);
+
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'DATABASE_URL=postgresql://u:p@h:5432/adk\n',
+        );
+        await parseFresh(['web', tempDir]);
+        isInst(srvOpts()?.sessionService, DatabaseSessionService);
+        vi.stubEnv('DATABASE_URL', undefined);
+        await parseFresh(['web', tempDir, sUri, 'memory://']);
+        isInst(srvOpts()?.sessionService, InMemorySessionService);
+      });
+
+      it.each(['web', 'api_server'] as const)(
+        'wires perAgent on %s',
+        async (cmd) => {
+          vi.stubEnv('ADK_FORCE_LOCAL_STORAGE', '1');
+          await parse([cmd, agentFile]);
+          isInst(srvOpts()?.sessionService, SqliteSessionService);
+          isInst(srvOpts()?.artifactService, FileArtifactService);
+          await closeClosableService(srvOpts()?.sessionService);
+
+          await parseFresh([cmd, tempDir]);
+          expect(srvOpts()?.ownsSessionService).toBe(true);
+          isInst(srvOpts()?.sessionService, PerAgentDatabaseSessionService);
+          isInst(srvOpts()?.artifactService, PerAgentFileArtifactService);
+          await closeClosableService(srvOpts()?.sessionService);
+        },
+      );
     });
   });
 
@@ -4484,6 +4588,7 @@ describe('CLI Entrypoint', () => {
         sessionService: expect.any(SqliteSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
+        ownsSessionService: true,
         evalSetsManager,
         evalSetResultsManager,
         otelToCloud: true,
@@ -4611,6 +4716,7 @@ describe('CLI Entrypoint', () => {
         sessionService: expect.any(SqliteSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
+        ownsSessionService: true,
         evalSetsManager,
         evalSetResultsManager,
         otelToCloud: true,
@@ -6375,317 +6481,6 @@ describe('evalOptions', () => {
     );
     expect(optionFlags).toContain('-v, --verbose');
     expect(optionFlags).toContain('--log-level, --log_level <string>');
-  });
-});
-
-describe('getMemoryServiceFromOptions', () => {
-  beforeEach(() => {
-    vertexAiMemoryBankServiceOptions.mockClear();
-  });
-
-  afterEach(() => {
-    Reflect.deleteProperty(
-      globalThis,
-      Symbol.for('google.adk.globalServiceRegistry'),
-    );
-    vi.unstubAllEnvs();
-  });
-
-  it('returns InMemoryMemoryService when URI is empty or memory://', () => {
-    expect(getMemoryServiceFromOptions({})).toBeInstanceOf(
-      InMemoryMemoryService,
-    );
-    expect(
-      getMemoryServiceFromOptions({memoryServiceUri: 'memory://'}),
-    ).toBeInstanceOf(InMemoryMemoryService);
-  });
-
-  it('returns VertexAiRagMemoryService when URI starts with rag:// and bare corpus', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-proj');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
-    const service = getMemoryServiceFromOptions({
-      memoryServiceUri: 'rag://test-corpus',
-    });
-    expect(service).toBeInstanceOf(VertexAiRagMemoryService);
-  });
-
-  it('returns VertexAiRagMemoryService when URI starts with rag:// and full resource name', () => {
-    const service = getMemoryServiceFromOptions({
-      memoryServiceUri:
-        'rag://projects/test-proj/locations/us-central1/ragCorpora/test-corpus',
-    });
-    expect(service).toBeInstanceOf(VertexAiRagMemoryService);
-  });
-
-  it('rejects empty or whitespace-only rag:// URIs', () => {
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'rag://',
-      }),
-    ).toThrow('Rag corpus can not be empty.');
-  });
-
-  it('rejects malformed multi-segment rag:// URIs', () => {
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'rag://projects/test-proj/invalid',
-      }),
-    ).toThrow(/Malformed RAG corpus resource name/);
-  });
-
-  it('returns VertexAiMemoryBankService when URI is agentengine:// with short ID', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-proj');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
-    const service = getMemoryServiceFromOptions({
-      memoryServiceUri: 'agentengine://123',
-    });
-    expect(service).toBeInstanceOf(VertexAiMemoryBankService);
-    expect(vertexAiMemoryBankServiceOptions).toHaveBeenCalledWith({
-      projectId: 'test-proj',
-      location: 'us-central1',
-      agentEngineId: '123',
-    });
-  });
-
-  it('throws error when agentengine:// short ID has no GOOGLE_CLOUD_PROJECT in environment', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'agentengine://123',
-      }),
-    ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
-  });
-
-  it('loads GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION from .env when baseDir is provided', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-dotenv-'));
-    const childDir = path.join(tempDir, 'nested', 'sub');
-    fs.mkdirSync(childDir, {recursive: true});
-    fs.writeFileSync(
-      path.join(tempDir, '.env'),
-      'GOOGLE_CLOUD_PROJECT=dotenv-proj\nGOOGLE_CLOUD_LOCATION=us-west1\n',
-      'utf-8',
-    );
-    const originalCwd = process.cwd();
-    try {
-      process.chdir(childDir);
-      const service = getMemoryServiceFromOptions('agentengine://123', '.');
-      expect(service).toBeInstanceOf(VertexAiMemoryBankService);
-      expect(process.env['GOOGLE_CLOUD_PROJECT']).toBe('dotenv-proj');
-      expect(process.env['GOOGLE_CLOUD_LOCATION']).toBe('us-west1');
-    } finally {
-      process.chdir(originalCwd);
-      fs.rmSync(tempDir, {recursive: true, force: true});
-    }
-  });
-
-  it('returns VertexAiMemoryBankService when URI is agentengine:// with full resource name', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
-    const service = getMemoryServiceFromOptions({
-      memoryServiceUri:
-        'agentengine://projects/test-proj/locations/us-central1/reasoningEngines/123',
-    });
-    expect(service).toBeInstanceOf(VertexAiMemoryBankService);
-    expect(vertexAiMemoryBankServiceOptions).toHaveBeenCalledWith({
-      projectId: 'test-proj',
-      location: 'us-central1',
-      agentEngineId: '123',
-    });
-  });
-
-  it('rejects empty or whitespace-only agentengine:// URIs', () => {
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'agentengine://',
-      }),
-    ).toThrow('Agent engine resource name or resource id cannot be empty.');
-  });
-
-  it('rejects malformed agentengine:// URIs', () => {
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'agentengine://projects/test-proj/invalid',
-      }),
-    ).toThrow(/Agent engine resource name is mal-formatted/);
-  });
-
-  it('throws error for unsupported memory service URI and redacts credentials', () => {
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'unsupported://user:secret@host/db',
-      }),
-    ).toThrow('Unsupported memory service URI: unsupported://user:***@host/db');
-
-    expect(() =>
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'unsupported://host/db?access_token=secret_tok',
-      }),
-    ).toThrow(
-      'Unsupported memory service URI: unsupported://host/db?access_token=***',
-    );
-  });
-
-  it('resolves custom memory schemes registered on getServiceRegistry()', () => {
-    const customMemory = new InMemoryMemoryService();
-    getServiceRegistry().registerMemoryService(
-      'custom-opt-mem',
-      () => customMemory,
-    );
-    expect(
-      getMemoryServiceFromOptions({
-        memoryServiceUri: 'custom-opt-mem://store',
-      }),
-    ).toBe(customMemory);
-  });
-});
-
-describe('getSessionServiceFromOptions', () => {
-  beforeEach(() => {
-    vertexAiSessionServiceOptions.mockClear();
-    getSessionServiceFromUriCalls.mockClear();
-  });
-
-  afterEach(() => {
-    Reflect.deleteProperty(
-      globalThis,
-      Symbol.for('google.adk.globalServiceRegistry'),
-    );
-    vi.unstubAllEnvs();
-  });
-
-  it('returns InMemorySessionService when URI is empty or memory://', () => {
-    vi.stubEnv('DATABASE_URL', '');
-    expect(getSessionServiceFromOptions({})).toBeInstanceOf(
-      InMemorySessionService,
-    );
-    expect(
-      getSessionServiceFromOptions({sessionServiceUri: 'memory://'}),
-    ).toBeInstanceOf(InMemorySessionService);
-  });
-
-  it('returns VertexAiSessionService when URI is agentengine:// with short ID', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-proj');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
-    const service = getSessionServiceFromOptions({
-      sessionServiceUri: 'agentengine://123',
-    });
-    expect(service).toBeInstanceOf(VertexAiSessionService);
-    expect(vertexAiSessionServiceOptions).toHaveBeenCalledWith({
-      projectId: 'test-proj',
-      location: 'us-central1',
-      agentEngineId: '123',
-    });
-  });
-
-  it('loads GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION from .env when baseDir is provided', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
-    const tempDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'adk-cli-session-dotenv-'),
-    );
-    const childDir = path.join(tempDir, 'nested', 'sub');
-    fs.mkdirSync(childDir, {recursive: true});
-    fs.writeFileSync(
-      path.join(tempDir, '.env'),
-      'GOOGLE_CLOUD_PROJECT=dotenv-proj\nGOOGLE_CLOUD_LOCATION=us-west1\n',
-      'utf-8',
-    );
-    const originalCwd = process.cwd();
-    try {
-      process.chdir(childDir);
-      const service = getSessionServiceFromOptions('agentengine://123', '.');
-      expect(service).toBeInstanceOf(VertexAiSessionService);
-      expect(vertexAiSessionServiceOptions).toHaveBeenCalledWith({
-        projectId: 'dotenv-proj',
-        location: 'us-west1',
-        agentEngineId: '123',
-      });
-      expect(process.env['GOOGLE_CLOUD_PROJECT']).toBe('dotenv-proj');
-      expect(process.env['GOOGLE_CLOUD_LOCATION']).toBe('us-west1');
-    } finally {
-      process.chdir(originalCwd);
-      fs.rmSync(tempDir, {recursive: true, force: true});
-    }
-  });
-
-  it('returns VertexAiSessionService when URI is agentengine:// with full resource name', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
-    const service = getSessionServiceFromOptions({
-      sessionServiceUri:
-        'agentengine://projects/test-proj/locations/us-central1/reasoningEngines/123',
-    });
-    expect(service).toBeInstanceOf(VertexAiSessionService);
-    expect(vertexAiSessionServiceOptions).toHaveBeenCalledWith({
-      projectId: 'test-proj',
-      location: 'us-central1',
-      agentEngineId: '123',
-    });
-  });
-
-  it('rejects empty or whitespace-only agentengine:// URIs', () => {
-    expect(() =>
-      getSessionServiceFromOptions({
-        sessionServiceUri: 'agentengine://',
-      }),
-    ).toThrow('Agent engine resource name or resource id cannot be empty.');
-    expect(() =>
-      getSessionServiceFromOptions({
-        sessionServiceUri: 'agentengine://   ',
-      }),
-    ).toThrow('Agent engine resource name or resource id cannot be empty.');
-  });
-
-  it('rejects malformed agentengine:// URIs', () => {
-    expect(() =>
-      getSessionServiceFromOptions({
-        sessionServiceUri: 'agentengine://projects/test-proj/invalid',
-      }),
-    ).toThrow(/Agent engine resource name is mal-formatted/);
-  });
-
-  it('throws error when agentengine:// short ID has no GOOGLE_CLOUD_PROJECT in environment', () => {
-    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
-    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
-    expect(() =>
-      getSessionServiceFromOptions({
-        sessionServiceUri: 'agentengine://123',
-      }),
-    ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
-  });
-
-  it('forwards sessionDbOptions when constructing a DatabaseSessionService', () => {
-    const sessionDbOptions: DatabaseSessionServiceOptions = {
-      debug: false,
-      allowGlobalContext: true,
-      staleSession: 'reload',
-    };
-    const service = getSessionServiceFromOptions({
-      sessionServiceUri: 'postgresql://user:pass@host/db',
-      sessionDbOptions,
-    });
-
-    expect(service).toBeInstanceOf(DatabaseSessionService);
-    expect(getSessionServiceFromUriCalls).toHaveBeenCalledWith(
-      'postgresql://user:pass@host/db',
-      sessionDbOptions,
-    );
-  });
-
-  it('resolves custom session schemes registered on getServiceRegistry()', () => {
-    const customSession = new InMemorySessionService();
-    getServiceRegistry().registerSessionService(
-      'custom-opt-sess',
-      () => customSession,
-    );
-    expect(
-      getSessionServiceFromOptions({
-        sessionServiceUri: 'custom-opt-sess://store',
-      }),
-    ).toBe(customSession);
   });
 });
 
