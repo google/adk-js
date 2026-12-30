@@ -39,6 +39,8 @@ export interface RehydratedNode {
   interruptIds: Set<string>;
   /** Resolved interrupt responses, keyed by interrupt id. */
   resolvedResponses: Map<string, unknown>;
+  /** The invocation that ran the node. */
+  invocationId?: string;
 }
 
 /**
@@ -174,8 +176,39 @@ export function reconstructNodeStates(
  */
 export function reconstructNodeStatesByPath(
   events: Event[],
+  currentInvocationId: string,
 ): Map<string, RehydratedNode> {
-  return reconstruct(events, (event) => event.nodeInfo?.path ?? event.author);
+  return reconstruct(
+    events,
+    (event) => event.nodeInfo?.path ?? event.author,
+    (runs) => withoutContinuedRuns(runs, currentInvocationId),
+  );
+}
+
+/**
+ * Drops each paused run that the current invocation already continued to a
+ * stored result, keeping the run that holds the result.
+ *
+ * This matters only when an invocation is resumed by id: a new turn has stored
+ * no node events yet. The turn that answered a node left two runs in the
+ * session, the one that asked and the one that used the answer. They are one
+ * activation, so matching the first would run the node again.
+ */
+export function withoutContinuedRuns(
+  runs: RehydratedNode[],
+  currentInvocationId: string,
+): RehydratedNode[] {
+  return runs.filter(
+    (run, i) =>
+      run.interruptIds.size === 0 ||
+      run.invocationId === currentInvocationId ||
+      !runs
+        .slice(i + 1)
+        .some(
+          (later) =>
+            later.invocationId === currentInvocationId && isRunClosed(later),
+        ),
+  );
 }
 
 /**
@@ -326,9 +359,11 @@ function isRunClosed(node: RehydratedNode): boolean {
 function reconstruct(
   events: Event[],
   keyFor: (event: Event) => string | undefined,
+  select: (runs: RehydratedNode[]) => RehydratedNode[] = (runs) => runs,
 ): Map<string, RehydratedNode> {
   const merged = new Map<string, RehydratedNode>();
-  for (const [key, runs] of reconstructRuns(events, keyFor)) {
+  for (const [key, allRuns] of reconstructRuns(events, keyFor)) {
+    const runs = select(allRuns);
     const node: RehydratedNode = {
       interruptIds: new Set(),
       resolvedResponses: new Map(),
@@ -361,6 +396,8 @@ function reconstructRuns(
   // question does not reach a run that asked it before.
   const interruptOwners = new Map<string, RehydratedNode[]>();
   const resolved = resolvedInterruptResponses(events);
+  // Some node events carry no invocation id; see `eventsForCurrentRun`.
+  let invocationId: string | undefined;
 
   const currentRun = (name: string): RehydratedNode => {
     let runs = nodes.get(name);
@@ -375,12 +412,14 @@ function reconstructRuns(
     const run: RehydratedNode = {
       interruptIds: new Set(),
       resolvedResponses: new Map(),
+      invocationId,
     };
     runs.push(run);
     return run;
   };
 
   for (const event of events) {
+    invocationId = event.invocationId || invocationId;
     // 1. User function responses resolving prior interrupts. A reply the
     //    schema check refused is absent from `resolved`, leaving its interrupt
     //    unresolved so the run pauses there again.
