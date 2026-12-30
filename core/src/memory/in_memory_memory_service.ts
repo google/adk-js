@@ -105,12 +105,15 @@ function getUserKey(appName: string, userId: string): string {
 /**
  * Extracts the words from the text.
  *
+ * A word is a run of ASCII letters, digits and underscores, so that numbers
+ * such as ticket IDs can be found.
+ *
  * @param text The text to extract the words from.
  * @return A set of words.
  */
 function extractWordsLower(text: string): Set<string> {
   return new Set(
-    [...text.matchAll(/[A-Za-z]+/g)].map((match) => match[0].toLowerCase()),
+    [...text.matchAll(/[A-Za-z0-9_]+/g)].map((match) => match[0].toLowerCase()),
   );
 }
 
