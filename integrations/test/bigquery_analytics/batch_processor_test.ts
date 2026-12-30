@@ -17,6 +17,7 @@ import {
   type AppendRowsOutcome,
   type EncodedRow,
   GRPC_CODE,
+  RequestTooLargeError,
   type RowAppender,
   RowEncodingError,
 } from '../../src/bigquery_analytics/write_client.js';
@@ -136,9 +137,16 @@ function fakeAppender(
     finalized,
     closes,
     appender: {
-      appendRows: async ({writeStream, rows: encoded, offset, signal}) => {
+      appendRows: async ({
+        writeStream,
+        rows: encoded,
+        offset,
+        signal,
+        onSend,
+      }) => {
         const call = {writeStream, rows: encoded, offset, signal};
         calls.push(call);
+        onSend?.();
         return respond(call, calls.length);
       },
       finalizeWriteStream: async ({name}) => {
@@ -596,6 +604,289 @@ describe('BatchProcessor default stream', () => {
     const processor = defaultProcessor(appender);
     await processor.close();
     expect(finalized).toEqual([]);
+  });
+});
+
+describe('BatchProcessor request splitting', () => {
+  const MIB = 1024 * 1024;
+
+  /** A row whose `agent` column holds `bytes` ASCII characters. */
+  function sizedRow(eventId: string, bytes: number): EventRow {
+    return {...row(eventId), agent: 'x'.repeat(bytes)};
+  }
+
+  function eventIds(calls: Array<AppendCall>): Array<Array<unknown>> {
+    return calls.map((call) => call.rows.map((r) => r.event_id));
+  }
+
+  /** Rejects, before sending, every request that holds a `bad` row. */
+  function rejectBadRows({rows: encoded}: AppendCall) {
+    return encoded.some((r) => String(r.event_id).startsWith('bad'))
+      ? Promise.reject(new RowEncodingError(new Error('bad field')))
+      : ok;
+  }
+
+  async function write(
+    processor: BatchProcessor,
+    batch: Array<EventRow>,
+  ): Promise<void> {
+    batch.forEach((r) => processor.append(r));
+    processor.start();
+    await processor.flush();
+  }
+
+  it('splits a batch over the request size limit, keeping every row in order', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender, {batchSize: 5});
+    await write(
+      processor,
+      ['e0', 'e1', 'e2', 'e3', 'e4'].map((id) => sizedRow(id, 4 * MIB)),
+    );
+    expect(eventIds(calls)).toEqual([['e0', 'e1'], ['e2', 'e3'], ['e4']]);
+    expect(processor.droppedEventCount).toBe(0);
+    await processor.close();
+  });
+
+  it('measures text in UTF-8 bytes, not characters', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender, {batchSize: 2});
+    const text = '\u65e5'.repeat(2 * MIB);
+    await write(processor, [
+      {...row('e0'), agent: text},
+      {...row('e1'), agent: text},
+    ]);
+    expect(eventIds(calls)).toEqual([['e0'], ['e1']]);
+    await processor.close();
+  });
+
+  it('counts nested content parts toward the request size', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender, {batchSize: 2});
+    const part = {
+      mime_type: 'text/plain',
+      uri: null,
+      object_ref: null,
+      text: 'x'.repeat(3 * MIB),
+      part_index: 0,
+      part_attributes: '{}',
+      storage_mode: 'INLINE',
+    };
+    await write(processor, [
+      {...row('e0'), content_parts: [part, part]},
+      {...row('e1'), content_parts: [part, part]},
+    ]);
+    expect(eventIds(calls)).toEqual([['e0'], ['e1']]);
+    await processor.close();
+  });
+
+  it('sends a row between the split size and the row limit by itself', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender, {batchSize: 3});
+    await write(processor, [row('e0'), sizedRow('large', 15 * MIB), row('e2')]);
+    expect(eventIds(calls)).toEqual([['e0'], ['large'], ['e2']]);
+    expect(processor.droppedEventCount).toBe(0);
+    await processor.close();
+  });
+
+  it('sends a row of many small values that only the estimate puts over the limit', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender);
+    const part = {
+      mime_type: 'text/plain',
+      uri: null,
+      object_ref: null,
+      text: 'x',
+      part_index: 0,
+      part_attributes: '{}',
+      storage_mode: 'INLINE',
+    };
+    await write(processor, [
+      {...row('e0'), content_parts: Array.from({length: 200_000}, () => part)},
+    ]);
+    expect(eventIds(calls)).toEqual([['e0']]);
+    expect(processor.droppedEventCount).toBe(0);
+    await processor.close();
+  });
+
+  it('drops only a row that is too large by itself, without logging it', async () => {
+    const errorSpy = vi.spyOn(logger, 'error');
+    const {appender, calls} = fakeAppender(({rows: encoded}) =>
+      encoded[0].event_id === 'large'
+        ? Promise.reject(new RequestTooLargeError(20 * MIB))
+        : ok,
+    );
+    const processor = defaultProcessor(appender, {batchSize: 3});
+    await write(processor, [row('e0'), sizedRow('large', 20 * MIB), row('e2')]);
+    expect(eventIds(calls)).toEqual([['e0'], ['large'], ['e2']]);
+    expect(nonZero(processor.getDropStats())).toEqual({row_too_large: 1});
+    expect(logged(errorSpy)).toContain('row too large');
+    expect(logged(errorSpy)).not.toContain('xxxx');
+    await processor.close();
+  });
+
+  it('keeps writing after a rejected request in the same batch', async () => {
+    const {appender, calls} = fakeAppender((_call, index) =>
+      index === 1 ? inBand(GRPC_CODE.INVALID_ARGUMENT, 'bad request') : ok,
+    );
+    const processor = defaultProcessor(appender, {batchSize: 2});
+    await write(processor, [sizedRow('e0', 5 * MIB), sizedRow('e1', 5 * MIB)]);
+    expect(eventIds(calls)).toEqual([['e0'], ['e1']]);
+    expect(nonZero(processor.getDropStats())).toEqual({non_retryable: 1});
+    await processor.close();
+  });
+
+  it('drops only a row that fails JSON column serialization', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender, {batchSize: 3});
+    await write(processor, [
+      row('e0'),
+      {...row('bad'), content_parts: ['not a record']} as unknown as EventRow,
+      row('e2'),
+    ]);
+    expect(eventIds(calls)).toEqual([['e0', 'e2']]);
+    expect(nonZero(processor.getDropStats())).toEqual({arrow_prep_failed: 1});
+    await processor.close();
+  });
+
+  it('drops only the rows the protobuf encoder rejects', async () => {
+    const {appender, calls} = fakeAppender(rejectBadRows);
+    const processor = defaultProcessor(appender, {batchSize: 7});
+    await write(
+      processor,
+      ['e0', 'e1', 'bad2', 'e3', 'e4', 'e5', 'bad6'].map((id) => row(id)),
+    );
+    const written = eventIds(calls)
+      .filter((ids) => !ids.some((id) => String(id).startsWith('bad')))
+      .flat();
+    expect(written).toEqual(['e0', 'e1', 'e3', 'e4', 'e5']);
+    expect(nonZero(processor.getDropStats())).toEqual({arrow_prep_failed: 2});
+    await processor.close();
+  });
+
+  it('gives split requests consecutive offsets on a committed stream', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = committedProcessor(appender);
+    await write(processor, [
+      sizedRow('e0', 5 * MIB),
+      sizedRow('e1', 5 * MIB),
+      row('e2'),
+    ]);
+    expect(eventIds(calls)).toEqual([['e0'], ['e1'], ['e2']]);
+    expect(calls.map(({offset}) => offset)).toEqual([0, 1, 2]);
+    await processor.close();
+  });
+
+  it('does not advance the offset for a row that was never sent', async () => {
+    const {appender, calls} = fakeAppender(rejectBadRows);
+    const processor = committedProcessor(appender);
+    await write(processor, [row('bad0'), row('e1'), row('e2')]);
+    expect(eventIds(calls)).toEqual([['bad0', 'e1'], ['bad0'], ['e1'], ['e2']]);
+    expect(calls.map(({offset}) => offset)).toEqual([0, 0, 0, 1]);
+    expect(nonZero(processor.getDropStats())).toEqual({arrow_prep_failed: 1});
+    await processor.close();
+  });
+
+  it('splits a request that is too large although its rows fit one by one', async () => {
+    const {appender, calls} = fakeAppender(({rows: encoded}) =>
+      encoded.length > 1
+        ? Promise.reject(new RequestTooLargeError(20 * MIB))
+        : ok,
+    );
+    const processor = committedProcessor(appender);
+    await write(processor, [row('e0'), row('e1')]);
+    expect(eventIds(calls)).toEqual([['e0', 'e1'], ['e0'], ['e1']]);
+    expect(calls.map(({offset}) => offset)).toEqual([0, 0, 1]);
+    expect(processor.droppedEventCount).toBe(0);
+    await processor.close();
+  });
+
+  it.each([
+    [
+      'cannot be encoded',
+      new RowEncodingError(new Error('bad field')),
+      'arrow_prep_failed',
+    ],
+    ['is too large', new RequestTooLargeError(20 * MIB), 'row_too_large'],
+  ])(
+    'does not resend rows that may be committed when a retry %s',
+    async (_case, error, reason) => {
+      const createStream = vi.fn(() => Promise.resolve(REPLACEMENT));
+      const {appender, calls} = fakeAppender((_call, index) => {
+        if (index === 1) {
+          return null;
+        }
+        return index === 2 ? Promise.reject(error) : ok;
+      });
+      const processor = committedProcessor(appender, {
+        maxRetries: 1,
+        createStream,
+      });
+      await write(processor, [row('e0'), row('e1')]);
+      expect(calls).toHaveLength(2);
+      expect(nonZero(processor.getDropStats())).toEqual({[reason]: 2});
+      await write(processor, [row('e2')]);
+      expect(createStream).toHaveBeenCalledOnce();
+      expect(calls[2]).toMatchObject({writeStream: REPLACEMENT, offset: 0});
+      await processor.close();
+    },
+  );
+
+  it('counts only unwritten rows when shutdown interrupts a split batch', async () => {
+    const {appender, calls} = fakeAppender((_call, index) =>
+      index === 1 ? ok : never<AppendRowsOutcome>(),
+    );
+    const processor = defaultProcessor(appender, {
+      batchSize: 3,
+      shutdownTimeout: 0.05,
+    });
+    processor.append(sizedRow('e0', 5 * MIB));
+    processor.append(sizedRow('e1', 5 * MIB));
+    processor.append(sizedRow('e2', 5 * MIB));
+    processor.start();
+    await vi.waitUntil(() => calls.length === 2);
+    await processor.shutdown();
+    expect(nonZero(processor.getDropStats())).toEqual({shutdown_timeout: 2});
+  });
+
+  it('counts the unwritten half when shutdown interrupts a split request', async () => {
+    const {appender, calls} = fakeAppender((_call, index) => {
+      if (index === 1) {
+        return Promise.reject(new RowEncodingError(new Error('bad field')));
+      }
+      return index === 2 ? ok : never<AppendRowsOutcome>();
+    });
+    const processor = defaultProcessor(appender, {
+      batchSize: 4,
+      shutdownTimeout: 0.05,
+    });
+    rows(4).forEach((r) => processor.append(r));
+    processor.start();
+    await vi.waitUntil(() => calls.length === 3);
+    await processor.shutdown();
+    expect(nonZero(processor.getDropStats())).toEqual({shutdown_timeout: 2});
+  });
+
+  it('does not count a rejected row again when shutdown interrupts the resend', async () => {
+    const {appender, calls} = fakeAppender((_call, index) =>
+      index === 1
+        ? {
+            error: {code: GRPC_CODE.INVALID_ARGUMENT, message: 'row errors'},
+            rowErrors: [{index: 0, message: 'invalid'}],
+          }
+        : never<AppendRowsOutcome>(),
+    );
+    const processor = defaultProcessor(appender, {
+      batchSize: 3,
+      shutdownTimeout: 0.05,
+    });
+    rows(3).forEach((r) => processor.append(r));
+    processor.start();
+    await vi.waitUntil(() => calls.length === 2);
+    await processor.shutdown();
+    expect(nonZero(processor.getDropStats())).toEqual({
+      non_retryable: 1,
+      shutdown_timeout: 2,
+    });
   });
 });
 

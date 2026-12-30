@@ -80,7 +80,9 @@ export type AppendRowsOutcome = {
 export interface RowAppender {
   /**
    * Sends one request. Once `signal` aborts, nothing more is sent and the call
-   * rejects with `AppendAbortedError`.
+   * rejects with `AppendAbortedError`. Implementations must call `onSend`
+   * before anything can be sent: a failure before that call sent nothing, and
+   * one after it may have sent the request.
    */
   appendRows: (params: {
     writeStream: string;
@@ -88,6 +90,7 @@ export interface RowAppender {
     offset: number | null;
     traceId: string;
     signal?: AbortSignal;
+    onSend?: () => void;
   }) => Promise<AppendRowsOutcome>;
   /** Closes the stream's connection, then finalizes the stream. */
   finalizeWriteStream: (params: {name: string}) => Promise<void>;
@@ -140,6 +143,12 @@ const SDK_RAISED_IN_BAND_CODES: ReadonlySet<number> = new Set([
 const CONNECTION_CLOSED_MESSAGE =
   'Connection failure, please retry the request';
 
+/**
+ * BigQuery's AppendRows limit for a complete request: documented as 20 MB and
+ * applied as 20 MiB by Google's Java client.
+ */
+const MAX_APPEND_REQUEST_BYTES = 20 * 1024 * 1024;
+
 /** The append was abandoned by its caller; whether it was sent is unknown. */
 export class AppendAbortedError extends Error {
   override readonly name = 'AppendAbortedError';
@@ -155,6 +164,17 @@ export class RowEncodingError extends Error {
 
   constructor(cause: Error) {
     super(cause.message, {cause});
+  }
+}
+
+/** The request is over BigQuery's size limit; nothing was sent. */
+export class RequestTooLargeError extends Error {
+  override readonly name = 'RequestTooLargeError';
+
+  constructor(bytes: number) {
+    super(
+      `BigQuery append request of ${bytes} bytes exceeds the ${MAX_APPEND_REQUEST_BYTES}-byte limit`,
+    );
   }
 }
 
@@ -325,6 +345,8 @@ export function createStorageRowAppender({
   }
 
   async function connect(writeStream: string): Promise<PooledConnection> {
+    const {AppendRowsRequest} = (await loadStorageWrite()).protos.google.cloud
+      .bigquery.storage.v1;
     const connection = await client.createStreamConnection({
       streamId: writeStream,
     });
@@ -333,6 +355,18 @@ export function createStorageRowAppender({
     connection.onConnectionError((error) => {
       transportErrors.add(error);
     });
+    // JSONWriter encodes and sends in one call, so this is the only point where
+    // the size of the complete request is known before it is sent.
+    const write = connection.write.bind(connection);
+    connection.write = (request) => {
+      const bytes = AppendRowsRequest.encode(
+        AppendRowsRequest.fromObject(request),
+      ).len;
+      if (bytes >= MAX_APPEND_REQUEST_BYTES) {
+        throw new RequestTooLargeError(bytes);
+      }
+      return write(request);
+    };
     // The SDK lists the connection in the client's current connection list,
     // even when the client was recycled while the acquisition was pending.
     return {connection, generation};
@@ -491,17 +525,26 @@ export function createStorageRowAppender({
   }
 
   return {
-    appendRows: async ({writeStream, rows, offset, signal}) => {
+    appendRows: async ({writeStream, rows, offset, signal, onSend}) => {
       throwIfAborted(signal);
       const cached = writerFor(writeStream);
       try {
-        const {writer} = await unlessAborted(cached, signal);
+        const {connection, writer} = await unlessAborted(cached, signal);
         throwIfAborted(signal);
+        // JSONWriter would reopen a closed connection itself. Doing it first
+        // keeps a failure to reopen from being taken for an encoding error.
+        if (!connection.isOpen()) {
+          connection.reconnect();
+        }
         let pending: ReturnType<managedwriter.JSONWriter['appendRows']>;
         try {
+          onSend?.();
           // JSONWriter encodes synchronously, before anything is sent.
           pending = writer.appendRows(rows, offset ?? undefined);
         } catch (error) {
+          if (error instanceof RequestTooLargeError) {
+            throw error;
+          }
           throw new RowEncodingError(
             error instanceof Error ? error : new Error(String(error)),
           );
@@ -512,7 +555,10 @@ export function createStorageRowAppender({
           rowErrors: response.rowErrors ?? null,
         };
       } catch (error) {
-        if (error instanceof RowEncodingError) {
+        if (
+          error instanceof RowEncodingError ||
+          error instanceof RequestTooLargeError
+        ) {
           throw error;
         }
         // An in-band rejection leaves the connection open and nothing pending.
