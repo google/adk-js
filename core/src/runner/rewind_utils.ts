@@ -189,6 +189,7 @@ export async function computeArtifactDeltaForRewind({
   const savedEntries = await Promise.all(
     changedEntries.map(async ([filename, rewindVersion]) => {
       let artifact: Part;
+      let customMetadata: Record<string, unknown> | undefined;
       if (rewindVersion === undefined) {
         artifact = createRewindTombstone();
       } else {
@@ -203,11 +204,26 @@ export async function computeArtifactDeltaForRewind({
           artifact = createRewindTombstone();
         } else {
           artifact = loaded;
+          // `loadArtifact` returns only the content, not the metadata.
+          try {
+            const artifactVersion =
+              await scopedArtifactService.getArtifactVersion({
+                filename,
+                version: rewindVersion,
+              });
+            customMetadata = artifactVersion?.customMetadata;
+          } catch (error) {
+            logger.warn(
+              `Failed to resolve artifact version for ${filename}:`,
+              error,
+            );
+          }
         }
       }
       const savedVersion = await scopedArtifactService.saveArtifact({
         filename,
         artifact,
+        customMetadata,
       });
       return [filename, savedVersion] as const;
     }),
