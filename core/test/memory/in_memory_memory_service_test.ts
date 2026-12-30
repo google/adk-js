@@ -193,6 +193,41 @@ describe('InMemoryMemoryService', () => {
       expect(result.memories).toHaveLength(1);
     });
 
+    it.each([
+      {text: 'The ticket is 77312', query: '77312', found: true},
+      {text: 'INC-77312 is open', query: '77312', found: true},
+      {text: 'The meeting is on 2027-01-15', query: '2027', found: true},
+      {text: 'gpt4 is fast', query: 'gpt4', found: true},
+      {text: 'gpt4 is fast', query: 'gpt', found: false},
+      {text: 'gpt4 is fast', query: 'gpt5', found: false},
+      {text: 'use my_var_1 here', query: 'my_var_1', found: true},
+      {text: 'use my_var_1 here', query: 'var', found: false},
+      {text: 'The ticket is 77312', query: '7731', found: false},
+    ])(
+      'treats digits and underscores as part of a word: $query in "$text"',
+      async ({text, query, found}) => {
+        const event = createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [{text}]},
+        });
+        const session = await sessionService.createSession({
+          appName: 'myApp',
+          userId: 'alice',
+        });
+        await sessionService.appendEvent({session, event});
+
+        await service.addSessionToMemory(session);
+
+        const result = await service.searchMemory({
+          appName: 'myApp',
+          userId: 'alice',
+          query,
+        });
+
+        expect(result.memories).toHaveLength(found ? 1 : 0);
+      },
+    );
+
     it('does not return memories from a different user', async () => {
       const event = createEvent({
         author: 'user',
