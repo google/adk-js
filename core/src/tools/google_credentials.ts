@@ -1039,12 +1039,12 @@ export class GoogleCredentialsManager {
       },
     };
 
-    const authResponse = toolContext.getAuthResponse(authConfig);
-    if (authResponse) {
-      const oauth2 = authResponse.oauth2;
-      if (!oauth2) {
-        throw new Error('The OAuth response has no OAuth2 credential.');
-      }
+    const authResponse = await toolContext.getAuthResponseAsync(authConfig);
+    if (authResponse && !authResponse.oauth2) {
+      throw new Error('The OAuth response has no OAuth2 credential.');
+    }
+    const oauth2 = authResponse?.oauth2;
+    if (oauth2?.accessToken) {
       const expiry =
         oauth2.expiresAt !== undefined
           ? normalizeExpiry(undefined, oauth2.expiresAt)

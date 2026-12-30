@@ -11,10 +11,16 @@ import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 
 import {AuthCredential, AuthCredentialTypes} from './auth_credential.js';
+import {AuthHandler} from './auth_handler.js';
 import {AuthProviderRegistry} from './auth_provider_registry.js';
 import {AuthScheme, AuthSchemeType, OAuthGrantType} from './auth_schemes.js';
 import {AuthConfig} from './auth_tool.js';
 import {BaseAuthProvider} from './base_auth_provider.js';
+import {
+  authResponseLockKey,
+  runSerialized,
+  sessionLockScope,
+} from './credential_lock.js';
 import {
   BaseCredentialExchanger,
   CredentialExchangeError,
@@ -399,38 +405,6 @@ async function validateAuthConfig(
 }
 
 /**
- * Tail of the in-flight `getAuthCredential` chain for each
- * `(appName, userId, credentialKey)`. An entry is removed once the last call
- * queued for its key settles.
- */
-const credentialLocks = new Map<string, Promise<void>>();
-
-/**
- * Runs `fn` after every earlier call queued under `key` has settled, so
- * parallel tool calls for one user's credential do not race on a cache miss
- * and exchange or refresh the same token twice.
- */
-async function runSerialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const previous = credentialLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.then(() => current);
-  credentialLocks.set(key, tail);
-
-  await previous;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (credentialLocks.get(key) === tail) {
-      credentialLocks.delete(key);
-    }
-  }
-}
-
-/**
  * Orchestrates loading, exchanging, refreshing, and saving tool authentication
  * credentials.
  */
@@ -660,7 +634,9 @@ export class CredentialManager {
     }
 
     const wasServiceAccountInput = isServiceAccountCredential(credential);
-    const exchangeResult = await this.exchangeCredential(credential);
+    const exchangeResult = wasFromAuthResponse
+      ? await this.redeemAuthResponse(toolContext, credential)
+      : await this.exchangeCredential(credential);
     credential = exchangeResult.credential;
     const wasExchanged = exchangeResult.wasExchanged;
 
@@ -729,6 +705,38 @@ export class CredentialManager {
         throw error;
       });
     return this.defaultServiceAccountExchangerPromise;
+  }
+
+  /**
+   * Exchanges the stored auth response and writes the tokens back over it, so
+   * a later call in the same turn does not spend its authorization code again
+   * when there is no credential service to load the result from.
+   */
+  private redeemAuthResponse(
+    toolContext: Context,
+    authResponse: AuthCredential,
+  ): Promise<ExchangeResult> {
+    if (!hasUnredeemedAuthCode(authResponse)) {
+      return this.exchangeCredential(authResponse);
+    }
+    const lockKey = authResponseLockKey(
+      this.authConfig.credentialKey,
+      sessionLockScope(toolContext.invocationContext.session),
+    );
+    return runSerialized(lockKey, async () => {
+      // Another caller may have redeemed the code while this one was waiting.
+      const latest =
+        toolContext.getAuthResponse(this.authConfig) ?? authResponse;
+      const result = await this.exchangeCredential(latest);
+      const {oauth2, http} = result.credential;
+      if (result.wasExchanged && (oauth2?.accessToken || http)) {
+        await new AuthHandler({
+          ...this.authConfig,
+          exchangedAuthCredential: result.credential,
+        }).parseAndStoreAuthResponse(toolContext.state);
+      }
+      return result;
+    });
   }
 
   private async exchangeCredential(

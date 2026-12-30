@@ -39,6 +39,7 @@ import {
   internalStateKey,
   isInternalStateKey,
   publicState,
+  tempInternalStateKey,
 } from '../../src/sessions/internal_state.js';
 import {
   GOOGLE_TOKEN_CACHE_KEY,
@@ -689,7 +690,7 @@ describe('GoogleCredentials', () => {
 
       const manager = new GoogleCredentialsManager(jwtConfig);
       const toolContext = createTestToolContext();
-      const getAuthSpy = vi.spyOn(toolContext, 'getAuthResponse');
+      const getAuthSpy = vi.spyOn(toolContext, 'getAuthResponseAsync');
       const requestCredSpy = vi.spyOn(toolContext, 'requestCredential');
 
       const resolved = await manager.getValidCredentials(toolContext);
@@ -908,6 +909,40 @@ describe('GoogleCredentials', () => {
       ).rejects.toBe(unexpectedError);
     });
 
+    it('requests the credential again instead of caching one without a token after a failed exchange', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response('unavailable', {status: 503}))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({access_token: 'exchanged-token'}), {
+            status: 200,
+          }),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+      const config = new BaseGoogleCredentialsConfig({
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+        scopes: ['scope-1'],
+      });
+      const toolContext = createTestToolContext({
+        [tempInternalStateKey(`auth_${config.tokenCacheKey}`)]: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'client-1', authCode: 'code-1'},
+        },
+      });
+      const requestCredential = vi.spyOn(toolContext, 'requestCredential');
+      const manager = new GoogleCredentialsManager(config);
+
+      expect(await manager.getValidCredentials(toolContext)).toBeUndefined();
+      expect(requestCredential).toHaveBeenCalledOnce();
+      expect(toolContext.state.has(config.tokenCacheKey)).toBe(false);
+
+      expect(
+        readOAuthToken(await manager.getValidCredentials(toolContext)),
+      ).toBe('exchanged-token');
+      expect(toolContext.state.has(config.tokenCacheKey)).toBe(true);
+    });
+
     it('deduplicates concurrent refreshes on expired GoogleOAuthCredentialsImpl', async () => {
       const fetchMock = vi.fn().mockResolvedValue(
         new Response(
@@ -1021,7 +1056,7 @@ describe('GoogleCredentials', () => {
       ).toBe(1);
 
       const missingOAuthContext = createTestToolContext();
-      vi.spyOn(missingOAuthContext, 'getAuthResponse').mockReturnValue({
+      vi.spyOn(missingOAuthContext, 'getAuthResponseAsync').mockResolvedValue({
         authType: AuthCredentialTypes.API_KEY,
         apiKey: 'not-oauth2',
       });
@@ -1030,7 +1065,7 @@ describe('GoogleCredentials', () => {
       ).rejects.toThrow(/The OAuth response has no OAuth2 credential/);
 
       const resumedContext = createTestToolContext();
-      vi.spyOn(resumedContext, 'getAuthResponse').mockReturnValue({
+      vi.spyOn(resumedContext, 'getAuthResponseAsync').mockResolvedValue({
         authType: AuthCredentialTypes.OAUTH2,
         oauth2: {
           clientId: 'client-1',

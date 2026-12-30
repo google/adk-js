@@ -64,7 +64,7 @@ function createRealToolContext(
   options: {sessionId?: string; functionCallId?: string} = {},
 ): {
   context: Context;
-  getAuthResponse: ReturnType<typeof vi.spyOn>;
+  getAuthResponseAsync: ReturnType<typeof vi.spyOn>;
   requestCredential: ReturnType<typeof vi.spyOn>;
   state: State;
   session: Session;
@@ -94,15 +94,15 @@ function createRealToolContext(
     functionCallId: options.functionCallId ?? 'fc-bq-creds-1',
     eventActions,
   });
-  const getAuthResponse = vi
-    .spyOn(context, 'getAuthResponse')
-    .mockReturnValue(undefined);
+  const getAuthResponseAsync = vi
+    .spyOn(context, 'getAuthResponseAsync')
+    .mockResolvedValue(undefined);
   const requestCredential = vi
     .spyOn(context, 'requestCredential')
     .mockImplementation(() => {});
   return {
     context,
-    getAuthResponse,
+    getAuthResponseAsync,
     requestCredential,
     state: context.state,
     session,
@@ -583,7 +583,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
   it('returns valid configured credentials without the OAuth2 flow', async () => {
     const manager = createManager();
-    const {context, getAuthResponse, requestCredential} =
+    const {context, getAuthResponseAsync, requestCredential} =
       createRealToolContext();
 
     const mockCreds: GoogleOAuthCredentials = {valid: true};
@@ -592,7 +592,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     const result = await manager.getValidCredentials(context);
 
     expect(result).toBe(mockCreds);
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
   });
 
@@ -705,7 +705,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
   it('refreshes credentials without a validity flag once and skips the OAuth2 flow', async () => {
     const manager = createManager();
-    const {context, getAuthResponse, requestCredential} =
+    const {context, getAuthResponseAsync, requestCredential} =
       createRealToolContext();
 
     const mockCreds: GoogleOAuthCredentials = {refresh: vi.fn(async () => {})};
@@ -715,13 +715,13 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     expect(result).toBe(mockCreds);
     expect(mockCreds.refresh).toHaveBeenCalledOnce();
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
   });
 
   it('returns credentials without a validity flag when their refresh fails', async () => {
     const manager = createManager();
-    const {context, getAuthResponse, requestCredential} =
+    const {context, getAuthResponseAsync, requestCredential} =
       createRealToolContext();
 
     const mockCreds: GoogleOAuthCredentials = {
@@ -735,7 +735,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     expect(result).toBe(mockCreds);
     expect(mockCreds.refresh).toHaveBeenCalledOnce();
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
   });
 
@@ -784,9 +784,9 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
   it('caches credentials from a completed OAuth2 flow and omits client_secret', async () => {
     const manager = createManager();
-    const {context, getAuthResponse, state} = createRealToolContext();
+    const {context, getAuthResponseAsync, state} = createRealToolContext();
 
-    getAuthResponse.mockReturnValue({
+    getAuthResponseAsync.mockResolvedValue({
       oauth2: {
         accessToken: 'new-access-token',
         refreshToken: 'new-refresh-token',
@@ -839,10 +839,10 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
       clientSecret: 'test-client-secret',
       scopes: ['https://www.googleapis.com/auth/calendar'],
     });
-    const {context, getAuthResponse, state} = createRealToolContext();
+    const {context, getAuthResponseAsync, state} = createRealToolContext();
 
     const manager1 = new GoogleCredentialsManager(credentialsConfig);
-    getAuthResponse.mockReturnValue({
+    getAuthResponseAsync.mockResolvedValue({
       oauth2: {
         accessToken: 'cached-access-token',
         refreshToken: 'cached-refresh-token',
@@ -856,7 +856,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     expect(cachedCredsJson).toBeDefined();
 
     const manager2 = new GoogleCredentialsManager(credentialsConfig);
-    getAuthResponse.mockReturnValue(undefined);
+    getAuthResponseAsync.mockResolvedValue(undefined);
 
     const fromJsonSpy = vi.spyOn(manager2, 'fromAuthorizedUserInfo');
     const result2 = (await manager2.getValidCredentials(context)) as
@@ -973,9 +973,9 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     const manager = createManager();
     const pastExpiresAt = Date.now() - 10_000;
     const futureExpiresAt = Date.now() + 3_600_000;
-    const {context, getAuthResponse, state} = createRealToolContext();
+    const {context, getAuthResponseAsync, state} = createRealToolContext();
 
-    getAuthResponse.mockReturnValue({
+    getAuthResponseAsync.mockResolvedValue({
       oauth2: {
         accessToken: 'initial-token',
         refreshToken: 'refresh-token-1',
@@ -994,7 +994,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     ) as Record<string, unknown>;
     expect(cachedInitial['expiry']).toBe(new Date(pastExpiresAt).toISOString());
 
-    getAuthResponse.mockReturnValue(undefined);
+    getAuthResponseAsync.mockResolvedValue(undefined);
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
         JSON.stringify({
@@ -1030,12 +1030,12 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
       credentials: authClientCreds,
     });
     const manager = new GoogleCredentialsManager(config);
-    const {context, getAuthResponse, requestCredential} =
+    const {context, getAuthResponseAsync, requestCredential} =
       createRealToolContext();
 
     const result = await manager.getValidCredentials(context);
     expect(result).toBe(authClientCreds);
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
   });
 
@@ -1088,11 +1088,11 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     expect(bqClientFromGoogleAuth.credentials).toBe(googleAuth);
 
     const manager = new GoogleCredentialsManager(jwtConfig);
-    const {context, getAuthResponse, requestCredential} =
+    const {context, getAuthResponseAsync, requestCredential} =
       createRealToolContext();
     const resolved = await manager.getValidCredentials(context);
     expect(resolved).toBe(jwtClient);
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
   });
 
@@ -1107,7 +1107,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     const config = new BigQueryCredentialsConfig({credentials: creds});
     const manager = new GoogleCredentialsManager(config);
-    const {context, getAuthResponse, requestCredential, state} =
+    const {context, getAuthResponseAsync, requestCredential, state} =
       createRealToolContext();
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -1127,7 +1127,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     expect(resolved).toBe(creds);
     expect(resolved?.token).toBe('fresh-access-token');
     expect(resolved?.valid).toBe(true);
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
     expect(state.get(BIGQUERY_TOKEN_CACHE_KEY)).toBeUndefined();
   });
@@ -1156,11 +1156,11 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     expect(normalized.expired).toBe(false);
 
     const manager = new GoogleCredentialsManager(config);
-    const {context, getAuthResponse, requestCredential} =
+    const {context, getAuthResponseAsync, requestCredential} =
       createRealToolContext();
     const resolved = await manager.getValidCredentials(context);
     expect(resolved).toBe(normalized);
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
 
     const bqClient = getBigQueryClient({
@@ -1187,7 +1187,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     expect(config.clientSecret).toBe('csec');
 
     const manager = new GoogleCredentialsManager(config);
-    const {context, getAuthResponse, requestCredential, state} =
+    const {context, getAuthResponseAsync, requestCredential, state} =
       createRealToolContext();
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -1212,7 +1212,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     expect(resolved?.token).toBe('refreshed-gal-token');
     expect(resolved?.valid).toBe(true);
     expect(resolved?.expired).toBe(false);
-    expect(getAuthResponse).not.toHaveBeenCalled();
+    expect(getAuthResponseAsync).not.toHaveBeenCalled();
     expect(requestCredential).not.toHaveBeenCalled();
     expect(state.get(BIGQUERY_TOKEN_CACHE_KEY)).toBeUndefined();
   });
@@ -1627,10 +1627,10 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
     // Context and verify publicSession and publicEvent redact it and omit client_secret.
     const {
       context: liveContext,
-      getAuthResponse: liveGetAuthResponse,
+      getAuthResponseAsync: liveGetAuthResponse,
       eventActions,
     } = createRealToolContext(updatedSession);
-    liveGetAuthResponse.mockReturnValue({
+    liveGetAuthResponse.mockResolvedValue({
       oauth2: {
         accessToken: 'real-bq-oauth-token',
         refreshToken: 'real-bq-refresh-token',

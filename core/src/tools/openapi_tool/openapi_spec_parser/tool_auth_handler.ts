@@ -244,7 +244,7 @@ export class ToolAuthHandler {
     // need no user interaction, so requesting one would strand the tool in
     // `pending` forever.
     const authResponseCredential = discardUntrustedServiceAccountCredential(
-      this.context.getAuthResponse(authConfig),
+      await this.context.getAuthResponseAsync(authConfig),
       'auth response',
       this.authScheme.type,
     );
@@ -275,9 +275,8 @@ export class ToolAuthHandler {
       );
       // Keep the OAuth2 form of a redeemed auth response, so its refresh
       // token and expiry survive for a later refresh. An auth response that
-      // holds no token yet carries a single-use authorization code, which the
-      // exchange above has already spent, so cache the exchanged credential
-      // instead.
+      // holds no token carries a single-use authorization code that a custom
+      // exchanger has spent, so cache the exchanged credential instead.
       const oauth2 = authResponseCredential?.oauth2;
       const hasToken = Boolean(oauth2?.accessToken || oauth2?.refreshToken);
       this.credentialStore.storeCredential(

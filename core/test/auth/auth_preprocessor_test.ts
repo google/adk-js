@@ -682,6 +682,24 @@ describe('AuthPreprocessor', () => {
 
     result = await generator.next();
     expect(result.done).toBe(true);
+
+    baseContext.session.state = {};
+    // A resumed tool that asks again reaches the client as a new request,
+    // before the tool response, as in `LlmAgent`.
+    vi.mocked(handleFunctionCallsAsync).mockResolvedValueOnce(
+      functionResponseWithAuthRequest,
+    );
+    const events: Event[] = [];
+    for await (const event of AUTH_PREPROCESSOR.runAsync(baseContext)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(2);
+    const repeatedFc = events[0].content?.parts?.[0]?.functionCall;
+    expect(repeatedFc?.name).toBe(REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
+    expect(repeatedFc?.id).not.toBe(requestFc?.id);
+    expect(repeatedFc?.args).toEqual(requestFc?.args);
+    expect(events[1]).toBe(functionResponseWithAuthRequest);
   });
 
   it('skips if function responses exist but not for request_credential', async () => {

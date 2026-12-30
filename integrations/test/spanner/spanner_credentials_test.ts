@@ -35,7 +35,7 @@ import {SPANNER_TOKEN_CACHE_KEY} from '../../src/spanner/spanner_credentials.js'
 
 function createMockToolContext(initialState: Record<string, unknown> = {}): {
   context: Context;
-  getAuthResponse: ReturnType<typeof vi.fn>;
+  getAuthResponseAsync: ReturnType<typeof vi.fn>;
   requestCredential: ReturnType<typeof vi.fn>;
   state: State;
 } {
@@ -56,15 +56,15 @@ function createMockToolContext(initialState: Record<string, unknown> = {}): {
     pluginManager: new PluginManager(),
   });
   const context = new Context({invocationContext, functionCallId: 'fc-1'});
-  const getAuthResponse = vi
-    .spyOn(context, 'getAuthResponse')
-    .mockReturnValue(undefined);
+  const getAuthResponseAsync = vi
+    .spyOn(context, 'getAuthResponseAsync')
+    .mockResolvedValue(undefined);
   const requestCredential = vi
     .spyOn(context, 'requestCredential')
     .mockImplementation(() => {});
   return {
     context,
-    getAuthResponse,
+    getAuthResponseAsync,
     requestCredential,
     state: context.state,
   };
@@ -366,7 +366,7 @@ describe('SpannerCredentialsConfig', () => {
     expect(requestedConfig?.credentialKey).not.toMatch(/\s/);
 
     const exchangeContext = createMockToolContext();
-    exchangeContext.getAuthResponse.mockReturnValue({
+    exchangeContext.getAuthResponseAsync.mockResolvedValue({
       authType: AuthCredentialTypes.OAUTH2,
       oauth2: {
         accessToken: 'trimmedAccessToken',
@@ -426,9 +426,9 @@ describe('SpannerCredentialsConfig', () => {
       clientSecret: 'spannerClientSecret',
     });
     const manager = new GoogleCredentialsManager(oauthConfig);
-    const {context, getAuthResponse, state} = createMockToolContext();
+    const {context, getAuthResponseAsync, state} = createMockToolContext();
 
-    getAuthResponse.mockReturnValue({
+    getAuthResponseAsync.mockResolvedValue({
       authType: AuthCredentialTypes.OAUTH2,
       oauth2: {
         accessToken: 'cachedAccessToken',
@@ -470,7 +470,7 @@ describe('SpannerCredentialsConfig', () => {
       ),
     );
     const reloadManager = new GoogleCredentialsManager(oauthConfig);
-    getAuthResponse.mockReturnValue(undefined);
+    getAuthResponseAsync.mockResolvedValue(undefined);
     const refreshed = await reloadManager.getValidCredentials(context);
     expect(fetchSpy).toHaveBeenCalledOnce();
     if (refreshed && !isGoogleAuthClient(refreshed)) {

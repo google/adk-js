@@ -10,6 +10,7 @@ import type {ArtifactVersion} from '../artifacts/base_artifact_service.js';
 import {AuthCredential} from '../auth/auth_credential.js';
 import {AuthHandler} from '../auth/auth_handler.js';
 import {AuthConfig} from '../auth/auth_tool.js';
+import {sessionLockScope} from '../auth/credential_lock.js';
 import type {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
 import {createEventActions, EventActions} from '../events/event_actions.js';
 import {SearchMemoryResponse} from '../memory/base_memory_service.js';
@@ -236,6 +237,9 @@ export class Context extends ReadonlyContext {
   /**
    * Gets the auth credential for the given auth config.
    *
+   * An OAuth2 credential may still hold an unredeemed authorization code. Use
+   * {@link getAuthResponseAsync} to get one that holds an access token.
+   *
    * @param authConfig The auth config to get the auth credential for.
    * @return The auth credential for the given auth config.
    */
@@ -243,6 +247,23 @@ export class Context extends ReadonlyContext {
     const authHandler = new AuthHandler(authConfig);
 
     return authHandler.getAuthResponse(this.state);
+  }
+
+  /**
+   * Gets the auth credential for the given auth config, exchanging a pending
+   * authorization code for tokens.
+   *
+   * @param authConfig The auth config to get the auth credential for.
+   * @return The auth credential, or `undefined` if the user has not answered
+   *     the auth request or the exchange failed.
+   */
+  async getAuthResponseAsync(
+    authConfig: AuthConfig,
+  ): Promise<AuthCredential | undefined> {
+    return new AuthHandler(authConfig).getAuthResponseAsync(
+      this.state,
+      sessionLockScope(this.invocationContext.session),
+    );
   }
 
   /**
