@@ -7,7 +7,6 @@
 import {MessageSendParams} from '@a2a-js/sdk';
 import {
   CitationMetadata,
-  createModelContent,
   Part as GenAIPart,
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
@@ -164,7 +163,7 @@ export class A2ARemoteAgentRunProcessor {
   private updateAggregation(agg: ArtifactAggregation, event: AdkEvent) {
     const parts = event.content?.parts || [];
     for (const part of parts) {
-      if (part.text && part.text !== '') {
+      if (part.text && part.text !== '' && !part.thoughtSignature) {
         if (part.thought) {
           agg.aggregatedThoughts += part.text;
         } else {
@@ -217,7 +216,9 @@ export class A2ARemoteAgentRunProcessor {
       author: requireAgent(context).name,
       invocationId: context.invocationId,
       content:
-        agg.parts.length > 0 ? createModelContent([...agg.parts]) : undefined,
+        agg.parts.length > 0
+          ? {role: 'model', parts: [...agg.parts]}
+          : undefined,
       actions: agg.escalate ? createEventActions({escalate: true}) : undefined,
       customMetadata: agg.customMeta,
       groundingMetadata: agg.grounding,

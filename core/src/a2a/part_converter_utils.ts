@@ -12,8 +12,6 @@ import {
   Message,
 } from '@a2a-js/sdk';
 import {
-  createModelContent,
-  createUserContent,
   CodeExecutionResult as GenAICodeExecutionResult,
   Content as GenAIContent,
   ExecutableCode as GenAIExecutableCode,
@@ -32,6 +30,14 @@ enum DataPartType {
   FUNCTION_RESPONSE = 'function_response',
   CODE_EXEC_RESULT = 'code_execution_result',
   CODE_EXECUTABLE_CODE = 'executable_code',
+  THOUGHT_SIGNATURE = 'thought_signature',
+}
+
+function getThoughtSignature(
+  metadata?: Record<string, unknown>,
+): string | undefined {
+  const value = metadata?.[A2AMetadataKeys.THOUGHT_SIGNATURE];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -173,11 +179,17 @@ export function toA2APart(
  */
 export function toA2ATextPart(part: GenAIPart): A2APart {
   const a2aPart: A2APart = {kind: 'text', text: part.text || ''};
+  const metadata: Record<string, unknown> = {};
 
   if (part.thought) {
-    a2aPart.metadata = {
-      [A2AMetadataKeys.THOUGHT]: true,
-    };
+    metadata[A2AMetadataKeys.THOUGHT] = true;
+  }
+  if (part.thoughtSignature) {
+    metadata[A2AMetadataKeys.THOUGHT_SIGNATURE] = part.thoughtSignature;
+  }
+
+  if (Object.keys(metadata).length > 0) {
+    a2aPart.metadata = metadata;
   }
 
   return a2aPart;
@@ -194,6 +206,9 @@ export function toA2AFilePart(part: GenAIPart): A2APart {
   const metadata: Record<string, unknown> = {};
   if (part.videoMetadata) {
     metadata[A2AMetadataKeys.VIDEO_METADATA] = part.videoMetadata;
+  }
+  if (part.thoughtSignature) {
+    metadata[A2AMetadataKeys.THOUGHT_SIGNATURE] = part.thoughtSignature;
   }
 
   if (part.fileData) {
@@ -251,6 +266,19 @@ export function toA2ADataPart(
   } else if (part.codeExecutionResult) {
     dataPartType = DataPartType.CODE_EXEC_RESULT;
     data = part.codeExecutionResult;
+  } else if (part.thoughtSignature) {
+    const metadata: Record<string, unknown> = {
+      [A2AMetadataKeys.DATA_PART_TYPE]: DataPartType.THOUGHT_SIGNATURE,
+      [A2AMetadataKeys.THOUGHT_SIGNATURE]: part.thoughtSignature,
+    };
+    if (part.thought) {
+      metadata[A2AMetadataKeys.THOUGHT] = true;
+    }
+    return {
+      kind: 'data',
+      data: {},
+      metadata,
+    };
   } else {
     return {
       kind: 'data',
@@ -279,6 +307,10 @@ export function toA2ADataPart(
     metadata[A2AMetadataKeys.IS_LONG_RUNNING] = true;
   }
 
+  if (part.thoughtSignature) {
+    metadata[A2AMetadataKeys.THOUGHT_SIGNATURE] = part.thoughtSignature;
+  }
+
   return {
     kind: 'data',
     data: data as unknown as Record<string, unknown>,
@@ -299,16 +331,10 @@ export function toGenAIContent(
   partConverter: A2APartToGenAIPartConverter = toGenAIPart,
 ): GenAIContent {
   const parts = toGenAIParts(a2aMessage.parts ?? [], partConverter);
-  if (parts.length === 0) {
-    return {
-      role: a2aMessage.role === 'user' ? 'user' : 'model',
-      parts: [],
-    };
-  }
-
-  return a2aMessage.role === 'user'
-    ? createUserContent(parts)
-    : createModelContent(parts);
+  return {
+    role: a2aMessage.role === 'user' ? 'user' : 'model',
+    parts,
+  };
 }
 
 /**
@@ -362,9 +388,11 @@ export function toGenAIPart(a2aPart: A2APart): GenAIPart {
  * @returns A GenAI part with `text` and optional `thought` flag.
  */
 export function toGenAIPartText(a2aPart: A2ATextPart): GenAIPart {
+  const thoughtSignature = getThoughtSignature(a2aPart.metadata);
   return {
     text: a2aPart.text,
     thought: !!a2aPart.metadata?.[A2AMetadataKeys.THOUGHT],
+    ...(thoughtSignature !== undefined ? {thoughtSignature} : {}),
   };
 }
 
@@ -382,6 +410,10 @@ export function toGenAIPartFile(a2aPart: A2AFilePart): GenAIPart {
     part.videoMetadata = a2aPart.metadata[
       A2AMetadataKeys.VIDEO_METADATA
     ] as VideoMetadata;
+  }
+  const thoughtSignature = getThoughtSignature(a2aPart.metadata);
+  if (thoughtSignature !== undefined) {
+    part.thoughtSignature = thoughtSignature;
   }
 
   if ('bytes' in a2aPart.file) {
@@ -418,24 +450,40 @@ export function toGenAIPartData(a2aPart: A2ADataPart): GenAIPart {
 
   const data = a2aPart.data as Record<string, unknown>;
   const type = a2aPart.metadata?.[A2AMetadataKeys.DATA_PART_TYPE];
+  const thoughtSignature = getThoughtSignature(a2aPart.metadata);
+  const thoughtSignatureField =
+    thoughtSignature !== undefined ? {thoughtSignature} : {};
 
   if (type === DataPartType.FUNCTION_CALL) {
-    return {functionCall: data};
+    return {functionCall: data, ...thoughtSignatureField};
   }
 
   if (type === DataPartType.FUNCTION_RESPONSE) {
-    return {functionResponse: data};
+    return {functionResponse: data, ...thoughtSignatureField};
   }
 
   if (type === DataPartType.CODE_EXECUTABLE_CODE) {
-    return {executableCode: data};
+    return {executableCode: data, ...thoughtSignatureField};
   }
 
   if (type === DataPartType.CODE_EXEC_RESULT) {
-    return {codeExecutionResult: data};
+    return {codeExecutionResult: data, ...thoughtSignatureField};
+  }
+
+  if (
+    type === DataPartType.THOUGHT_SIGNATURE &&
+    thoughtSignature !== undefined
+  ) {
+    return {
+      ...(a2aPart.metadata?.[A2AMetadataKeys.THOUGHT] === true
+        ? {thought: true}
+        : {}),
+      thoughtSignature,
+    };
   }
 
   return {
     text: JSON.stringify(a2aPart.data),
+    ...thoughtSignatureField,
   };
 }
