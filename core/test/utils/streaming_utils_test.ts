@@ -20,14 +20,17 @@ import {
   isEmptyContentPart,
 } from '../../src/utils/streaming_utils.js';
 
-// Mock generateClientFunctionCallId to return a fixed ID for testing
+// Mock generateClientFunctionCallId to return a fixed adk-prefixed ID for
+// deterministic assertions while preserving AF_FUNCTION_CALL_ID_PREFIX.
 vi.mock('../../src/events/event.js', async () => {
   const actual = (await vi.importActual(
     '../../src/events/event.js',
   )) as typeof import('../../src/events/event.js');
   return {
     ...actual,
-    generateClientFunctionCallId: () => 'mocked-fc-id',
+    generateClientFunctionCallId: vi.fn(
+      () => `${actual.AF_FUNCTION_CALL_ID_PREFIX}mocked-fc-id`,
+    ),
   };
 });
 
@@ -196,7 +199,7 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'get_weather',
             args: {location: 'San Francisco'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -232,7 +235,7 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'get_weather',
             args: {location: 'New York'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -272,9 +275,9 @@ describe('GeminiStreamingResponseAggregator', () => {
       expect(finalResponse?.content?.parts).toEqual([
         {text: 'Thought 1a. Thought 1b.', thought: true},
         {text: 'Checking Tokyo. And New York.'},
-        {functionCall: {...callA, id: 'mocked-fc-id'}},
+        {functionCall: {...callA, id: 'adk-mocked-fc-id'}},
         {text: 'Thought 2a. Thought 2b.', thought: true},
-        {functionCall: {...callB, id: 'mocked-fc-id'}},
+        {functionCall: {...callB, id: 'adk-mocked-fc-id'}},
       ]);
     });
   });
@@ -423,7 +426,7 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'get_weather',
             args: {location: 'San Francisco'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -479,14 +482,14 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'showForecastChart',
             args: {location: 'San Francisco'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
         {
           functionCall: {
             name: 'showQuickActions',
             args: {actions: ['Refresh', 'Share']},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -529,7 +532,7 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'get_weather',
             args: {city: 'Paris'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
           thoughtSignature: 'signature-a',
         },
@@ -537,14 +540,14 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'get_time',
             args: {city: 'Paris'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
         {
           functionCall: {
             name: 'get_weather',
             args: {city: 'Lima'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -573,10 +576,10 @@ describe('GeminiStreamingResponseAggregator', () => {
           false,
           [
             {
-              functionCall: {name: 'first', args: {}, id: 'mocked-fc-id'},
+              functionCall: {name: 'first', args: {}, id: 'adk-mocked-fc-id'},
               thoughtSignature: 'sig',
             },
-            {functionCall: {name: 'second', args: {}, id: 'mocked-fc-id'}},
+            {functionCall: {name: 'second', args: {}, id: 'adk-mocked-fc-id'}},
           ],
         ],
         [true, [{text: 'Done.'}]],
@@ -619,7 +622,7 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'showForecastChart',
             args: {location: 'San Francisco'},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -658,7 +661,7 @@ describe('GeminiStreamingResponseAggregator', () => {
           functionCall: {
             name: 'complex_func',
             args: {user: {name: 'Alice'}},
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -743,7 +746,7 @@ describe('GeminiStreamingResponseAggregator', () => {
               },
               cache: null,
             },
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -804,7 +807,7 @@ describe('GeminiStreamingResponseAggregator', () => {
                 text: 'Hello World!',
               },
             },
-            id: 'mocked-fc-id',
+            id: 'adk-mocked-fc-id',
           },
         },
       ]);
@@ -1449,7 +1452,7 @@ describe('GeminiStreamingResponseAggregator with parallel function calls', () =>
 
     expect(
       finalResponse?.content?.parts?.map((p) => p.functionCall?.id),
-    ).toEqual(['server-id-a', 'mocked-fc-id']);
+    ).toEqual(['server-id-a', 'adk-mocked-fc-id']);
   });
 
   it('does not copy the first signature onto later calls in progressive mode', async () => {
@@ -1789,7 +1792,7 @@ describe('ProgressiveStrategy path assembly', () => {
             '0': 'numericKey',
             'a\\b': null,
           },
-          id: 'mocked-fc-id',
+          id: 'adk-mocked-fc-id',
         },
       },
     ]);
@@ -2016,7 +2019,7 @@ describe('GeminiStreamingResponseAggregator thought signatures', () => {
     functionCall: {...fcBase, ...(id ? {id} : {})},
     ...(s ? {thoughtSignature: s} : {}),
   });
-  const fcId = (s?: string): Part => fc(s, 'mocked-fc-id');
+  const fcId = (s?: string): Part => fc(s, 'adk-mocked-fc-id');
   const audioPart: Part = {inlineData: {mimeType: 'audio/pcm', data: 'AAAA'}};
   const codePart: Part = {
     executableCode: {code: 'print(1)', language: Language.PYTHON},
@@ -2294,6 +2297,384 @@ describe('GeminiStreamingResponseAggregator thought signatures', () => {
       {text: 'Hi '},
       sig('mid'),
       {text: 'bye'},
+    ]);
+  });
+});
+
+describe('ProgressiveStrategy streaming function calls', () => {
+  const progressiveAggregator = () =>
+    new GeminiStreamingResponseAggregator({isProgressiveMode: true});
+
+  const fcChunk = (
+    functionCall: FunctionCall,
+    {
+      thoughtSignature,
+      finishReason,
+    }: {thoughtSignature?: string; finishReason?: FinishReason} = {},
+  ): GenerateContentResponse =>
+    createResponse({
+      content: {
+        role: 'model',
+        parts: [
+          thoughtSignature ? {functionCall, thoughtSignature} : {functionCall},
+        ],
+      },
+      finishReason,
+    });
+
+  it('preserves thoughtSignature on a streaming function call part', async () => {
+    const aggregator = progressiveAggregator();
+    const partials = await process(aggregator, [
+      fcChunk(
+        {
+          name: 'getWeather',
+          id: 'fc-sig-1',
+          partialArgs: [{jsonPath: '$.city', stringValue: 'Sea'}],
+          willContinue: true,
+        },
+        {thoughtSignature: 'call-thought-sig'},
+      ),
+      fcChunk(
+        {
+          partialArgs: [{jsonPath: '$.city', stringValue: 'ttle'}],
+          willContinue: false,
+        },
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(partials).toHaveLength(2);
+    expect(aggregator.close()?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'getWeather',
+          id: 'fc-sig-1',
+          args: {city: 'Seattle'},
+        },
+        thoughtSignature: 'call-thought-sig',
+      },
+    ]);
+  });
+
+  it('keeps opening call id immutable across continuations for model and generated ids', async () => {
+    const modelIdAggregator = progressiveAggregator();
+    const modelPartials = await process(modelIdAggregator, [
+      fcChunk({
+        name: 'myTool',
+        id: 'explicit-fc-id-123',
+        partialArgs: [{jsonPath: '$.first', stringValue: 'a'}],
+        willContinue: true,
+      }),
+      fcChunk(
+        {
+          partialArgs: [{jsonPath: '$.second', stringValue: 'b'}],
+          willContinue: false,
+        },
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(
+      modelPartials.map((p) => p.content?.parts?.[0]?.functionCall?.id),
+    ).toEqual(['explicit-fc-id-123', 'explicit-fc-id-123']);
+    expect(
+      modelIdAggregator.close()?.content?.parts?.[0]?.functionCall?.id,
+    ).toBe('explicit-fc-id-123');
+
+    const generatedIdAggregator = progressiveAggregator();
+    const generatedPartials = await process(generatedIdAggregator, [
+      fcChunk({
+        name: 'myTool',
+        partialArgs: [{jsonPath: '$.first', stringValue: 'a'}],
+        willContinue: true,
+      }),
+      fcChunk({
+        partialArgs: [{jsonPath: '$.second', stringValue: 'b'}],
+        willContinue: true,
+      }),
+      fcChunk(
+        {
+          id: 'late-fc-id',
+          partialArgs: [{jsonPath: '$.third', stringValue: 'c'}],
+          willContinue: false,
+        },
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(
+      generatedPartials.map((p) => p.content?.parts?.[0]?.functionCall?.id),
+    ).toEqual(['adk-mocked-fc-id', 'adk-mocked-fc-id', 'adk-mocked-fc-id']);
+    expect(generatedIdAggregator.close()?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'myTool',
+          id: 'adk-mocked-fc-id',
+          args: {first: 'a', second: 'b', third: 'c'},
+        },
+      },
+    ]);
+  });
+
+  it('flushes active calls on empty closing chunks, omitted willContinue, new named calls, and non-streaming calls', async () => {
+    const emptyCloseAggregator = progressiveAggregator();
+    await process(emptyCloseAggregator, [
+      fcChunk({
+        name: 'myTool',
+        id: 'fc-empty-finish',
+        partialArgs: [{jsonPath: '$.msg', stringValue: 'hello'}],
+        willContinue: true,
+      }),
+      fcChunk({willContinue: false}),
+      fcChunk({}),
+      fcChunk(
+        {name: 'followUp', id: 'fc-followup', args: {ok: true}},
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(emptyCloseAggregator.close()?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'myTool',
+          id: 'fc-empty-finish',
+          args: {msg: 'hello'},
+        },
+      },
+      {functionCall: {name: 'followUp', id: 'fc-followup', args: {ok: true}}},
+    ]);
+
+    const omittedWillContinueAggregator = progressiveAggregator();
+    await process(omittedWillContinueAggregator, [
+      fcChunk({name: 'findHotels', id: 'fc-1', willContinue: true}),
+      fcChunk({
+        partialArgs: [{jsonPath: '$.amenities[0]', stringValue: 'POOL'}],
+      }),
+      fcChunk({name: 'bookHotels', id: 'fc-2', willContinue: true}),
+      fcChunk({
+        partialArgs: [{jsonPath: '$.lengthOfStay', numberValue: 10}],
+        willContinue: true,
+      }),
+      fcChunk({}, {finishReason: FinishReason.STOP}),
+    ]);
+
+    expect(omittedWillContinueAggregator.close()?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'findHotels',
+          id: 'fc-1',
+          args: {amenities: ['POOL']},
+        },
+      },
+      {
+        functionCall: {
+          name: 'bookHotels',
+          id: 'fc-2',
+          args: {lengthOfStay: 10},
+        },
+      },
+    ]);
+
+    const switchedCallAggregator = progressiveAggregator();
+    await process(switchedCallAggregator, [
+      fcChunk({
+        name: 'toolA',
+        id: 'fc-a',
+        partialArgs: [{jsonPath: '$.firstArg', stringValue: 'one'}],
+        willContinue: true,
+      }),
+      fcChunk(
+        {
+          name: 'toolB',
+          id: 'fc-b',
+          partialArgs: [{jsonPath: '$.secondArg', stringValue: 'two'}],
+          willContinue: false,
+        },
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(switchedCallAggregator.close()?.content?.parts).toEqual([
+      {functionCall: {name: 'toolA', id: 'fc-a', args: {firstArg: 'one'}}},
+      {functionCall: {name: 'toolB', id: 'fc-b', args: {secondArg: 'two'}}},
+    ]);
+  });
+
+  it('preserves args on a non-streaming function call with an empty partialArgs array', async () => {
+    const aggregator = progressiveAggregator();
+    await process(aggregator, [
+      fcChunk(
+        {
+          name: 'getWeather',
+          id: 'fc-standard',
+          args: {city: 'Tokyo'},
+          partialArgs: [],
+        },
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(aggregator.close()?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'getWeather',
+          id: 'fc-standard',
+          args: {city: 'Tokyo'},
+          partialArgs: [],
+        },
+      },
+    ]);
+  });
+
+  it('preserves arrival key order, clears buffered strings on scalar overwrite, and keeps preceding text order', async () => {
+    const aggregator = progressiveAggregator();
+    await process(aggregator, [
+      createResponse({
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'Thinking...', thought: true},
+            {
+              functionCall: {
+                name: 'myTool',
+                id: 'fc-order',
+                partialArgs: [
+                  {jsonPath: '$.firstKey', stringValue: 'start-'},
+                  {jsonPath: '$.secondKey', stringValue: 'stale'},
+                  {jsonPath: '$.thirdKey', numberValue: 1},
+                ],
+                willContinue: true,
+              },
+            },
+          ],
+        },
+      }),
+      fcChunk({
+        partialArgs: [
+          {jsonPath: '$.firstKey', stringValue: 'end'},
+          {jsonPath: '$.secondKey', numberValue: 42},
+        ],
+        willContinue: false,
+      }),
+      createResponse({
+        content: {role: 'model', parts: [{text: 'Done.'}]},
+        finishReason: FinishReason.STOP,
+      }),
+    ]);
+
+    const parts = aggregator.close()?.content?.parts;
+    expect(parts).toHaveLength(3);
+    expect(parts?.[0]).toEqual({text: 'Thinking...', thought: true});
+    expect(parts?.[1]).toEqual({
+      functionCall: {
+        name: 'myTool',
+        id: 'fc-order',
+        args: {firstKey: 'start-end', secondKey: 42, thirdKey: 1},
+      },
+    });
+    expect(Object.keys(parts?.[1]?.functionCall?.args ?? {})).toEqual([
+      'firstKey',
+      'secondKey',
+      'thirdKey',
+    ]);
+    expect(parts?.[2]).toEqual({text: 'Done.'});
+  });
+
+  it('populates empty container markers without overwriting filled values or null fields', async () => {
+    const aggregator = progressiveAggregator();
+    await process(aggregator, [
+      fcChunk({
+        name: 'recordOrder',
+        id: 'fc-containers',
+        partialArgs: [
+          {jsonPath: '$.items[]'},
+          {jsonPath: '$.meta{}'},
+          {jsonPath: '$.filledList[0]', numberValue: 1},
+          {jsonPath: '$.filledList[1]', numberValue: 2},
+          {jsonPath: '$.filledRecord.flag', boolValue: true},
+          {jsonPath: '$.lineItems[0].sku', stringValue: 'A1'},
+          {jsonPath: '$.lineItems[0].tags[]'},
+          {jsonPath: '$.lineItems[0].metadata{}'},
+          {jsonPath: '$.matrix[1][0]', numberValue: 9},
+          {jsonPath: '$.matrix[0][]'},
+          {jsonPath: '$.nullField', nullValue: 'NULL_VALUE'},
+        ],
+        willContinue: true,
+      }),
+      fcChunk(
+        {
+          partialArgs: [
+            {jsonPath: '$.filledList[]'},
+            {jsonPath: '$.filledRecord{}'},
+            {jsonPath: '$.nullField{}'},
+            {jsonPath: '$[]'},
+            {jsonPath: '${}'},
+          ],
+          willContinue: false,
+        },
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(aggregator.close()?.content?.parts?.[0]?.functionCall?.args).toEqual(
+      {
+        items: [],
+        meta: {},
+        filledList: [1, 2],
+        filledRecord: {flag: true},
+        lineItems: [{sku: 'A1', tags: [], metadata: {}}],
+        matrix: [[], [9]],
+        nullField: null,
+      },
+    );
+  });
+
+  it('deduplicates repeated model-provided call ids on close while keeping all client-generated call ids', async () => {
+    const modelIdAggregator = progressiveAggregator();
+    await process(modelIdAggregator, [
+      fcChunk({name: 'toolA', args: {a: 1}, id: 'fc-123'}),
+      fcChunk({name: 'toolA', args: {a: 1}, id: 'fc-123'}),
+      fcChunk(
+        {name: 'toolB', args: {b: 2}, id: 'fc-456'},
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(modelIdAggregator.close()?.content?.parts).toEqual([
+      {functionCall: {name: 'toolA', args: {a: 1}, id: 'fc-123'}},
+      {functionCall: {name: 'toolB', args: {b: 2}, id: 'fc-456'}},
+    ]);
+
+    const clientIdAggregator = progressiveAggregator();
+    await process(clientIdAggregator, [
+      fcChunk({
+        name: 'streamingTool',
+        partialArgs: [{jsonPath: '$.a', numberValue: 1}],
+        willContinue: false,
+      }),
+      fcChunk({
+        name: 'streamingTool',
+        partialArgs: [{jsonPath: '$.a', numberValue: 1}],
+        willContinue: false,
+      }),
+      fcChunk({name: 'nonStreamingTool', args: {a: 1}}),
+      fcChunk({name: 'adkPrefixedTool', args: {b: 2}, id: 'adk-dup'}),
+      fcChunk(
+        {name: 'adkPrefixedTool', args: {b: 2}, id: 'adk-dup'},
+        {finishReason: FinishReason.STOP},
+      ),
+    ]);
+
+    expect(
+      clientIdAggregator
+        .close()
+        ?.content?.parts?.map((part) => part.functionCall?.name),
+    ).toEqual([
+      'streamingTool',
+      'streamingTool',
+      'nonStreamingTool',
+      'adkPrefixedTool',
+      'adkPrefixedTool',
     ]);
   });
 });

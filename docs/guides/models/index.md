@@ -10,7 +10,7 @@ All models extend `BaseLlm`. The package exports these implementations:
 - `ChromeBuiltInLlm` - Calls Chrome's built-in on-device model through the Prompt API. It is registered by default, so a `chrome-on-device` or `chrome/…` name resolves to it.
 - `RoutedLlm` - Delegates each request to one of several models that a router function selects. You create it directly; it has no name pattern.
 
-`@google/adk-integrations` also exports [`Claude`](../integrations/models/anthropic_llm/index.md) for Anthropic Claude models on Vertex AI.
+`@google/adk-integrations` also exports [`AnthropicLlm` and `Claude`](../integrations/models/anthropic_llm/index.md) for Anthropic Claude models via the direct Anthropic API and Vertex AI.
 
 ## Introduction
 
@@ -90,7 +90,7 @@ When `llmRequest.cacheConfig` is set (built with `createContextCacheConfig(...)`
 
 ### Model resolution
 
-`LLMRegistry.register(ModelClass)` records each pattern in the static `supportedModels` of the class. `LLMRegistry.resolve(name)` returns the class whose pattern matches the **whole** name, and `LLMRegistry.newLlm(name)` creates an instance of it. A pattern such as `echo-v1|echo-v2` matches `echo-v1` and `echo-v2`, but not `echo-v10` or `my-echo-v1`. When no pattern matches, `resolve` throws an error. The registry keeps the 32 most recent results in a cache.
+`LLMRegistry.register(ModelClass)` records each pattern in the static `supportedModels` of the class. `LLMRegistry.resolve(name)` returns the class whose pattern matches the **whole** name, and `LLMRegistry.newLlm(name)` creates an instance of it. A pattern such as `echo-v1|echo-v2` matches `echo-v1` and `echo-v2`, but not `echo-v10` or `my-echo-v1`. When no pattern matches, `resolve` throws an error; if the unresolved name starts with `claude-`, the error explains how to install `@google/adk-integrations` and `@anthropic-ai/sdk` (plus `@anthropic-ai/vertex-sdk` for Vertex AI) and pass `new AnthropicLlm()` or `new Claude()` or call `LLMRegistry.register(Claude)`. The registry keeps the 32 most recent results in a cache.
 
 An `LlmAgent` with a string `model` calls `LLMRegistry.newLlm`. An agent without a `model` uses the model of its nearest ancestor `LlmAgent`.
 
@@ -109,6 +109,8 @@ Pass a `GeminiParams` object to `new Gemini(...)` when you need custom credentia
 | `retryOptions`       | `HttpRetryOptions`       | `undefined`          | Retry settings forwarded to the underlying `@google/genai` client `httpOptions`.                 |
 | `speechConfig`       | `SpeechConfig`           | `undefined`          | Per-agent speech configuration for live connections, overriding request-level `speechConfig`.    |
 | `useInteractionsApi` | `boolean`                | `false`              | Sends requests through the stateful Interactions API instead of `generateContent`.               |
+
+`Gemini` evaluates tracking headers (`x-goog-api-client` and `user-agent`) per request from `getClientLabels()`, so custom labels scoped with `runWithClientLabel` apply dynamically after `apiClient` initialization. During `runEvals`, ADK applies `EVAL_CLIENT_LABEL` (`google-adk-eval/<version>`) automatically unless an outer label is already active.
 
 ### Error handling
 
@@ -153,11 +155,13 @@ Pass an `ApigeeLlmParams` object to `new ApigeeLlm(...)` to configure options di
 
 With streaming on, `Gemini` yields each text chunk as a partial response, and then yields one merged response that holds all of the text of the turn. When a chunk starts with inline data, such as audio, `Gemini` yields it as it arrives and keeps the text before it buffered, instead of yielding that text as a separate merged response first. Text that comes before and after the audio is still in the merged response at the end of the turn. A chunk that starts with text and also carries inline data still flushes the buffered text first.
 
+When `FeatureName.PROGRESSIVE_SSE_STREAMING` is enabled, `Gemini` preserves exact part boundaries across interleaved text, thoughts, and function calls, and aggregates streaming `functionCall.partialArgs` JSONPath updates in arrival order (including empty `[]` / `{}` container markers, closing chunks with `willContinue: false` or omitted `willContinue`, continuation `id` propagation, and deduplication of repeated model-provided call IDs).
+
 ### Live connections
 
 `connect` returns a `BaseLlmConnection` for bidirectional streaming. `receive()` on a `Gemini` connection yields the messages of one turn and ends after the message that completes the turn. Call `receive()` again for the next turn. `LlmAgent` does this for you in `runLive`: it calls `receive()` again until a call yields nothing.
 
-When the model is interrupted, the connection yields the text it has so far, and then always yields a response with `interrupted: true`.
+When the model is interrupted, the connection yields the text it has so far, and then always yields a response with `interrupted: true`. Pending `inputTranscription` and `outputTranscription` buffers flush as finished (`finished: true`, `partial: false`) responses when `interrupted`, `turnComplete`, or `generationComplete` arrives.
 
 `Gemini.connect` logs the target model and backend at `info` level and logs sanitized live connection metadata (`contents` count, `responseModalities`, and `liveConnectConfig` with `httpOptions`, `abortSignal`, and inline binary payloads omitted or redacted) at `debug` level. `GeminiLlmConnection.sendHistory` and `sendContent` redact inline binary payloads in debug logs, and `GeminiLlmConnection.sendRealtime` omits raw binary blob payloads from debug logs.
 
@@ -169,5 +173,5 @@ When the model is interrupted, the connection yields the text it has so far, and
 
 ## Related guides
 
-- [Claude on Vertex AI](../integrations/models/anthropic_llm/index.md) - Calling Anthropic Claude models on Vertex AI with `Claude` from `@google/adk-integrations`.
+- [Anthropic Claude (`AnthropicLlm` and `Claude`)](../integrations/models/anthropic_llm/index.md) - Calling Anthropic Claude models via the direct Anthropic API (`AnthropicLlm`) and Vertex AI (`Claude`) from `@google/adk-integrations`.
 - [Planners](../planners/index.md) - How a planner changes the `LlmRequest` before the model call and the response after it.
