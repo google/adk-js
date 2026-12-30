@@ -410,4 +410,27 @@ describe('advisor', () => {
       expect((e as AdvisorError).cause).toBeDefined();
     }
   });
+
+  it('callAdvisor rethrows caller abortSignal cancellation unchanged without retrying thinkingConfig', async () => {
+    const contents: Content[] = [{role: 'user', parts: [{text: 'q'}]}];
+    const abortController = new AbortController();
+    const cancelReason = new DOMException(
+      'invalid thinking cancelled by caller',
+      'AbortError',
+    );
+    const llm = new FakeAdvisorLlm({
+      errors: [cancelReason, null],
+      responses: [textResponse('should never retry')],
+    });
+    abortController.abort(cancelReason);
+
+    await expect(
+      callAdvisor(llm, contents, {
+        thinkingLevel: 'high',
+        timeoutSeconds: 5,
+        abortSignal: abortController.signal,
+      }),
+    ).rejects.toBe(cancelReason);
+    expect(llm.requests).toHaveLength(1);
+  });
 });

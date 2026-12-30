@@ -41,6 +41,7 @@ import {appendInstructions} from '../../models/llm_request.js';
 import {LLMRegistry} from '../../models/registry.js';
 import {State} from '../../sessions/state.js';
 import {recordStateWrite} from '../../sessions/state_write_order.js';
+import {isInvocationCancellation} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
 import {
   BaseTool,
@@ -497,6 +498,9 @@ export class ModelConsultTool extends BaseTool {
         }
       }
     } catch (exc) {
+      if (isInvocationCancellation(exc, invocationContext?.abortSignal)) {
+        throw exc;
+      }
       logger.warn(
         `ModelConsultTool failed to resolve instruction for agent '${agent.name}': ${String(exc)}`,
       );
@@ -532,6 +536,9 @@ export class ModelConsultTool extends BaseTool {
         new ReadonlyContext(invocationContext),
       );
     } catch (exc) {
+      if (isInvocationCancellation(exc, invocationContext?.abortSignal)) {
+        throw exc;
+      }
       logger.warn(
         `ModelConsultTool failed to resolve tools for agent '${agent.name}': ${String(exc)}`,
       );
@@ -812,6 +819,9 @@ export class ModelConsultTool extends BaseTool {
         });
       } catch (exc) {
         releaseReservation();
+        if (isInvocationCancellation(exc, toolContext.abortSignal)) {
+          throw exc;
+        }
         const curTurn = this.getTurnUses(toolContext);
         const curSession = this.getSessionUses(toolContext);
         const errMsg = exc instanceof Error ? exc.message : String(exc);
