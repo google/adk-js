@@ -4474,6 +4474,7 @@ describe('LlmAgent live session resumption', () => {
 
   class ResumptionLiveConnection extends MockLlmConnection {
     sentHistoryCalls: Content[][] = [];
+    readonly sentContents: Content[] = [];
     closed = false;
     private readonly queue = new AsyncQueue<LlmResponse | Error>();
 
@@ -4486,6 +4487,10 @@ describe('LlmAgent live session resumption', () => {
 
     override async sendHistory(history: Content[]): Promise<void> {
       this.sentHistoryCalls.push(history);
+    }
+
+    override async sendContent(content: Content): Promise<void> {
+      this.sentContents.push(content);
     }
 
     override async *receive(): AsyncGenerator<LlmResponse, void, void> {
@@ -5041,6 +5046,20 @@ describe('LlmAgent live session resumption', () => {
         response: {result: 15},
       },
     ]);
+    expect(rootLlm.connections).toHaveLength(1);
+    expect(rootLlm.connections[0].sentContents).toHaveLength(1);
+    expect(
+      rootLlm.connections[0].sentContents[0].parts?.map(
+        (part) => part.functionResponse?.name,
+      ),
+    ).toEqual(['transfer_to_agent']);
+    expect(rollLlm.connections).toHaveLength(1);
+    expect(rollLlm.connections[0].sentContents).toHaveLength(1);
+    expect(
+      rollLlm.connections[0].sentContents[0].parts?.map(
+        (part) => part.functionResponse?.name,
+      ),
+    ).toEqual(['rollDie']);
   });
 
   it('rejects Runner.runLive without retrying when BaseLlm.connect throws an unrecoverable error', async () => {

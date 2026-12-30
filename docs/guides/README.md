@@ -116,9 +116,9 @@ Conversations and their state: the events of each session, and the `app:`, `user
 
 ### Tools
 
-Function, authenticated, Google, agent, structured-output, ecosystem-adapter, Discovery Engine search, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
+Function, authenticated, Google, agent, structured-output, ecosystem-adapter, Discovery Engine search, transfer, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `TransferToAgentTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
 
-- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool` (with `inputSchema`, `outputSchema`, and `propagateGroundingMetadata`), `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in utility tools.
+- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool` (with `inputSchema`, `outputSchema`, and `propagateGroundingMetadata`), `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `TransferToAgentTool`, `ToolContext`, `ToolboxToolset`, and built-in utility tools.
 
 #### Retrieval
 

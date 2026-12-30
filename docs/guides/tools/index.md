@@ -10,7 +10,7 @@ The `tools` subsystem provides core abstractions, ecosystem adapters, built-in m
 - `AgentTool`, `GoogleSearchAgentTool`, and `createGoogleSearchAgent` - Wraps any `BaseAgent` as a callable tool, validating arguments and outputs against `inputSchema` and `outputSchema` when wrapping an `LlmAgent`, forwarding session state and artifacts, and optionally propagating `GroundingMetadata` to temporary session state.
 - `ToolContext` and `Context` - Provide tool callbacks with access to session `state`, `EventActions` mutations, `saveArtifact` and `loadArtifact`, `searchMemory`, credential exchange, and tool confirmation.
 - `ToolboxToolset` - Adapt Google GenAI Toolbox toolsets into ADK tools.
-- `GoogleSearchTool`, `isGoogleSearchTool`, `GoogleMapsGroundingTool`, `EnterpriseWebSearchTool`, `UrlContextTool`, `VertexAiSearchTool`, `isVertexAiSearchTool`, `DiscoveryEngineSearchTool`, `ExitLoopTool`, `ExampleTool`, `LoadArtifactsTool`, `LoadMemoryTool`, `PreloadMemoryTool`, `loadWebPage`, and `getUserChoiceTool` - Built-in and utility tools for grounding, Google Maps grounding, URL context retrieval, Discovery Engine chunk search, loop control, few-shot prompting, artifact and memory injection, web page text extraction, and interactive user choice.
+- `GoogleSearchTool`, `isGoogleSearchTool`, `GoogleMapsGroundingTool`, `EnterpriseWebSearchTool`, `UrlContextTool`, `VertexAiSearchTool`, `isVertexAiSearchTool`, `DiscoveryEngineSearchTool`, `TransferToAgentTool`, `isTransferToAgentTool`, `TRANSFER_TO_AGENT_TOOL_NAME`, `ExitLoopTool`, `ExampleTool`, `LoadArtifactsTool`, `LoadMemoryTool`, `PreloadMemoryTool`, `loadWebPage`, and `getUserChoiceTool` - Built-in and utility tools for grounding, Google Maps grounding, URL context retrieval, Discovery Engine chunk search, enum-constrained agent transfers, loop control, few-shot prompting, artifact and memory injection, web page text extraction, and interactive user choice.
 - [BaseRetrievalTool](retrieval/base_retrieval_tool/index.md) - Abstract base for client-side retrieval tools that return a single highest-scoring text chunk.
 - [LlamaIndexRetrieval](retrieval/llama_index_retrieval/index.md) - Client-side retrieval tool backed by any object implementing `retrieve(query)`.
 - [FilesRetrieval](retrieval/files_retrieval/index.md) - Client-side retrieval tool that indexes a local directory of documents.
@@ -76,6 +76,7 @@ export const currencyAgent = new LlmAgent({
 6. **Built-in model and control-flow tools**:
    - `GoogleSearchTool` (`GOOGLE_SEARCH`), `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`), `EnterpriseWebSearchTool` (`ENTERPRISE_WEB_SEARCH`), `UrlContextTool` (`URL_CONTEXT`), and `VertexAiSearchTool` extend `BuiltInTool` and attach model-native grounding or URL-context configurations to `llmRequest.config.tools`, recognizing both simple (`gemini-2.5-flash`) and Vertex AI resource-path (`projects/.../locations/.../publishers/.../models/gemini-*`) model names.
    - `DiscoveryEngineSearchTool` (`isDiscoveryEngineSearchTool`) extends `FunctionTool` (exported from `@google/adk` Node entry points) and queries a Vertex AI Search data store or engine through the Discovery Engine `v1beta` REST `:search` API in `CHUNKS` mode (`numPreviousChunks: 0`, `numNextChunks: 0`), preferring `documentMetadata.structData.uri` over `documentMetadata.uri`, returning `{status: 'success', results}` or `{status: 'error', error_message}`, and rethrowing `AbortSignal` cancellations.
+   - `TransferToAgentTool` (`isTransferToAgentTool`, `TRANSFER_TO_AGENT_TOOL_NAME`) extends `FunctionTool` to expose `'transfer_to_agent'` with an `enum` constraint on `agent_name` in `FunctionDeclaration.parameters` (and `parametersJsonSchema` when present), validating target names against `agentNames` before setting `toolContext.actions.transferToAgent` and returning `'Transfer queued'`.
    - `ExitLoopTool` and `EXIT_LOOP` set `toolContext.actions.escalate = true` and `toolContext.actions.skipSummarization = true` so a surrounding `LoopAgent` stops iterating.
    - `ExampleTool` validates an array of `Example` items or a `BaseExampleProvider` at construction time and appends few-shot examples to `llmRequest` system instructions on each turn.
    - `LoadArtifactsTool` and `LOAD_ARTIFACTS` list available session and user artifacts in system instructions, validate `artifact_names` as an array of strings (returning `{error, error_code: 'INVALID_ARGUMENTS'}` from `runAsync` and logging a warning while skipping invalid `functionResponse` payloads in `processLlmRequest`), and inject requested artifact `Part` payloads into the current turn `llmRequest.contents`.
@@ -179,24 +180,24 @@ The `ToolboxToolsetOptions` interface configures `new ToolboxToolset(options)`.
 
 The `GoogleSearchToolParams` interface configures `new GoogleSearchTool(params)` (`GOOGLE_SEARCH` uses default options, and `isGoogleSearchTool` identifies instances across bundles).
 
-| Option                  | Type      | Default | Description                                                                                                                   |
-| :---------------------- | :-------- | :------ | :---------------------------------------------------------------------------------------------------------------------------- |
+| Option                  | Type      | Default | Description                                                                                                                                                     |
+| :---------------------- | :-------- | :------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bypassMultiToolsLimit` | `boolean` | `false` | Allows Gemini 1.x multi-tool requests and instructs `LlmAgent` to wrap the tool in `GoogleSearchAgentTool` when mixed tools or transfer targets are configured. |
 
 ### `VertexAiSearchToolParams`
 
 The `VertexAiSearchToolParams` union of `DataStoreParams` and `SearchEngineParams` configures `new VertexAiSearchTool(params)` (`isVertexAiSearchTool` identifies instances across bundles).
 
-| Option                  | Type                            | Default              | Description                                                                                                                                        |
-| :---------------------- | :------------------------------ | :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dataStoreId`           | `string`                        | `undefined`          | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                                                                |
-| `searchEngineId`        | `string`                        | `undefined`          | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                                                       |
-| `dataStoreSpecs`        | `VertexAISearchDataStoreSpec[]` | `undefined`          | Optional data store specifications; requires `searchEngineId` to be set.                                                                           |
-| `filter`                | `string`                        | `undefined`          | Filter expression applied to Vertex AI Search queries.                                                                                             |
-| `maxResults`            | `number`                        | `undefined`          | Maximum number of search results returned per query.                                                                                              |
+| Option                  | Type                            | Default              | Description                                                                                                                                                |
+| :---------------------- | :------------------------------ | :------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dataStoreId`           | `string`                        | `undefined`          | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                                                                       |
+| `searchEngineId`        | `string`                        | `undefined`          | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                                                              |
+| `dataStoreSpecs`        | `VertexAISearchDataStoreSpec[]` | `undefined`          | Optional data store specifications; requires `searchEngineId` to be set.                                                                                   |
+| `filter`                | `string`                        | `undefined`          | Filter expression applied to Vertex AI Search queries.                                                                                                     |
+| `maxResults`            | `number`                        | `undefined`          | Maximum number of search results returned per query.                                                                                                       |
 | `bypassMultiToolsLimit` | `boolean`                       | `false`              | Allows Gemini 1.x multi-tool requests and causes `LlmAgent` to substitute `DiscoveryEngineSearchTool` when mixed tools or transfer targets are configured. |
-| `name`                  | `string`                        | `'vertex_ai_search'` | Optional tool name override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                            |
-| `description`           | `string`                        | `'vertex_ai_search'` | Optional tool description override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                     |
+| `name`                  | `string`                        | `'vertex_ai_search'` | Optional tool name override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                                    |
+| `description`           | `string`                        | `'vertex_ai_search'` | Optional tool description override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                             |
 
 Exactly one of `dataStoreId` or `searchEngineId` must be supplied. Passing `dataStoreSpecs` without `searchEngineId` throws an error at construction time. Each `VertexAISearchDataStoreSpec` accepts `dataStore` and an optional AIP-160 `filter`. When `LlmAgent` substitutes `VertexAiSearchTool` with `DiscoveryEngineSearchTool`, it uses the constructor registered by the Node.js `@google/adk` entry point (with a dynamic import fallback for unbundled Node runs), so Node bundlers resolve it without relative external imports while browser bundles stay free of `google-auth-library`.
 
@@ -216,6 +217,16 @@ The `DiscoveryEngineSearchToolOptions` interface configures `new DiscoveryEngine
 | `description`    | `string`                                 | `"Search through Vertex AI Search's discovery engine search API."` | Optional override for the function tool description advertised to the model.                                    |
 
 `DiscoveryEngineSearchTool` validates resource paths with `validateGcpResourcePath`, validates any `/locations/<location>/` segment, routes regional locations to `https://<location>-discoveryengine.googleapis.com` (keeping `https://discoveryengine.googleapis.com` for `global` or omitted locations), and exposes `{query}` to the model as a `FunctionTool` named `discovery_engine_search`. Built-in model-facing tool payloads keep `snake_case` keys (`artifact_names`, `error_code`, `error_message`), while TypeScript options and methods remain `camelCase`.
+
+### `TransferToAgentToolOptions`
+
+The `TransferToAgentToolOptions` interface configures `new TransferToAgentTool(options)` (`isTransferToAgentTool` identifies instances across bundles).
+
+| Option       | Type                | Default  | Description                                                                   |
+| :----------- | :------------------ | :------- | :---------------------------------------------------------------------------- |
+| `agentNames` | `readonly string[]` | Required | Valid target agent names attached as an `enum` on the `agent_name` parameter. |
+
+`TransferToAgentTool` defensively copies `agentNames` on construction and emits fresh `enum` array copies on `_getDeclaration()` (including empty `[]` when `agentNames` is empty). Calling `runAsync` rejects names outside `agentNames` without modifying `toolContext.actions`, and requires `toolContext` (`'toolContext is required.'`).
 
 ## Advanced applications
 
@@ -324,7 +335,7 @@ export const asyncToolboxToolset = new ToolboxToolset({
 
 ## Related samples
 
-- [`samples/tools/`](../../../samples/tools/README.md) - Runnable tool samples covering `FunctionTool` with `response` schema and `_callLive` streaming, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool` with `BaseGoogleCredentialsConfig`, `BaseToolset.getToolsWithPrefix`, `LongRunningFunctionTool`, `AgentTool` with `inputSchema` and `outputSchema`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`), `ExitLoopTool`, `ToolboxToolset`, `ToolContext` state and artifact operations, retrieval tools, OpenAPI toolsets, and API Hub toolsets.
+- [`samples/tools/`](../../../samples/tools/README.md) - Runnable tool samples covering `FunctionTool` with `response` schema and `_callLive` streaming, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool` with `BaseGoogleCredentialsConfig`, `BaseToolset.getToolsWithPrefix`, `LongRunningFunctionTool`, `AgentTool` with `inputSchema` and `outputSchema`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`), `TransferToAgentTool`, `ExitLoopTool`, `ToolboxToolset`, `ToolContext` state and artifact operations, retrieval tools, OpenAPI toolsets, and API Hub toolsets.
 
 ## Related guides
 
