@@ -88,6 +88,44 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     },
   );
 
+  it('reads row errors that arrive without an error status', async () => {
+    const {client, requests} = fakeClient({}, (duplex, index) => {
+      duplex.push(
+        index === 1
+          ? {
+              appendResult: {},
+              // gax decodes int64 fields as strings.
+              rowErrors: [{index: '1', code: 'FIELDS_ERROR', message: 'bad'}],
+            }
+          : {appendResult: {}},
+      );
+    });
+    const processor = new BatchProcessor({
+      writeClient: client,
+      schema: SCHEMA,
+      destinationTable: TABLE,
+      batchSize: 2,
+      flushInterval: 1,
+      retryConfig: {maxRetries: 0, initialDelay: 0, multiplier: 1, maxDelay: 0},
+      queueMaxSize: 10,
+      shutdownTimeout: 1,
+      exactlyOnceDelivery: false,
+    });
+    processor.append(row('e1'));
+    processor.append(row('e2'));
+    processor.start();
+    await processor.flush();
+    expect(
+      requests.map((request) =>
+        request.protoRows?.rows?.serializedRows?.map((bytes) =>
+          Buffer.from(bytes).toString('latin1').includes('e2'),
+        ),
+      ),
+    ).toEqual([[false, true], [false]]);
+    expect(nonZero(processor.getDropStats())).toEqual({row_error_drops: 1});
+    await processor.shutdown();
+  });
+
   it('retries an in-band DEADLINE_EXCEEDED at the same offset without desyncing the committed stream', async () => {
     const {processor, requests} = sdkProcessor({
       firstError: {
