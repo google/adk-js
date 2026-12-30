@@ -805,11 +805,12 @@ export function extractFunctionCallsFromResponse(
   }
 
   try {
-    const blockContent = extractMarkdownCodeBlock(responseText);
-    const jsonCandidate =
-      blockContent !== undefined
-        ? blockContent
-        : getLastValidJsonSubstring(responseText);
+    const embeddedJson = getLastValidJsonSubstring(responseText);
+    // A fence inside the JSON belongs to a string argument, such as Markdown
+    // to write to a file, so it does not delimit the function call.
+    const jsonCandidate = embeddedJson?.includes('```')
+      ? embeddedJson
+      : (extractMarkdownCodeBlock(responseText) ?? embeddedJson);
     if (!jsonCandidate) {
       return;
     }
