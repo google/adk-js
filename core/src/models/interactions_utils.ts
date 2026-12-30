@@ -891,6 +891,82 @@ export function buildGenerationConfig(
   return generationConfig;
 }
 
+type InteractionResponseFormatEntry =
+  | Interactions.TextResponseFormat
+  | Interactions.ImageResponseFormat
+  | Interactions.AudioResponseFormat
+  | Interactions.VideoResponseFormat;
+
+/**
+ * Build the Interactions API `response_format` from `config.responseModalities`
+ * (and `config.imageConfig` when image output is requested).
+ */
+export function buildResponseFormat(
+  config: GenerateContentConfig,
+):
+  | InteractionResponseFormatEntry
+  | InteractionResponseFormatEntry[]
+  | undefined {
+  const modalities = config.responseModalities;
+  if (!modalities?.length) {
+    return undefined;
+  }
+
+  const formats: InteractionResponseFormatEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const modality of modalities) {
+    if (typeof modality !== 'string') {
+      continue;
+    }
+    const normalized = modality.toLowerCase();
+    if (seen.has(normalized)) {
+      continue;
+    }
+
+    switch (normalized) {
+      case 'text':
+        seen.add(normalized);
+        formats.push({type: 'text'});
+        break;
+      case 'image': {
+        seen.add(normalized);
+        const imageFormat: Interactions.ImageResponseFormat = {type: 'image'};
+        if (config.imageConfig?.aspectRatio) {
+          imageFormat.aspect_ratio = config.imageConfig.aspectRatio;
+        }
+        if (config.imageConfig?.imageSize) {
+          imageFormat.image_size = config.imageConfig.imageSize;
+        }
+        if (config.imageConfig?.outputMimeType) {
+          // @google/genai 2.29.1 narrows ImageResponseFormat.mime_type to 'image/jpeg'
+          // while the Interactions API accepts image MIME types such as 'image/png'.
+          imageFormat.mime_type = config.imageConfig
+            .outputMimeType as Interactions.ImageResponseFormat['mime_type'];
+        }
+        formats.push(imageFormat);
+        break;
+      }
+      case 'audio':
+        seen.add(normalized);
+        formats.push({type: 'audio'});
+        break;
+      case 'video':
+        seen.add(normalized);
+        formats.push({type: 'video'});
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (formats.length === 0) {
+    return undefined;
+  }
+
+  return formats.length === 1 ? formats[0] : formats;
+}
+
 /**
  * Extract system instruction.
  */
@@ -969,6 +1045,7 @@ export async function* generateContentViaInteractions(
   );
   const systemInstruction = extractSystemInstruction(llmRequest.config || {});
   const generationConfig = buildGenerationConfig(llmRequest.config || {});
+  const responseFormat = buildResponseFormat(llmRequest.config || {});
   const previousInteractionId = llmRequest.previousInteractionId;
   // Interactions.Model enumerates known model literals while BaseLlm.model accepts arbitrary/custom endpoint model strings.
   const resolvedModel = (llmRequest.model ||
@@ -989,6 +1066,9 @@ export async function* generateContentViaInteractions(
       tools: interactionTools.length > 0 ? interactionTools : undefined,
       generation_config:
         Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+      ...(responseFormat !== undefined
+        ? {response_format: responseFormat}
+        : {}),
       previous_interaction_id: previousInteractionId,
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
@@ -1026,6 +1106,9 @@ export async function* generateContentViaInteractions(
       tools: interactionTools.length > 0 ? interactionTools : undefined,
       generation_config:
         Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+      ...(responseFormat !== undefined
+        ? {response_format: responseFormat}
+        : {}),
       previous_interaction_id: previousInteractionId,
     })) as ExtendedInteraction;
 

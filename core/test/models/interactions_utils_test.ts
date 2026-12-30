@@ -15,6 +15,7 @@ import {
   GenerateContentConfig,
   Interactions,
   Language,
+  Modality,
   Outcome,
   Part,
   SafetyPolicy,
@@ -23,6 +24,7 @@ import {
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
 import {
+  buildResponseFormat,
   convertContentToSteps,
   convertInteractionEventToLlmResponse,
   convertInteractionToLlmResponse,
@@ -2350,6 +2352,148 @@ describe('interactions_utils', () => {
         responses.push(res);
       }
       expect(responses[0].interactionId).toBe('int-camel-case');
+    });
+
+    it('forwards responseModalities IMAGE as response_format on non-streaming and streaming calls', async () => {
+      const mockNonStreamingClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue({
+            id: 'int-img',
+            status: 'completed',
+            steps: [
+              {type: 'model_output', content: [{type: 'text', text: 'ok'}]},
+            ],
+          }),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockNonStreamingClient as any,
+        {
+          model: 'gemini-nano-banana-3',
+          contents: [{role: 'user', parts: [{text: 'draw a circle'}]}],
+          config: {responseModalities: [Modality.IMAGE]},
+        } as any,
+        false,
+      )) {
+        // drain
+      }
+
+      expect(mockNonStreamingClient.interactions.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: false,
+          response_format: {type: 'image'},
+        }),
+      );
+
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield {
+            event_type: 'interaction.created',
+            interaction: {id: 'int-img-stream'},
+          };
+          yield {event_type: 'interaction.completed'};
+        },
+      };
+      const mockStreamingClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue(mockStream),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockStreamingClient as any,
+        {
+          model: 'gemini-nano-banana-3',
+          contents: [{role: 'user', parts: [{text: 'draw a circle'}]}],
+          config: {
+            responseModalities: [Modality.TEXT, Modality.IMAGE],
+            imageConfig: {
+              aspectRatio: '16:9',
+              imageSize: '2K',
+              outputMimeType: 'image/png',
+            },
+          },
+        } as any,
+        true,
+      )) {
+        // drain
+      }
+
+      expect(mockStreamingClient.interactions.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: true,
+          response_format: [
+            {type: 'text'},
+            {
+              type: 'image',
+              aspect_ratio: '16:9',
+              image_size: '2K',
+              mime_type: 'image/png',
+            },
+          ],
+        }),
+      );
+    });
+
+    it('omits response_format when responseModalities is absent or empty', async () => {
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue({
+            id: 'int-no-mod',
+            status: 'completed',
+            steps: [],
+          }),
+        },
+      };
+
+      for await (const _ of generateContentViaInteractions(
+        mockApiClient as any,
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {temperature: 0.2},
+        } as any,
+        false,
+      )) {
+        // drain
+      }
+
+      const sentRequest = mockApiClient.interactions.create.mock.calls[0][0];
+      expect(Object.hasOwn(sentRequest, 'response_format')).toBe(false);
+    });
+  });
+
+  describe('buildResponseFormat', () => {
+    it('maps single and multiple modalities, deduplicates, and ignores unspecified entries', () => {
+      expect(buildResponseFormat({})).toBeUndefined();
+      expect(buildResponseFormat({responseModalities: []})).toBeUndefined();
+      expect(
+        buildResponseFormat({
+          responseModalities: [Modality.MODALITY_UNSPECIFIED],
+        }),
+      ).toBeUndefined();
+      expect(
+        buildResponseFormat({
+          responseModalities: [Modality.IMAGE, Modality.IMAGE],
+        }),
+      ).toEqual({type: 'image'});
+      expect(
+        buildResponseFormat({
+          responseModalities: [Modality.TEXT, Modality.AUDIO, Modality.VIDEO],
+        }),
+      ).toEqual([{type: 'text'}, {type: 'audio'}, {type: 'video'}]);
+      expect(
+        buildResponseFormat({
+          responseModalities: ['image' as Modality],
+          imageConfig: {aspectRatio: '1:1'},
+        }),
+      ).toEqual({type: 'image', aspect_ratio: '1:1'});
+      expect(
+        buildResponseFormat({
+          imageConfig: {aspectRatio: '16:9'},
+        }),
+      ).toBeUndefined();
     });
   });
 });
