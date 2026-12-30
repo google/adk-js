@@ -27,6 +27,7 @@ import {
   RunnableRoot,
   Runner,
   Session,
+  stringifyContent,
   UserInputKind,
   UserInputRequest,
   validatePathSegment,
@@ -127,9 +128,7 @@ function printEvent(event: Event, options: PrintEventOptions = {}): void {
   const {announcePauses = true} = options;
   const author = event.author ?? 'agent';
 
-  const text = (event.content?.parts ?? [])
-    .map((part) => part.text || '')
-    .join('');
+  const text = stringifyContent(event);
   if (text) {
     console.log(`[${author}]: ${text}`);
   } else if (event.output !== undefined && !event.partial) {

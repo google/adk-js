@@ -1433,6 +1433,28 @@ describe('cli_run', () => {
       expect(output).not.toContain('is waiting');
     });
 
+    it('skips thought parts when printing the answer', async () => {
+      const output = await runOneTurn({
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [{text: 'Thinking.', thought: true}, {text: 'Hello!'}],
+        },
+      });
+
+      expect(output).toContain('[agent]: Hello!');
+      expect(output).not.toContain('Thinking.');
+    });
+
+    it('stays quiet for a thought-only event', async () => {
+      const output = await runOneTurn({
+        author: 'agent',
+        content: {role: 'model', parts: [{text: 'Thinking.', thought: true}]},
+      });
+
+      expect(output).not.toContain('[agent]');
+    });
+
     it('attributes a node whose response was empty', async () => {
       const output = await runOneTurn({
         author: 'city_generator_agent',
