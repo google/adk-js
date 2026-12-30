@@ -12,6 +12,7 @@ import {ContentRequestProcessor} from '../../src/agents/processors/content_reque
 import {AnchoredContextCompactor} from '../../src/context/anchored_context_compactor.js';
 import {BaseSummarizer} from '../../src/context/summarizers/base_summarizer.js';
 import {TokenBasedContextCompactor} from '../../src/context/token_based_context_compactor.js';
+import {TruncatingContextCompactor} from '../../src/context/truncating_context_compactor.js';
 import {createCompactedEvent} from '../../src/events/compacted_event.js';
 import {createEvent, Event} from '../../src/events/event.js';
 import {LlmRequest} from '../../src/models/llm_request.js';
@@ -70,7 +71,7 @@ function state(id: string, tags: Tags = {}): Event {
 }
 
 async function fixture(
-  kind: 'token' | 'anchored',
+  kind: 'token' | 'anchored' | 'truncating',
   events: Event[],
   eventRetentionSize = 1,
   tags: Tags = {},
@@ -113,7 +114,9 @@ async function fixture(
   const compactor =
     kind === 'token'
       ? new TokenBasedContextCompactor(options)
-      : new AnchoredContextCompactor(options);
+      : kind === 'anchored'
+        ? new AnchoredContextCompactor(options)
+        : new TruncatingContextCompactor({threshold: eventRetentionSize});
   async function build() {
     const request: LlmRequest = {
       contents: [],
@@ -335,3 +338,29 @@ describe.each(['token', 'anchored'] as const)(
     });
   },
 );
+
+describe('truncating compactor tool pairs', () => {
+  it('keeps the call needed to build the next request across a state event', async () => {
+    const {compactor, context, build} = await fixture('truncating', [
+      text('old'),
+      call('call'),
+      call('hidden', ['c'], {isolationScope: 'other'}),
+      state('state'),
+      response('response'),
+    ]);
+
+    expect(await compactor.shouldCompact(context)).toBe(true);
+    await compactor.compact(context);
+
+    const parts = await build();
+    expect(parts.map((part) => part.functionCall?.id)).toContain('c');
+    expect(parts.map((part) => part.functionResponse?.id)).toContain('c');
+    expect(context.session.events.map((event) => event.id)).toEqual([
+      'call',
+      'hidden',
+      'state',
+      'response',
+    ]);
+    expect(await compactor.shouldCompact(context)).toBe(false);
+  });
+});
