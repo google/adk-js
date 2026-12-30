@@ -65,13 +65,10 @@ const WORKER_CANCELLED = Symbol('worker-cancelled');
 
 type QueueItem = EventRow | typeof SHUTDOWN_SENTINEL;
 
-const RETRYABLE_RAISED_CODES: ReadonlySet<number> = new Set([
-  GRPC_CODE.UNAVAILABLE,
-  GRPC_CODE.RESOURCE_EXHAUSTED,
-  GRPC_CODE.INTERNAL,
-]);
-const RETRYABLE_IN_BAND_CODES: ReadonlySet<number> = new Set([
+const RETRYABLE_GRPC_CODES: ReadonlySet<number> = new Set([
   GRPC_CODE.DEADLINE_EXCEEDED,
+  GRPC_CODE.RESOURCE_EXHAUSTED,
+  GRPC_CODE.ABORTED,
   GRPC_CODE.INTERNAL,
   GRPC_CODE.UNAVAILABLE,
 ]);
@@ -840,7 +837,7 @@ export class BatchProcessor {
       this.recordDrop('not_found', rowCount);
       return undefined;
     }
-    if (RETRYABLE_IN_BAND_CODES.has(code)) {
+    if (RETRYABLE_GRPC_CODES.has(code)) {
       throw new RetryableWriteResponseError(message);
     }
     const rejected = canResend
@@ -954,7 +951,7 @@ export class BatchProcessor {
           error instanceof RetryableWriteResponseError ||
           error instanceof AppendTimeoutError ||
           error instanceof AppendAbortedError ||
-          (code !== null && RETRYABLE_RAISED_CODES.has(code));
+          (code !== null && RETRYABLE_GRPC_CODES.has(code));
 
         if (code === GRPC_CODE.ALREADY_EXISTS) {
           if (this.exactlyOnceDelivery) {
