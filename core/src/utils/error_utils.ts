@@ -37,6 +37,7 @@ export interface FormatUntrustedValueOptions {
 /** Lowest and highest values treated as an HTTP status code. */
 const MIN_HTTP_STATUS = 100;
 const MAX_HTTP_STATUS = 599;
+const MAX_CAUSE_DEPTH = 32;
 
 /**
  * Narrows an arbitrary value to an indexable record, or `undefined` when it is
@@ -56,17 +57,13 @@ export function toError(error: unknown): Error {
     : new Error('Execution threw a non-Error value.', {cause: error});
 }
 
-/** Recognizes cancellation within 32 cause levels, only after signal abort. */
-export function isInvocationCancellation(
+function hasCancellationCause(
   error: unknown,
-  signal?: AbortSignal,
+  matchReason?: {readonly value: unknown},
 ): boolean {
-  if (!signal?.aborted) {
-    return false;
-  }
   const seen = new Set<unknown>();
-  for (let depth = 0; depth < 32 && !seen.has(error); depth++) {
-    if (Object.is(error, signal.reason)) {
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && !seen.has(error); depth++) {
+    if (matchReason !== undefined && Object.is(error, matchReason.value)) {
       return true;
     }
     seen.add(error);
@@ -90,6 +87,31 @@ export function isInvocationCancellation(
     }
   }
   return false;
+}
+
+/** Recognizes cancellation within 32 cause levels, only after signal abort. */
+export function isInvocationCancellation(
+  error: unknown,
+  signal?: AbortSignal,
+): boolean {
+  if (!signal?.aborted) {
+    return false;
+  }
+  return hasCancellationCause(error, {value: signal.reason});
+}
+
+/**
+ * Recognizes cancellation when `signal` is aborted or when `error` carries an
+ * `AbortError` or `InvocationAbortedError` within 32 cause levels.
+ */
+export function isCancellationError(
+  error: unknown,
+  signal?: AbortSignal,
+): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return hasCancellationCause(error);
 }
 
 /** Returns the first argument that is a string, or `undefined` if none are. */
