@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {replaceLoneSurrogates} from './python_strings.js';
+
 // Python's `json` module is the reference serializer for every string
 // adk-python writes to BigQuery (re-serialized blobs, JSON-form map keys).
 // These helpers reproduce `json.loads` / `json.dumps` defaults so the
@@ -293,10 +295,11 @@ export function pythonJsonRawDecodeString(text: string): DecodedStringPrefix {
 }
 
 function escapeString(text: string): string {
+  const safe = replaceLoneSurrogates(text);
   let out = '"';
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    const char = text.charAt(index);
+  for (let index = 0; index < safe.length; index += 1) {
+    const code = safe.charCodeAt(index);
+    const char = safe.charAt(index);
     if (char === '"') {
       out += String.raw`\"`;
     } else if (char === '\\') {

@@ -529,6 +529,47 @@ describe('BatchProcessor row serialization', () => {
     await processor.close();
   });
 
+  it('replaces lone UTF-16 surrogates in JSON columns with U+FFFD', async () => {
+    const {appender, calls} = fakeAppender();
+    const processor = defaultProcessor(appender);
+    processor.start();
+    const splitHigh = '😀'.slice(0, 1);
+    const splitLow = '😀'.slice(1, 2);
+    processor.append({
+      ...row('e-surrogate'),
+      content: {prompt: [`bad${splitHigh}`, `${splitLow}ok`, '😀']},
+      attributes: {[`k${splitHigh}`]: `v${splitLow}`},
+      latency_ms: `raw${splitHigh}str`,
+      content_parts: [
+        {
+          mime_type: 'text/plain',
+          uri: null,
+          object_ref: {
+            uri: 'gs://b/o',
+            version: null,
+            authorizer: 'us.conn',
+            details: {note: `${splitLow}${splitHigh}`},
+          },
+          text: 'hi',
+          part_index: 0,
+          part_attributes: '{}',
+          storage_mode: 'GCS_REFERENCE',
+        },
+      ],
+    });
+    await processor.flush();
+
+    const [encoded] = calls[0]?.rows ?? [];
+    expect(encoded?.content).toBe('{"prompt":["bad\ufffd","\ufffdok","😀"]}');
+    expect(encoded?.attributes).toBe('{"k\ufffd":"v\ufffd"}');
+    expect(encoded?.latency_ms).toBe('"raw\ufffdstr"');
+    expect(
+      (encoded?.content_parts as Array<{object_ref: {details: string}}>)[0]
+        ?.object_ref.details,
+    ).toBe('{"note":"\ufffd\ufffd"}');
+    await processor.close();
+  });
+
   it('omits columns the row leaves undefined, such as projected-out payload columns', async () => {
     const {appender, calls} = fakeAppender();
     const processor = defaultProcessor(appender);

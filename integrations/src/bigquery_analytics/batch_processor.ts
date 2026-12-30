@@ -8,6 +8,7 @@ import {type TableField} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
 import {logger} from '@google/adk';
 import {type RetryConfig} from './config.js';
+import {replaceLoneSurrogates} from './python_strings.js';
 import {
   DROP_REASONS,
   type DropReason,
@@ -110,19 +111,66 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
+function sanitizeJsonKeys(
+  value: unknown,
+  seen: Set<object> = new Set(),
+): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (seen.has(value)) {
+    return value;
+  }
+  if (typeof (value as {toJSON?: unknown}).toJSON === 'function') {
+    return value;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = sanitizeJsonKeys(item, seen);
+      if (next !== item) {
+        changed = true;
+      }
+      return next;
+    });
+    seen.delete(value);
+    return changed ? out : value;
+  }
+  let changed = false;
+  const out: Record<string, unknown> = Object.create(null) as Record<
+    string,
+    unknown
+  >;
+  for (const [key, entry] of Object.entries(value)) {
+    const safeKey = replaceLoneSurrogates(key);
+    const safeEntry = sanitizeJsonKeys(entry, seen);
+    if (safeKey !== key || safeEntry !== entry) {
+      changed = true;
+    }
+    out[safeKey] = safeEntry;
+  }
+  seen.delete(value);
+  return changed ? out : value;
+}
+
 /** JSON text for `value`; a JSON string of `String(value)` when unencodable. */
 function stringifyOrString(value: unknown): string {
   try {
     // JSON.stringify returns undefined for undefined, functions and symbols
     // despite its typing.
-    const text = JSON.stringify(value) as string | undefined;
+    const text = JSON.stringify(
+      sanitizeJsonKeys(value),
+      (_key, entry: unknown) =>
+        typeof entry === 'string' ? replaceLoneSurrogates(entry) : entry,
+    ) as string | undefined;
     if (text !== undefined) {
       return text;
     }
   } catch {
     // Falls through to the string form.
   }
-  return JSON.stringify(String(value));
+  return JSON.stringify(replaceLoneSurrogates(String(value)));
 }
 
 /**
@@ -134,7 +182,7 @@ function encodeJsonValue(value: unknown): string | null {
     return null;
   }
   if (typeof value === 'string') {
-    return JSON.stringify(value);
+    return JSON.stringify(replaceLoneSurrogates(value));
   }
   if (value instanceof Uint8Array) {
     const text = Buffer.from(value).toString('utf8');
