@@ -4,14 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {Content} from '@google/genai';
 import {describe, expect, it} from 'vitest';
-import {Event} from '../../src/events/event.js';
+import {createEvent, Event} from '../../src/events/event.js';
 import {Runner} from '../../src/runner/runner.js';
 import {InMemorySessionService} from '../../src/sessions/in_memory_session_service.js';
 import {EdgeItem} from '../../src/workflow/graph.js';
 import {node} from '../../src/workflow/node.js';
 import {NodeContext} from '../../src/workflow/node_context.js';
 import {JoinNode} from '../../src/workflow/nodes/join_node.js';
+import {RequestInput} from '../../src/workflow/request_input.js';
 import {Workflow} from '../../src/workflow/workflow.js';
 
 const IDS = {userId: 'u1', sessionId: 's1'};
@@ -171,4 +173,246 @@ describe('resuming a workflow run that stopped before it finished', () => {
       lastOutput(runner(sequence(steps([]))).runAsync({...IDS, invocationId})),
     ).rejects.toThrow('already ran in this session');
   });
+});
+
+const text = (value: string): Content => ({
+  role: 'user',
+  parts: [{text: value}],
+});
+
+const reply = (id: string, value: string): Content => ({
+  role: 'user',
+  parts: [
+    {
+      functionResponse: {
+        id,
+        name: 'adk_request_input',
+        response: {result: value},
+      },
+    },
+  ],
+});
+
+/**
+ * A workflow `s0 -> q1 -> s1 -> q2 -> s2` where `q1` and `q2` ask the user.
+ * `hang` names a step that blocks forever, like a process killed in it.
+ */
+async function askingWorkflow(rerunOnResume: boolean, dynamic: boolean) {
+  const ran: string[] = [];
+  const control: {hang?: string} = {};
+  const step = (name: string) =>
+    node(
+      async () => {
+        ran.push(name);
+        if (control.hang === name) {
+          await new Promise(() => {});
+        }
+        return name;
+      },
+      {name},
+    );
+  const ask = (name: string) =>
+    node(
+      (ctx: NodeContext) => {
+        const answer = ctx.resumeInputs[name];
+        ran.push(answer === undefined ? `${name}?` : `${name}=${answer}`);
+        return answer === undefined
+          ? new RequestInput({interruptId: name, message: name})
+          : `${answer}`;
+      },
+      {name, rerunOnResume},
+    );
+  const build = () => {
+    const nodes = [step('s0'), ask('q1'), step('s1'), ask('q2'), step('s2')];
+    return dynamic
+      ? new Workflow({
+          name: 'wf',
+          dynamicEntry: async (ctx: NodeContext, input: unknown) => {
+            let value = input;
+            for (const child of nodes) {
+              const result = await ctx.runNode(child, value);
+              if (result.interruptIds.length > 0) return undefined;
+              value = result.output;
+            }
+            return value;
+          },
+        })
+      : new Workflow({name: 'wf', edges: [['START', ...nodes]]});
+  };
+
+  const sessionService = new InMemorySessionService();
+  await sessionService.createSession({appName: 'app', ...IDS});
+  type Turn = Pick<
+    Parameters<Runner['runAsync']>[0],
+    'newMessage' | 'invocationId' | 'stateDelta'
+  >;
+  return {
+    control,
+    /** Runs one turn until it ends or hangs; returns what ran in it. */
+    async turn(params: Turn) {
+      ran.length = 0;
+      const stream = new Runner({
+        appName: 'app',
+        agent: build(),
+        sessionService,
+      }).runAsync({...IDS, ...params});
+      const hung = Symbol('hung');
+      for (;;) {
+        const next = await Promise.race([
+          stream.next(),
+          new Promise<typeof hung>((resolve) =>
+            setTimeout(() => resolve(hung), 50),
+          ),
+        ]);
+        if (next === hung || next.done) break;
+      }
+      const session = await sessionService.getSession({
+        appName: 'app',
+        ...IDS,
+      });
+      return {
+        ran: [...ran],
+        invocationId: session!.events.filter((e) => e.invocationId).at(-1)!
+          .invocationId,
+      };
+    },
+  };
+}
+
+describe.each([
+  {rerunOnResume: true, dynamic: false},
+  {rerunOnResume: false, dynamic: false},
+  {rerunOnResume: true, dynamic: true},
+  {rerunOnResume: false, dynamic: true},
+])(
+  'resuming by id a run that asks the user (rerunOnResume: $rerunOnResume, dynamic: $dynamic)',
+  ({rerunOnResume, dynamic}) => {
+    const answered = (id: string, value: string) =>
+      rerunOnResume ? [`${id}=${value}`] : [];
+
+    it('keeps waiting when only a state update comes with the id', async () => {
+      const {turn} = await askingWorkflow(rerunOnResume, dynamic);
+      const {invocationId} = await turn({newMessage: text('in')});
+
+      const resumed = await turn({invocationId, stateDelta: {key: 'value'}});
+      expect(resumed.ran).toEqual([]);
+
+      const next = await turn({newMessage: reply('q1', 'A')});
+      expect(next.ran).toEqual([...answered('q1', 'A'), 's1', 'q2?']);
+    });
+
+    it.each([
+      {kind: 'plain text', message: text('A')},
+      {kind: 'a function response', message: reply('q1', 'A')},
+    ])('does not run an answered node again after $kind', async ({message}) => {
+      const {turn} = await askingWorkflow(rerunOnResume, dynamic);
+      await turn({newMessage: text('in')});
+      const {ran, invocationId} = await turn({newMessage: message});
+      expect(ran).toEqual([...answered('q1', 'A'), 's1', 'q2?']);
+
+      expect((await turn({invocationId})).ran).toEqual([]);
+      if (message.parts![0].functionResponse) {
+        const last = await turn({newMessage: reply('q2', 'B')});
+        expect(last.ran.at(-1)).toBe('s2');
+        expect(last.ran).not.toContain('q2?');
+      }
+    });
+
+    it.each([
+      {kind: 'plain text', message: text('A')},
+      {kind: 'a function response', message: reply('q1', 'A')},
+    ])('continues a turn that crashed after $kind', async ({message}) => {
+      const {turn, control} = await askingWorkflow(rerunOnResume, dynamic);
+      await turn({newMessage: text('in')});
+      control.hang = 's1';
+      const {invocationId} = await turn({newMessage: message});
+
+      control.hang = undefined;
+      const resumed = await turn({invocationId});
+      expect(resumed.ran).toEqual(['s1', 'q2?']);
+    });
+
+    it('refuses a run followed by one that stored only its message', async () => {
+      const {turn, control} = await askingWorkflow(rerunOnResume, dynamic);
+      control.hang = 's0';
+      const first = await turn({newMessage: text('one')});
+      const second = await turn({newMessage: text('two')});
+      expect(second.invocationId).not.toBe(first.invocationId);
+
+      control.hang = undefined;
+      await expect(turn({invocationId: first.invocationId})).rejects.toThrow(
+        'already ran in this session',
+      );
+      const resumed = await turn({invocationId: second.invocationId});
+      expect(resumed.ran).toEqual(['s0', 'q1?']);
+    });
+  },
+);
+
+describe('resuming by id a run that loops back', () => {
+  it.each([
+    {crashIn: 'draft', answers: ['revise'], reruns: ['draft', 'review?']},
+    {crashIn: 'send', answers: ['revise', 'approve'], reruns: ['send']},
+  ])(
+    'matches each stored result to its own pass (crash in $crashIn)',
+    async ({crashIn, answers, reruns}) => {
+      const ran: string[] = [];
+      const control: {hang?: string} = {};
+      const step = (name: string) =>
+        node(
+          async () => {
+            ran.push(name);
+            if (control.hang === name) {
+              await new Promise(() => {});
+            }
+            return name;
+          },
+          {name},
+        );
+      const review = node(
+        (ctx: NodeContext) => {
+          const answer = ctx.resumeInputs['review'];
+          ran.push(answer === undefined ? 'review?' : `review=${answer}`);
+          return answer === undefined
+            ? new RequestInput({interruptId: 'review', message: 'ok?'})
+            : createEvent({route: `${answer}`});
+        },
+        {name: 'review', rerunOnResume: true},
+      );
+      const {runner} = await setup();
+      const build = () => {
+        const [draft, send] = [step('draft'), step('send')];
+        return runner([
+          ['START', draft, review],
+          [review, {revise: draft, approve: send}],
+        ]);
+      };
+
+      await lastOutput(build().runAsync({...IDS, newMessage: text('in')}));
+      for (const answer of answers.slice(0, -1)) {
+        await lastOutput(
+          build().runAsync({...IDS, newMessage: reply('review', answer)}),
+        );
+      }
+      control.hang = crashIn;
+      const stream = build().runAsync({
+        ...IDS,
+        newMessage: reply('review', answers.at(-1)!),
+      });
+      const {value} = await stream.next();
+      void stream.next();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ran.at(-1)).toBe(crashIn);
+
+      control.hang = undefined;
+      ran.length = 0;
+      await lastOutput(
+        build().runAsync({
+          ...IDS,
+          invocationId: (value as Event).invocationId,
+        }),
+      );
+      expect(ran).toEqual(reruns);
+    },
+  );
 });
