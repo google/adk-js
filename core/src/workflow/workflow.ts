@@ -36,6 +36,7 @@ import {
   RehydratedNode,
   resolvedInterruptResponses,
   waitingInterrupts,
+  withoutContinuedRuns,
 } from './utils/rehydration_utils.js';
 
 /**
@@ -255,7 +256,9 @@ export class Workflow extends BaseNode {
     }
 
     const loop = new LoopState();
-    loop.rehydrated = rehydrated;
+    for (const [name, runs] of rehydrated) {
+      loop.rehydrated.set(name, withoutContinuedRuns(runs, ctx.invocationId));
+    }
     loop.abortSignal = abortController.signal;
 
     this.seedStartTriggers(loop, nodeInput);

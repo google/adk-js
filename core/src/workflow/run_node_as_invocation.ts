@@ -7,7 +7,7 @@
 import {Content} from '@google/genai';
 import {BaseAgent, isBaseAgent} from '../agents/base_agent.js';
 import {InvocationContext} from '../agents/invocation_context.js';
-import {createEvent, Event} from '../events/event.js';
+import {createEvent, Event, isContentlessUserEvent} from '../events/event.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {BaseNode, toContent} from './base_node.js';
 import type {RunnableNode} from './graph.js';
@@ -160,7 +160,10 @@ function resumeInputsFromPlainText(
   );
   // An interrupt raised after the user last wrote cannot have been answered by
   // that message. This happens when a run is resumed by invocation id alone.
-  const lastUserTurn = runEvents.map((e) => e.author).lastIndexOf('user');
+  // A state update is stored as a user event too, but answers nothing.
+  const lastUserTurn = runEvents
+    .map((e) => e.author === 'user' && !isContentlessUserEvent(e))
+    .lastIndexOf(true);
   const events =
     lastUserTurn === -1 ? runEvents : runEvents.slice(0, lastUserTurn);
   for (const nodeState of reconstructNodeStates(events).values()) {
