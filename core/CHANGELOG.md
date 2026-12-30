@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.8.0](https://github.com/google/adk-js/compare/adk-v2.7.0...adk-v2.8.0) (2026-12-30)
+
+
+### Features
+
+* **a2a:** add a2aRequestMetaProvider to RemoteA2AAgent ([#1692](https://github.com/google/adk-js/issues/1692)) ([ab47817](https://github.com/google/adk-js/commit/ab47817f4913bb9c26ae5782f5533ca1a729c8e8))
+* add MCP retryOnErrors and OpenAPI default parameter naming ([#1704](https://github.com/google/adk-js/issues/1704)) ([bb1061f](https://github.com/google/adk-js/commit/bb1061fd53b3bc33d4a075956f89a55a98ddcd49))
+* add TransferToAgentTool and fix VertexAiSearchTool debug logging ([#1706](https://github.com/google/adk-js/issues/1706)) ([7458edb](https://github.com/google/adk-js/commit/7458edb7e61a273856c1d672793cdddcb5cb5eee))
+* **agents:** warn on duplicate agent names in agent trees ([#1707](https://github.com/google/adk-js/issues/1707)) ([2872757](https://github.com/google/adk-js/commit/28727573a375f4cd8d1843a54e2bfabf8b113a3f))
+* **cli:** add local .adk storage helpers and harden log symlinks ([#1690](https://github.com/google/adk-js/issues/1690)) ([b0f884a](https://github.com/google/adk-js/commit/b0f884a887ad674cd3d1f87afbce43e07f36b346))
+* **core:** add eval client label, Claude resolve hint, and streaming call fixes ([#1705](https://github.com/google/adk-js/issues/1705)) ([35b2e80](https://github.com/google/adk-js/commit/35b2e80eee259a7545328d2b6c35ac93803c30e5))
+* **runner:** close plugins on runner shutdown and add pluginCloseTimeoutMs ([#1691](https://github.com/google/adk-js/issues/1691)) ([6a2970a](https://github.com/google/adk-js/commit/6a2970a4211950abb1b9c895bc659681833e0728))
+
+
+### Bug Fixes
+
+* **flows:** log unmatched function responses and add flow tests and guide updates ([#1687](https://github.com/google/adk-js/issues/1687)) ([119b7c0](https://github.com/google/adk-js/commit/119b7c06f562353a516192ce67cdab5530a88121))
+
 ## [2.7.0](https://github.com/google/adk-js/compare/adk-v2.6.0...adk-v2.7.0) (2026-12-18)
 
 

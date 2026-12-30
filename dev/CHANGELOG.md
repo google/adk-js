@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.8.0](https://github.com/google/adk-js/compare/devtools-v2.7.0...devtools-v2.8.0) (2026-12-30)
+
+
+### Features
+
+* **cli:** add local service loading and route sqlite URIs to SqliteSessionService ([#1699](https://github.com/google/adk-js/issues/1699)) ([59f3cd1](https://github.com/google/adk-js/commit/59f3cd19e59e04bde8c6a002ea0ed385f8ada56c))
+* **cli:** add service factory, detailed app listing, and artifact upload ([#1710](https://github.com/google/adk-js/issues/1710)) ([cd168e5](https://github.com/google/adk-js/commit/cd168e514a09ba4fda24d9b70cfbf24d8b202da7))
+* **runner:** close plugins on runner shutdown and add pluginCloseTimeoutMs ([#1691](https://github.com/google/adk-js/issues/1691)) ([6a2970a](https://github.com/google/adk-js/commit/6a2970a4211950abb1b9c895bc659681833e0728))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.7.0 to ^2.8.0
+
 ## [2.7.0](https://github.com/google/adk-js/compare/devtools-v2.6.0...devtools-v2.7.0) (2026-12-18)
 
 
