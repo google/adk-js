@@ -137,9 +137,16 @@ function fakeAppender(
     finalized,
     closes,
     appender: {
-      appendRows: async ({writeStream, rows: encoded, offset, signal}) => {
+      appendRows: async ({
+        writeStream,
+        rows: encoded,
+        offset,
+        signal,
+        onSend,
+      }) => {
         const call = {writeStream, rows: encoded, offset, signal};
         calls.push(call);
+        onSend?.();
         return respond(call, calls.length);
       },
       finalizeWriteStream: async ({name}) => {
@@ -837,6 +844,24 @@ describe('BatchProcessor request splitting', () => {
     processor.append(sizedRow('e2', 5 * MIB));
     processor.start();
     await vi.waitUntil(() => calls.length === 2);
+    await processor.shutdown();
+    expect(nonZero(processor.getDropStats())).toEqual({shutdown_timeout: 2});
+  });
+
+  it('counts the unwritten half when shutdown interrupts a split request', async () => {
+    const {appender, calls} = fakeAppender((_call, index) => {
+      if (index === 1) {
+        return Promise.reject(new RowEncodingError(new Error('bad field')));
+      }
+      return index === 2 ? ok : never<AppendRowsOutcome>();
+    });
+    const processor = defaultProcessor(appender, {
+      batchSize: 4,
+      shutdownTimeout: 0.05,
+    });
+    rows(4).forEach((r) => processor.append(r));
+    processor.start();
+    await vi.waitUntil(() => calls.length === 3);
     await processor.shutdown();
     expect(nonZero(processor.getDropStats())).toEqual({shutdown_timeout: 2});
   });

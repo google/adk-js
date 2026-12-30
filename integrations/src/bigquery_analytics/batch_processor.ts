@@ -942,6 +942,7 @@ export class BatchProcessor {
   private async appendOnce(
     rows: Array<EncodedRow>,
     offset: number | null,
+    onSend: () => void,
   ): Promise<AppendRowsOutcome> {
     const attempt = new AbortController();
     try {
@@ -952,6 +953,7 @@ export class BatchProcessor {
           offset,
           traceId: WRITER_TRACE_ID,
           signal: attempt.signal,
+          onSend,
         }),
         seconds: APPEND_TIMEOUT_SECONDS,
         signal: this.workerAbort.signal,
@@ -988,8 +990,9 @@ export class BatchProcessor {
       let requestSent = false;
       let definitiveRejection = false;
       try {
-        requestSent = true;
-        const response = await this.appendOnce(encoded, offset);
+        const response = await this.appendOnce(encoded, offset, () => {
+          requestSent = true;
+        });
         definitiveRejection =
           response !== null && (response.error?.code ?? 0) !== 0;
         const rejected = this.settleResponse({

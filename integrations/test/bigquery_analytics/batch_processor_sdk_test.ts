@@ -221,6 +221,48 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     await processor.shutdown();
   });
 
+  it.each(['connect', 'reconnect'])(
+    'still isolates a bad row after a failed %s sent nothing on a committed stream',
+    async (stage) => {
+      const {client, connections, processor, requests} = sdkProcessor({
+        exactlyOnceDelivery: true,
+        batchSize: 3,
+      });
+      const exhausted = Object.assign(new Error('exhausted'), {
+        code: GRPC_CODE.RESOURCE_EXHAUSTED,
+      });
+      if (stage === 'connect') {
+        vi.mocked(client.initialize).mockRejectedValueOnce(exhausted);
+      } else {
+        processor.append(row('e0'));
+        await processor.flush();
+        connections[0].destroy();
+        await nextTurn();
+        vi.mocked(client.getClient().appendRows).mockImplementationOnce(() => {
+          throw exhausted;
+        });
+      }
+      const before = requests.length;
+      processor.append(row('e1'));
+      processor.append({
+        ...row('bad'),
+        timestamp: 'not-a-date',
+      } as unknown as EventRow);
+      processor.append(row('e3'));
+      await processor.flush();
+      const later = requests.slice(before);
+      expect(
+        later.flatMap((request) => request.protoRows?.rows?.serializedRows),
+      ).toHaveLength(2);
+      expect(later.map((request) => Number(request.offset?.value))).toEqual([
+        before,
+        before + 1,
+      ]);
+      expect(nonZero(processor.getDropStats())).toEqual({arrow_prep_failed: 1});
+      await processor.shutdown();
+    },
+  );
+
   it('writes the other rows when the SDK cannot encode one', async () => {
     const {processor, requests} = sdkProcessor({batchSize: 3});
     processor.append(row('e1'));

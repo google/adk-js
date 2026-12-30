@@ -80,7 +80,8 @@ export type AppendRowsOutcome = {
 export interface RowAppender {
   /**
    * Sends one request. Once `signal` aborts, nothing more is sent and the call
-   * rejects with `AppendAbortedError`.
+   * rejects with `AppendAbortedError`. `onSend` runs right before the request
+   * is handed to the connection; a failure before that sent nothing.
    */
   appendRows: (params: {
     writeStream: string;
@@ -88,6 +89,7 @@ export interface RowAppender {
     offset: number | null;
     traceId: string;
     signal?: AbortSignal;
+    onSend?: () => void;
   }) => Promise<AppendRowsOutcome>;
   /** Closes the stream's connection, then finalizes the stream. */
   finalizeWriteStream: (params: {name: string}) => Promise<void>;
@@ -522,7 +524,7 @@ export function createStorageRowAppender({
   }
 
   return {
-    appendRows: async ({writeStream, rows, offset, signal}) => {
+    appendRows: async ({writeStream, rows, offset, signal, onSend}) => {
       throwIfAborted(signal);
       const cached = writerFor(writeStream);
       try {
@@ -536,6 +538,7 @@ export function createStorageRowAppender({
         let pending: ReturnType<managedwriter.JSONWriter['appendRows']>;
         try {
           // JSONWriter encodes synchronously, before anything is sent.
+          onSend?.();
           pending = writer.appendRows(rows, offset ?? undefined);
         } catch (error) {
           if (error instanceof RequestTooLargeError) {
