@@ -116,6 +116,46 @@ describe('InMemoryMemoryService', () => {
   });
 
   describe('searchMemory', () => {
+    it.each(['session', 'result'])(
+      'keeps memory isolated from changes to the %s',
+      async (source) => {
+        const key = {appName: 'myApp', userId: 'alice'};
+        const session = await sessionService.createSession(key);
+        session.events.push(
+          createEvent({
+            author: 'agent',
+            content: {
+              role: 'model',
+              parts: [
+                {text: 'sunny'},
+                {functionCall: {name: 'weather', args: {city: 'Madrid'}}},
+              ],
+            },
+          }),
+        );
+        await service.addSessionToMemory(session);
+        const search = (query: string) => service.searchMemory({...key, query});
+        const [first] = (await search('sunny')).memories;
+        const input = session.events[0].content;
+        const parts = (source === 'session' ? input : first.content)?.parts;
+        const args = parts?.[1].functionCall?.args;
+        if (!parts || !args) throw new Error('Missing memory parts');
+        parts[0].text = 'cloudy';
+        args['city'] = 'Paris';
+
+        const original = [
+          {text: 'sunny'},
+          {functionCall: {name: 'weather', args: {city: 'Madrid'}}},
+        ];
+        expect(
+          source === 'session' ? first.content.parts : input?.parts,
+        ).toEqual(original);
+        expect((await search('cloudy')).memories).toEqual([]);
+        const [next] = (await search('sunny')).memories;
+        expect(next.content.parts).toEqual(original);
+      },
+    );
+
     it('returns empty memories when no session added for user', async () => {
       const result = await service.searchMemory({
         appName: 'myApp',
