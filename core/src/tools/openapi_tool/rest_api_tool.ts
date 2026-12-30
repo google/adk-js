@@ -220,7 +220,13 @@ export class RestApiTool extends BaseTool {
       body: parsedBody,
       bodyData,
       cookies,
-    } = prepareRequestParams(this.endpoint, parameters, apiArgs, this.name);
+    } = prepareRequestParams(
+      this.endpoint,
+      parameters,
+      apiArgs,
+      this.name,
+      this.operation.requestBody,
+    );
 
     let validatedInitialUrl = initialUrl;
     if (!this.allowPrivateNetworkAccess) {
@@ -441,6 +447,31 @@ function appendParamValue(
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+// Mirrors the split condition in OperationParser.processRequestBody.
+function hasBodyProperties(requestBody: unknown): boolean {
+  if (
+    !isRecord(requestBody) ||
+    Object.hasOwn(requestBody, '$ref') ||
+    !isRecord(requestBody.content)
+  ) {
+    return false;
+  }
+
+  const mediaType = Object.values(requestBody.content)[0];
+  const schema = isRecord(mediaType) ? mediaType.schema : undefined;
+  return (
+    isRecord(schema) &&
+    !Object.hasOwn(schema, '$ref') &&
+    schema.type === 'object' &&
+    isRecord(schema.properties) &&
+    Object.keys(schema.properties).length > 0
+  );
+}
+
 /**
  * Defines an own enumerable property on `target` without invoking inherited
  * setters such as `Object.prototype.__proto__`.
@@ -500,7 +531,9 @@ export function prepareRequestParams(
   parameters: ApiParameter[],
   args: Record<string, unknown>,
   toolName?: string,
+  requestBody?: OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject,
 ): PreparedParams {
+  const splitBody = hasBodyProperties(requestBody);
   const headers: Record<string, string> = {};
   if (toolName !== undefined) {
     const sanitizedToolName = sanitizeHeaderValue(toolName).trim();
@@ -553,9 +586,10 @@ export function prepareRequestParams(
       }
     } else if (location === 'body') {
       if (
-        originalName === 'body' ||
-        originalName === 'array' ||
-        originalName === ''
+        !splitBody &&
+        (originalName === 'body' ||
+          originalName === 'array' ||
+          originalName === '')
       ) {
         body = argValue;
       } else {
