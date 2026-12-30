@@ -258,24 +258,25 @@ function buildMergeStateSql(
 }
 
 const UPSERT_APP_STATE_SQL = `
-  INSERT INTO app_states (app_name, state, update_time) VALUES (?1, ?2, ?3)
+  INSERT INTO app_states (app_name, state, update_time) VALUES (:appName, :delta, :timestamp)
   ON CONFLICT(app_name) DO UPDATE SET
-    state = (${buildMergeStateSql('excluded.state', 'state', '?4')}),
+    state = (${buildMergeStateSql('excluded.state', 'state', ':removedKeys')}),
     update_time = excluded.update_time
 `;
 
 const UPSERT_USER_STATE_SQL = `
-  INSERT INTO user_states (app_name, user_id, state, update_time) VALUES (?1, ?2, ?3, ?4)
+  INSERT INTO user_states (app_name, user_id, state, update_time)
+  VALUES (:appName, :userId, :delta, :timestamp)
   ON CONFLICT(app_name, user_id) DO UPDATE SET
-    state = (${buildMergeStateSql('excluded.state', 'state', '?5')}),
+    state = (${buildMergeStateSql('excluded.state', 'state', ':removedKeys')}),
     update_time = excluded.update_time
 `;
 
 const UPDATE_SESSION_STATE_SQL = `
   UPDATE sessions
-     SET state = (${buildMergeStateSql('?1', 'state', '?2')}),
-         update_time = ?3
-   WHERE app_name = ?4 AND user_id = ?5 AND id = ?6
+     SET state = (${buildMergeStateSql(':delta', 'state', ':removedKeys')}),
+         update_time = :timestamp
+   WHERE app_name = :appName AND user_id = :userId AND id = :sessionId
 `;
 
 const UPSERT_EVENT_SQL = `
@@ -437,12 +438,12 @@ function upsertAppState(
   delta: SerializedStateDelta,
   timestamp: number,
 ): void {
-  db.prepare(UPSERT_APP_STATE_SQL).run(
+  db.prepare(UPSERT_APP_STATE_SQL).run({
     appName,
-    delta.deltaJson,
+    delta: delta.deltaJson,
     timestamp,
-    delta.removedKeysJson,
-  );
+    removedKeys: delta.removedKeysJson,
+  });
 }
 
 function upsertUserState(
@@ -452,13 +453,13 @@ function upsertUserState(
   delta: SerializedStateDelta,
   timestamp: number,
 ): void {
-  db.prepare(UPSERT_USER_STATE_SQL).run(
+  db.prepare(UPSERT_USER_STATE_SQL).run({
     appName,
     userId,
-    delta.deltaJson,
+    delta: delta.deltaJson,
     timestamp,
-    delta.removedKeysJson,
-  );
+    removedKeys: delta.removedKeysJson,
+  });
 }
 
 function updateSessionState(
@@ -469,14 +470,14 @@ function updateSessionState(
   delta: SerializedStateDelta,
   timestamp: number,
 ): void {
-  db.prepare(UPDATE_SESSION_STATE_SQL).run(
-    delta.deltaJson,
-    delta.removedKeysJson,
+  db.prepare(UPDATE_SESSION_STATE_SQL).run({
+    delta: delta.deltaJson,
+    removedKeys: delta.removedKeysJson,
     timestamp,
     appName,
     userId,
     sessionId,
-  );
+  });
 }
 
 const SQLITE_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
