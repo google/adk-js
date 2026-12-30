@@ -1,14 +1,14 @@
-# Spanner Toolset Sample (`SpannerToolset` and `executeSpannerQuery`)
+# Spanner Toolset Sample (`SpannerToolset`, `SpannerVectorStoreSettings`, and `executeSpannerQuery`)
 
-This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, and custom `GoogleTool` queries powered by `executeSpannerQuery` from `@google/adk-integrations`.
+This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerVectorStoreSettings`, `SpannerCapabilities`, and custom `GoogleTool` queries powered by `executeSpannerQuery` from `@google/adk-integrations`.
 
 ## Overview
 
 `spannerDataAssistant` is an `LlmAgent` configured with:
 
 1. `SpannerCredentialsConfig` for OAuth2 client credentials and default `SPANNER_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/spanner.admin` and `https://www.googleapis.com/auth/spanner.data`), caching credentials under `'__adk_internal_spanner_token_cache'`.
-2. `SpannerToolSettings` enabling `SpannerCapabilities.DATA_READ` and capping query results at `50` rows (`maxExecutedQueryResultRows`).
-3. `SpannerToolset` exposing `list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, `execute_sql`, and `similarity_search` (prefixed with `spanner_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
+2. `SpannerToolSettings` enabling `SpannerCapabilities.DATA_READ`, capping query results at `50` rows (`maxExecutedQueryResultRows`), and configuring `SpannerVectorStoreSettings` (pointing to `SPANNER_VECTOR_STORE_TABLE`, defaulting to `'Documents'`, with `text-embedding-005` and `vectorLength: 768`).
+3. `SpannerToolset` exposing `list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, `execute_sql`, `similarity_search`, and `vector_store_similarity_search` (prefixed with `spanner_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
 4. Two custom `GoogleTool` instances using `executeSpannerQuery`:
    - `countRowsInTable`: runs a template SQL query (`SELECT COUNT(*)`) after checking `tableName` against an explicit allowlist (`Singers`, `Albums`, `Hotels`).
    - `searchHotels`: runs a parameterized SQL query binding `locationName` via `params` and `types`.
@@ -27,11 +27,12 @@ Configure your Google Cloud project, Spanner target (used by the custom `GoogleT
 export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
 export SPANNER_INSTANCE_ID="your-spanner-instance-id"
 export SPANNER_DATABASE_ID="your-spanner-database-id"
+export SPANNER_VECTOR_STORE_TABLE="Documents"
 export GOOGLE_OAUTH_CLIENT_ID="your-oauth-client-id"
 export GOOGLE_OAUTH_CLIENT_SECRET="your-oauth-client-secret"
 ```
 
-When using `similarity_search` with `embedding_options.vertex_ai_embedding_model_name` (such as `"text-embedding-005"` in the sample prompt below), client-side query embedding uses `@google/genai` environment configuration rather than `SpannerCredentialsConfig` OAuth credentials. Configure Vertex AI access (with Application Default Credentials) in your environment; note that this process-wide variable also routes the sample agent's `gemini-flash-latest` model calls to Vertex AI:
+When using `vector_store_similarity_search` or `similarity_search` with `embedding_options.vertex_ai_embedding_model_name` (such as `"text-embedding-005"` in the sample prompts below), client-side query embedding uses `@google/genai` environment configuration rather than `SpannerCredentialsConfig` OAuth credentials. Configure Vertex AI access (with Application Default Credentials) in your environment; note that this process-wide variable also routes the sample agent's `gemini-flash-latest` model calls to Vertex AI:
 
 ```bash
 export GOOGLE_GENAI_USE_ENTERPRISE="true"
@@ -46,6 +47,7 @@ export GOOGLE_CLOUD_LOCATION="us-central1"
 - `Count the rows in table Singers.`
 - `Search for hotels in Seattle.`
 - `Search table Products in my-instance / my-database for items matching "cleaning robot" using embedding column description_embedding and vertex_ai_embedding_model_name "text-embedding-005", returning product_name and price_in_cents.`
+- `Search the configured Spanner vector store for "Spanner database optimization techniques for high QPS".`
 
 ## Running the Sample
 

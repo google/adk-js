@@ -29,7 +29,12 @@ import {
   executeSpannerSqlParameters,
   getExecuteSpannerSqlDescription,
 } from './query_tool.js';
-import {similaritySearch, similaritySearchParameters} from './search_tool.js';
+import {
+  similaritySearch,
+  similaritySearchParameters,
+  vectorStoreSimilaritySearch,
+  vectorStoreSimilaritySearchParameters,
+} from './search_tool.js';
 import {
   SpannerCapabilities,
   SpannerToolSettings,
@@ -67,8 +72,8 @@ export interface SpannerToolsetOptions {
   credentialsConfig?: SpannerCredentialsConfig;
 
   /**
-   * Optional Spanner tool settings controlling allowed capabilities and query
-   * row limits.
+   * Optional Spanner tool settings controlling allowed capabilities, query
+   * row limits, and vector store similarity search configuration.
    */
   spannerToolSettings?: SpannerToolSettings | SpannerToolSettingsOptions;
 }
@@ -174,6 +179,22 @@ function createSpannerTools(
         toolSettings,
       }),
     );
+
+    if (toolSettings.vectorStoreSettings) {
+      tools.push(
+        new GoogleTool({
+          name: 'vector_store_similarity_search',
+          description:
+            'Perform semantic similarity search against the configured Cloud Spanner vector store table. ' +
+            "Embeds the query and returns {status: 'SUCCESS', rows} with the configured columns followed by similarity distance, " +
+            "or {status: 'ERROR', error_details} on failure.",
+          parameters: vectorStoreSimilaritySearchParameters,
+          execute: vectorStoreSimilaritySearch,
+          credentialsConfig,
+          toolSettings,
+        }),
+      );
+    }
   }
 
   return tools;
@@ -183,7 +204,8 @@ function createSpannerTools(
  * Toolset providing first-party Cloud Spanner schema inspection, read-only
  * SQL query, and vector similarity search tools (`list_table_names`,
  * `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`,
- * `get_table_schema`, `execute_sql`, and `similarity_search`).
+ * `get_table_schema`, `execute_sql`, `similarity_search`, and optionally
+ * `vector_store_similarity_search` when `vectorStoreSettings` is configured).
  */
 export class SpannerToolset extends BaseToolset {
   readonly [SPANNER_TOOLSET_SIGNATURE_SYMBOL] = true;

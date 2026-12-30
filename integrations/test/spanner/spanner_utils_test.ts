@@ -15,14 +15,17 @@ import {
   createSession,
 } from '@google/adk';
 import {
+  type EmbedContentsOptions,
   type ExecuteSpannerQueryArgs,
   type ExecuteSpannerQueryResult,
   type ExecuteSpannerQuerySuccessResult,
   SpannerCredentialsConfig,
   type SpannerQueryParameterType,
   SpannerToolSettings,
+  embedContents,
   executeSpannerQuery,
 } from '@google/adk-integrations';
+import {type EmbedContentResponse, GoogleGenAI} from '@google/genai';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -34,6 +37,13 @@ import {
   SpannerClient,
   getSpannerClient,
 } from '../../src/spanner/client.js';
+import {embedContentMock, googleGenAiOptionsSpy} from './genai_mock.js';
+
+vi.mock('@google/genai', async (importOriginal) =>
+  (await import('./genai_mock.js')).mockGoogleGenAiModule(
+    await importOriginal<typeof import('@google/genai')>(),
+  ),
+);
 
 const realWithDatabase = SpannerClient.prototype.withDatabase;
 
@@ -768,5 +778,90 @@ describe('executeSpannerQuery', () => {
         toolContext: createMockToolContext(abortController.signal),
       }),
     ).rejects.toBe(abortReason);
+  });
+});
+
+describe('embedContents', () => {
+  const emb = (
+    m = 'm',
+    contents: string[] = ['h'],
+    o: Partial<EmbedContentsOptions> = {},
+  ) => embedContents({vertexAiEmbeddingModelName: m, contents, ...o});
+
+  afterEach(() => {
+    embedContentMock.mockReset();
+    googleGenAiOptionsSpy.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it('embeds batch contents via default or injected client', async () => {
+    const v1 = [0.1, 0.2];
+    embedContentMock.mockResolvedValue({
+      embeddings: [{values: v1}, {values: [0.3]}],
+    });
+    const res = await emb(' m ', ['a', 'b']);
+    expect(googleGenAiOptionsSpy).toHaveBeenCalledWith({});
+    const call = {model: 'm', contents: ['a', 'b'], config: {}};
+    expect(embedContentMock).toHaveBeenCalledWith(call);
+    expect(res).toEqual([[0.1, 0.2], [0.3]]);
+    expect(res[0]).not.toBe(v1);
+
+    const c = new GoogleGenAI({apiKey: 'k'});
+    googleGenAiOptionsSpy.mockClear();
+    const spy = vi
+      .spyOn(c.models, 'embedContent')
+      .mockResolvedValue({embeddings: [{values: [0.5]}]});
+    const m = 'projects/p/locations/us/publishers/google/models/m@1';
+    const cfg = {outputDimensionality: 1};
+    expect(await emb(m, ['x'], {...cfg, genaiClient: c})).toEqual([[0.5]]);
+    expect(googleGenAiOptionsSpy).not.toHaveBeenCalled();
+    expect(spy).toHaveBeenCalledWith({model: m, contents: ['x'], config: cfg});
+  });
+
+  it('validates inputs before short-circuit and wraps failures', async () => {
+    expect(await emb('m', [])).toEqual([]);
+    await expect(emb(' ', [])).rejects.toThrow('non-empty');
+    for (const d of [0, -1, 1.5, NaN, Infinity]) {
+      const o = {outputDimensionality: d};
+      await expect(emb('m', [], o)).rejects.toThrow(RangeError);
+    }
+    expect(googleGenAiOptionsSpy).not.toHaveBeenCalled();
+
+    const err = new Error('Quota');
+    embedContentMock.mockRejectedValueOnce(err);
+    await expect(emb()).rejects.toMatchObject({
+      message: 'Failed to embed content: Quota',
+      cause: err,
+    });
+    const bad: Array<[EmbedContentResponse, string]> = [
+      [{embeddings: []}, 'Failed to embed content:'],
+      [{embeddings: [{values: [0.1, NaN]}]}, 'non-empty numeric vector'],
+      [{embeddings: [{values: [0.1]}, {values: [0.2]}]}, 'returned 2'],
+    ];
+    for (const [r, msg] of bad) {
+      embedContentMock.mockResolvedValueOnce(r);
+      await expect(emb()).rejects.toThrow(msg);
+    }
+  });
+
+  it('forwards and propagates AbortSignal cancellations', async () => {
+    const err = new DOMException('Aborted', 'AbortError');
+    const ab = (abortSignal: AbortSignal) => emb('m', ['h'], {abortSignal});
+    const pre = new AbortController();
+    pre.abort(err);
+    await expect(ab(pre.signal)).rejects.toBe(err);
+    expect(googleGenAiOptionsSpy).not.toHaveBeenCalled();
+
+    const ctrl = new AbortController();
+    embedContentMock.mockImplementationOnce(() => {
+      queueMicrotask(() => ctrl.abort(err));
+      return new Promise<EmbedContentResponse>(() => {});
+    });
+    await expect(ab(ctrl.signal)).rejects.toBe(err);
+    expect(embedContentMock).toHaveBeenCalledWith({
+      model: 'm',
+      contents: ['h'],
+      config: {abortSignal: ctrl.signal},
+    });
   });
 });
