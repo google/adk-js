@@ -18,3 +18,32 @@ export function serializeOrInspect<T>(value: T): T | string {
     return inspect(value, {depth: null});
   }
 }
+
+/**
+ * Validates that `value` is a non-empty array of finite numbers and returns a
+ * defensive shallow copy.
+ *
+ * @internal Not re-exported from the package barrel.
+ */
+export function assertValidNumericVector(
+  value: unknown,
+  sourceDescription: string,
+): number[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(
+      `${sourceDescription} did not return a non-empty numeric vector.`,
+    );
+  }
+  const copy: unknown[] = [...value];
+  if (
+    !copy.every(
+      (element): element is number =>
+        typeof element === 'number' && Number.isFinite(element),
+    )
+  ) {
+    throw new Error(
+      `${sourceDescription} did not return a non-empty numeric vector.`,
+    );
+  }
+  return copy;
+}

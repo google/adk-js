@@ -5,21 +5,24 @@
  */
 
 import type {Context, GoogleCredentials} from '@google/adk';
+import {type EmbedContentConfig, GoogleGenAI} from '@google/genai';
 
 import {type SpannerQueryParameterType, getSpannerClient} from './client.js';
 import {
   type SpannerToolSettings,
   type SpannerToolSettingsOptions,
+  assertPosInt,
   resolveMaxExecutedQueryResultRows,
 } from './settings.js';
 import {
   POSTGRES_UNSUPPORTED_ERROR,
   type SpannerToolErrorResult,
   isSpannerInvocationCancellation,
+  raceWithSpannerAbort,
   throwIfSpannerAborted,
   toSpannerToolErrorResult,
 } from './tool_error.js';
-import {serializeOrInspect} from './tool_utils.js';
+import {assertValidNumericVector, serializeOrInspect} from './tool_utils.js';
 
 /**
  * Arguments accepted by {@link executeSpannerQuery}.
@@ -168,5 +171,69 @@ export async function executeSpannerQuery(
       throw error;
     }
     return toSpannerToolErrorResult(error);
+  }
+}
+
+/**
+ * Options accepted by {@link embedContents}.
+ */
+export interface EmbedContentsOptions {
+  /** Vertex AI embedding model name or full resource path. */
+  vertexAiEmbeddingModelName: string;
+  /** Text inputs to embed. */
+  contents: readonly string[];
+  /** Optional positive integer output dimensionality. */
+  outputDimensionality?: number;
+  /** Optional pre-configured `GoogleGenAI` client; defaults to `new GoogleGenAI({})`. */
+  genaiClient?: GoogleGenAI;
+  /** Optional `AbortSignal` used for cooperative cancellation. */
+  abortSignal?: AbortSignal;
+}
+
+/**
+ * Embeds text contents into dense numeric vectors using `@google/genai`.
+ */
+export async function embedContents(
+  options: EmbedContentsOptions,
+): Promise<number[][]> {
+  const {abortSignal, contents, genaiClient, outputDimensionality} = options;
+  throwIfSpannerAborted(abortSignal);
+  const model = options.vertexAiEmbeddingModelName.trim();
+  if (!model) {
+    throw new Error('vertexAiEmbeddingModelName must be a non-empty string.');
+  }
+  if (outputDimensionality !== undefined) {
+    assertPosInt(outputDimensionality, 'outputDimensionality');
+  }
+  if (contents.length === 0) {
+    return [];
+  }
+  try {
+    const client = genaiClient ?? new GoogleGenAI({});
+    const config: EmbedContentConfig = {
+      ...(outputDimensionality !== undefined ? {outputDimensionality} : {}),
+      ...(abortSignal !== undefined ? {abortSignal} : {}),
+    };
+    const response = await raceWithSpannerAbort(
+      client.models.embedContent({model, contents: [...contents], config}),
+      abortSignal,
+    );
+    throwIfSpannerAborted(abortSignal);
+    const source = `Embedding response from model '${model}'`;
+    const embeddings = response.embeddings ?? [];
+    if (embeddings.length > contents.length) {
+      throw new Error(
+        `${source} returned ${embeddings.length} embeddings (expected ${contents.length}).`,
+      );
+    }
+    return contents.map((_, i) =>
+      assertValidNumericVector(embeddings[i]?.values, source),
+    );
+  } catch (error: unknown) {
+    if (isSpannerInvocationCancellation(error, abortSignal)) {
+      throw error;
+    }
+    const detail = toSpannerToolErrorResult(error).error_details;
+    throw new Error(`Failed to embed content: ${detail}`, {cause: error});
   }
 }

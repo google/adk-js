@@ -212,22 +212,34 @@ export type {
   ExecuteSpannerSqlResult,
   ExecuteSpannerSqlSuccessResult,
 } from './spanner/query_tool.js';
-export {similaritySearch} from './spanner/search_tool.js';
+export {
+  similaritySearch,
+  vectorStoreSimilaritySearch,
+} from './spanner/search_tool.js';
 export type {
   SimilaritySearchArgs,
-  SimilaritySearchDistanceType,
   SimilaritySearchEmbeddingOptions,
   SimilaritySearchNearestNeighborsAlgorithm,
   SimilaritySearchOptions,
   SimilaritySearchResult,
   SimilaritySearchSuccessResult,
+  VectorStoreSimilaritySearchArgs,
 } from './spanner/search_tool.js';
 export {
+  APPROXIMATE_NEAREST_NEIGHBORS,
+  EXACT_NEAREST_NEIGHBORS,
   SpannerCapabilities,
   SpannerToolSettings,
+  SpannerVectorStoreSettings,
   isSpannerToolSettings,
+  isSpannerVectorStoreSettings,
 } from './spanner/settings.js';
-export type {SpannerToolSettingsOptions} from './spanner/settings.js';
+export type {
+  NearestNeighborsAlgorithm,
+  SimilaritySearchDistanceType,
+  SpannerToolSettingsOptions,
+  SpannerVectorStoreSettingsOptions,
+} from './spanner/settings.js';
 export {
   SPANNER_DEFAULT_SCOPE,
   SpannerCredentialsConfig,
@@ -237,8 +249,9 @@ export type {SpannerCredentialsConfigOptions} from './spanner/spanner_credential
 export {SpannerToolset, isSpannerToolset} from './spanner/spanner_toolset.js';
 export type {SpannerToolsetOptions} from './spanner/spanner_toolset.js';
 export type {SpannerToolErrorResult} from './spanner/tool_error.js';
-export {executeSpannerQuery} from './spanner/utils.js';
+export {embedContents, executeSpannerQuery} from './spanner/utils.js';
 export type {
+  EmbedContentsOptions,
   ExecuteSpannerQueryArgs,
   ExecuteSpannerQueryResult,
   ExecuteSpannerQuerySuccessResult,
