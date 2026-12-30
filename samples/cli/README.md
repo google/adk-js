@@ -44,6 +44,13 @@ To use the browser UI instead, serve the file with `adk web`:
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts
 ```
 
+To persist sessions locally with SQLite (`SqliteSessionService` when Node's built-in `node:sqlite` is available on Node 22.13+ or 22.5+ with `--experimental-sqlite`, falling back to `DatabaseSessionService` otherwise), pass `--session_service_uri`:
+
+```bash
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts \
+  --session_service_uri sqlite://./sessions.db
+```
+
 Add `--reload_agents` to pick up edits to `agent.ts` without a server restart. The server loads the changed agent again on the next request:
 
 ```bash
@@ -131,4 +138,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), reverse-proxy `--url_prefix` (`ServerOptions.urlPrefix`), `ADK_DISABLE_LOAD_DOTENV`, session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `ServiceRegistry` (`isServiceRegistry`, `getServiceRegistry`), `getEvalSetsManager`, `adk eval_set`, `ConversationScenario`, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.
+- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), reverse-proxy `--url_prefix` (`ServerOptions.urlPrefix`), `ADK_DISABLE_LOAD_DOTENV`, session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `ServiceRegistry` (`isServiceRegistry`, `getServiceRegistry`, `loadServicesModule`, and automatic `services.yaml` / `services.ts` registration), `getEvalSetsManager`, `adk eval_set`, `ConversationScenario`, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.

@@ -54,6 +54,7 @@ import {
   isSharedValue,
   isUserAuthorizedForTarget,
   type LlmRecording,
+  loadServicesModule,
   type MemoryServiceFactory,
   type Recording,
   type Recordings,
@@ -327,9 +328,11 @@ describe('@google/adk-devtools entry point', () => {
     expect(bundle.recordings).toHaveLength(2);
   });
 
-  it('exports ServiceRegistry, isServiceRegistry, getServiceRegistry, and factory types', () => {
+  it('exports ServiceRegistry, isServiceRegistry, getServiceRegistry, loadServicesModule, and factory types', async () => {
     expect(ServiceRegistry).toBeDefined();
     expect(isServiceRegistry(getServiceRegistry())).toBe(true);
+    expect(loadServicesModule).toBeTypeOf('function');
+    await expect(loadServicesModule('')).resolves.toBeUndefined();
 
     const isolated = new ServiceRegistry();
     expect(isServiceRegistry(isolated)).toBe(true);

@@ -9,6 +9,7 @@ import {
   type BaseMemoryService,
   type BaseSessionService,
   type DatabaseSessionServiceOptions,
+  logger as defaultLogger,
   FileArtifactService,
   getArtifactServiceFromUri,
   getSessionServiceFromUri,
@@ -16,6 +17,7 @@ import {
   InMemoryMemoryService,
   InMemorySessionService,
   InputValidationError,
+  SqliteSessionService,
   VertexAiMemoryBankService,
   VertexAiRagMemoryService,
   VertexAiSessionService,
@@ -24,11 +26,35 @@ import {
 import {
   ADK_DISABLE_LOAD_DOTENV_ENV_VAR,
   isEnvEnabled,
+  loadYamlFile,
   parseLocalFileUri,
 } from '@google/adk/internal';
 import dotenv from 'dotenv';
+import esbuild from 'esbuild';
+import {shimPlugin} from 'esbuild-shim-plugin';
 import * as fs from 'node:fs';
+import {isBuiltin} from 'node:module';
 import * as path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {isPlainRecord} from '../server/record_utils.js';
+import {
+  FileModuleType,
+  getFileModuleType,
+  linkProjectNodeModules,
+  replaceDirnamePlugin,
+} from '../utils/agent_loader.js';
+import {getErrorMessage} from '../utils/error_utils.js';
+import {
+  createTempDir,
+  isFileExists,
+  isFolderExists,
+  removeFolder,
+} from '../utils/file_utils.js';
+import {
+  importDynamicModule,
+  parseExportSpecifier,
+  resolveModuleExport,
+} from '../utils/plugin_loader.js';
 import {redactUriPassword} from '../utils/redact_uri.js';
 
 const SERVICE_REGISTRY_SIGNATURE_SYMBOL = Symbol.for(
@@ -38,9 +64,20 @@ const SERVICE_REGISTRY_SIGNATURE_SYMBOL = Symbol.for(
 const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*$/;
 const URI_PREFIX_SCHEME_PATTERN = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
 const MEMORY_URI_PATTERN = /^memory:\/\/$/i;
+const BARE_SQLITE_URI_PATTERN = /^sqlite:\/\/$/i;
+
+const SERVICE_YAML_FILENAMES = ['services.yaml', 'services.yml'] as const;
+const SERVICE_MODULE_FILENAMES = [
+  'services.js',
+  'services.mjs',
+  'services.cjs',
+  'services.ts',
+  'services.mts',
+  'services.cts',
+] as const;
+const TS_MODULE_EXTENSIONS = new Set(['.ts', '.mts', '.cts']);
 
 const BUILTIN_DATABASE_SESSION_SCHEMES = [
-  'sqlite',
   'postgres',
   'postgresql',
   'mysql',
@@ -307,6 +344,22 @@ function registerBuiltinServices(registry: ServiceRegistry): void {
       options?.sessionDbOptions,
     );
   });
+  registry.registerSessionService('sqlite', (uri, options) => {
+    if (BARE_SQLITE_URI_PATTERN.test(uri)) {
+      return new InMemorySessionService();
+    }
+    const normalizedUri = normalizeUriSchemePrefix(uri);
+    if (!isBuiltin('node:sqlite')) {
+      return getSessionServiceFromUri(normalizedUri, options?.sessionDbOptions);
+    }
+    const ignoredKeys = Object.keys(options?.sessionDbOptions ?? {});
+    if (ignoredKeys.length > 0) {
+      defaultLogger.warn(
+        `SqliteSessionService does not support sessionDbOptions; ignoring: ${ignoredKeys.join(', ')}.`,
+      );
+    }
+    return new SqliteSessionService(normalizedUri);
+  });
   for (const scheme of BUILTIN_DATABASE_SESSION_SCHEMES) {
     registry.registerSessionService(scheme, forwardedSessionFactory);
   }
@@ -380,4 +433,237 @@ export function getServiceRegistry(): ServiceRegistry {
   registerBuiltinServices(instance);
   Reflect.set(globalThis, GLOBAL_SERVICE_REGISTRY_SYMBOL, instance);
   return instance;
+}
+
+function isServiceConstructor<T>(
+  candidate: unknown,
+): candidate is new (options: Record<string, unknown>) => T {
+  return (
+    typeof candidate === 'function' &&
+    'prototype' in candidate &&
+    candidate.prototype !== undefined
+  );
+}
+
+function getOwnString(target: unknown, key: string): string {
+  const value =
+    isPlainRecord(target) && Object.hasOwn(target, key)
+      ? target[key]
+      : undefined;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+const compiledServiceDirs = new Set<string>();
+const importedTypeScriptModules = new Map<string, Promise<unknown>>();
+
+function cleanupCompiledServiceDirs(): void {
+  for (const dir of compiledServiceDirs) {
+    try {
+      fs.rmSync(dir, {recursive: true, force: true});
+    } catch {
+      // Best-effort cleanup on process exit.
+    }
+  }
+  compiledServiceDirs.clear();
+}
+
+async function compileAndImportTypeScriptFile(
+  filePath: string,
+): Promise<unknown> {
+  const moduleType = await getFileModuleType(filePath);
+  const outputDir = await createTempDir('adk_service_loader');
+  const sourceDir = path.dirname(filePath);
+  try {
+    await linkProjectNodeModules(outputDir, sourceDir);
+    const ext = moduleType === FileModuleType.CJS ? '.cjs' : '.mjs';
+    const compiledPath = path.join(outputDir, path.parse(filePath).name + ext);
+    await esbuild.build({
+      entryPoints: [filePath],
+      outfile: compiledPath,
+      target: 'node16',
+      platform: 'node',
+      format: moduleType,
+      bundle: true,
+      packages: 'external',
+      keepNames: true,
+      logLevel: 'silent',
+      plugins: [replaceDirnamePlugin(filePath, sourceDir), shimPlugin()],
+    });
+    const mod = await import(pathToFileURL(compiledPath).href);
+    if (compiledServiceDirs.size === 0) {
+      process.once('exit', cleanupCompiledServiceDirs);
+    }
+    compiledServiceDirs.add(outputDir);
+    return mod;
+  } catch (error: unknown) {
+    await removeFolder(outputDir);
+    throw error;
+  }
+}
+
+function importTypeScriptFile(filePath: string): Promise<unknown> {
+  const resolvedPath = path.resolve(filePath);
+  const existing = importedTypeScriptModules.get(resolvedPath);
+  if (existing) {
+    return existing;
+  }
+  const loading = compileAndImportTypeScriptFile(resolvedPath).catch(
+    (error: unknown) => {
+      importedTypeScriptModules.delete(resolvedPath);
+      throw error;
+    },
+  );
+  importedTypeScriptModules.set(resolvedPath, loading);
+  return loading;
+}
+
+async function importLocalServiceFile(filePath: string): Promise<unknown> {
+  return TS_MODULE_EXTENSIONS.has(path.extname(filePath))
+    ? importTypeScriptFile(filePath)
+    : import(pathToFileURL(filePath).href);
+}
+
+interface YamlServiceEntry {
+  readonly scheme: string;
+  readonly mod: unknown;
+  readonly exportName?: string;
+  readonly classPath: string;
+}
+
+function toYamlFactory<T>({
+  mod,
+  exportName,
+  classPath,
+}: YamlServiceEntry): (uri: string, options?: ServiceFactoryOptions) => T {
+  const candidate = resolveModuleExport({
+    mod,
+    exportName: exportName ?? 'default',
+    specifier: classPath,
+    isPreferredDefault: isServiceConstructor,
+  });
+  if (!isServiceConstructor<T>(candidate)) {
+    throw new Error(
+      `Resolved export '${exportName ?? 'default'}' from '${classPath}' is not a constructable service class.`,
+    );
+  }
+  return (uri, options) => new candidate({...(options ?? {}), uri});
+}
+
+const YAML_SERVICE_REGISTRARS = new Map<
+  string,
+  (registry: ServiceRegistry, entry: YamlServiceEntry) => void
+>([
+  ['session', (r, e) => r.registerSessionService(e.scheme, toYamlFactory(e))],
+  ['artifact', (r, e) => r.registerArtifactService(e.scheme, toYamlFactory(e))],
+  ['memory', (r, e) => r.registerMemoryService(e.scheme, toYamlFactory(e))],
+]);
+
+async function registerServicesFromYamlConfig(
+  config: unknown,
+  agentsDir: string,
+): Promise<void> {
+  if (config == null) {
+    return;
+  }
+  if (!isPlainRecord(config)) {
+    defaultLogger.warn('Invalid services YAML: expected a top-level mapping.');
+    return;
+  }
+
+  const services = Object.hasOwn(config, 'services')
+    ? config['services']
+    : undefined;
+  if (services == null) {
+    return;
+  }
+  if (!Array.isArray(services)) {
+    defaultLogger.warn('Invalid services YAML: "services" must be an array.');
+    return;
+  }
+
+  const registry = getServiceRegistry();
+  for (const entry of services) {
+    const rawScheme = getOwnString(entry, 'scheme');
+    const serviceType = getOwnString(entry, 'type');
+    const classPath = getOwnString(entry, 'class');
+    if (!rawScheme || !serviceType || !classPath) {
+      defaultLogger.warn(
+        `Invalid service config in YAML: ${JSON.stringify(entry)}`,
+      );
+      continue;
+    }
+    const register = YAML_SERVICE_REGISTRARS.get(serviceType);
+    if (!register) {
+      defaultLogger.warn(`Unknown service type in YAML: ${serviceType}`);
+      continue;
+    }
+
+    const scheme = normalizeScheme(rawScheme);
+    const {moduleSpecifier, exportName} = parseExportSpecifier(
+      classPath,
+      'service class',
+    );
+    const mod = await importDynamicModule(moduleSpecifier, {
+      baseDir: agentsDir,
+      importLocalFile: importLocalServiceFile,
+    });
+    register(registry, {scheme, mod, exportName, classPath});
+  }
+}
+
+/**
+ * Loads `services.yaml` / `services.yml` and a local `services.*` module from
+ * `agentsDir` to register custom services on {@link getServiceRegistry}.
+ */
+export async function loadServicesModule(agentsDir: string): Promise<void> {
+  const resolvedDir = agentsDir.trim() ? path.resolve(agentsDir) : '';
+  if (!resolvedDir || !(await isFolderExists(resolvedDir))) {
+    defaultLogger.debug(
+      `Skipping local service registration: '${agentsDir}' is not a valid directory.`,
+    );
+    return;
+  }
+
+  for (const yamlFile of SERVICE_YAML_FILENAMES) {
+    const yamlPath = path.join(resolvedDir, yamlFile);
+    if (!(await isFileExists(yamlPath))) {
+      continue;
+    }
+    try {
+      await registerServicesFromYamlConfig(
+        await loadYamlFile(yamlPath),
+        resolvedDir,
+      );
+      defaultLogger.debug(
+        `Loaded custom services from ${yamlFile} in ${resolvedDir}.`,
+      );
+    } catch (error: unknown) {
+      defaultLogger.warn(
+        `Failed to load ${yamlFile} from ${resolvedDir}: ${getErrorMessage(error)}`,
+      );
+      return;
+    }
+  }
+
+  for (const moduleFile of SERVICE_MODULE_FILENAMES) {
+    const candidatePath = path.join(resolvedDir, moduleFile);
+    if (!(await isFileExists(candidatePath))) {
+      continue;
+    }
+    try {
+      await importLocalServiceFile(candidatePath);
+      defaultLogger.debug(
+        `Loaded ${moduleFile} from ${resolvedDir} for custom service registration.`,
+      );
+    } catch (error: unknown) {
+      defaultLogger.warn(
+        `Failed to load ${moduleFile} from ${resolvedDir}: ${getErrorMessage(error)}`,
+      );
+    }
+    return;
+  }
+
+  defaultLogger.debug(
+    `No local services module found in ${resolvedDir}, skipping.`,
+  );
 }

@@ -5,7 +5,6 @@
  */
 
 import {
-  createEvent,
   DatabaseSessionService,
   type DatabaseSessionServiceOptions,
   type EvalResult,
@@ -22,6 +21,7 @@ import {
   NotFoundError,
   setLogLevel,
   setupAdkLogger,
+  SqliteSessionService,
   StreamingMode,
   VertexAiMemoryBankService,
   VertexAiRagMemoryService,
@@ -4093,7 +4093,7 @@ describe('CLI Entrypoint', () => {
 
         const serverOptions = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
         expect(serverOptions?.sessionService).toBeInstanceOf(
-          DatabaseSessionService,
+          SqliteSessionService,
         );
         expect(serverOptions?.artifactService).toBeInstanceOf(
           GcsArtifactService,
@@ -4234,7 +4234,7 @@ describe('CLI Entrypoint', () => {
         savedSessionFile: 'resume-align.json',
         saveSession: true,
         sessionId: 'sess-align',
-        sessionService: expect.any(DatabaseSessionService),
+        sessionService: expect.any(SqliteSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
         otelToCloud: true,
@@ -4481,7 +4481,7 @@ describe('CLI Entrypoint', () => {
         allowOrigins: 'https://web.example.com',
         allowedHosts: ['proxy.example.com'],
         fileUriPolicy: expect.any(Function),
-        sessionService: expect.any(DatabaseSessionService),
+        sessionService: expect.any(SqliteSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
         evalSetsManager,
@@ -4608,7 +4608,7 @@ describe('CLI Entrypoint', () => {
         allowOrigins: 'https://api.example.com',
         allowedHosts: ['gateway.example.com'],
         fileUriPolicy: expect.any(Function),
-        sessionService: expect.any(DatabaseSessionService),
+        sessionService: expect.any(SqliteSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
         evalSetsManager,
@@ -6271,6 +6271,81 @@ describe('command: conformance', () => {
   });
 });
 
+describe('local custom service loading', () => {
+  let program: ReturnType<typeof createProgram>;
+  let tempDir: string;
+  let originalExitCode: typeof process.exitCode;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+    program = createProgram();
+    program.exitOverride();
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-services-'));
+  });
+
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    fs.rmSync(tempDir, {recursive: true, force: true});
+  });
+
+  it.each([
+    {subcommand: 'web', target: 'dir', scheme: 'cli-web-dir'},
+    {subcommand: 'api_server', target: 'dir', scheme: 'cli-api-dir'},
+    {subcommand: 'web', target: 'file', scheme: 'cli-web-file'},
+    {subcommand: 'api_server', target: 'file', scheme: 'cli-api-file'},
+    {subcommand: 'run', target: 'file', scheme: 'cli-run-file'},
+  ])(
+    'loads .env and local services before resolving URI on $subcommand ($target)',
+    async ({subcommand, target, scheme}) => {
+      vi.stubEnv('ADK_TEST_SVC_ENV', undefined);
+      const agentFile = path.join(tempDir, 'agent.ts');
+      fs.writeFileSync(agentFile, 'export const rootAgent = {};\n', 'utf-8');
+      fs.writeFileSync(
+        path.join(tempDir, '.env'),
+        `ADK_TEST_SVC_ENV=${scheme}-env\n`,
+        'utf-8',
+      );
+      fs.writeFileSync(
+        path.join(tempDir, 'services.mjs'),
+        [
+          "import {InMemorySessionService} from '@google/adk';",
+          "import {getServiceRegistry} from '@google/adk-devtools';",
+          "const envAtLoad = process.env['ADK_TEST_SVC_ENV'];",
+          'class CliCustomSessionService extends InMemorySessionService {',
+          '  constructor(uri, agentsDir) { super(); this.uri = uri; this.agentsDir = agentsDir; this.envAtLoad = envAtLoad; }',
+          '}',
+          `getServiceRegistry().registerSessionService(${JSON.stringify(scheme)}, (uri, o) => new CliCustomSessionService(uri, o?.agentsDir));`,
+        ].join('\n'),
+        'utf-8',
+      );
+
+      await program.parseAsync([
+        'node',
+        'cli_entrypoint.js',
+        subcommand,
+        target === 'file' ? agentFile : tempDir,
+        '--session_service_uri',
+        `${scheme}://store`,
+      ]);
+
+      const resolved =
+        subcommand === 'run'
+          ? vi.mocked(runAgent).mock.calls[0]?.[0]?.sessionService
+          : vi.mocked(AdkApiServer).mock.calls[0]?.[0]?.sessionService;
+      expect(resolved).toBeInstanceOf(InMemorySessionService);
+      expect(resolved).toMatchObject({
+        uri: `${scheme}://store`,
+        agentsDir: tempDir,
+        envAtLoad: `${scheme}-env`,
+      });
+    },
+  );
+});
+
 describe('adkServicesOptions', () => {
   it('attaches session, artifact, and memory service options to a command', () => {
     const cmd = new Command('test');
@@ -6582,43 +6657,22 @@ describe('getSessionServiceFromOptions', () => {
     ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
   });
 
-  it('forwards sessionDbOptions when constructing a DatabaseSessionService', async () => {
+  it('forwards sessionDbOptions when constructing a DatabaseSessionService', () => {
     const sessionDbOptions: DatabaseSessionServiceOptions = {
       debug: false,
       allowGlobalContext: true,
       staleSession: 'reload',
     };
     const service = getSessionServiceFromOptions({
-      sessionServiceUri: 'sqlite:///:memory:',
+      sessionServiceUri: 'postgresql://user:pass@host/db',
       sessionDbOptions,
     });
 
     expect(service).toBeInstanceOf(DatabaseSessionService);
     expect(getSessionServiceFromUriCalls).toHaveBeenCalledWith(
-      'sqlite:///:memory:',
+      'postgresql://user:pass@host/db',
       sessionDbOptions,
     );
-
-    const key = {
-      appName: 'cliApp',
-      userId: 'user-1',
-      sessionId: 'session-1',
-    };
-    const session = await service.createSession(key);
-    const concurrentSession = await service.getSession(key);
-    expect(concurrentSession).toBeDefined();
-    if (concurrentSession) {
-      await service.appendEvent({
-        session: concurrentSession,
-        event: createEvent({timestamp: Date.now() + 10}),
-      });
-    }
-    await expect(
-      service.appendEvent({
-        session,
-        event: createEvent({timestamp: Date.now() + 20}),
-      }),
-    ).resolves.toBeDefined();
   });
 
   it('resolves custom session schemes registered on getServiceRegistry()', () => {

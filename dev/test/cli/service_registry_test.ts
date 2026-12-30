@@ -16,6 +16,8 @@ import {
   InMemoryMemoryService,
   InMemorySessionService,
   InputValidationError,
+  isSqliteSessionService,
+  logger,
   VertexAiMemoryBankService,
   VertexAiRagMemoryService,
   VertexAiSessionService,
@@ -24,6 +26,7 @@ import {
   type ArtifactServiceFactory,
   getServiceRegistry,
   isServiceRegistry,
+  loadServicesModule,
   type MemoryServiceFactory,
   type ServiceFactory,
   type ServiceFactoryOptions,
@@ -43,15 +46,31 @@ const {
   vertexAiSessionServiceCalls,
   vertexAiMemoryBankServiceCalls,
   vertexAiRagMemoryServiceCalls,
+  sqliteSessionServiceCalls,
   getSessionServiceFromUriCalls,
   getArtifactServiceFromUriCalls,
+  isBuiltinOverride,
 } = vi.hoisted(() => ({
   vertexAiSessionServiceCalls: vi.fn(),
   vertexAiMemoryBankServiceCalls: vi.fn(),
   vertexAiRagMemoryServiceCalls: vi.fn(),
+  sqliteSessionServiceCalls: vi.fn(),
   getSessionServiceFromUriCalls: vi.fn(),
   getArtifactServiceFromUriCalls: vi.fn(),
+  isBuiltinOverride: {
+    current: undefined as
+      ((moduleName: string) => boolean | undefined) | undefined,
+  },
 }));
+
+vi.mock('node:module', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:module')>();
+  return {
+    ...actual,
+    isBuiltin: (moduleName: string) =>
+      isBuiltinOverride.current?.(moduleName) ?? actual.isBuiltin(moduleName),
+  };
+});
 
 vi.mock('@google/adk', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/adk')>();
@@ -89,11 +108,19 @@ vi.mock('@google/adk', async (importOriginal) => {
     }
   }
 
+  class RecordingSqliteSessionService extends actual.SqliteSessionService {
+    constructor(dbPath: string) {
+      super(dbPath);
+      sqliteSessionServiceCalls(dbPath);
+    }
+  }
+
   return {
     ...actual,
     VertexAiSessionService: RecordingVertexAiSessionService,
     VertexAiMemoryBankService: RecordingVertexAiMemoryBankService,
     VertexAiRagMemoryService: RecordingVertexAiRagMemoryService,
+    SqliteSessionService: RecordingSqliteSessionService,
     getSessionServiceFromUri: (
       ...args: Parameters<typeof actual.getSessionServiceFromUri>
     ) => {
@@ -117,48 +144,124 @@ describe('ServiceRegistry', () => {
     vertexAiSessionServiceCalls.mockClear();
     vertexAiMemoryBankServiceCalls.mockClear();
     vertexAiRagMemoryServiceCalls.mockClear();
+    sqliteSessionServiceCalls.mockClear();
     getSessionServiceFromUriCalls.mockClear();
     getArtifactServiceFromUriCalls.mockClear();
   });
 
   afterEach(() => {
+    isBuiltinOverride.current = undefined;
     Reflect.deleteProperty(
       globalThis,
       Symbol.for('google.adk.globalServiceRegistry'),
     );
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     fs.rmSync(tempDir, {recursive: true, force: true});
   });
 
   describe('builtin session services', () => {
-    it('creates a sqlite session service via getSessionServiceFromUri', () => {
-      const service =
-        getServiceRegistry().createSessionService('sqlite:///test.db');
-      expect(service).toBeInstanceOf(DatabaseSessionService);
-      expect(getSessionServiceFromUriCalls).toHaveBeenCalledWith(
-        'sqlite:///test.db',
-        undefined,
-      );
+    it('creates a SqliteSessionService for sqlite:// URIs without delegating to getSessionServiceFromUri', () => {
+      const registry = getServiceRegistry();
+      const lower = registry.createSessionService('sqlite:///test.db');
+      const upper = registry.createSessionService('SQLITE:///test.db');
+
+      expect(isSqliteSessionService(lower)).toBe(true);
+      expect(isSqliteSessionService(upper)).toBe(true);
+      expect(sqliteSessionServiceCalls.mock.calls).toEqual([
+        ['sqlite:///test.db'],
+        ['sqlite:///test.db'],
+      ]);
+      expect(getSessionServiceFromUriCalls).not.toHaveBeenCalled();
     });
 
-    it('forwards sessionDbOptions and strips agentsDir for sqlite URIs', () => {
+    it('creates an InMemorySessionService for bare sqlite:// URIs', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const registry = getServiceRegistry();
+      for (const s of [
+        registry.createSessionService('sqlite://'),
+        registry.createSessionService('SQLITE://'),
+        registry.createSessionService('sqlite://', {
+          sessionDbOptions: {debug: true},
+        }),
+      ]) {
+        expect(s).toBeInstanceOf(InMemorySessionService);
+      }
+      expect(sqliteSessionServiceCalls).not.toHaveBeenCalled();
+      expect(getSessionServiceFromUriCalls).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('falls back to getSessionServiceFromUri when node:sqlite is unavailable', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      isBuiltinOverride.current = (m) =>
+        m === 'node:sqlite' ? false : undefined;
+      const registry = getServiceRegistry();
       const sessionDbOptions: DatabaseSessionServiceOptions = {
         debug: true,
         staleSession: 'reload',
       };
-      const options: SessionServiceFactoryOptions = {
+      const lower = registry.createSessionService('sqlite:///test.db', {
         agentsDir: tempDir,
         sessionDbOptions,
-      };
+      });
+      const upper = registry.createSessionService('SQLITE:///test.db');
 
-      const service = getServiceRegistry().createSessionService(
+      expect(lower).toBeInstanceOf(DatabaseSessionService);
+      expect(upper).toBeInstanceOf(DatabaseSessionService);
+      expect(isSqliteSessionService(lower)).toBe(false);
+      expect(registry.createSessionService('sqlite://')).toBeInstanceOf(
+        InMemorySessionService,
+      );
+      expect(sqliteSessionServiceCalls).not.toHaveBeenCalled();
+      expect(getSessionServiceFromUriCalls.mock.calls).toEqual([
+        ['sqlite:///test.db', sessionDbOptions],
+        ['sqlite:///test.db', undefined],
+      ]);
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('ignores sessionDbOptions with a warning for sqlite:// URIs and stays silent when only agentsDir is passed', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const registry = getServiceRegistry();
+      const service = registry.createSessionService('sqlite:///test.db', {
+        agentsDir: tempDir,
+        sessionDbOptions: {debug: true, staleSession: 'reload'},
+      });
+
+      expect(isSqliteSessionService(service)).toBe(true);
+      expect(sqliteSessionServiceCalls).toHaveBeenCalledWith(
         'sqlite:///test.db',
-        options,
+      );
+      expect(getSessionServiceFromUriCalls).not.toHaveBeenCalled();
+      expect(warnSpy.mock.calls[0]?.[0]).toMatch(
+        /SqliteSessionService does not support sessionDbOptions.*debug.*staleSession/,
+      );
+
+      warnSpy.mockClear();
+      const noDbOpts = registry.createSessionService('sqlite:///test.db', {
+        agentsDir: tempDir,
+      });
+      expect(isSqliteSessionService(noDbOpts)).toBe(true);
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('forwards sessionDbOptions and strips agentsDir for postgresql:// URIs', () => {
+      const sessionDbOptions: DatabaseSessionServiceOptions = {
+        debug: true,
+        staleSession: 'reload',
+      };
+      const service = getServiceRegistry().createSessionService(
+        'postgresql://user:pass@host/db',
+        {
+          agentsDir: tempDir,
+          sessionDbOptions,
+        },
       );
 
       expect(service).toBeInstanceOf(DatabaseSessionService);
       expect(getSessionServiceFromUriCalls).toHaveBeenCalledWith(
-        'sqlite:///test.db',
+        'postgresql://user:pass@host/db',
         sessionDbOptions,
       );
     });
@@ -187,9 +290,6 @@ describe('ServiceRegistry', () => {
       vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', '123');
       const registry = getServiceRegistry();
 
-      expect(registry.createSessionService('SQLITE:///test.db')).toBeInstanceOf(
-        DatabaseSessionService,
-      );
       expect(
         registry.createSessionService('POSTGRESQL://user:pass@host/db'),
       ).toBeInstanceOf(DatabaseSessionService);
@@ -202,10 +302,6 @@ describe('ServiceRegistry', () => {
       expect(vertexService).toBeDefined();
       expect(typeof vertexService?.createSession).toBe('function');
 
-      expect(getSessionServiceFromUriCalls).toHaveBeenCalledWith(
-        'sqlite:///test.db',
-        undefined,
-      );
       expect(getSessionServiceFromUriCalls).toHaveBeenCalledWith(
         'postgresql://user:pass@host/db',
         undefined,
@@ -727,6 +823,189 @@ describe('ServiceRegistry', () => {
 
       expect(process.env['GOOGLE_CLOUD_PROJECT']).toBe('dotenv-proj');
       expect(process.env['GOOGLE_CLOUD_LOCATION']).toBe('us-central1');
+    });
+  });
+
+  describe('loadServicesModule', () => {
+    function writeFiles(rootDir: string, files: Record<string, string>): void {
+      for (const [relativePath, content] of Object.entries(files)) {
+        const filePath = path.join(rootDir, relativePath);
+        fs.mkdirSync(path.dirname(filePath), {recursive: true});
+        fs.writeFileSync(filePath, content, 'utf-8');
+      }
+    }
+
+    it('skips empty, missing, regular-file, and empty-directory paths with debug logs and zero warnings', async () => {
+      const regularFile = path.join(tempDir, 'agent.ts');
+      fs.writeFileSync(regularFile, 'export const x = 1;\n', 'utf-8');
+
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      await loadServicesModule('');
+      await loadServicesModule('   ');
+      await loadServicesModule(path.join(tempDir, 'does-not-exist'));
+      await loadServicesModule(regularFile);
+      await loadServicesModule(tempDir);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(debugSpy).toHaveBeenCalledTimes(5);
+    });
+
+    it('registers session, artifact, and memory services from services.yaml across ESM, CJS, TS, default, and package exports', async () => {
+      const evalMarker = path.join(tempDir, 'ts_eval.txt');
+      writeFiles(tempDir, {
+        'package.json': '{"type":"module"}',
+        'yaml_session.mjs':
+          'export class YamlEsmSessionService { constructor(o) { this.options = o; } }',
+        'yaml_ts_services.ts': [
+          "import * as fs from 'node:fs';",
+          "import {InMemoryMemoryService, InMemorySessionService} from '@google/adk';",
+          `fs.appendFileSync(${JSON.stringify(evalMarker)}, '1');`,
+          'export default class DefaultTsSessionService extends InMemorySessionService { constructor(readonly options: {uri: string; agentsDir?: string}) { super(); } }',
+          'export class YamlMemoryService extends InMemoryMemoryService { constructor(readonly options: {uri: string; agentsDir?: string}) { super(); } }',
+        ].join('\n'),
+        'yaml_artifact.cjs':
+          'exports.YamlArtifactService = class { constructor(o) { this.options = o; } };',
+        'node_modules/local-yaml-pkg/package.json':
+          '{"name":"local-yaml-pkg","main":"./index.cjs"}',
+        'node_modules/local-yaml-pkg/index.cjs':
+          "exports.PkgMemoryService = class { constructor(o) { this.options = o; this.tag = 'from-local-pkg'; } };",
+        'services.yaml': [
+          'services:',
+          '  - {scheme: yaml-esm, type: session, class: ./yaml_session.mjs#YamlEsmSessionService}',
+          '  - {scheme: yaml-default, type: session, class: ./yaml_ts_services.ts}',
+          '  - {scheme: yaml-adk, type: session, class: "@google/adk#InMemorySessionService"}',
+          '  - {scheme: yaml-art, type: artifact, class: ./yaml_artifact.cjs#YamlArtifactService}',
+          '  - {scheme: yaml-mem, type: memory, class: ./yaml_ts_services.ts#YamlMemoryService}',
+          '  - {scheme: yaml-pkg, type: memory, class: "local-yaml-pkg#PkgMemoryService"}',
+        ].join('\n'),
+      });
+
+      await loadServicesModule(tempDir);
+      await loadServicesModule(tempDir);
+
+      expect(fs.readFileSync(evalMarker, 'utf-8')).toBe('1');
+      const registry = getServiceRegistry();
+      const opts = {agentsDir: tempDir};
+      expect([
+        registry.createSessionService('yaml-esm://store', opts),
+        registry.createSessionService('yaml-default://store', opts),
+        registry.createArtifactService('yaml-art://bucket', opts),
+        registry.createMemoryService('yaml-mem://corpus', opts),
+        registry.createMemoryService('yaml-pkg://corpus'),
+        registry.createSessionService('yaml-adk://store'),
+      ]).toMatchObject([
+        {options: {uri: 'yaml-esm://store', agentsDir: tempDir}},
+        {options: {uri: 'yaml-default://store', agentsDir: tempDir}},
+        {options: {uri: 'yaml-art://bucket', agentsDir: tempDir}},
+        {options: {uri: 'yaml-mem://corpus', agentsDir: tempDir}},
+        {tag: 'from-local-pkg'},
+        expect.any(InMemorySessionService),
+      ]);
+    });
+
+    it('loads services.mjs after YAML so code registrations override matching schemes', async () => {
+      writeFiles(tempDir, {
+        'svc.mjs':
+          "export class YamlSession { constructor() { this.tag = 'from-yaml'; } }",
+        'svc_yml.mjs':
+          "export class YmlSession { constructor() { this.tag = 'from-yml'; } }",
+        'services.yaml':
+          'services:\n  - {scheme: shared-prec, type: session, class: ./svc.mjs#YamlSession}\n  - {scheme: yaml-only, type: session, class: ./svc.mjs#YamlSession}\n',
+        'services.yml':
+          'services:\n  - {scheme: shared-prec, type: session, class: ./svc_yml.mjs#YmlSession}\n  - {scheme: yml-only, type: session, class: ./svc_yml.mjs#YmlSession}\n',
+        'services.mjs':
+          "import {InMemorySessionService} from '@google/adk';\nimport {getServiceRegistry} from '@google/adk-devtools';\nclass MjsSession extends InMemorySessionService { tag = 'from-mjs'; }\ngetServiceRegistry().registerSessionService('shared-prec', () => new MjsSession());\ngetServiceRegistry().registerSessionService('mjs-only', () => new MjsSession());",
+      });
+
+      await loadServicesModule(tempDir);
+
+      const registry = getServiceRegistry();
+      for (const [u, tag] of [
+        ['yaml-only://x', 'from-yaml'],
+        ['yml-only://x', 'from-yml'],
+        ['shared-prec://x', 'from-mjs'],
+        ['mjs-only://x', 'from-mjs'],
+      ]) {
+        expect(registry.createSessionService(u)).toMatchObject({tag});
+      }
+    });
+
+    it('ignores empty and services-less YAML files without warnings', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      for (const content of ['', 'otherKey: value\n']) {
+        fs.writeFileSync(path.join(tempDir, 'services.yaml'), content);
+        await loadServicesModule(tempDir);
+      }
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('warns and skips invalid entries, unknown types, and non-array services in services.yaml', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const skipped = path.join(tempDir, 'skipped-imported.txt');
+      writeFiles(tempDir, {
+        'skipped.mjs': `import * as fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(skipped)}, 'x'); export class U {}`,
+        'valid.mjs':
+          "export class Valid { constructor() { this.tag = 'ok'; } }",
+        'services.yaml':
+          'services:\n  - {scheme: a, type: session}\n  - {scheme: u, type: custom, class: ./skipped.mjs#U}\n  - {scheme: valid-after, type: session, class: ./valid.mjs#Valid}\n',
+      });
+
+      await loadServicesModule(tempDir);
+      expect(fs.existsSync(skipped)).toBe(false);
+      expect(
+        getServiceRegistry().createSessionService('valid-after://x'),
+      ).toMatchObject({tag: 'ok'});
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+
+      const nonArrayDir = path.join(tempDir, 'non-array');
+      writeFiles(nonArrayDir, {'services.yaml': 'services: not-an-array\n'});
+      warnSpy.mockClear();
+      await loadServicesModule(nonArrayDir);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const badYaml = (scheme: string, cls: string) =>
+      `services:\n  - {scheme: ${scheme}, type: session, class: ${cls}}`;
+    it.each([
+      ['malformed YAML', 'services: [unclosed\n'],
+      ['invalid scheme', badYaml('my_scheme', './x.mjs#Y')],
+      ['unimportable class', badYaml('bad-spec', './missing.mjs#X')],
+      ['missing module specifier in #', badYaml('bad-spec', '"#OnlyExport"')],
+      ['non-constructable arrow', badYaml('bad-spec', '"./arrow.mjs#Arrow"')],
+    ])('stops before loading services.mjs on %s', async (_label, yaml) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const marker = path.join(tempDir, 'mjs-ran.txt');
+      writeFiles(tempDir, {
+        'arrow.mjs': 'export const Arrow = () => ({});\n',
+        'services.yaml': yaml,
+        'services.mjs': `import * as fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, 'ran');\n`,
+      });
+      await loadServicesModule(tempDir);
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(
+        getServiceRegistry().createSessionService('bad-spec://x'),
+      ).toBeUndefined();
+    });
+
+    it('warns without rejecting when services.ts throws and retries on a subsequent load', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const tsPath = path.join(tempDir, 'services.ts');
+      writeFiles(tempDir, {
+        'package.json': '{"type":"module"}',
+        'services.ts': 'throw new Error("services module failure");\n',
+      });
+      await expect(loadServicesModule(tempDir)).resolves.toBeUndefined();
+      expect(warnSpy.mock.calls[0]?.[0]).toContain('services module failure');
+      fs.writeFileSync(
+        tsPath,
+        "import {InMemorySessionService} from '@google/adk';\nimport {getServiceRegistry} from '@google/adk-devtools';\ngetServiceRegistry().registerSessionService('ts-retry', () => new InMemorySessionService());",
+      );
+      await loadServicesModule(tempDir);
+      expect(
+        getServiceRegistry().createSessionService('ts-retry://x'),
+      ).toBeInstanceOf(InMemorySessionService);
     });
   });
 });

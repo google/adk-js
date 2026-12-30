@@ -28,6 +28,7 @@ export {
   ServiceRegistry,
   getServiceRegistry,
   isServiceRegistry,
+  loadServicesModule,
 } from './cli/service_registry.js';
 export type {
   ArtifactServiceFactory,
