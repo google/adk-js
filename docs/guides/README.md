@@ -146,7 +146,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix`, `prefix`, `headerProvider`, `requireConfirmation`, and `includeOutputSchema`) over stdio, Streamable HTTP, or SSE (with `timeout` applied to `client.connect()` and failed-session cleanup), emitting JSON Schema declarations via `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL`, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix`, `prefix`, `headerProvider`, `requireConfirmation`, and `includeOutputSchema`) over stdio, Streamable HTTP, or SSE (with `timeout` applied to `client.connect()` and failed-session cleanup), retrying transient setup and discovery errors with `retryOnErrors` (`RetryOnErrorsOptions`), emitting JSON Schema declarations via `FeatureName.JSON_SCHEMA_FOR_FUNC_DECL`, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 
