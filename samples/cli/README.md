@@ -31,7 +31,7 @@ Run the self-contained script directly to see state initialization, session-to-e
 npx tsx samples/cli/agent.ts
 ```
 
-Or run the exported `rootAgent` interactively through the ADK CLI after building the workspace:
+Or run the exported `rootAgent` interactively through the ADK CLI after building the workspace (persisting sessions and artifacts under `.adk/` when writable; pass `--session_service_uri memory://` and `--artifact_service_uri memory://` to keep runs in memory):
 
 ```bash
 npm run build
@@ -63,9 +63,15 @@ Attach extra plugins globally across every `Runner` created by `adk web` or `adk
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --extra_plugins @google/adk#LoggingPlugin
 ```
 
-Once a session exists, you can patch its state directly without running the agent via `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, resume a paused resumable invocation via `invocationId`, or ingest its events into the server's memory service via `PATCH /apps/:appName/users/:userId/memory`:
+Once a session exists, you can list detailed app metadata via `GET /list-apps?detailed=true`, upload an artifact via `POST /apps/:appName/users/:userId/sessions/:sessionId/artifacts`, patch its state directly without running the agent via `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, resume a paused resumable invocation via `invocationId`, or ingest its events into the server's memory service via `PATCH /apps/:appName/users/:userId/memory`:
 
 ```bash
+curl 'http://localhost:8000/list-apps?detailed=true'
+
+curl -X POST http://localhost:8000/apps/agent/users/user-1/sessions/<session-id>/artifacts \
+  -H 'Content-Type: application/json' \
+  -d '{"filename":"note.txt","artifact":{"text":"hello world"}}'
+
 curl -X PATCH http://localhost:8000/apps/agent/users/user-1/sessions/<session-id> \
   -H 'Content-Type: application/json' \
   -d '{"stateDelta":{"locale":"fr-FR"}}'

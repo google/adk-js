@@ -19,7 +19,11 @@ import {createRequire} from 'node:module';
 import * as path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-import {type AgentFileHandle, BaseAgentLoader} from './base_agent_loader.js';
+import {
+  type AgentFileHandle,
+  type AppLanguage,
+  BaseAgentLoader,
+} from './base_agent_loader.js';
 import {
   createTempDir,
   isFile,
@@ -449,6 +453,15 @@ export class AgentFile implements AgentFileHandle {
     return this.app!;
   }
 
+  /** Returns the source language inferred from the original agent file extension. */
+  getLanguage(): AppLanguage {
+    const ext = path.extname(this.filePath).toLowerCase();
+    if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+      return 'typescript';
+    }
+    return 'javascript';
+  }
+
   /**
    * Returns the optional reset hook exported by the loaded agent module, or
    * `undefined` when none was exported.
@@ -599,6 +612,26 @@ export class AgentFile implements AgentFileHandle {
 }
 
 /**
+ * Normalizes an agents directory path across platforms, stripping trailing
+ * path separators while preserving filesystem roots.
+ *
+ * @param dirPath Directory path to normalize.
+ * @param pathModule Path helper defaulting to host `node:path`; accepted so
+ *     POSIX and Windows path rules can be tested deterministically on any OS.
+ */
+export function normalizeAgentsDirPath(
+  dirPath: string,
+  pathModule: Pick<typeof path, 'normalize' | 'parse' | 'sep'> = path,
+): string {
+  const normalized = pathModule.normalize(dirPath);
+  const {root} = pathModule.parse(normalized);
+  if (normalized.length > root.length && normalized.endsWith(pathModule.sep)) {
+    return normalized.slice(0, -pathModule.sep.length);
+  }
+  return normalized;
+}
+
+/**
  * Loads all agents/apps from a given directory.
  *
  * The directory structure should be:
@@ -610,6 +643,7 @@ export class AgentFile implements AgentFileHandle {
  * (or a Workflow, which is adapted into one) or app/rootApp as instance of App.
  */
 export class AgentLoader extends BaseAgentLoader {
+  private readonly agentsDirPath: string;
   private agentsAlreadyPreloaded = false;
   private preloadInFlight?: Promise<void>;
   private invalidationGeneration = 0;
@@ -627,11 +661,12 @@ export class AgentLoader extends BaseAgentLoader {
   private watcher?: fs.FSWatcher;
 
   constructor(
-    private readonly agentsDirPath: string = process.cwd(),
+    agentsDirPath: string = process.cwd(),
     private readonly options = DEFAULT_AGENT_FILE_OPTIONS,
     private readonly watchForChanges = false,
   ) {
     super();
+    this.agentsDirPath = normalizeAgentsDirPath(agentsDirPath);
     // Do cleanups on exit
     const exitHandler = async ({
       exit,
@@ -855,12 +890,12 @@ export class AgentLoader extends BaseAgentLoader {
       `Agent '${agentName}' not found in ${this.agentsDirPath}. ` +
         `Available agents: ${available || '(none)'}\n\n` +
         `Expected directory structure:\n` +
-        `  <agents_dir>/\n` +
-        `    ${agentName}/\n` +
+        `  <agents_dir>${path.sep}\n` +
+        `    ${agentName}${path.sep}\n` +
         `      agent.ts (with rootAgent) OR\n` +
         `      app.ts (with app)\n` +
         `  OR\n` +
-        `  <agents_dir>/${agentName}.ts\n\n` +
+        `  <agents_dir>${path.sep}${agentName}.ts\n\n` +
         `Then run: adk web <agents_dir>${hint}`,
     );
   }

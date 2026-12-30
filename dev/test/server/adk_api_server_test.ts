@@ -10,6 +10,7 @@ import {
   allowFileUriPrefixes,
   AlreadyExistsError,
   App,
+  type ArtifactVersion,
   BaseAgent,
   BaseArtifactService,
   BaseCredentialService,
@@ -102,7 +103,9 @@ import {
   AdkApiServer,
   ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
   type ApiCreateSessionRequest,
+  type ApiSaveArtifactRequest,
   AUTH_TOKEN_ENV_VAR,
+  type ListAppsResponse,
   type ServerOptions,
   type UpdateMemoryRequest,
   type UpdateSessionRequest,
@@ -1507,6 +1510,164 @@ describe('AdkWebServer', () => {
         }),
       ).toBeUndefined();
     });
+
+    it('saves and validates artifacts via POST', async () => {
+      const url = '/apps/testApp/users/testUser/sessions/sessionId/artifacts';
+      const post = (body: ApiSaveArtifactRequest | Record<string, unknown>) =>
+        client.post<ArtifactVersion>(url, body);
+      expect(
+        (await post({filename: 'g.txt', artifact: {text: 'hi'}})).data,
+      ).toMatchObject({version: 0, mimeType: 'text/plain'});
+      const binBody = {
+        filename: 's.bin',
+        artifact: {
+          inline_data: {
+            data: 'eHl6',
+            mime_type: 'image/png',
+            display_name: 's.png',
+          },
+          part_metadata: {nested_key: 'v'},
+          video_metadata: {start_offset: '0s'},
+          thought: false,
+        },
+        custom_metadata: {s: 1},
+      };
+      expect((await post(binBody)).data).toMatchObject({
+        version: 0,
+        mimeType: 'image/png',
+        customMetadata: {s: 1},
+      });
+      const loaded = await artifactService.loadArtifact({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'sessionId',
+        filename: 's.bin',
+      });
+      expect(loaded).toEqual({
+        inlineData: {data: 'eHl6', mimeType: 'image/png', displayName: 's.png'},
+        partMetadata: {nested_key: 'v'},
+        videoMetadata: {startOffset: '0s'},
+        thought: false,
+      });
+      const b = 'artifact://apps/testApp/users/testUser';
+      const postRef = (s: string) =>
+        post({filename: 'r.txt', artifact: {fileData: {fileUri: `${b}/${s}`}}});
+      expect(
+        (await postRef('sessions/sessionId/artifacts/g.txt/versions/0')).status,
+      ).toBe(200);
+      expect((await postRef('artifacts/u.txt/versions/0')).status).toBe(200);
+      expect(
+        (
+          await post({
+            filename: 'ref-meta.txt',
+            artifact: {
+              fileData: {
+                fileUri: `${b}/sessions/sessionId/artifacts/g.txt/versions/0`,
+                mimeType: 'text/plain',
+                displayName: 'g.txt',
+              },
+              partMetadata: {nestedKey: 'a', nested_key: 'b'},
+            },
+          })
+        ).status,
+      ).toBe(200);
+
+      const postRaw = (body: unknown) =>
+        sendRawRequest(server.url, {method: 'POST', rawPath: url, body});
+      const bad = (artifact: unknown) => ({filename: 'a.txt', artifact});
+      const badUri = (fileUri: string) => bad({fileData: {fileUri}});
+      for (const body of [
+        'str',
+        {filename: '../e.txt', artifact: {text: 'x'}},
+        {
+          filename: 'c.txt',
+          artifact: {text: 'x'},
+          customMetadata: {},
+          custom_metadata: {},
+        },
+        bad({}),
+        bad({text: 123}),
+        bad({inlineData: {data: 123}}),
+        bad({inlineData: {data: 'eHl6', mimeType: 123}}),
+        bad({inlineData: {data: 'eHl6'}, inline_data: {data: 'eHl6'}}),
+        bad({
+          text: 'ok',
+          fileData: null,
+          file_data: {fileUri: 'gs://private/s.pdf'},
+        }),
+        bad({
+          inlineData: {
+            data: 'eHl6',
+            mimeType: 'text/plain',
+            mime_type: 'image/png',
+          },
+        }),
+        bad({
+          fileData: {
+            fileUri: `${b}/artifacts/u.txt/versions/0`,
+            file_uri: `${b}/artifacts/u.txt/versions/0`,
+          },
+        }),
+        bad({text: 'ok', partMetadata: {a: 1}, part_metadata: {b: 2}}),
+        bad({
+          text: 'ok',
+          videoMetadata: {startOffset: '0s'},
+          video_metadata: {startOffset: '1s'},
+        }),
+        bad({fileData: 'bad'}),
+        bad({fileData: {fileUri: ''}}),
+        bad({
+          fileData: {
+            fileUri: `${b}/sessions/sessionId/artifacts/g.txt/versions/0`,
+            mimeType: 123,
+          },
+        }),
+        bad({
+          fileData: {
+            fileUri: `${b}/sessions/sessionId/artifacts/g.txt/versions/0`,
+            displayName: 123,
+          },
+        }),
+        bad({text: 'ok', partMetadata: 'bad'}),
+        bad({text: 'ok', part_metadata: ['bad']}),
+        bad({text: 'ok', videoMetadata: 'bad'}),
+        bad({text: 'ok', video_metadata: [1]}),
+        bad({functionCall: {name: 't', args: {}}}),
+        bad({text: 'x', thought: true}),
+        badUri('gs://private/s.pdf'),
+        badUri('artifact://malformed'),
+        badUri(
+          'artifact://apps/other/users/testUser/sessions/s/artifacts/x/versions/0',
+        ),
+        badUri(`${b}/sessions/sessionId/artifacts/../../x/versions/0`),
+      ]) {
+        expect((await postRaw(body)).status).toBe(400);
+      }
+      const pRes = await fetch(`${server.url}${url}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{"filename":"p.txt","artifact":{"text":"ok"},"customMetadata":{"__proto__":{"x":1}}}',
+      });
+      expect(pRes.status).toBe(400);
+
+      const chkErr = async (body: unknown, status: number, err: string) =>
+        expect(await postRaw(body)).toMatchObject({
+          status,
+          body: JSON.stringify({error: err}),
+        });
+      vi.spyOn(artifactService, 'saveArtifact').mockRejectedValueOnce(
+        new InputValidationError('bad'),
+      );
+      await chkErr(bad({text: 'x'}), 400, 'bad');
+      vi.spyOn(artifactService, 'saveArtifact').mockRejectedValueOnce(
+        new Error('bucket gs://secret denied'),
+      );
+      await chkErr(bad({text: 'ok'}), 500, 'Failed to save artifact');
+      vi.spyOn(artifactService, 'getArtifactVersion').mockResolvedValueOnce(
+        undefined,
+      );
+      await chkErr(bad({text: 'ok'}), 500, 'Artifact metadata unavailable');
+    });
   });
 
   describe('run', () => {
@@ -2599,6 +2760,45 @@ describe('AdkWebServer', () => {
       } finally {
         agentLoader.listAgents = originalListAgents;
       }
+    });
+
+    it('returns detailed app metadata when detailed=true, list when detailed=false, and 400 on invalid detailed query', async () => {
+      expect(agentLoader.listAgentsDetailed).toBeUndefined();
+      const det = await client.get<ListAppsResponse>(
+        '/list-apps?detailed=true',
+      );
+      expect(det.data?.apps).toEqual([
+        {
+          name: 'testApp',
+          rootAgentName: 'testAgent',
+          description: 'test agent',
+          language: 'typescript',
+          isComputerUse: false,
+        },
+      ]);
+      const flat = await client.get<string[]>('/list-apps?detailed=false');
+      expect(flat.data).toEqual(['testApp']);
+      const getStatus = async (q: string) =>
+        (await fetch(`${server.url}/list-apps?${q}`)).status;
+      expect(await getStatus('detailed=invalid')).toBe(400);
+      expect(await getStatus('detailed=true&detailed=false')).toBe(400);
+
+      const customApps: ListAppsResponse['apps'] = [
+        {
+          name: 'customApp',
+          rootAgentName: 'customAgent',
+          description: 'custom description',
+          language: 'javascript',
+          isComputerUse: true,
+        },
+      ];
+      const customListDetailed = vi.fn(async () => customApps);
+      agentLoader.listAgentsDetailed = customListDetailed;
+      const direct = await client.get<ListAppsResponse>(
+        '/list-apps?detailed=true',
+      );
+      expect(customListDetailed).toHaveBeenCalledTimes(1);
+      expect(direct.data?.apps).toEqual(customApps);
     });
   });
 
@@ -6019,6 +6219,125 @@ describe('AdkWebServer', () => {
       }
     });
 
+    it('closes owned closable sessionService once, awaits concurrent stop(), leaves caller-owned open, and closes listener first', async () => {
+      class ClosableSessionService extends InMemorySessionService {
+        readonly close = vi.fn(async () => {});
+      }
+
+      const callerOwned = new ClosableSessionService();
+      const callerServer = new AdkApiServer({
+        agentLoader,
+        sessionService: callerOwned,
+      });
+      await callerServer.start();
+      await callerServer.stop();
+      expect(callerOwned.close).not.toHaveBeenCalled();
+
+      let resolveRunnerClose: () => void = () => {};
+      const runnerCloseGate = new Promise<void>((resolve) => {
+        resolveRunnerClose = resolve;
+      });
+      let resolveClose: () => void = () => {};
+      const closeGate = new Promise<void>((resolve) => {
+        resolveClose = resolve;
+      });
+      const owned = new ClosableSessionService();
+      owned.close.mockImplementationOnce(async () => {
+        await closeGate;
+      });
+      const ownedServer = new AdkApiServer({
+        agentLoader,
+        sessionService: owned,
+        ownsSessionService: true,
+      });
+      await ownedServer.start();
+      await owned.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'concurrentStopSession',
+      });
+      await new HttpClient(ownedServer.url).post<Event[]>('/run', {
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'concurrentStopSession',
+        newMessage: {
+          parts: [{text: 'Hello'}],
+          role: 'user',
+        },
+      });
+
+      const originalRunnerClose = Runner.prototype.close;
+      const runnerCloseSpy = vi
+        .spyOn(Runner.prototype, 'close')
+        .mockImplementationOnce(async function (this: Runner) {
+          await runnerCloseGate;
+          return originalRunnerClose.call(this);
+        });
+      try {
+        const firstStop = ownedServer.stop();
+        const secondStop = ownedServer.stop();
+        let secondSettled = false;
+        void (async () => {
+          await secondStop;
+          secondSettled = true;
+        })();
+        while (runnerCloseSpy.mock.calls.length === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+        expect(owned.close).not.toHaveBeenCalled();
+        expect(secondSettled).toBe(false);
+
+        resolveRunnerClose();
+        while (owned.close.mock.calls.length === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        expect(secondSettled).toBe(false);
+        resolveClose();
+        await Promise.all([firstStop, secondStop]);
+        expect(secondSettled).toBe(true);
+        await ownedServer.stop();
+        expect(owned.close).toHaveBeenCalledTimes(1);
+      } finally {
+        resolveRunnerClose();
+        resolveClose();
+        runnerCloseSpy.mockRestore();
+        await ownedServer.stop();
+      }
+
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-stop-order-'),
+      );
+      const disposeSpy = vi
+        .spyOn(AgentLoader.prototype, 'disposeAll')
+        .mockRejectedValueOnce(new Error('dispose failed'));
+      const ordered = new ClosableSessionService();
+      const orderedServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        sessionService: ordered,
+        ownsSessionService: true,
+      });
+      try {
+        await orderedServer.start();
+        const serverUrl = orderedServer.url;
+        expect((await fetch(`${serverUrl}/list-apps`)).status).toBe(200);
+        let listenerClosedBeforeSessionClose = false;
+        ordered.close.mockImplementationOnce(async () => {
+          try {
+            await fetch(`${serverUrl}/list-apps`);
+          } catch {
+            listenerClosedBeforeSessionClose = true;
+          }
+        });
+        await expect(orderedServer.stop()).rejects.toThrow('dispose failed');
+        expect(ordered.close).toHaveBeenCalledTimes(1);
+        expect(listenerClosedBeforeSessionClose).toBe(true);
+      } finally {
+        disposeSpy.mockRestore();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
+
     describe('replaced Runner cleanup', () => {
       class RecordingToolset extends BaseToolset {
         constructor(private readonly onClose: () => void) {
@@ -8480,6 +8799,39 @@ describe('AdkWebServer', () => {
         }),
       });
       expect(throwRun.status).toBe(400);
+
+      const postArt = (artifact: unknown) =>
+        sendRawRequest(policyServer.url, {
+          method: 'POST',
+          rawPath: '/apps/testApp/users/u1/sessions/ctx-sess/artifacts',
+          body: {filename: 'a.pdf', artifact},
+        });
+      expect(
+        (await postArt({fileData: {fileUri: 'gs://allowed-bucket/a.pdf'}}))
+          .status,
+      ).toBe(200);
+      expect(
+        (await postArt({fileData: {fileUri: 'gs://other/a.pdf'}})).status,
+      ).toBe(400);
+      expect(
+        (
+          await postArt({
+            fileData: {
+              fileUri: 'gs://allowed-bucket/a.pdf',
+              displayName: 123,
+            },
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await postArt({
+            text: 'ok',
+            fileData: null,
+            file_data: {fileUri: 'gs://other/a.pdf'},
+          })
+        ).status,
+      ).toBe(400);
 
       expect(seenContexts.slice(0, 2)).toEqual([
         {
