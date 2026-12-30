@@ -1133,9 +1133,17 @@ export class Runner implements AsyncDisposable {
       );
     }
 
-    const userMessage =
+    let userMessage =
       params.newMessage ??
       findUserMessageForInvocation(activeEvents, params.invocationId);
+    if (!userMessage && !isBaseAgent(this.agent)) {
+      // Each workflow turn has its own invocation, so a turn that answered an
+      // interrupt has only the function response as its user message.
+      userMessage = activeEvents.find(
+        (event) =>
+          event.invocationId === params.invocationId && isUserTurn(event),
+      )?.content;
+    }
     if (!userMessage) {
       throw new Error(
         `No user message available for resuming invocation: ${params.invocationId}`,
@@ -2407,13 +2415,22 @@ function isPlainTextResumeReply(
   return !isEqual(lastNonFrUserContent, message);
 }
 
+/** Whether `event` is a message from the user, not only a state update. */
+function isUserTurn(event: Event): boolean {
+  return event.author === 'user' && !isContentlessUserEvent(event);
+}
+
 /**
- * Throws if a later invocation ran workflow nodes in the session. Resuming an
- * older run would mix the stored node results of two runs.
+ * Throws if a later invocation started in the session, even if it stopped
+ * before any node stored an event. Resuming an older run would mix the stored
+ * node results of two runs.
  */
 function assertLatestWorkflowRun(events: Event[], invocationId: string): void {
   const latest = filterRewoundEvents(events)
-    .filter((event) => event.nodeInfo?.path && event.invocationId)
+    .filter(
+      (event) =>
+        event.invocationId && (event.nodeInfo?.path || isUserTurn(event)),
+    )
     .at(-1)?.invocationId;
   if (latest !== undefined && latest !== invocationId) {
     throw new Error(
