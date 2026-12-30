@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.8.0](https://github.com/google/adk-js/compare/integrations-v2.7.0...integrations-v2.8.0) (2026-12-30)
+
+
+### Features
+
+* add TransferToAgentTool and fix VertexAiSearchTool debug logging ([#1706](https://github.com/google/adk-js/issues/1706)) ([7458edb](https://github.com/google/adk-js/commit/7458edb7e61a273856c1d672793cdddcb5cb5eee))
+* **bigquery:** add jobLabels support to BigQueryToolConfig ([#1700](https://github.com/google/adk-js/issues/1700)) ([03c28a6](https://github.com/google/adk-js/commit/03c28a6a7219d8a69a37066d8378ff02e82a3e37))
+* **integrations:** add Spanner vector store similarity search ([#1703](https://github.com/google/adk-js/issues/1703)) ([7b00320](https://github.com/google/adk-js/commit/7b003209455d511c2a0fb86d670ddb9a13e9c9a7))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.7.0 to ^2.8.0
+
 ## [2.7.0](https://github.com/google/adk-js/compare/integrations-v2.6.0...integrations-v2.7.0) (2026-12-18)
 
 
