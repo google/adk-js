@@ -141,5 +141,13 @@ export function genaiSchemaToJsonSchema(
     );
   }
 
+  if (typeName === 'boolean' && Array.isArray(out['enum'])) {
+    out['enum'] = out['enum'].map((member: unknown) => {
+      if (member === 'true') return true;
+      if (member === 'false') return false;
+      return member;
+    });
+  }
+
   return out;
 }

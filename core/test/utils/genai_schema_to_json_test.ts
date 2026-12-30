@@ -106,3 +106,16 @@ describe('genaiSchemaToJsonSchema', () => {
     expect(genaiSchemaToJsonSchema(inheritedType)).toEqual({});
   });
 });
+
+it('converts boolean enum literals without coercing string choices', () => {
+  const schema: Schema = JSON.parse(
+    '{"type":"OBJECT","properties":{"enabled":{"type":"BOOLEAN","enum":["false","true"]},"label":{"type":"STRING","enum":["false"]}}}',
+  );
+  expect(genaiSchemaToJsonSchema(schema)).toEqual({
+    type: 'object',
+    properties: {
+      enabled: {type: 'boolean', enum: [false, true]},
+      label: {type: 'string', enum: ['false']},
+    },
+  });
+});
