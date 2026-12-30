@@ -8,6 +8,7 @@ import {
   type BaseTool,
   isAgentTool,
   isFunctionTool,
+  isTransferToAgentTool,
   ListSkillsTool,
   LoadSkillResourceTool,
   LoadSkillTool,
@@ -16,6 +17,7 @@ import {
   RunSkillInlineScriptTool,
   RunSkillScriptTool,
   SearchSkillsTool,
+  TRANSFER_TO_AGENT_TOOL_NAME,
   WebMCPTool,
 } from '@google/adk';
 import {isRecord, read} from './content_parser.js';
@@ -28,8 +30,6 @@ import {
 } from './sanitize.js';
 import {camelToSnake} from './snake_case.js';
 import {type JsonObject, type JsonValue} from './types.js';
-
-const TRANSFER_TO_AGENT_TOOL_NAME = 'transfer_to_agent';
 
 function isRemoteAgent(agent: unknown): boolean {
   return agent instanceof RemoteA2AAgent;
@@ -108,9 +108,10 @@ export function getToolOrigin({
   if (tool instanceof McpTool || tool instanceof WebMCPTool) {
     return 'MCP';
   }
-  // ADK TS has no TransferToAgentTool class: transfers are a FunctionTool
-  // named transfer_to_agent, the name of Python's TransferToAgentTool.
-  if (isFunctionTool(tool) && tool.name === TRANSFER_TO_AGENT_TOOL_NAME) {
+  if (
+    isTransferToAgentTool(tool) ||
+    (isFunctionTool(tool) && tool.name === TRANSFER_TO_AGENT_TOOL_NAME)
+  ) {
     const agentName = toolArgs?.['agent_name'];
     if (
       toolContext !== undefined &&
