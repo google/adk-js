@@ -5,8 +5,10 @@
  */
 import {AgentTool, LlmAgent} from '@google/adk';
 
+const model = 'gemini-flash-latest';
+
 const summaryAgent = new LlmAgent({
-  model: 'gemini-2.0-flash',
+  model,
   name: 'summary_agent',
   instruction:
     'You are an expert summarizer. Please read the following text and provide a concise summary.',
@@ -15,8 +17,7 @@ const summaryAgent = new LlmAgent({
 
 export const rootAgent = new LlmAgent({
   name: 'root_agent',
-  model: 'gemini-2.5-flash',
-  instruction:
-    "You are a helpful assistant. When the user provides a text, use the 'summarize' tool to generate a summary. Always forward the user's message exactly as received to the 'summarize' tool, without modifying or summarizing it yourself. Present the response from the tool to the user.",
+  model,
+  instruction: `You are a helpful assistant. When the user provides text, use the '${summaryAgent.name}' tool to generate a summary. Always forward the user's message exactly as received to the tool, without modifying or summarizing it yourself. Present the response from the tool to the user.`,
   tools: [new AgentTool({agent: summaryAgent, skipSummarization: true})],
 });
