@@ -316,6 +316,7 @@ export class AgentTool extends BaseTool {
     }
 
     let lastContent: Content | undefined;
+    let lastErrorMessage: string | undefined;
     let lastGroundingMetadata: GroundingMetadata | undefined;
     try {
       // Strip ADK-internal, _adk*, and temp: keys so internal and framework
@@ -362,6 +363,9 @@ export class AgentTool extends BaseTool {
           }
         }
 
+        if (event.errorMessage) {
+          lastErrorMessage = event.errorMessage;
+        }
         if (event.content?.parts?.length) {
           lastContent = event.content;
           lastGroundingMetadata = event.groundingMetadata;
@@ -372,7 +376,7 @@ export class AgentTool extends BaseTool {
     }
 
     if (!lastContent?.parts?.length) {
-      return '';
+      return lastErrorMessage ?? '';
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
@@ -395,6 +399,15 @@ export class AgentTool extends BaseTool {
       })
       .filter((text) => text)
       .join('\n');
+
+    if (!mergedText && lastErrorMessage) {
+      propagateGroundingMetadataIfPresent(
+        toolContext.state,
+        this.propagateGroundingMetadata,
+        lastGroundingMetadata,
+      );
+      return lastErrorMessage;
+    }
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
       const toolResult = validateAndStripAgentOutput(this.agent, mergedText);
