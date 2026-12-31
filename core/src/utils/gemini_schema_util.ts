@@ -969,6 +969,83 @@ function takeUnionBranches(
   return branches;
 }
 
+/**
+ * Folds the `allOf` branches of `schema` into the schema itself and removes
+ * the key.
+ *
+ * The Gemini `Schema` has no `allOf`. Dropping the key would leave a schema
+ * that takes its fields from other schemas with no fields, and often no type,
+ * at all, so the branches are merged instead: `properties` are combined,
+ * `required` lists are joined, and for every other key the first branch that
+ * defines it wins. Keys on the schema itself take precedence over its
+ * branches. A branch that carries its own `allOf` is merged first.
+ */
+function mergeAllOfBranches(schema: Record<string, unknown>): void {
+  let branches: unknown[] | undefined;
+  for (const [key, value] of Object.entries(schema)) {
+    if (toGeminiSchemaField(key) !== 'allOf') {
+      continue;
+    }
+    delete schema[key];
+    if (Array.isArray(value)) {
+      branches = [...(branches ?? []), ...value];
+    }
+  }
+  if (!branches) {
+    return;
+  }
+
+  const merged = new Map<string, unknown>();
+  let properties: Record<string, unknown> | undefined;
+  let required: unknown[] | undefined;
+  const fold = (part: Record<string, unknown>, overrides: boolean) => {
+    for (const [key, value] of Object.entries(part)) {
+      if (key === 'properties' && isPlainObject(value)) {
+        properties = {...properties, ...value};
+      } else if (key === 'required' && Array.isArray(value)) {
+        required = [...new Set([...(required ?? []), ...value])];
+      } else if (overrides || !merged.has(key)) {
+        merged.set(key, value);
+      }
+    }
+  };
+  for (const branch of branches) {
+    if (isPlainObject(branch)) {
+      const part = {...branch};
+      mergeAllOfBranches(part);
+      fold(part, false);
+    }
+  }
+  fold(schema, true);
+
+  for (const key of Object.keys(schema)) {
+    delete schema[key];
+  }
+  for (const [key, value] of merged) {
+    setOwnSchemaKey(schema, key, value);
+  }
+  if (properties) {
+    setOwnSchemaKey(schema, 'properties', properties);
+  }
+  if (required) {
+    setOwnSchemaKey(schema, 'required', required);
+  }
+}
+
+/** Sets an own property without invoking an inherited setter (`__proto__`). */
+function setOwnSchemaKey(
+  schema: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(schema, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function convertOpenApiSchemaNode(openApiSchema?: unknown): Schema | undefined {
   if (openApiSchema === undefined || openApiSchema === null) {
     return undefined;
@@ -978,6 +1055,7 @@ function convertOpenApiSchemaNode(openApiSchema?: unknown): Schema | undefined {
   }
 
   const source: Record<string, unknown> = {...openApiSchema};
+  mergeAllOfBranches(source);
   let unionNullable = false;
   let anyOf: Schema[] | undefined;
   const branches = takeUnionBranches(source);
