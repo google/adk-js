@@ -49,6 +49,27 @@ vi.mock('node:dns/promises', () => ({
   lookup: lookupMock,
 }));
 
+// `RestApiTool` pins the validated IP on `node:http(s)` instead of calling
+// `globalThis.fetch` on Node, so tests that stub the global fetch route the
+// pinned transport back through it (dropping the pinning metadata).
+vi.mock('../../../src/utils/fetch_utils.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../../src/utils/fetch_utils.js')>();
+  return {
+    ...actual,
+    fetchWithPinnedAddresses: async (
+      input: string | URL,
+      init?: import('../../../src/utils/fetch_utils.js').PinnedFetchInit,
+    ): Promise<Response> => {
+      const {addresses: _addresses, ...fetchInit} = init ?? {};
+      return globalThis.fetch(input, {
+        ...fetchInit,
+        redirect: 'error',
+      } as Parameters<typeof globalThis.fetch>[1]);
+    },
+  };
+});
+
 beforeEach(() => {
   lookupMock.mockReset();
   lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);

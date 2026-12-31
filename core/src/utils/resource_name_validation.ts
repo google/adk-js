@@ -935,6 +935,25 @@ export function buildGcsArtifactKey(params: BuildGcsArtifactKeyParams): string {
 }
 
 /**
+ * A validated outbound URL together with the IP addresses its hostname
+ * resolved to during validation.
+ *
+ * `addresses` holds every address `node:dns/promises` returned for the host
+ * (or the literal itself when the host is an IP literal); all of them were
+ * checked to be globally routable. It is empty only when validation ran in a
+ * non-Node browser runtime with `allowUnresolvedInBrowser`, where no DNS
+ * lookup was possible. Pass it to `fetchWithPinnedAddresses` so the transport
+ * connects to the address that was validated instead of re-resolving the
+ * hostname at connect time (DNS-rebinding TOCTOU).
+ */
+export interface ResolvedSafeOutboundUrl {
+  /** The validated URL. */
+  url: URL;
+  /** Validated IP addresses for the URL host, or `[]` when unresolved. */
+  addresses: string[];
+}
+
+/**
  * Validates that an outbound URL uses an allowed HTTP(S) scheme, has no
  * embedded credentials or backslash in its authority, satisfies any
  * `allowedHosts` restriction, does not target blocked internal or metadata
@@ -949,18 +968,18 @@ export function buildGcsArtifactKey(params: BuildGcsArtifactKeyParams): string {
  * hostnames (`localhost`, cloud metadata, `*.local`, `*.internal`), and IP
  * literals. Because `fetch()` resolves DNS again at connect time, callers
  * remain exposed to DNS-rebinding TOCTOU unless they pin the resolved IP on
- * the transport. Callers must also pass `redirect: 'error'` or
- * `redirect: 'manual'` and re-validate each redirect target so a validated
- * host cannot redirect to a private or metadata address.
+ * the transport (see {@link ResolvedSafeOutboundUrl}). Callers must also pass
+ * `redirect: 'error'` or `redirect: 'manual'` and re-validate each redirect
+ * target so a validated host cannot redirect to a private or metadata address.
  *
  * @throws {InputValidationError} If the URL is malformed, carries embedded
  *     credentials, uses a disallowed scheme or host, or resolves to a
  *     non-global IP address.
  */
-export async function assertSafeOutboundUrl(
+export async function resolveSafeOutboundUrl(
   urlStr: unknown,
   options?: AssertSafeOutboundUrlOptions,
-): Promise<URL> {
+): Promise<ResolvedSafeOutboundUrl> {
   if (typeof urlStr !== 'string' || urlStr.trim().length === 0) {
     throw new InputValidationError('Outbound URL must be a non-empty string.');
   }
@@ -1038,7 +1057,7 @@ export async function assertSafeOutboundUrl(
       typeof process.versions?.node !== 'string') &&
     !isIpAddress(host)
   ) {
-    return url;
+    return {url, addresses: []};
   }
 
   let addresses: string[];
@@ -1057,5 +1076,25 @@ export async function assertSafeOutboundUrl(
     );
   }
 
-  return url;
+  return {url, addresses};
+}
+
+/**
+ * Validates an outbound URL exactly like {@link resolveSafeOutboundUrl} and
+ * returns the validated `URL`.
+ *
+ * Prefer {@link resolveSafeOutboundUrl} for new callers that send the URL over
+ * the network: it additionally returns the IP addresses the hostname resolved
+ * to, which the transport must pin to close the DNS-rebinding TOCTOU window
+ * between validation and connect time.
+ *
+ * @throws {InputValidationError} If the URL is malformed, carries embedded
+ *     credentials, uses a disallowed scheme or host, or resolves to a
+ *     non-global IP address.
+ */
+export async function assertSafeOutboundUrl(
+  urlStr: unknown,
+  options?: AssertSafeOutboundUrlOptions,
+): Promise<URL> {
+  return (await resolveSafeOutboundUrl(urlStr, options)).url;
 }

@@ -11,6 +11,10 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {isInputValidationError} from '../../errors/input_validation_error.js';
 import {experimental} from '../../utils/experimental.js';
+import {
+  fetchWithPinnedAddresses,
+  type PinnedBodyInit,
+} from '../../utils/fetch_utils.js';
 import {openApiSchemaToGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {
   mergeDefaultHeaders,
@@ -18,7 +22,7 @@ import {
   sanitizeHeaderValue,
   setHeaderCaseInsensitive,
 } from '../../utils/http_header_utils.js';
-import {assertSafeOutboundUrl} from '../../utils/resource_name_validation.js';
+import {resolveSafeOutboundUrl} from '../../utils/resource_name_validation.js';
 import {version} from '../../version.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
 import {applyCredential} from './auth/auth_helpers.js';
@@ -101,8 +105,9 @@ function serializeCookieHeader(cookies: Record<string, string>): string {
  * By default (`allowPrivateNetworkAccess: false`), outbound requests validate
  * the target URL before preparing auth credentials or calling
  * `headerProvider` to block private, loopback, link-local, cloud metadata,
- * and internal hosts. All requests pass `redirect: 'error'` to `fetch` so
- * HTTP redirects fail instead of being followed.
+ * and internal hosts, then connect to the IP address that was validated
+ * instead of resolving the hostname again (DNS-rebinding protection). All
+ * requests fail on HTTP redirects instead of following them.
  */
 @experimental
 export class RestApiTool extends BaseTool {
@@ -223,12 +228,14 @@ export class RestApiTool extends BaseTool {
     } = prepareRequestParams(this.endpoint, parameters, apiArgs, this.name);
 
     let validatedInitialUrl = initialUrl;
+    let pinnedAddresses: readonly string[] = [];
     if (!this.allowPrivateNetworkAccess) {
       try {
-        const parsedUrl = await assertSafeOutboundUrl(initialUrl, {
+        const resolved = await resolveSafeOutboundUrl(initialUrl, {
           allowUnresolvedInBrowser: true,
         });
-        validatedInitialUrl = parsedUrl.href;
+        validatedInitialUrl = resolved.url.href;
+        pinnedAddresses = resolved.addresses;
       } catch (error: unknown) {
         if (isInputValidationError(error)) {
           return {
@@ -301,16 +308,20 @@ export class RestApiTool extends BaseTool {
       }
     }
 
-    // Transport and redirect failures from `fetch` (refused connection, TLS,
-    // network, connect-time DNS errors when pre-flight lookup is skipped, and
-    // HTTP redirects under `redirect: 'error'`) propagate to the caller rather
-    // than returning `{error: ...}`.
-    const response = await globalThis.fetch(url, {
+    // Transport and redirect failures (refused connection, TLS, network,
+    // connect-time DNS errors when pre-flight lookup is skipped, and HTTP
+    // redirects) propagate to the caller rather than returning `{error: ...}`.
+    // The transport connects to the IP address that was validated instead of
+    // resolving the hostname again, closing the DNS-rebinding TOCTOU window.
+    // Without pinned addresses (private access allowed, or an unresolvable
+    // browser host) the request falls back to `globalThis.fetch`. Redirects
+    // are never followed.
+    const response = await fetchWithPinnedAddresses(url, {
       method,
       headers,
-      // eslint-disable-next-line no-undef
-      body: body as BodyInit,
+      body: body as PinnedBodyInit,
       redirect: 'error',
+      addresses: this.allowPrivateNetworkAccess ? [] : pinnedAddresses,
     });
 
     // `raise_for_status()` -> the HTTPError branch (`rest_api_tool.py:471`).
