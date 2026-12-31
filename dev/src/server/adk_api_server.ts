@@ -44,6 +44,7 @@ import {
   InMemorySessionService,
   InputValidationError,
   isApp,
+  isArtifactRef,
   isUserAuthorizedForTarget,
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
@@ -57,6 +58,7 @@ import {
   markRestored,
   normalizeEvalCase,
   NotFoundError,
+  parseArtifactUri,
   publicEvent,
   publicSession,
   RunConfig,
@@ -102,11 +104,12 @@ export type {AddSessionToEvalSetRequest, RunEvalRequest, RunEvalResult};
 
 import {AgentChangeEventHandler} from '../utils/agent_change_handler.js';
 import {AgentFileOptions, AgentLoader} from '../utils/agent_loader.js';
-import type {BaseAgentLoader} from '../utils/base_agent_loader.js';
+import {type AppInfo, BaseAgentLoader} from '../utils/base_agent_loader.js';
 import {getErrorMessage} from '../utils/error_utils.js';
 import {formatHeaderForLog} from '../utils/log_utils.js';
 import {AdkLogger} from '../utils/logger.js';
 import {loadExtraPlugins} from '../utils/plugin_loader.js';
+import {closeClosableService} from '../utils/service_factory.js';
 import {SharedValue} from '../utils/shared_value.js';
 import {
   ApiServerSpanExporter,
@@ -141,9 +144,12 @@ import {
   validateUrlPrefix,
 } from './path_validation_utils.js';
 import {
+  assertNoConflictingCamelCaseKeys,
+  assertNoDisallowedObjectKeys,
   camelCaseEntries,
   camelCaseKeysDeep,
   isPlainRecord,
+  parseBooleanQueryParam,
 } from './record_utils.js';
 import {
   createServiceOnlyMiddleware,
@@ -263,6 +269,18 @@ export interface UpdateSessionRequest {
   stateDelta: Record<string, unknown>;
 }
 
+/** HTTP body for `POST /apps/:appName/users/:userId/sessions/:sessionId/artifacts`. */
+export interface ApiSaveArtifactRequest {
+  filename: string;
+  artifact: Part;
+  customMetadata?: Record<string, unknown>;
+}
+
+/** Response payload for `GET /list-apps?detailed=true`. */
+export interface ListAppsResponse {
+  apps: AppInfo[];
+}
+
 /**
  * Configuration options for {@link AdkApiServer}.
  */
@@ -271,6 +289,12 @@ export interface ServerOptions {
   host?: string;
   port?: number;
   sessionService?: BaseSessionService;
+  /**
+   * Whether `stop()` closes `sessionService` when it exposes a `close()`
+   * method. Defaults to `true` when `sessionService` is omitted and `false`
+   * when a caller supplies one.
+   */
+  ownsSessionService?: boolean;
   memoryService?: BaseMemoryService;
   artifactService?: BaseArtifactService;
   credentialService?: BaseCredentialService;
@@ -457,6 +481,7 @@ export class AdkApiServer {
   private readonly activeRunCounts = new Map<Runner, number>();
   private readonly closingRetiredRunners = new Set<Promise<void>>();
   private readonly sessionService: BaseSessionService;
+  private readonly ownsSessionService: boolean;
   private readonly memoryService: BaseMemoryService;
   private readonly artifactService: BaseArtifactService;
   private readonly credentialService: BaseCredentialService;
@@ -479,6 +504,8 @@ export class AdkApiServer {
     tracerProvider: TracerProvider,
   ) => void;
   private server?: http.Server;
+  private stopPromise?: Promise<void>;
+  private sessionServiceClosePromise?: Promise<void>;
   private readonly traceDict: Record<string, Record<string, unknown>> =
     Object.create(null);
   private readonly sessionTraceDict: Record<string, string[]> =
@@ -511,6 +538,8 @@ export class AdkApiServer {
     this.agentsDir = options.agentsDir;
     this.sessionService =
       options.sessionService ?? new InMemorySessionService();
+    this.ownsSessionService =
+      options.ownsSessionService ?? options.sessionService === undefined;
     this.memoryService = options.memoryService ?? new InMemoryMemoryService();
     this.artifactService =
       options.artifactService ?? new InMemoryArtifactService();
@@ -1242,10 +1271,25 @@ export class AdkApiServer {
 
     app.get('/list-apps', async (req: Request, res: Response) => {
       try {
-        const apps = await this.agentLoader.listAgents();
-        res.json(apps);
+        if (parseBooleanQueryParam(req.query['detailed'], 'detailed')) {
+          // Support loaders built against an older copy of this package (or
+          // duck-typed loaders) that pass the brand check but omit listAgentsDetailed.
+          const apps =
+            typeof this.agentLoader.listAgentsDetailed === 'function'
+              ? await this.agentLoader.listAgentsDetailed()
+              : await BaseAgentLoader.prototype.listAgentsDetailed.call(
+                  this.agentLoader,
+                );
+          res.json({apps} satisfies ListAppsResponse);
+          return;
+        }
+        res.json(await this.agentLoader.listAgents());
       } catch (e: unknown) {
-        const error = `Failed to list apps: ${e}`;
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        const error = `Failed to list apps: ${getErrorMessage(e)}`;
 
         res.status(500).json({error});
         this.logger.error(error);
@@ -1742,6 +1786,41 @@ export class AdkApiServer {
     );
 
     // ----------------------- Artifact related endpoints ----------------------
+    app.post(
+      '/apps/:appName/users/:userId/sessions/:sessionId/artifacts',
+      async (req: Request, res: Response) => {
+        try {
+          const {appName, userId, sessionId} = req.params;
+          const parsed = parseSaveArtifactRequest(req.body);
+          const coords = {
+            appName,
+            userId,
+            sessionId,
+            filename: parsed.filename,
+          };
+          await this.authorizeArtifactFileData(parsed.artifact, coords);
+          const version = await this.artifactService.saveArtifact({
+            ...coords,
+            ...parsed,
+          });
+          const ver = await this.artifactService.getArtifactVersion({
+            ...coords,
+            version,
+          });
+          res
+            .status(ver ? 200 : 500)
+            .json(ver ?? {error: 'Artifact metadata unavailable'});
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          this.logger.error(`Failed to save artifact: ${getErrorMessage(e)}`);
+          res.status(500).json({error: 'Failed to save artifact'});
+        }
+      },
+    );
+
     app.get(
       '/apps/:appName/users/:userId/sessions/:sessionId/artifacts/:artifactName',
       async (req: Request, res: Response) => {
@@ -3691,7 +3770,20 @@ export class AdkApiServer {
     }
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    const promise = this.stopImpl().finally(() => {
+      if (this.stopPromise === promise) {
+        this.stopPromise = undefined;
+      }
+    });
+    this.stopPromise = promise;
+    return promise;
+  }
+
+  private async stopImpl(): Promise<void> {
     this.agentChangeWatcher?.close();
     this.agentChangeWatcher = undefined;
     if (this.runnerLocks.size > 0) {
@@ -3705,20 +3797,50 @@ export class AdkApiServer {
       delete this.runnerCache[key];
     }
     this.retiredRunners.clear();
-    await Promise.all([closeRunners(runners), ...this.closingRetiredRunners]);
-    if (this.ownsAgentLoader) {
-      await this.agentLoader.disposeAll();
-    }
 
+    let primaryError: unknown;
+    let hasPrimaryError = false;
+    try {
+      await Promise.all([closeRunners(runners), ...this.closingRetiredRunners]);
+    } catch (error: unknown) {
+      primaryError = error;
+      hasPrimaryError = true;
+    }
+    try {
+      if (this.ownsAgentLoader) {
+        await this.agentLoader.disposeAll();
+      }
+    } catch (error: unknown) {
+      if (!hasPrimaryError) {
+        primaryError = error;
+        hasPrimaryError = true;
+      }
+    } finally {
+      try {
+        await this.closeHttpServer();
+      } catch (error: unknown) {
+        if (!hasPrimaryError) {
+          primaryError = error;
+          hasPrimaryError = true;
+        }
+      } finally {
+        await this.closeSessionService();
+      }
+    }
+    if (hasPrimaryError) {
+      throw primaryError;
+    }
+  }
+
+  private closeHttpServer(): Promise<void> {
     const server = this.server;
     // A failed `start()` (EADDRINUSE) and an already-closed server both leave
     // `this.server` assigned, and `close()` on either rejects with
     // ERR_SERVER_NOT_RUNNING. Neither has a listener left, so both are stopped.
     if (!server?.listening) {
-      return;
+      return Promise.resolve();
     }
-
-    return new Promise((resolve, reject) => {
+    return new Promise<void>((resolve, reject) => {
       server.close((err) => {
         if (err) {
           reject(err);
@@ -3732,6 +3854,43 @@ export class AdkApiServer {
         resolve();
       });
     });
+  }
+
+  private closeSessionService(): Promise<void> {
+    if (!this.ownsSessionService) {
+      return Promise.resolve();
+    }
+    this.sessionServiceClosePromise ??= closeClosableService(
+      this.sessionService,
+      this.logger,
+    );
+    return this.sessionServiceClosePromise;
+  }
+
+  private async authorizeArtifactFileData(
+    artifact: Part,
+    scope: {appName: string; userId: string; sessionId: string},
+  ): Promise<void> {
+    if (artifact.fileData == null) return;
+    if (!isArtifactRef(artifact)) {
+      return assertAllowedContentFileUris(
+        {parts: [artifact]},
+        this.fileUriPolicy,
+        {source: 'http', ...scope},
+      );
+    }
+    const p = parseArtifactUri(artifact.fileData.fileUri);
+    const sameSess =
+      p?.sessionId === undefined || p.sessionId === scope.sessionId;
+    if (
+      !p ||
+      p.appName !== scope.appName ||
+      p.userId !== scope.userId ||
+      !sameSess
+    ) {
+      throw new InputValidationError('Invalid artifact reference scope.');
+    }
+    validateArtifactNameSegment(p.filename, 'artifact.fileData.fileUri');
   }
 
   /**
@@ -4275,6 +4434,71 @@ function parseUpdateSessionRequest(
   }
   assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta', options);
   return {stateDelta: rawStateDelta};
+}
+
+const PRESERVE_PART_KEYS = new Set(['partMetadata']);
+
+function badBody(msg: string): never {
+  throw new InputValidationError(msg);
+}
+
+function parseSaveArtifactRequest(rawBody: unknown): ApiSaveArtifactRequest {
+  if (!isPlainRecord(rawBody)) badBody('Expected a JSON object.');
+  assertNoDisallowedObjectKeys(rawBody, 'request');
+  const {
+    filename,
+    artifact: rawArtifact,
+    customMetadata: cm,
+    custom_metadata: sm,
+  } = rawBody;
+  if (typeof filename !== 'string') badBody('Invalid filename.');
+  validateArtifactNameSegment(filename, 'filename');
+  if (!isPlainRecord(rawArtifact)) badBody('Invalid artifact.');
+  assertNoConflictingCamelCaseKeys(rawArtifact, 'artifact', PRESERVE_PART_KEYS);
+  assertAllowedInboundUserParts(
+    {parts: [rawArtifact]},
+    {allowFunctionResponse: false},
+  );
+  const artifact = camelCaseKeysDeep(rawArtifact, PRESERVE_PART_KEYS) as Part;
+  const inline = artifact.inlineData;
+  if (artifact.text != null && typeof artifact.text !== 'string')
+    badBody('Bad text.');
+  if (
+    inline != null &&
+    (!isPlainRecord(inline) ||
+      typeof inline.data !== 'string' ||
+      (inline.mimeType != null && typeof inline.mimeType !== 'string') ||
+      (inline.displayName != null && typeof inline.displayName !== 'string'))
+  ) {
+    badBody('Invalid artifact.inlineData.');
+  }
+  const fileData = artifact.fileData;
+  if (
+    fileData != null &&
+    (!isPlainRecord(fileData) ||
+      typeof fileData.fileUri !== 'string' ||
+      fileData.fileUri.trim().length === 0 ||
+      (fileData.mimeType != null && typeof fileData.mimeType !== 'string') ||
+      (fileData.displayName != null &&
+        typeof fileData.displayName !== 'string'))
+  ) {
+    badBody('Invalid artifact.fileData.');
+  }
+  if (artifact.partMetadata != null && !isPlainRecord(artifact.partMetadata)) {
+    badBody('Invalid artifact.partMetadata.');
+  }
+  if (
+    artifact.videoMetadata != null &&
+    !isPlainRecord(artifact.videoMetadata)
+  ) {
+    badBody('Invalid artifact.videoMetadata.');
+  }
+  if (cm !== undefined && sm !== undefined) badBody('Conflicting metadata.');
+  const meta = cm ?? sm;
+  if (meta != null && !isPlainRecord(meta)) {
+    badBody('Invalid customMetadata.');
+  }
+  return {filename, artifact, ...(meta != null ? {customMetadata: meta} : {})};
 }
 
 interface ParsedRunAgentRequest {

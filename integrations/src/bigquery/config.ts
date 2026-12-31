@@ -42,6 +42,8 @@ export const DEFAULT_MAX_QUERY_RESULT_ROWS = 50;
  * Minimum `maximumBytesBilled` value (10 MiB) enforced by BigQuery on-demand pricing.
  */
 const MIN_MAXIMUM_BYTES_BILLED = 10_485_760;
+const MAX_JOB_LABELS = 20;
+const RESERVED_JOB_LABEL_PREFIX = 'adk-bigquery-';
 
 /**
  * Validates `maxQueryResultRows` when provided and returns the effective
@@ -99,6 +101,61 @@ export function validateApplicationName(value?: string): string | undefined {
   return value.length === 0 ? undefined : value;
 }
 
+/**
+ * Returns `true` when `value` is a plain object (`Object.prototype` or `null`
+ * prototype).
+ */
+export function isPlainObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+/**
+ * Validates `jobLabels` when provided, rejecting non-plain objects or
+ * non-string values with `TypeError`, and rejecting more than 20 entries,
+ * empty keys, or keys starting with `'adk-bigquery-'` with
+ * `InputValidationError`. Returns a frozen defensive copy.
+ */
+export function validateJobLabels(
+  value?: unknown,
+): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError(
+      'jobLabels must be a plain object mapping string keys to string values.',
+    );
+  }
+  const entries = Object.entries(value);
+  if (entries.length > MAX_JOB_LABELS) {
+    throw new InputValidationError(
+      `Only up to ${MAX_JOB_LABELS} job labels can be provided.`,
+    );
+  }
+  const validatedEntries: Array<[string, string]> = [];
+  for (const [key, entryValue] of entries) {
+    if (typeof entryValue !== 'string') {
+      throw new TypeError(`Label value for key "${key}" must be a string.`);
+    }
+    if (key.length === 0) {
+      throw new InputValidationError('Label keys cannot be empty.');
+    }
+    if (key.startsWith(RESERVED_JOB_LABEL_PREFIX)) {
+      throw new InputValidationError(
+        `Label key cannot start with "${RESERVED_JOB_LABEL_PREFIX}" as it is reserved for internal usage, found "${key}".`,
+      );
+    }
+    validatedEntries.push([key, entryValue]);
+  }
+  return Object.freeze(Object.fromEntries(validatedEntries));
+}
+
 function resolveOptionalComputeProjectId(value?: string): string | undefined {
   return resolveValidatedProjectId(value, undefined, 'computeProjectId');
 }
@@ -153,6 +210,16 @@ export interface BigQueryToolConfigOptions {
    * from the referenced data.
    */
   location?: string;
+
+  /**
+   * Labels to apply to BigQuery jobs for tracking, billing, and monitoring
+   * only (not for security-sensitive decisions). Must be a plain object
+   * mapping non-empty string keys to string values, with at most 20 entries
+   * and no keys starting with `'adk-bigquery-'` (reserved for internal usage).
+   * Stored as a frozen defensive copy; see
+   * https://cloud.google.com/bigquery/docs/labels-intro.
+   */
+  jobLabels?: Readonly<Record<string, string>>;
 }
 
 const ALLOWED_BIGQUERY_TOOL_CONFIG_KEYS: ReadonlySet<string> = new Set(
@@ -163,6 +230,7 @@ const ALLOWED_BIGQUERY_TOOL_CONFIG_KEYS: ReadonlySet<string> = new Set(
     applicationName: undefined,
     computeProjectId: undefined,
     location: undefined,
+    jobLabels: undefined,
   } satisfies Record<keyof BigQueryToolConfigOptions, undefined>),
 );
 
@@ -266,6 +334,12 @@ export class BigQueryToolConfig {
    */
   readonly location?: string;
 
+  /**
+   * Frozen defensive copy of custom BigQuery job labels applied to jobs for
+   * tracking and monitoring only.
+   */
+  readonly jobLabels?: Readonly<Record<string, string>>;
+
   constructor(options: BigQueryToolConfigOptions = {}) {
     if (
       typeof options !== 'object' ||
@@ -294,5 +368,6 @@ export class BigQueryToolConfig {
       options.computeProjectId,
     );
     this.location = resolveOptionalLocation(options.location);
+    this.jobLabels = validateJobLabels(options.jobLabels);
   }
 }

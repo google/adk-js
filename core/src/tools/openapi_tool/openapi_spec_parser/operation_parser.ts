@@ -11,6 +11,7 @@ import {
 } from '../../../utils/case_utils.js';
 import {experimental} from '../../../utils/experimental.js';
 import {
+  defaultParamName,
   generateParamDoc,
   generateReturnDoc,
   getTypeHint,
@@ -177,7 +178,7 @@ export class OperationParser {
           },
           description,
           required: location === 'path' || (param.required ?? false),
-          name: this.getParamName(originalName),
+          name: this.getParamName(originalName) || defaultParamName(location),
         });
       }
     }
@@ -224,7 +225,7 @@ export class OperationParser {
                 paramSchema: propDetails,
                 description: propDetails.description,
                 required: (schema.required || []).includes(propName),
-                name: this.getParamName(propName),
+                name: this.getParamName(propName) || defaultParamName('body'),
               });
             }
           }
@@ -248,8 +249,11 @@ export class OperationParser {
           name: 'body',
         });
       } else {
+        const hasCombinator = Boolean(
+          schema.oneOf?.length || schema.anyOf?.length || schema.allOf?.length,
+        );
         this.params.push({
-          originalName: '',
+          originalName: hasCombinator || !schema.type ? 'body' : '',
           paramLocation: 'body',
           paramSchema: schema,
           description,

@@ -45,6 +45,7 @@ export const toolConfig = new BigQueryToolConfig({
   maximumBytesBilled: 100_000_000,
   maxQueryResultRows: 50,
   applicationName: 'bigquery-data-assistant',
+  jobLabels: {environment: 'sample', team: 'analytics'},
 });
 
 export const bigQueryToolset = new BigQueryToolset({

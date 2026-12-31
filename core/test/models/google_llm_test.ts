@@ -11,6 +11,7 @@ import {
   createCacheMetadata,
   createContextCacheConfig,
   createSession,
+  EVAL_CLIENT_LABEL,
   Gemini,
   GeminiContextCacheManager,
   geminiInitParams,
@@ -23,6 +24,7 @@ import {
   LlmRequest,
   LlmResponse,
   PluginManager,
+  runWithClientLabel,
   version,
 } from '@google/adk';
 import {
@@ -1002,6 +1004,60 @@ describe('GoogleLlm', () => {
                 'x-custom-header': 'request-value',
                 'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0 req-client/2.0`,
                 'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0 req-agent/2.0`,
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it('evaluates dynamic client labels per request after apiClient is initialized', async () => {
+      const llm = new TestGemini({apiKey: 'test-key'});
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      const buildRequest = (): LlmRequest => ({
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+
+      await runWithClientLabel(EVAL_CLIENT_LABEL, async () => {
+        for await (const _ of llm.generateContentAsync(buildRequest(), false)) {
+          // Consume response.
+        }
+      });
+
+      expect(generateContentMock).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-goog-api-client': expect.stringContaining(EVAL_CLIENT_LABEL),
+                'user-agent': expect.stringContaining(EVAL_CLIENT_LABEL),
+              },
+            },
+          }),
+        }),
+      );
+
+      for await (const _ of llm.generateContentAsync(buildRequest(), false)) {
+        // Consume response.
+      }
+
+      expect(generateContentMock).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-goog-api-client':
+                  expect.not.stringContaining(EVAL_CLIENT_LABEL),
+                'user-agent': expect.not.stringContaining(EVAL_CLIENT_LABEL),
               },
             },
           }),

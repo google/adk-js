@@ -68,6 +68,11 @@ function getDefaultLabels(options?: {
 }
 
 /**
+ * Client label attached to model calls made during evaluation runs.
+ */
+export const EVAL_CLIENT_LABEL = `google-adk-eval/${version}`;
+
+/**
  * Returns the client label for calls made by a classifier, such as `'llm'`.
  *
  * @param kind Identifier for the classifier implementation.

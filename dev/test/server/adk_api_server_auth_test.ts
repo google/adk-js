@@ -856,6 +856,7 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       }> = [
         {method: 'GET', path: '/version'},
         {method: 'GET', path: '/list-apps'},
+        {method: 'GET', path: '/list-apps?detailed=true'},
         {method: 'GET', path: '/apps/testApp/users/alice/sessions'},
         {method: 'POST', path: '/apps/testApp/users/alice/sessions', body: {}},
         {method: 'GET', path: '/apps/testApp/users/alice/sessions/sess-1'},
@@ -868,6 +869,11 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         {
           method: 'GET',
           path: '/apps/testApp/users/alice/sessions/sess-1/artifacts',
+        },
+        {
+          method: 'POST',
+          path: '/apps/testApp/users/alice/sessions/sess-1/artifacts',
+          body: {filename: 'report.txt', artifact: {text: 'hello'}},
         },
         {
           method: 'PATCH',
@@ -1337,6 +1343,18 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         ).status,
       ).toBe(200);
 
+      const detailedRes = await fetch(`${server.url}/list-apps?detailed=true`, {
+        headers: aliceHeaders,
+      });
+      expect(detailedRes.status).toBe(200);
+      const artUrl = `${server.url}/apps/testApp/users/alice/sessions/alice-s1/artifacts`;
+      const artRes = await fetch(artUrl, {
+        method: 'POST',
+        headers: {...aliceHeaders, 'Content-Type': 'application/json'},
+        body: '{"filename":"up.txt","artifact":{"text":"ok"}}',
+      });
+      expect(artRes.status).toBe(200);
+
       await artifactService.saveArtifact({
         appName: 'testApp',
         userId: 'alice',
@@ -1531,6 +1549,11 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         {
           method: 'GET',
           path: '/apps/testApp/users/bob/sessions/bob-s1/artifacts',
+        },
+        {
+          method: 'POST',
+          path: '/apps/testApp/users/bob/sessions/bob-s1/artifacts',
+          body: {filename: 'hijack.txt', artifact: {text: 'no'}},
         },
         {
           method: 'GET',
@@ -1789,6 +1812,13 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
           })
         ).status,
       ).toBe(200);
+      const svcArtUrl = `${server.url}/apps/testApp/users/bob/sessions/bob-s1/artifacts`;
+      const svcArtRes = await fetch(svcArtUrl, {
+        method: 'POST',
+        headers: {...serviceHeaders, 'Content-Type': 'application/json'},
+        body: '{"filename":"svc.txt","artifact":{"text":"ok"}}',
+      });
+      expect(svcArtRes.status).toBe(200);
       expect(
         (
           await fetch(`${server.url}/apps/testApp/eval_sets`, {

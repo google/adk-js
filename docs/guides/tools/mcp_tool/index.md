@@ -31,6 +31,7 @@ JSON Schema, use `genaiSchemaToJsonSchema` or `toJsonSchema`.
 | `LoadMcpResourceTool`                      | You want the agent to list and read MCP server resources into the prompt context.      |
 | `McpTool`                                  | You are wrapping a single MCP `Tool` definition directly rather than listing a server. |
 | `MCPSessionManager`                        | You are managing MCP client sessions or building `McpTool` instances yourself.         |
+| `retryOnErrors` / `RetryOnErrorsOptions`   | You want an async MCP helper to retry once on non-cancellation errors.                 |
 | `genaiSchemaToJsonSchema` / `toJsonSchema` | You need the JSON Schema equivalent of a Gemini `Schema` or `SchemaLike`.              |
 | `toGeminiSchema`                           | You need the Gemini `Schema` equivalent of an MCP or JSON Schema object.               |
 
@@ -100,8 +101,11 @@ sessions managed by `MCPSessionManager`.
 or caller invokes `mcpToolset.getTools(context)`, `MCPSessionManager` lazily
 imports `@modelcontextprotocol/sdk`, awaits `headerProvider(context)` when both
 `headerProvider` and `context` are provided, opens a client connection using the
-configured transport with those headers, calls `listTools()`, and closes the
-discovery session in a `finally` block.
+configured transport with those headers, calls `listTools()` with
+`getRequestOptions(context?.invocationContext?.abortSignal)`, and closes the
+discovery session in a `finally` block. The full `getTools` attempt is wrapped
+in `retryOnErrors` with `context?.invocationContext?.abortSignal`, so a
+non-cancellation error during session setup or `listTools()` triggers one retry.
 
 **2. Each remote definition becomes an `McpTool`.** `McpToolset` wraps each
 entry from `listTools()` in an `McpTool` and exposes the wrapped `Tool`
@@ -124,7 +128,9 @@ when the tool has an `authConfig` (see
 [Authenticating tool calls](#authenticating-tool-calls)), awaits `headerProvider`
 with a `ReadonlyContext`, merges dynamic headers below explicit auth headers
 (matched case-insensitively), opens a session through
-`MCPSessionManager.createSession(headers)`, calls `session.callTool` with the
+`MCPSessionManager.createSession(headers)` wrapped in `retryOnErrors` (retrying
+session creation once on non-cancellation errors while honoring
+`toolContext.abortSignal`), calls `session.callTool` without retrying using the
 unprefixed `originalName`, the model's arguments, and
 `this.mcpSessionManager.getRequestOptions(toolContext.abortSignal)`, returns the
 `CallToolResult`, and closes the session in `finally`. Calling
@@ -423,6 +429,29 @@ const gatedToolset = new McpToolset({
 ```
 
 When confirmation is required and `toolContext.toolConfirmation` is absent, `McpTool.runAsync` calls `toolContext.requestConfirmation`, sets `toolContext.actions.skipSummarization = true` so the turn pauses cleanly, and returns `{error: 'This tool call requires confirmation, please approve or reject.'}`. On resume, the runner's confirmation request processor calls `McpTool.checkRequireConfirmation` to validate the approval before re-running the tool (or returning `{error: 'This tool call is rejected.'}` if denied).
+
+### Retrying transient MCP errors
+
+`retryOnErrors(fn, options?)` wraps an async function so a failure on the first attempt logs at `debug` and runs the function one more time:
+
+```ts
+import {retryOnErrors, type RetryOnErrorsOptions} from '@google/adk';
+
+const options: RetryOnErrorsOptions = {
+  signal: abortController.signal,
+  operationName: 'connectMcp',
+};
+
+const connectWithRetry = retryOnErrors(
+  () => sessionManager.createSession(),
+  options,
+);
+const client = await connectWithRetry();
+```
+
+Cancellation errors are never retried. When `options.signal?.aborted` is `true`, or when the thrown error (or any error in its `.cause` chain) has `name` set to `'AbortError'` or `'InvocationAbortedError'`, `retryOnErrors` rethrows the original error immediately.
+
+`McpToolset.getTools(context)` wraps discovery in `retryOnErrors`, and `McpTool` wraps `MCPSessionManager.createSession(headers)` in `retryOnErrors`. Remote `session.callTool(...)` requests are intentionally not retried so non-idempotent tools never run twice on the server, and `listResources()`, `getResourceInfo()`, and `readResource()` do not retry.
 
 ### Exposing an ADK tool schema from an MCP server
 

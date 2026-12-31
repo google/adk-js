@@ -16,6 +16,7 @@ import {
   zodObjectToSchema,
 } from '@google/adk';
 import {
+  APPROXIMATE_NEAREST_NEIGHBORS,
   type SimilaritySearchArgs,
   type SimilaritySearchDistanceType,
   type SimilaritySearchEmbeddingOptions,
@@ -24,14 +25,11 @@ import {
   type SimilaritySearchResult,
   type SimilaritySearchSuccessResult,
   type SpannerQueryParameterType,
+  SpannerToolSettings,
   similaritySearch,
+  vectorStoreSimilaritySearch,
 } from '@google/adk-integrations';
-import {
-  type EmbedContentParameters,
-  type EmbedContentResponse,
-  type GoogleGenAIOptions,
-  Type,
-} from '@google/genai';
+import {type EmbedContentResponse, Type} from '@google/genai';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -54,33 +52,17 @@ import {
   validateIdentifier,
   validatePostgresVertexEndpoint,
   validateVertexAiEmbeddingModelName,
+  vectorStoreSimilaritySearchParameters,
 } from '../../src/spanner/search_tool.js';
+import {embedContentMock, googleGenAiOptionsSpy} from './genai_mock.js';
 
 const realWithDatabase = SpannerClient.prototype.withDatabase;
 
-const embedContentMock =
-  vi.fn<(params: EmbedContentParameters) => Promise<EmbedContentResponse>>();
-const googleGenAiOptionsSpy = vi.fn<(options?: GoogleGenAIOptions) => void>();
-
-vi.mock('@google/genai', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@google/genai')>();
-
-  class MockGoogleGenAI {
-    readonly models = {
-      embedContent: (params: EmbedContentParameters) =>
-        embedContentMock(params),
-    };
-
-    constructor(options?: GoogleGenAIOptions) {
-      googleGenAiOptionsSpy(options);
-    }
-  }
-
-  return {
-    ...actual,
-    GoogleGenAI: MockGoogleGenAI,
-  };
-});
+vi.mock('@google/genai', async (importOriginal) =>
+  (await import('./genai_mock.js')).mockGoogleGenAiModule(
+    await importOriginal<typeof import('@google/genai')>(),
+  ),
+);
 
 class MockControllableStream extends EventEmitter {
   destroy = vi.fn();
@@ -2147,5 +2129,199 @@ describe('similaritySearch and Spanner search helpers', () => {
         spannerGooglesqlEmbeddingModelName: '',
       }),
     ).toThrow('Invalid SQL identifier');
+  });
+
+  it('accepts versioned @ suffixes and uses embedContents', async () => {
+    [
+      'textembedding-gecko@003',
+      'models/textembedding-gecko@003',
+      'publishers/google/models/textembedding-gecko@003',
+    ].forEach((m) => expect(validateVertexAiEmbeddingModelName(m)).toBe(m));
+    ['a@', 'a@1@2', 'a@.1', 'a@0..1'].forEach((b) =>
+      expect(() => validateVertexAiEmbeddingModelName(b)).toThrow('Invalid'),
+    );
+    embedContentMock.mockResolvedValue({embeddings: [{values: [0.25, 0.75]}]});
+    setupFakeSearchSdk({
+      dialect: 'GOOGLE_STANDARD_SQL',
+      queryQueues: [[['v', 0.1]]],
+    });
+    const opts = {vertex_ai_embedding_model_name: 'textembedding-gecko@003'};
+    const r = await similaritySearch({
+      ...baseIds,
+      query: 'q',
+      embedding_column_to_search: 'e',
+      columns: ['c'],
+      embedding_options: opts,
+      credentials: mockCredentials,
+    });
+    expect(r).toEqual({status: 'SUCCESS', rows: [['v', 0.1]]});
+  });
+});
+
+describe('vectorStoreSimilaritySearch', () => {
+  const ann = APPROXIMATE_NEAREST_NEIGHBORS;
+  const baseVs = {
+    projectId: 'p',
+    instanceId: 'i',
+    databaseId: 'd',
+    tableName: 'Docs',
+    contentColumn: 'content',
+    embeddingColumn: 'embedding',
+    vectorLength: 768,
+    vertexAiEmbeddingModelName: 'text-embedding-005',
+  };
+
+  async function runVs(
+    o: Record<string, unknown> = {},
+    dialect: 'GOOGLE_STANDARD_SQL' | 'POSTGRESQL' = 'GOOGLE_STANDARD_SQL',
+    plain = false,
+  ) {
+    vi.restoreAllMocks();
+    const setup = setupFakeSearchSdk({dialect, queryQueues: [[['doc', 0.12]]]});
+    const vs = {...baseVs, ...o};
+    const settings = plain
+      ? {vectorStoreSettings: vs}
+      : new SpannerToolSettings({vectorStoreSettings: vs});
+    const res = await vectorStoreSimilaritySearch({
+      query: 'q',
+      credentials: {token: 't', valid: true},
+      settings,
+    });
+    return {res, req: setup.capturedRequests[0], setup};
+  }
+
+  afterEach(() => {
+    embedContentMock.mockReset();
+    googleGenAiOptionsSpy.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it('executes GoogleSQL kNN and ANN and exposes query-only schema', async () => {
+    const s = zodObjectToSchema(vectorStoreSimilaritySearchParameters);
+    expect(s).toMatchObject({type: Type.OBJECT, required: ['query']});
+    expect(Object.keys(s.properties ?? {})).toEqual(['query']);
+
+    embedContentMock.mockResolvedValue({embeddings: [{values: [0.1, 0.2]}]});
+    const d = await runVs();
+    expect(d.res).toEqual({status: 'SUCCESS', rows: [['doc', 0.12]]});
+    expect(d.setup.capturedProjectIds).toEqual(['p']);
+    const cfg = {outputDimensionality: 768};
+    expect(embedContentMock).toHaveBeenCalledWith({
+      model: 'text-embedding-005',
+      contents: ['q'],
+      config: cfg,
+    });
+    expect(d.req?.sql).toMatch(/SELECT content, COSINE_DISTANCE\([\s\S]*4/);
+    const exp = buildExpectedEmbeddingParams('embedding', [0.1, 0.2]);
+    expect(d.req?.params).toEqual(exp);
+
+    const m = 'projects/p/locations/us/publishers/google/models/m@1';
+    const c = await runVs(
+      {
+        tableName: 't2',
+        selectedColumns: ['id'],
+        distanceType: 'DOT_PRODUCT',
+        topK: 7,
+        vectorLength: 2,
+        vertexAiEmbeddingModelName: m,
+        additionalFilter: 'c1=c2',
+      },
+      'GOOGLE_STANDARD_SQL',
+      true,
+    );
+    expect(c.req?.sql).toMatch(/SELECT id, DOT_PRODUCT\([\s\S]*FROM t2/);
+    expect(c.req?.sql).toMatch(/WHERE c1=c2[\s\S]*DESC[\s\S]*LIMIT 7/);
+
+    const a1 = await runVs({
+      nearestNeighborsAlgorithm: ann,
+      additionalFilter: 'a=1 OR b=2',
+    });
+    expect(a1.req?.sql).toMatch(/APPROX_COSINE_DISTANCE[\s\S]*1000/);
+    const annFilter = 'embedding IS NOT NULL AND (a=1 OR b=2)';
+    expect(a1.req?.sql).toContain(annFilter);
+
+    const a2 = await runVs({
+      nearestNeighborsAlgorithm: ann,
+      numLeavesToSearch: 250,
+      distanceType: 'EUCLIDEAN',
+      topK: 3,
+    });
+    expect(a2.req?.sql).toMatch(/APPROX_EUCLIDEAN_DISTANCE[\s\S]*250/);
+  });
+
+  it('supports PG kNN and rejects PG ANN before embedding', async () => {
+    embedContentMock.mockResolvedValue({embeddings: [{values: [0.7, 0.8]}]});
+    const pgKnn = await runVs({distanceType: 'EUCLIDEAN'}, 'POSTGRESQL');
+    expect(pgKnn.res).toEqual({status: 'SUCCESS', rows: [['doc', 0.12]]});
+    expect(pgKnn.req?.sql).toContain('spanner.euclidean_distance(');
+    const exp = buildExpectedEmbeddingParams('p1', [0.7, 0.8]);
+    expect(pgKnn.req?.params).toEqual(exp);
+
+    embedContentMock.mockReset();
+    const pgAnn = await runVs({nearestNeighborsAlgorithm: ann}, 'POSTGRESQL');
+    expect(pgAnn.res).toMatchObject({
+      status: 'ERROR',
+      error_details: expect.stringContaining('not supported for PostgreSQL'),
+    });
+    expect(embedContentMock).not.toHaveBeenCalled();
+    expect(pgAnn.setup.closeDatabaseSpy).toHaveBeenCalledOnce();
+  });
+
+  it('returns ERROR when settings missing, invalid, or client fails', async () => {
+    const withDb = vi.spyOn(SpannerClient.prototype, 'withDatabase');
+    const call = (
+      s?: SpannerToolSettings | {vectorStoreSettings: typeof baseVs},
+    ) => vectorStoreSimilaritySearch({query: 'h', settings: s});
+    const miss = {
+      status: 'ERROR',
+      error_details: 'Spanner vector store settings are not set.',
+    };
+    expect(await call()).toEqual(miss);
+    expect(await call(new SpannerToolSettings())).toEqual(miss);
+    const bad = await call({vectorStoreSettings: {...baseVs, vectorLength: 0}});
+    expect(bad).toMatchObject({
+      status: 'ERROR',
+      error_details: expect.stringContaining('Invalid vector length'),
+    });
+    expect(withDb).not.toHaveBeenCalled();
+    setupFakeSearchSdk({throwOnClient: new Error('Client failed')});
+    expect(await call({vectorStoreSettings: baseVs})).toEqual({
+      status: 'ERROR',
+      error_details: 'Client failed',
+    });
+  });
+
+  it('propagates AbortSignal before, during embed, and during stream', async () => {
+    const err = new DOMException('Aborted', 'AbortError');
+    const vs = (s: AbortSignal) =>
+      vectorStoreSimilaritySearch(
+        {query: 't', settings: {vectorStoreSettings: baseVs}},
+        createMockToolContext(s),
+      );
+    const withDb = vi.spyOn(SpannerClient.prototype, 'withDatabase');
+    const pre = new AbortController();
+    pre.abort(err);
+    await expect(vs(pre.signal)).rejects.toBe(err);
+    expect(withDb).not.toHaveBeenCalled();
+
+    const embCtrl = new AbortController();
+    embedContentMock.mockImplementationOnce(() => {
+      queueMicrotask(() => embCtrl.abort(err));
+      return new Promise<EmbedContentResponse>(() => {});
+    });
+    const embSetup = setupFakeSearchSdk({dialect: 'GOOGLE_STANDARD_SQL'});
+    await expect(vs(embCtrl.signal)).rejects.toBe(err);
+    expect(embSetup.getSnapshotSpy).not.toHaveBeenCalled();
+
+    vi.restoreAllMocks();
+    embedContentMock.mockResolvedValue({embeddings: [{values: [0.1]}]});
+    const stmCtrl = new AbortController();
+    const stm = new MockControllableStream();
+    setupFakeSearchSdk({
+      dialect: 'GOOGLE_STANDARD_SQL',
+      runStreamFactory: () => (queueMicrotask(() => stmCtrl.abort(err)), stm),
+    });
+    await expect(vs(stmCtrl.signal)).rejects.toBe(err);
+    expect(stm.destroy).toHaveBeenCalledOnce();
   });
 });

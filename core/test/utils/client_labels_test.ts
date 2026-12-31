@@ -4,13 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getClientLabels, runWithClientLabel} from '@google/adk';
+import {
+  EVAL_CLIENT_LABEL,
+  getClientLabels,
+  runWithClientLabel,
+  version,
+} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {AsyncLocalStorage as ShimAsyncLocalStorage} from '../../src/utils/async_hooks_shim.js';
 import {
   getTrackingHeaders,
   mergeTrackingHeaders,
   parseUserAgent,
+  runWithDefaultClientLabel,
 } from '../../src/utils/client_labels.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -127,6 +133,12 @@ describe('client_labels', () => {
     });
   });
 
+  describe('EVAL_CLIENT_LABEL', () => {
+    it('exports the expected eval client label with the package version', () => {
+      expect(EVAL_CLIENT_LABEL).toBe(`google-adk-eval/${version}`);
+    });
+  });
+
   describe('runWithClientLabel', () => {
     it('should append custom label in context', () => {
       const customLabel = 'my-custom-label';
@@ -168,6 +180,46 @@ describe('client_labels', () => {
       expect(() => {
         runWithClientLabel('   ', () => {});
       }).toThrow('Client label must be a non-empty string.');
+    });
+
+    it('overrides an outer label inside nested calls and restores it on exit', () => {
+      runWithClientLabel('outer-label/1.0', () => {
+        expect(getClientLabels()).toContain('outer-label/1.0');
+
+        runWithClientLabel('inner-label/1.0', () => {
+          const innerLabels = getClientLabels();
+          expect(innerLabels).toContain('inner-label/1.0');
+          expect(innerLabels).not.toContain('outer-label/1.0');
+        });
+
+        const restoredLabels = getClientLabels();
+        expect(restoredLabels).toContain('outer-label/1.0');
+        expect(restoredLabels).not.toContain('inner-label/1.0');
+      });
+
+      expect(getClientLabels()).toHaveLength(2);
+    });
+  });
+
+  describe('runWithDefaultClientLabel', () => {
+    it('applies the default label when none is active and removes it on exit', () => {
+      runWithDefaultClientLabel('default-label/1.0', () => {
+        expect(getClientLabels()).toContain('default-label/1.0');
+      });
+
+      expect(getClientLabels()).not.toContain('default-label/1.0');
+    });
+
+    it('preserves an active outer label instead of overwriting it', () => {
+      runWithClientLabel('outer-label/1.0', () => {
+        runWithDefaultClientLabel('default-label/1.0', () => {
+          const labels = getClientLabels();
+          expect(labels).toContain('outer-label/1.0');
+          expect(labels).not.toContain('default-label/1.0');
+        });
+
+        expect(getClientLabels()).toContain('outer-label/1.0');
+      });
     });
   });
 

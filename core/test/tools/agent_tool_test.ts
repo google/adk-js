@@ -979,6 +979,23 @@ describe('AgentTool', () => {
       });
       expect(schemaResult).toEqual({status: 'ok', count: 2});
     });
+
+    it('uses the agent description in the declaration when inputSchema is configured', () => {
+      const agentDescription =
+        'This is the agent description that should be used';
+      const toolAgent = new LlmAgent({
+        name: 'describedSchemaAgent',
+        description: agentDescription,
+        inputSchema: z
+          .object({customInput: z.string()})
+          .describe('Schema description'),
+      });
+
+      const declaration = new AgentTool({agent: toolAgent})._getDeclaration();
+
+      expect(declaration.name).toBe('describedSchemaAgent');
+      expect(declaration.description).toBe(agentDescription);
+    });
   });
 
   describe('_getDeclaration response schema', () => {

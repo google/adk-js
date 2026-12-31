@@ -262,6 +262,34 @@ describe('LLMRegistry', () => {
     expect(LLMRegistry.resolve('gemma-4-31b-it')).toBe(Gemini);
     expect(LLMRegistry.resolve('gemma-3-27b-it')).toBe(Gemma);
   });
+
+  it('includes installation and registration guidance when an unresolved model starts with claude-', () => {
+    let caughtMessage = '';
+    try {
+      LLMRegistry.resolve('claude-nonexistent-model-xyz');
+    } catch (error: unknown) {
+      caughtMessage = error instanceof Error ? error.message : '';
+    }
+
+    expect(caughtMessage).toContain(
+      'Model claude-nonexistent-model-xyz not found.',
+    );
+    expect(caughtMessage).toContain('@google/adk-integrations');
+    expect(caughtMessage).toContain('npm install');
+    expect(caughtMessage).toContain('AnthropicLlm');
+    expect(caughtMessage).toContain('new Claude()');
+    expect(caughtMessage).toContain('@anthropic-ai/vertex-sdk');
+    expect(caughtMessage).toContain('LLMRegistry.register(Claude)');
+  });
+
+  it.each(['non-exist-model', 'my-claude-model'])(
+    'throws only the base not-found error for non-Claude unknown model %s',
+    (modelName) => {
+      expect(() => LLMRegistry.resolve(modelName)).toThrow(
+        new RegExp(`^Model ${modelName} not found\\.$`),
+      );
+    },
+  );
 });
 
 class AlternationLlmModel extends TestLlmModel {
