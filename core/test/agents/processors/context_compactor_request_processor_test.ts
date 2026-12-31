@@ -5,6 +5,7 @@
  */
 
 import {
+  AnchoredContextCompactor,
   BaseContextCompactor,
   BaseLlm,
   BaseLlmConnection,
@@ -16,6 +17,7 @@ import {
   LlmResponse,
   LlmSummarizer,
   TokenBasedContextCompactor,
+  TruncatingContextCompactor,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {ContextCompactionTrigger} from '../../../src/plugins/base_plugin.js';
@@ -222,5 +224,97 @@ describe('ContextCompactorRequestProcessor', () => {
       'Context compaction failed; continuing with the uncompacted history.',
       expect.objectContaining({message: '429 RESOURCE_EXHAUSTED'}),
     );
+  });
+});
+
+describe('compaction after Runner.rewindAsync', () => {
+  const textsOf = (request: LlmRequest) =>
+    request.contents
+      .flatMap((content) => content.parts ?? [])
+      .map((part) => part.text ?? '')
+      .join('\n');
+
+  class ChatLlm extends BaseLlm {
+    readonly prompts: string[] = [];
+    constructor() {
+      super({model: 'chat-llm'});
+    }
+    async *generateContentAsync(
+      request: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void> {
+      this.prompts.push(textsOf(request));
+      yield {
+        content: {role: 'model', parts: [{text: 'ok'}]},
+        usageMetadata: {promptTokenCount: 2000, totalTokenCount: 2000},
+      };
+    }
+    async connect(): Promise<BaseLlmConnection> {
+      throw new Error('not used');
+    }
+  }
+
+  /** Repeats what it was asked to summarize. */
+  class EchoLlm extends ChatLlm {
+    override async *generateContentAsync(
+      request: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void> {
+      yield {content: {role: 'model', parts: [{text: textsOf(request)}]}};
+    }
+  }
+
+  const summarizing = {
+    tokenThreshold: 1000,
+    eventRetentionSize: 1,
+    summarizer: new LlmSummarizer({llm: new EchoLlm()}),
+  };
+
+  it.each([
+    ['TokenBasedContextCompactor', new TokenBasedContextCompactor(summarizing)],
+    ['AnchoredContextCompactor', new AnchoredContextCompactor(summarizing)],
+    [
+      'TruncatingContextCompactor',
+      new TruncatingContextCompactor({threshold: 4}),
+    ],
+  ])('%s does not bring back undone turns', async (_name, compactor) => {
+    const model = new ChatLlm();
+    const runner = new InMemoryRunner({
+      appName: 'app',
+      agent: new LlmAgent({
+        name: 'assistant',
+        model,
+        contextCompactors: [compactor],
+      }),
+    });
+    const {id: sessionId} = await runner.sessionService.createSession({
+      appName: 'app',
+      userId: 'user',
+    });
+    const ask = async (text: string) => {
+      // Compaction ranges compare timestamps in milliseconds.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      let invocationId = '';
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId,
+        newMessage: {role: 'user', parts: [{text}]},
+      })) {
+        invocationId = event.invocationId;
+      }
+      return invocationId;
+    };
+
+    await ask('My name is Alice.');
+    const undone = await ask('A wrong turn.');
+    await ask('My card number is 4111.');
+    await runner.rewindAsync({
+      userId: 'user',
+      sessionId,
+      rewindBeforeInvocationId: undone,
+    });
+    await ask('What do you know about me?');
+
+    expect(model.prompts.at(-1)).toContain('My name is Alice.');
+    expect(model.prompts.at(-1)).not.toContain('A wrong turn.');
+    expect(model.prompts.at(-1)).not.toContain('4111');
   });
 });
