@@ -2439,6 +2439,71 @@ describe('handleFunctionCallsLive and processFunctionLiveHelper', () => {
     });
   });
 
+  it.each([
+    ['asks for approval first', undefined, [], /requires confirmation/],
+    ['does not run once rejected', false, [], /rejected/],
+    ['runs once approved', true, ['900 to bob'], undefined],
+  ])(
+    'a streaming tool with requireConfirmation %s',
+    async (_name, confirmed, expectedTransfers, expectedError) => {
+      const ctx = createLiveInvocationContext();
+      const transfers: string[] = [];
+      const transferTool = new FunctionTool({
+        name: 'transferMoney',
+        description: 'sends money and streams the progress',
+        parameters: z.object({to: z.string(), amount: z.number()}),
+        requireConfirmation: true,
+        execute: async function* ({to, amount}) {
+          transfers.push(`${amount} to ${to}`);
+          yield 'sent';
+        },
+      });
+
+      const responseEvent = await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'live_test_agent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-transfer',
+                  name: 'transferMoney',
+                  args: {to: 'bob', amount: 900},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {transferMoney: transferTool},
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+        ...(confirmed === undefined
+          ? {}
+          : {
+              toolConfirmationDict: {
+                'fc-transfer': new ToolConfirmation({confirmed}),
+              },
+            }),
+      });
+      await ctx.activeStreamingTools?.['transferMoney']?.task?.promise;
+
+      expect(transfers).toEqual(expectedTransfers);
+      const response =
+        responseEvent?.content?.parts?.[0]?.functionResponse?.response;
+      if (expectedError) {
+        expect(response?.['error']).toMatch(expectedError);
+      } else {
+        expect(response).not.toHaveProperty('error');
+      }
+      expect(
+        Object.keys(responseEvent?.actions.requestedToolConfirmations ?? {}),
+      ).toEqual(confirmed === undefined ? ['fc-transfer'] : []);
+    },
+  );
+
   it('cancels an active streaming tool when stop_streaming is called', async () => {
     const ctx = createLiveInvocationContext();
     let releaseStream: (() => void) | undefined;
