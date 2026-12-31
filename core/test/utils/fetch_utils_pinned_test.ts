@@ -78,7 +78,6 @@ describe('fetchWithPinnedAddresses', () => {
     // non-pinned path (or a rebinding resolver landing on the decoy) fails
     // instead of hitting `good`. Exactly one hit on `good` with the original
     // Host proves the transport connected to the validated IP.
-    const evilHits: RecordedRequest[] = [];
     try {
       const response = await fetchWithPinnedAddresses(
         `http://victim.test:${good.port}/data`,
@@ -92,7 +91,6 @@ describe('fetchWithPinnedAddresses', () => {
       // Virtual-host routing and TLS verification depend on the original
       // hostname, so it must stay on the wire untouched.
       expect(good.hits[0].host).toBe(`victim.test:${good.port}`);
-      expect(evilHits).toHaveLength(0);
     } finally {
       await closeServer(good.server);
     }

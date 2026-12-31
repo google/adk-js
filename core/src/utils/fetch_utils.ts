@@ -106,10 +106,12 @@ export interface PinnedFetchInit {
   redirect?: 'error' | 'follow' | 'manual';
   /**
    * IP addresses the target hostname resolved to during SSRF validation, in
-   * priority order. The transport connects to `addresses[0]` instead of
-   * re-resolving the hostname, closing the DNS-rebinding TOCTOU window between
-   * validation and connect time. When empty (or outside Node.js), the request
-   * falls back to `globalThis.fetch`.
+   * priority order. The transport connects to the validated addresses instead
+   * of re-resolving the hostname, closing the DNS-rebinding TOCTOU window
+   * between validation and connect time (single lookup uses `addresses[0]`;
+   * Node Happy-Eyeballs `{all: true}` lookups receive the full list).
+   * When empty (or outside Node.js), the request falls back to
+   * `globalThis.fetch`.
    */
   addresses?: readonly string[];
 }
@@ -204,8 +206,9 @@ async function serializeBodyForPinnedTransport(
  * Fetches `input` while pinning the connection to a validated IP address.
  *
  * On Node.js with a non-empty `addresses`, the request goes out over
- * `node:http`/`node:https` with a custom `lookup` that always resolves the
- * hostname to `addresses[0]`. The original hostname stays on the wire as the
+ * `node:http`/`node:https` with a custom `lookup` that resolves the hostname
+ * only to the validated addresses (single lookup uses `addresses[0]`; `{all:
+ * true}` lookups receive the full validated list). The original hostname stays on the wire as the
  * `Host` header and the TLS `servername`, so virtual hosting and certificate
  * verification behave exactly as with `fetch`. Redirect responses (`301`,
  * `302`, `303`, `307`, `308`) reject with a `TypeError`, matching
