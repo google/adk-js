@@ -61,7 +61,11 @@ export class InMemoryMemoryService implements BaseMemoryService {
           continue;
         }
 
-        const joinedText = event.content.parts
+        // Use the same visible parts for matching and for replay by memory tools.
+        const visibleParts = event.content.parts.filter(
+          (part) => !part.thought,
+        );
+        const joinedText = visibleParts
           .map((part) => part.text)
           .filter((text) => !!text)
           .join(' ');
@@ -79,7 +83,7 @@ export class InMemoryMemoryService implements BaseMemoryService {
         }
         if (matchQuery) {
           response.memories.push({
-            content: event.content,
+            content: {...event.content, parts: visibleParts},
             author: event.author,
             timestamp: formatTimestamp(event.timestamp),
           });
