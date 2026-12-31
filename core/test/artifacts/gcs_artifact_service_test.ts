@@ -6,7 +6,7 @@
 
 import {GcsArtifactService, InputValidationError} from '@google/adk';
 import type {Part} from '@google/genai';
-import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   runArtifactReferenceAndValidationTests,
   runArtifactServiceTests,
@@ -23,9 +23,16 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
       data: string | Buffer,
       options?: {
         contentType?: string;
+        preconditionOpts?: {ifGenerationMatch?: number};
         metadata?: {contentType?: string; metadata?: Record<string, unknown>};
       },
     ): Promise<void> {
+      if (
+        options?.preconditionOpts?.ifGenerationMatch === 0 &&
+        this.bucket.files.has(this.name)
+      ) {
+        throw Object.assign(new Error('Precondition failed'), {code: 412});
+      }
       const metadata = options?.metadata?.metadata ?? {};
       for (const [key, value] of Object.entries(metadata)) {
         if (typeof value !== 'string') {
@@ -158,6 +165,68 @@ describe('GcsArtifactService', () => {
       storageMock.buckets.clear();
     },
   );
+
+  describe('concurrent saves', () => {
+    const key = {
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'session',
+      filename: 'report',
+    };
+
+    beforeEach(() => {
+      storageMock.buckets.clear();
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      {text: 'second'},
+      {inlineData: {data: 'AQID', mimeType: 'application/octet-stream'}},
+      {fileData: {fileUri: 'gs://example/report', mimeType: 'text/plain'}},
+    ])(
+      'keeps both payloads when two writers choose the same version: %j',
+      async (artifact) => {
+        const first = new GcsArtifactService(bucketName);
+        const second = new GcsArtifactService(bucketName);
+        await first.saveArtifact({...key, artifact: {text: 'first'}});
+
+        // The second writer listed versions before the first upload finished.
+        const bucket = storageMock.bucket(bucketName);
+        const list = vi.spyOn(bucket, 'getFiles').mockResolvedValueOnce([[]]);
+        const version = await second.saveArtifact({...key, artifact});
+
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(version).toBe(1);
+        expect(await first.loadArtifact({...key, version: 0})).toEqual({
+          text: 'first',
+        });
+        expect(await second.loadArtifact({...key, version})).toEqual(artifact);
+      },
+    );
+
+    it.each([
+      {failure: {code: 403}, attempts: 1},
+      {failure: {code: 412}, attempts: 5},
+      {failure: {status: 412}, attempts: 5},
+    ])(
+      'propagates a persistent $failure after $attempts attempt(s)',
+      async ({failure, attempts}) => {
+        const service = new GcsArtifactService(bucketName);
+        const bucket = storageMock.bucket(bucketName);
+        const file = bucket.file('report');
+        vi.spyOn(bucket, 'file').mockReturnValue(file);
+        const error = Object.assign(new Error('Upload failed'), failure);
+        const save = vi.spyOn(file, 'save').mockRejectedValue(error);
+        await expect(
+          service.saveArtifact({...key, artifact: {text: 'hello'}}),
+        ).rejects.toBe(error);
+        expect(save).toHaveBeenCalledTimes(attempts);
+      },
+    );
+  });
 
   describe('customMetadata GCS shape', () => {
     it('stores customMetadata nested under metadata.metadata, not flat', async () => {
