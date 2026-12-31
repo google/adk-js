@@ -154,8 +154,8 @@ function countWords(line: string): number {
  */
 function htmlToText(html: string): string {
   const withoutCode = html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script(?=[\t\n\f\r />])[\s\S]*?<\/script[\t\n\f\r ]*>/gi, ' ')
+    .replace(/<style(?=[\t\n\f\r />])[\s\S]*?<\/style[\t\n\f\r ]*>/gi, ' ')
     .replace(/<!--[\s\S]*?-->/g, ' ');
   const text = decodeHtmlEntities(withoutCode.replace(/<[^>]+>/g, '\n'));
   return text

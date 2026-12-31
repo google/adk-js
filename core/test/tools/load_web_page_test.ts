@@ -275,6 +275,75 @@ describe('loadWebPage', () => {
       expect(result).not.toContain('comment');
     });
 
+    it('strips <script> and <style> blocks with ASCII whitespace in end tags', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<html><head>' +
+            '<style>.a { color: red; margin: 0 0 0 0; }</style >' +
+            '<STYLE>.b { color: blue; padding: 0 0 0 0; }</STYLE\t\n\f\r >' +
+            '<script>const one = "do not leak first";</script >' +
+            '<SCRIPT type="module">const two = "do not leak second";</SCRIPT\t\n\f\r >' +
+            '</head><body><p>Only these visible words remain.</p></body></html>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('Only these visible words remain.');
+    });
+
+    it('does not treat non-ASCII whitespace or vertical tab as end-tag whitespace', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<script>const nbspText = "stays outside standard closer";</script\u00a0>' +
+            '<style>body { content: "vertical tab stays literal"; }</style\v>' +
+            '<p>Trailing visible sentence stays intact.</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toContain('nbspText');
+      expect(result).toContain('vertical tab stays literal');
+      expect(result).toContain('Trailing visible sentence stays intact.');
+    });
+
+    it('preserves text in prefixed custom elements before spaced script/style closers', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<script-widget><p>Custom script widget text stays visible.</p></script-widget>' +
+            '<script>const hidden = "should not appear here";</script >' +
+            '<style-guide><p>Custom style guide text stays visible.</p></style-guide>' +
+            '<style>body { color: black; margin: 1px 2px 3px 4px; }</style\t>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        'Custom script widget text stays visible.\n' +
+          'Custom style guide text stays visible.',
+      );
+    });
+
+    it('continues stripping script and style blocks whose opener ends with />', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<script type="text/plain"/>These inline script words are stripped.</script>' +
+            '<style />body { color: black; padding: 0 0 0 0; }</style>' +
+            '<p>These final words stay visible.</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('These final words stay visible.');
+    });
+
     it('allows a global IPv6 literal target', async () => {
       fetchMock.mockResolvedValue(
         htmlResponse('<p>The quick brown fox jumped over here</p>'),
