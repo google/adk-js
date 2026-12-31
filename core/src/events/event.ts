@@ -403,8 +403,14 @@ const PRESERVE_KEYS_CAMEL_CASE = [
   'customMetadata',
   'content.parts.functionCall.args',
   'content.parts.functionResponse.response',
+  'content.parts.toolCall.args',
+  'content.parts.toolResponse.response',
+  'content.parts.partMetadata',
   'actions.compaction.compactedContent.parts.functionCall.args',
   'actions.compaction.compactedContent.parts.functionResponse.response',
+  'actions.compaction.compactedContent.parts.toolCall.args',
+  'actions.compaction.compactedContent.parts.toolResponse.response',
+  'actions.compaction.compactedContent.parts.partMetadata',
   // Workflow: arbitrary node output, emitted route(s), and checkpointed node
   // state carry user-defined keys that must survive round-trips verbatim (a
   // node's original input is stashed under `actions.agentState` for HITL
@@ -432,8 +438,14 @@ const PRESERVE_KEYS_SNAKE_CASE = [
   'custom_metadata',
   'content.parts.function_call.args',
   'content.parts.function_response.response',
+  'content.parts.tool_call.args',
+  'content.parts.tool_response.response',
+  'content.parts.part_metadata',
   'actions.compaction.compacted_content.parts.function_call.args',
   'actions.compaction.compacted_content.parts.function_response.response',
+  'actions.compaction.compacted_content.parts.tool_call.args',
+  'actions.compaction.compacted_content.parts.tool_response.response',
+  'actions.compaction.compacted_content.parts.part_metadata',
   // Workflow: arbitrary node output, emitted route(s), and checkpointed node
   // state (see the camelCase list above).
   'output',

@@ -3627,6 +3627,16 @@ describe('VertexAiSessionService', () => {
                           args: {keep_key: 1},
                         },
                       },
+                      {
+                        tool_call: {id: 'st-1', args: {search_queries: ['a']}},
+                      },
+                      {
+                        tool_response: {
+                          id: 'st-1',
+                          response: {search_suggestions: 'b'},
+                        },
+                      },
+                      {text: 'c', part_metadata: {source_file: 'a.pdf'}},
                     ],
                   },
                 },
@@ -3707,6 +3717,14 @@ describe('VertexAiSessionService', () => {
                 args: {keep_key: 1},
               },
             },
+            {toolCall: {id: 'st-1', args: {search_queries: ['a']}}},
+            {
+              toolResponse: {
+                id: 'st-1',
+                response: {search_suggestions: 'b'},
+              },
+            },
+            {text: 'c', partMetadata: {source_file: 'a.pdf'}},
           ],
         },
       });
