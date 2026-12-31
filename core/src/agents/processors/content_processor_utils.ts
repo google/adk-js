@@ -885,6 +885,59 @@ function rearrangeEventsForLatestFunctionResponse(events: Event[]): Event[] {
 }
 
 /**
+ * Narrows a function response event to the parts that answer one call event.
+ *
+ * A response event that answers the calls of a single call event is returned
+ * unchanged. One that answers calls from several call events, such as a
+ * message carrying the results of long-running tools called in different
+ * model turns, is narrowed for each of them to the responses to its own calls.
+ * The other parts (such as text) stay with the latest call event that takes
+ * this event as its final response, so no part is sent twice.
+ *
+ * @param responseEvent The function response event.
+ * @param callEventIndex The index of the call event.
+ * @param callEventIndexById The index of the call event of each function call
+ *     id in the history.
+ * @param lastUsingCallEventIndex The index of the latest call event that takes
+ *     `responseEvent` as its final response.
+ */
+function responsePartsForCallEvent(
+  responseEvent: Event,
+  callEventIndex: number,
+  callEventIndexById: Map<string, number>,
+  lastUsingCallEventIndex: number | undefined,
+): Event {
+  const parts = responseEvent.content?.parts;
+  if (!parts) {
+    return responseEvent;
+  }
+  const owningCallEventIndices = new Set<number>();
+  for (const part of parts) {
+    const id = part.functionResponse?.id;
+    const owner = id ? callEventIndexById.get(id) : undefined;
+    if (owner !== undefined) {
+      owningCallEventIndices.add(owner);
+    }
+  }
+  if (owningCallEventIndices.size <= 1) {
+    return responseEvent;
+  }
+
+  const keepsOtherParts = callEventIndex === lastUsingCallEventIndex;
+  return createEvent({
+    ...responseEvent,
+    content: {
+      ...responseEvent.content,
+      parts: parts.filter((part) => {
+        const id = part.functionResponse?.id;
+        const owner = id ? callEventIndexById.get(id) : undefined;
+        return owner === undefined ? keepsOtherParts : owner === callEventIndex;
+      }),
+    },
+  });
+}
+
+/**
  * Rearrange the events for the latest function_response.
  *
  * If the latest function_response is for an async function_call, all events
@@ -916,10 +969,32 @@ function rearrangeEventsForAsyncFunctionResponsesInHistory(
     }
   }
 
+  // One response event can answer calls made in different model turns, for
+  // example when a client sends the results of two long-running tools in one
+  // message. Record the call event of each call id, and the latest call event
+  // that takes each response event as its final response, so that each call
+  // event is followed only by its own results.
+  const callEventIndexById = new Map<string, number>();
+  const lastUsingCallEventIndexByResponseEvent = new Map<number, number>();
+  for (let i = 0; i < events.length; i++) {
+    for (const functionCall of getFunctionCalls(events[i])) {
+      if (!functionCall.id) {
+        continue;
+      }
+      callEventIndexById.set(functionCall.id, i);
+      const responseIndex = functionCallIdToResponseEventIndex.get(
+        functionCall.id,
+      );
+      if (responseIndex !== undefined) {
+        lastUsingCallEventIndexByResponseEvent.set(responseIndex, i);
+      }
+    }
+  }
+
   const resultEvents: Event[] = [];
 
   // Second pass: Build the new ordered list of events.
-  for (const event of events) {
+  for (const [eventIndex, event] of events.entries()) {
     // If the event contains function responses, it will be handled when
     // its corresponding function_call is encountered, so skip it for now.
     if (getFunctionResponses(event).length > 0) {
@@ -947,14 +1022,23 @@ function rearrangeEventsForAsyncFunctionResponsesInHistory(
         continue;
       }
 
-      if (functionResponseEventsIndices.size === 1) {
-        const [responseIndex] = Array.from(functionResponseEventsIndices);
-        resultEvents.push(events[responseIndex]);
+      const eventsToMerge = Array.from(functionResponseEventsIndices)
+        .sort((a, b) => a - b)
+        .map((responseIndex) =>
+          responsePartsForCallEvent(
+            events[responseIndex],
+            eventIndex,
+            callEventIndexById,
+            lastUsingCallEventIndexByResponseEvent.get(responseIndex),
+          ),
+        )
+        .filter((responseEvent) => responseEvent.content?.parts?.length);
+      if (eventsToMerge.length === 0) {
+        continue;
+      }
+      if (eventsToMerge.length === 1) {
+        resultEvents.push(eventsToMerge[0]);
       } else {
-        const indicesArray = Array.from(functionResponseEventsIndices).sort(
-          (a, b) => a - b,
-        );
-        const eventsToMerge = indicesArray.map((index) => events[index]);
         resultEvents.push(mergeFunctionResponseEvents(eventsToMerge));
       }
     } else {

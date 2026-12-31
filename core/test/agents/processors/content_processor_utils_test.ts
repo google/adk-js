@@ -966,6 +966,115 @@ describe('getContents', () => {
     expect(contents[2].parts?.[0].text).toBe('hello');
   });
 
+  describe('one message answering calls from different turns', () => {
+    function callEvent(id: string, name: string) {
+      return createEvent({
+        author: 'my_agent',
+        content: {role: 'model', parts: [{functionCall: {id, name, args: {}}}]},
+        longRunningToolIds: [id],
+      });
+    }
+
+    function userEvent(parts: Part[]) {
+      return createEvent({author: 'user', content: {role: 'user', parts}});
+    }
+
+    function response(id: string, name: string, result: string): Part {
+      return {functionResponse: {id, name, response: {result}}};
+    }
+
+    function summarize(contents: Content[]): string[][] {
+      return contents.map((content) =>
+        (content.parts ?? []).map((part) =>
+          part.functionCall
+            ? `call:${part.functionCall.id}`
+            : part.functionResponse
+              ? `response:${part.functionResponse.id}`
+              : (part.text ?? ''),
+        ),
+      );
+    }
+
+    const sharedResponse = userEvent([
+      response('call_a', 'tool_a', 'A done'),
+      response('call_b', 'tool_b', 'B done'),
+      {text: 'note'},
+    ]);
+    const history = [
+      userEvent([{text: 'A'}]),
+      callEvent('call_a', 'tool_a'),
+      userEvent([{text: 'B'}]),
+      callEvent('call_b', 'tool_b'),
+      sharedResponse,
+    ];
+
+    it('follows each call with only its own result when the message is the latest event', () => {
+      expect(
+        summarize(getContents(history, 'my_agent', undefined, undefined, true)),
+      ).toEqual([
+        ['A'],
+        ['call:call_a'],
+        ['response:call_a'],
+        ['B'],
+        ['call:call_b'],
+        ['response:call_b', 'note'],
+      ]);
+    });
+
+    it('follows each call with only its own result once later events exist', () => {
+      const events = [
+        ...history,
+        createEvent({
+          author: 'my_agent',
+          content: {role: 'model', parts: [{text: 'both done'}]},
+        }),
+        userEvent([{text: 'thanks'}]),
+      ];
+
+      expect(
+        summarize(getContents(events, 'my_agent', undefined, undefined, true)),
+      ).toEqual([
+        ['A'],
+        ['call:call_a'],
+        ['response:call_a'],
+        ['B'],
+        ['call:call_b'],
+        ['response:call_b', 'note'],
+        ['both done'],
+        ['thanks'],
+      ]);
+    });
+
+    it('drops a result that a later event supersedes', () => {
+      const events = [
+        ...history,
+        userEvent([response('call_b', 'tool_b', 'B updated')]),
+        userEvent([{text: 'thanks'}]),
+      ];
+
+      const contents = getContents(
+        events,
+        'my_agent',
+        undefined,
+        undefined,
+        true,
+      );
+
+      expect(summarize(contents)).toEqual([
+        ['A'],
+        ['call:call_a'],
+        ['response:call_a', 'note'],
+        ['B'],
+        ['call:call_b'],
+        ['response:call_b'],
+        ['thanks'],
+      ]);
+      expect(contents[5].parts?.[0].functionResponse?.response).toEqual({
+        result: 'B updated',
+      });
+    });
+  });
+
   it('should skip mapping function response event when response id is missing', () => {
     const e0 = createEvent({
       author: 'my_agent',
