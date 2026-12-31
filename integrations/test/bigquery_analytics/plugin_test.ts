@@ -513,6 +513,149 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     expect(llmError['error_message']).toContain('model unavailable');
   });
 
+  it('skips duplicate LLM_RESPONSE after recovered onModelErrorCallback and logs later turns', async () => {
+    class FailOnceLlm extends BaseLlm {
+      private failed = false;
+
+      constructor() {
+        super({model: 'fail-once-model'});
+      }
+
+      async *generateContentAsync(
+        _request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        if (!this.failed) {
+          this.failed = true;
+          throw new Error('transient model error');
+        }
+        yield textResponse('Recovered follow-up.');
+      }
+
+      async connect(_request: LlmRequest): Promise<BaseLlmConnection> {
+        throw new Error('Live connections are not used in this test.');
+      }
+    }
+
+    class RecoverModelError extends BasePlugin {
+      private recovered = false;
+
+      constructor() {
+        super('recover_model_error');
+      }
+
+      override async onModelErrorCallback(): Promise<LlmResponse | undefined> {
+        if (this.recovered) {
+          return undefined;
+        }
+        this.recovered = true;
+        return callResponse('get_weather', {city: 'Oslo'});
+      }
+    }
+
+    const {plugin} = makePlugin();
+    const agent = new LlmAgent({
+      name: 'weather_agent',
+      description: 'Answers weather questions.',
+      instruction: 'Answer weather questions.',
+      model: new FailOnceLlm(),
+      tools: [getWeather],
+    });
+    const runner = new InMemoryRunner({
+      agent,
+      appName: 'weather_app',
+      plugins: [plugin, new RecoverModelError()],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'weather_app',
+      userId: 'user-1',
+    });
+    for await (const _event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Weather in Oslo?'}]},
+    })) {
+      // Drain the run.
+    }
+    await plugin.shutdown();
+
+    const agentStarting = rowsOf('AGENT_STARTING')[0];
+    const llmRequests = rowsOf('LLM_REQUEST');
+    const llmErrors = rowsOf('LLM_ERROR');
+    const llmResponses = rowsOf('LLM_RESPONSE');
+
+    expect(llmRequests).toHaveLength(2);
+    expect(llmErrors).toHaveLength(1);
+    expect(llmResponses).toHaveLength(1);
+    expect(llmErrors[0]['span_id']).toBe(llmRequests[0]['span_id']);
+    expect(llmErrors[0]['parent_span_id']).toBe(agentStarting['span_id']);
+    expect(llmResponses[0]['span_id']).toBe(llmRequests[1]['span_id']);
+    expect(llmResponses[0]['span_id']).not.toBe(agentStarting['span_id']);
+    expect(llmResponses[0]['parent_span_id']).toBe(agentStarting['span_id']);
+    expect(rowsOf('AGENT_COMPLETED')).toHaveLength(1);
+    expect(rowsOf('INVOCATION_COMPLETED')).toHaveLength(1);
+  });
+
+  it('isolates model-error marks between two plugin instances', async () => {
+    class RecoverOnce extends BasePlugin {
+      constructor() {
+        super('recover_once');
+      }
+
+      override async onModelErrorCallback(): Promise<LlmResponse> {
+        return textResponse('Fallback answer.');
+      }
+    }
+
+    const {plugin: pluginA} = makePlugin({customTags: {plugin: 'a'}});
+    const {plugin: pluginB} = makePlugin({customTags: {plugin: 'b'}});
+    const {plugin: pluginC} = makePlugin({customTags: {plugin: 'c'}});
+    Object.defineProperty(pluginB, 'name', {
+      value: 'bigquery_agent_analytics_b',
+    });
+    Object.defineProperty(pluginC, 'name', {
+      value: 'bigquery_agent_analytics_c',
+    });
+    const agent = new LlmAgent({
+      name: 'weather_agent',
+      description: 'Answers weather questions.',
+      instruction: 'Answer weather questions.',
+      model: new FailingLlm([]),
+    });
+    const runner = new InMemoryRunner({
+      agent,
+      appName: 'weather_app',
+      plugins: [pluginA, pluginB, new RecoverOnce(), pluginC],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'weather_app',
+      userId: 'user-1',
+    });
+    for await (const _event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Weather in Oslo?'}]},
+    })) {
+      // Drain the run.
+    }
+    await pluginA.shutdown();
+    await pluginB.shutdown();
+    await pluginC.shutdown();
+
+    const rowsFor = (tag: string, type: string) =>
+      rowsOf(type).filter(
+        (row) =>
+          (json(row, 'attributes') as {custom_tags?: {plugin?: string}})
+            ?.custom_tags?.plugin === tag,
+      );
+
+    expect(rowsFor('a', 'LLM_ERROR')).toHaveLength(1);
+    expect(rowsFor('a', 'LLM_RESPONSE')).toHaveLength(0);
+    expect(rowsFor('b', 'LLM_ERROR')).toHaveLength(1);
+    expect(rowsFor('b', 'LLM_RESPONSE')).toHaveLength(0);
+    expect(rowsFor('c', 'LLM_ERROR')).toHaveLength(0);
+    expect(rowsFor('c', 'LLM_RESPONSE')).toHaveLength(1);
+  });
+
   it('drops rows and retries setup later when the table cannot be created', async () => {
     const {plugin, createTable} = makePlugin(
       {},

@@ -27,7 +27,9 @@ import {type Content} from '@google/genai';
 import {
   classifyToolResultError,
   isDurableNodeError,
+  markModelErrorRecorded,
   markToolErrorRecorded,
+  popModelErrorRecorded,
   popToolErrorRecorded,
 } from './callback_helpers.js';
 import {
@@ -972,6 +974,9 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     llmResponse: LlmResponse;
   }): Promise<LlmResponse | undefined> {
     return this.safely('afterModelCallback', async () => {
+      if (popModelErrorRecorded(this, callbackContext)) {
+        return;
+      }
       const scope = scopeOf(callbackContext);
       const isPartial = llmResponse.partial === true;
       const contentDict: Record<string, unknown> = {};
@@ -1077,13 +1082,16 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     error: Error;
   }): Promise<LlmResponse | undefined> {
     return this.safely('onModelErrorCallback', async () => {
+      const errorMessage = errorText(error);
+      const closed = this.closeSpan(callbackContext, 'llm_request');
+      markModelErrorRecorded(this, callbackContext);
       await this.logEvent({
         eventType: 'LLM_ERROR',
         context: callbackContext,
         eventData: {
           status: 'ERROR',
-          errorMessage: errorText(error),
-          ...this.closeSpan(callbackContext, 'llm_request'),
+          errorMessage,
+          ...closed,
         },
       });
     });
