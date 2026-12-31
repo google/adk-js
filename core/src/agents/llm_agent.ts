@@ -3585,10 +3585,22 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     // If no override was returned from the plugins, run the canonical callbacks
     for (const callback of this.canonicalAfterModelCallbacks) {
-      const callbackResponse = await callback({
-        context: callbackContext,
-        response: llmResponse,
-      });
+      let callbackResponse: LlmResponse | undefined;
+      try {
+        callbackResponse = await callback({
+          context: callbackContext,
+          response: llmResponse,
+        });
+      } catch (callbackError: unknown) {
+        if (
+          callbackError &&
+          (typeof callbackError === 'object' ||
+            typeof callbackError === 'function')
+        ) {
+          canonicalAfterModelCallbackErrors.add(callbackError);
+        }
+        throw callbackError;
+      }
 
       if (invocationContext.abortSignal?.aborted) {
         return undefined;
@@ -3778,12 +3790,85 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       }
 
       const llmResponse = outcome.response;
-      const alteredLlmResponse = await this.handleAfterModelCallback({
-        invocationContext,
-        llmResponse,
-        modelResponseEvent,
-        llmRequest,
-      });
+      let alteredLlmResponse: LlmResponse | undefined;
+      try {
+        alteredLlmResponse = await this.handleAfterModelCallback({
+          invocationContext,
+          llmResponse,
+          modelResponseEvent,
+          llmRequest,
+        });
+      } catch (afterModelError: unknown) {
+        if (
+          !afterModelError ||
+          (typeof afterModelError !== 'object' &&
+            typeof afterModelError !== 'function') ||
+          !canonicalAfterModelCallbackErrors.has(afterModelError)
+        ) {
+          throw afterModelError;
+        }
+        if (
+          isInvocationCancellation(
+            afterModelError,
+            invocationContext.abortSignal,
+          )
+        ) {
+          throw afterModelError;
+        }
+        if (invocationContext.abortSignal?.aborted) {
+          return;
+        }
+        if (!(afterModelError instanceof Error)) {
+          logger.error(
+            'Unknown error during response generation',
+            afterModelError,
+          );
+          stepErrorState.set(modelResponseEvent, {
+            kind: 'loggedUnknownError',
+            value: afterModelError,
+          });
+          throw afterModelError;
+        }
+        let recoveredResponse: LlmResponse | undefined;
+        try {
+          recoveredResponse = await this.handleOnModelErrorCallback({
+            invocationContext,
+            llmRequest,
+            modelResponseEvent,
+            error: afterModelError,
+          });
+        } catch (callbackError: unknown) {
+          if (
+            isInvocationCancellation(
+              callbackError,
+              invocationContext.abortSignal,
+            )
+          ) {
+            throw callbackError;
+          }
+          if (invocationContext.abortSignal?.aborted) {
+            return;
+          }
+          stepErrorState.set(modelResponseEvent, {
+            kind: 'callbackError',
+            value: callbackError,
+          });
+          throw callbackError;
+        }
+        if (invocationContext.abortSignal?.aborted) {
+          return;
+        }
+        if (!recoveredResponse) {
+          const errorResponse = parseErrorResponseFields(afterModelError);
+          stepErrorState.set(modelResponseEvent, {
+            kind: 'unrecoveredError',
+            response: errorResponse,
+          });
+          yield errorResponse;
+          return;
+        }
+        alteredLlmResponse = recoveredResponse;
+      }
 
       if (invocationContext.abortSignal?.aborted) {
         return;
@@ -3873,6 +3958,10 @@ interface TransferErrorSink {
 }
 
 const stepErrorState = new WeakMap<Event, StepErrorState>();
+// Only the agent's own afterModelCallback counts as a model-callback error
+// for onModelErrorCallback. Plugin afterModelCallback throws (for example
+// reflect-and-retry exceeding its limit) remain step errors.
+const canonicalAfterModelCallbackErrors = new WeakSet<object>();
 const activeTransferSinks = new WeakMap<Session, Set<TransferErrorSink>>();
 
 function propagateErrorToTransferSink(
