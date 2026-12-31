@@ -806,11 +806,18 @@ export function extractFunctionCallsFromResponse(
 
   try {
     const embeddedJson = getLastValidJsonSubstring(responseText);
-    // A fence inside the JSON belongs to a string argument, such as Markdown
-    // to write to a file, so it does not delimit the function call.
-    const jsonCandidate = embeddedJson?.includes('```')
-      ? embeddedJson
-      : (extractMarkdownCodeBlock(responseText) ?? embeddedJson);
+    const markdownBlock = extractMarkdownCodeBlock(responseText);
+    let jsonCandidate = markdownBlock ?? embeddedJson;
+    // A fence inside the JSON may belong to a string argument, such as Markdown
+    // to write to a file. If the first code block is not a function call, use
+    // the JSON object instead.
+    if (embeddedJson?.includes('```')) {
+      try {
+        parseGemmaFunctionCall(markdownBlock ?? '');
+      } catch {
+        jsonCandidate = embeddedJson;
+      }
+    }
     if (!jsonCandidate) {
       return;
     }

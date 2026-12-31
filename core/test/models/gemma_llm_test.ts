@@ -1313,6 +1313,26 @@ describe('Gemma', () => {
       },
     );
 
+    it('uses a fenced call over later JSON that contains a code block', () => {
+      const callJson = JSON.stringify({
+        name: 'writeFile',
+        parameters: {path: 'README.md'},
+      });
+      const laterJson = JSON.stringify({note: '```bash\nnpm install\n```'});
+      const response: LlmResponse = {
+        content: {
+          role: 'model',
+          parts: [{text: '```json\n' + callJson + '\n```\n' + laterJson}],
+        },
+      };
+
+      extractFunctionCallsFromResponse(response);
+
+      expect(response.content?.parts).toEqual([
+        {functionCall: {name: 'writeFile', args: {path: 'README.md'}}},
+      ]);
+    });
+
     it('extracts valid JSON embedded inside prose text', () => {
       const response: LlmResponse = {
         content: {
