@@ -36,6 +36,7 @@ import {
   RehydratedNode,
   resolvedInterruptResponses,
   waitingInterrupts,
+  withoutContinuedRuns,
 } from './utils/rehydration_utils.js';
 
 /**
@@ -255,7 +256,17 @@ export class Workflow extends BaseNode {
     }
 
     const loop = new LoopState();
-    loop.rehydrated = rehydrated;
+    for (const [name, runs] of rehydrated) {
+      // Without `rerunOnResume` an answered node never runs again, so a later
+      // run of it is always a new pass, not the rest of a paused one.
+      const continues = this.graph?.nodes.find(
+        (n) => n.name === name,
+      )?.rerunOnResume;
+      loop.rehydrated.set(
+        name,
+        continues ? withoutContinuedRuns(runs, ctx.invocationId) : runs,
+      );
+    }
     loop.abortSignal = abortController.signal;
 
     this.seedStartTriggers(loop, nodeInput);

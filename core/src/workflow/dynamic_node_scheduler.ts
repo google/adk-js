@@ -108,6 +108,7 @@ export class DynamicNodeScheduler implements ScheduleDynamicNode {
     if (!this.state.runs.has(nodePath)) {
       const prior = reconstructNodeStatesByPath(
         eventsForCurrentRun(ctx.session?.events ?? [], ctx.invocationId),
+        ctx.invocationId,
       ).get(nodePath);
       if (prior && isFastForwardable(prior)) {
         // Completed in a prior turn -> return cached output, do not re-execute.
