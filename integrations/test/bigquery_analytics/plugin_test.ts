@@ -608,8 +608,12 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
 
     const {plugin: pluginA} = makePlugin({customTags: {plugin: 'a'}});
     const {plugin: pluginB} = makePlugin({customTags: {plugin: 'b'}});
+    const {plugin: pluginC} = makePlugin({customTags: {plugin: 'c'}});
     Object.defineProperty(pluginB, 'name', {
       value: 'bigquery_agent_analytics_b',
+    });
+    Object.defineProperty(pluginC, 'name', {
+      value: 'bigquery_agent_analytics_c',
     });
     const agent = new LlmAgent({
       name: 'weather_agent',
@@ -620,7 +624,7 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     const runner = new InMemoryRunner({
       agent,
       appName: 'weather_app',
-      plugins: [pluginA, new RecoverOnce(), pluginB],
+      plugins: [pluginA, pluginB, new RecoverOnce(), pluginC],
     });
     const session = await runner.sessionService.createSession({
       appName: 'weather_app',
@@ -635,6 +639,7 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     }
     await pluginA.shutdown();
     await pluginB.shutdown();
+    await pluginC.shutdown();
 
     const rowsFor = (tag: string, type: string) =>
       rowsOf(type).filter(
@@ -645,8 +650,10 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
 
     expect(rowsFor('a', 'LLM_ERROR')).toHaveLength(1);
     expect(rowsFor('a', 'LLM_RESPONSE')).toHaveLength(0);
-    expect(rowsFor('b', 'LLM_ERROR')).toHaveLength(0);
-    expect(rowsFor('b', 'LLM_RESPONSE')).toHaveLength(1);
+    expect(rowsFor('b', 'LLM_ERROR')).toHaveLength(1);
+    expect(rowsFor('b', 'LLM_RESPONSE')).toHaveLength(0);
+    expect(rowsFor('c', 'LLM_ERROR')).toHaveLength(0);
+    expect(rowsFor('c', 'LLM_RESPONSE')).toHaveLength(1);
   });
 
   it('drops rows and retries setup later when the table cannot be created', async () => {

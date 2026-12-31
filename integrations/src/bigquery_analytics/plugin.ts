@@ -1082,14 +1082,16 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     error: Error;
   }): Promise<LlmResponse | undefined> {
     return this.safely('onModelErrorCallback', async () => {
+      const errorMessage = errorText(error);
+      const closed = this.closeSpan(callbackContext, 'llm_request');
       markModelErrorRecorded(this, callbackContext);
       await this.logEvent({
         eventType: 'LLM_ERROR',
         context: callbackContext,
         eventData: {
           status: 'ERROR',
-          errorMessage: errorText(error),
-          ...this.closeSpan(callbackContext, 'llm_request'),
+          errorMessage,
+          ...closed,
         },
       });
     });

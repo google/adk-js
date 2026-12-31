@@ -351,8 +351,11 @@ export function popModelErrorRecorded(
   callbackContext: object,
 ): boolean {
   const recorded = recordedModelErrors.get(plugin);
+  if (recorded === undefined) {
+    return false;
+  }
   const key = modelErrorKey(callbackContext);
-  if (recorded === undefined || !recorded.has(key)) {
+  if (!recorded.has(key)) {
     return false;
   }
   recorded.delete(key);
