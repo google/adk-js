@@ -1289,6 +1289,50 @@ describe('Gemma', () => {
       ]);
     });
 
+    it.each([
+      {name: 'plain JSON', before: '', after: ''},
+      {name: 'JSON in a json code block', before: '```json\n', after: '\n```'},
+      {name: 'JSON after prose', before: 'Saving the file.\n', after: ''},
+    ])(
+      'keeps markdown code blocks inside string arguments ($name)',
+      ({before, after}) => {
+        const args = {
+          path: 'README.md',
+          content: '# Setup\n```bash\nnpm install\n```\nThen run it.',
+        };
+        const callJson = JSON.stringify({name: 'writeFile', parameters: args});
+        const response: LlmResponse = {
+          content: {role: 'model', parts: [{text: before + callJson + after}]},
+        };
+
+        extractFunctionCallsFromResponse(response);
+
+        expect(response.content?.parts).toEqual([
+          {functionCall: {name: 'writeFile', args}},
+        ]);
+      },
+    );
+
+    it('uses a fenced call over later JSON that contains a code block', () => {
+      const callJson = JSON.stringify({
+        name: 'writeFile',
+        parameters: {path: 'README.md'},
+      });
+      const laterJson = JSON.stringify({note: '```bash\nnpm install\n```'});
+      const response: LlmResponse = {
+        content: {
+          role: 'model',
+          parts: [{text: '```json\n' + callJson + '\n```\n' + laterJson}],
+        },
+      };
+
+      extractFunctionCallsFromResponse(response);
+
+      expect(response.content?.parts).toEqual([
+        {functionCall: {name: 'writeFile', args: {path: 'README.md'}}},
+      ]);
+    });
+
     it('extracts valid JSON embedded inside prose text', () => {
       const response: LlmResponse = {
         content: {

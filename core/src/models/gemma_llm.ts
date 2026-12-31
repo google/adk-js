@@ -805,11 +805,19 @@ export function extractFunctionCallsFromResponse(
   }
 
   try {
-    const blockContent = extractMarkdownCodeBlock(responseText);
-    const jsonCandidate =
-      blockContent !== undefined
-        ? blockContent
-        : getLastValidJsonSubstring(responseText);
+    const embeddedJson = getLastValidJsonSubstring(responseText);
+    const markdownBlock = extractMarkdownCodeBlock(responseText);
+    let jsonCandidate = markdownBlock ?? embeddedJson;
+    // A fence inside the JSON may belong to a string argument, such as Markdown
+    // to write to a file. If the first code block is not a function call, use
+    // the JSON object instead.
+    if (embeddedJson?.includes('```')) {
+      try {
+        parseGemmaFunctionCall(markdownBlock ?? '');
+      } catch {
+        jsonCandidate = embeddedJson;
+      }
+    }
     if (!jsonCandidate) {
       return;
     }
