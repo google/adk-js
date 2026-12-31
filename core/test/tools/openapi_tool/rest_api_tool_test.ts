@@ -1287,16 +1287,68 @@ describe('RestApiTool Utilities', () => {
         expect(result.url).toBe('http://api.example.com/a/7/b/7');
       });
 
-      it('should leave a path placeholder literal when no argument is supplied', () => {
+      it('should reject a path placeholder when no argument is supplied', () => {
+        expect(() =>
+          prepareRequestParams(usersEndpoint, userIdParameters, {}),
+        ).toThrow("Missing required path parameter 'user_id'.");
+      });
+
+      it.each([
+        ['null', null],
+        ['an empty string', ''],
+        ['a whitespace-only string', '   '],
+        ['an empty array', []],
+      ])('should reject a path parameter that is %s', (_label, value) => {
+        expect(() =>
+          prepareRequestParams(usersEndpoint, userIdParameters, {
+            user_id: value,
+          }),
+        ).toThrow("Missing required path parameter 'user_id'.");
+      });
+
+      it('should name the tool argument when the placeholder uses the original name', () => {
         const endpoint = {
           baseUrl: 'http://api.example.com',
           path: '/users/{userId}',
           method: 'GET',
         };
+        const parameters: ApiParameter[] = [
+          {
+            name: 'user_id',
+            originalName: 'userId',
+            paramLocation: 'path',
+            paramSchema: {},
+            required: true,
+          },
+        ];
 
-        const result = prepareRequestParams(endpoint, userIdParameters, {});
+        expect(() => prepareRequestParams(endpoint, parameters, {})).toThrow(
+          "Missing required path parameter 'user_id'.",
+        );
+      });
 
-        expect(result.url).toBe('http://api.example.com/users/{userId}');
+      it('should reject a placeholder that no parameter declares', () => {
+        const endpoint = {
+          baseUrl: 'http://api.example.com',
+          path: '/users/{user_id}/keys/{keyId}',
+          method: 'GET',
+        };
+
+        expect(() =>
+          prepareRequestParams(endpoint, userIdParameters, {user_id: 'u1'}),
+        ).toThrow("Missing required path parameter 'keyId'.");
+      });
+
+      it('should still send zero and false path parameter values', () => {
+        expect(
+          prepareRequestParams(usersEndpoint, userIdParameters, {user_id: 0})
+            .url,
+        ).toBe('http://api.example.com/v1/users/0');
+        expect(
+          prepareRequestParams(usersEndpoint, userIdParameters, {
+            user_id: false,
+          }).url,
+        ).toBe('http://api.example.com/v1/users/false');
       });
 
       it('should not resolve a placeholder from Object.prototype', () => {
@@ -1306,9 +1358,9 @@ describe('RestApiTool Utilities', () => {
           method: 'GET',
         };
 
-        const result = prepareRequestParams(endpoint, userIdParameters, {});
-
-        expect(result.url).toBe('http://api.example.com/v1/{constructor}');
+        expect(() =>
+          prepareRequestParams(endpoint, userIdParameters, {}),
+        ).toThrow("Missing required path parameter 'constructor'.");
       });
 
       it('should percent-encode a percent sign in a path parameter value', () => {
@@ -1518,18 +1570,18 @@ describe('RestApiTool Utilities', () => {
       },
     );
 
-    it('omits null and undefined header, cookie, and path values', () => {
+    it('omits null and undefined header and cookie values', () => {
       const resultForNull = prepareRequestParams(
         itemFilterEndpoint,
         parameters,
         {
-          item_filter: null,
+          item_filter: 'a',
           'X-Page-Size': null,
           page_size: null,
         },
       );
 
-      expect(resultForNull.url).toBe('https://example.com/items/{item_filter}');
+      expect(resultForNull.url).toBe('https://example.com/items/a');
       expect(resultForNull.headers).toEqual({});
       expect(resultForNull.cookies).toEqual({});
 
@@ -1537,18 +1589,27 @@ describe('RestApiTool Utilities', () => {
         itemFilterEndpoint,
         parameters,
         {
-          item_filter: undefined,
+          item_filter: 'a',
           'X-Page-Size': undefined,
           page_size: undefined,
         },
       );
 
-      expect(resultForUndefined.url).toBe(
-        'https://example.com/items/{item_filter}',
-      );
+      expect(resultForUndefined.url).toBe('https://example.com/items/a');
       expect(resultForUndefined.headers).toEqual({});
       expect(resultForUndefined.cookies).toEqual({});
     });
+
+    it.each([null, undefined])(
+      'rejects a %s path value instead of sending the placeholder',
+      (value) => {
+        expect(() =>
+          prepareRequestParams(itemFilterEndpoint, parameters, {
+            item_filter: value,
+          }),
+        ).toThrow("Missing required path parameter 'item_filter'.");
+      },
+    );
 
     it('still rejects dot-segment path parameters after array serialization', () => {
       expect(() =>

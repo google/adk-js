@@ -494,6 +494,7 @@ export function applyRequiredParameterDefaults(
  *
  * @throws {InputValidationError} If a header parameter name or value contains
  *   invalid characters.
+ * @throws {Error} If a path placeholder has no value or its value is blank.
  */
 export function prepareRequestParams(
   endpoint: OperationEndpoint,
@@ -526,11 +527,17 @@ export function prepareRequestParams(
 
     if (location === 'path') {
       if (argValue !== undefined && argValue !== null) {
-        setOwnProperty(
-          pathParams,
-          originalName,
-          encodePathParamValue(originalName, toParamString(argValue)),
-        );
+        // A blank value is treated as missing, as adk-python does, so the
+        // placeholder check below rejects it instead of emitting an empty
+        // path segment.
+        const pathValue = toParamString(argValue);
+        if (pathValue.trim() !== '') {
+          setOwnProperty(
+            pathParams,
+            originalName,
+            encodePathParamValue(originalName, pathValue),
+          );
+        }
       }
     } else if (location === 'query') {
       // An unset query parameter is not sent. `0` and `false` are sent, unlike
@@ -569,8 +576,19 @@ export function prepareRequestParams(
   // `constructor`, which a bare lookup would resolve off Object.prototype.
   const resolvedPath = endpoint.path.replace(
     /\{([^{}]+)\}/g,
-    (placeholder, name: string) =>
-      Object.hasOwn(pathParams, name) ? pathParams[name] : placeholder,
+    (_placeholder, name: string) => {
+      if (!Object.hasOwn(pathParams, name)) {
+        // A placeholder without a value would otherwise go on the wire as a
+        // literal `{name}` or, for a blank value, as an empty segment that
+        // addresses a different path.
+        const argName =
+          parameters.find(
+            (p) => p.paramLocation === 'path' && p.originalName === name,
+          )?.name ?? name;
+        throw new Error(`Missing required path parameter '${argName}'.`);
+      }
+      return pathParams[name];
+    },
   );
   // A base URL ending in `/` would otherwise meet a path starting with `/` and
   // produce a double slash.
