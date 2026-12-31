@@ -630,6 +630,66 @@ describe('VertexAiRagMemoryService searchMemory', () => {
     ]);
   });
 
+  it('keeps distinct messages with the same timestamp in a single chunk', async () => {
+    const client = fakeRagApiClient();
+    client.retrieveContexts.mockResolvedValue({
+      contexts: {
+        contexts: [
+          {
+            sourceDisplayName: ALICE_DISPLAY_NAME,
+            text: [
+              JSON.stringify({
+                author: 'user',
+                timestamp: 100,
+                text: 'question',
+              }),
+              JSON.stringify({author: 'model', timestamp: 100, text: 'answer'}),
+            ].join('\n'),
+          },
+        ],
+      },
+    });
+
+    const response = await searchAsAlice(service(client));
+
+    expect(memoryTexts(response)).toEqual(['question', 'answer']);
+    expect(response.memories.map((m) => m.author)).toEqual(['user', 'model']);
+  });
+
+  it('deduplicates repeated messages across overlapping chunks when timestamps match', async () => {
+    const client = fakeRagApiClient();
+    client.retrieveContexts.mockResolvedValue({
+      contexts: {
+        contexts: [
+          {
+            sourceDisplayName: ALICE_DISPLAY_NAME,
+            text: JSON.stringify({
+              author: 'user',
+              timestamp: 100,
+              text: 'question',
+            }),
+          },
+          {
+            sourceDisplayName: ALICE_DISPLAY_NAME,
+            text: [
+              JSON.stringify({
+                author: 'user',
+                timestamp: 100,
+                text: 'question',
+              }),
+              JSON.stringify({author: 'model', timestamp: 100, text: 'answer'}),
+            ].join('\n'),
+          },
+        ],
+      },
+    });
+
+    const response = await searchAsAlice(service(client));
+
+    expect(memoryTexts(response)).toEqual(['question', 'answer']);
+    expect(response.memories.map((m) => m.author)).toEqual(['user', 'model']);
+  });
+
   it('keeps two sessions apart in the order the corpus returned them', async () => {
     const client = fakeRagApiClient();
     client.retrieveContexts.mockResolvedValue({
