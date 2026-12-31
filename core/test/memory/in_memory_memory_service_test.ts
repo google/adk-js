@@ -193,6 +193,58 @@ describe('InMemoryMemoryService', () => {
       expect(result.memories).toHaveLength(1);
     });
 
+    it.each([
+      {query: '北京', matches: true},
+      {query: '（北京） Osaka', matches: true},
+      {query: '广州', matches: false},
+      {query: 'SEATTLE', matches: true},
+      {query: '北京Seattle', matches: true},
+      {query: 'attle', matches: false},
+      {query: 'CAFÉ', matches: true},
+      {query: 'K', matches: true},
+    ])('searches multilingual text for "$query"', async ({query, matches}) => {
+      const scope = {appName: 'myApp', userId: 'alice'};
+      const session = await sessionService.createSession(scope);
+      const event = createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: '我住在北京，也去过Seattle。Un cafe\u0301. K.'}],
+        },
+      });
+      await sessionService.appendEvent({session, event});
+      await service.addSessionToMemory(session);
+
+      const result = await service.searchMemory({...scope, query});
+
+      expect(result.memories.map((memory) => memory.content)).toEqual(
+        matches ? [event.content] : [],
+      );
+    });
+
+    it.each([
+      {query: 'résumé', text: 'The total sum is 10'},
+      {query: 'cafe\u0301', text: 'cafe'},
+      {query: 'caf', text: 'café'},
+      {query: 'cafe', text: 'cafe\u0301'},
+    ])(
+      'does not match ASCII fragments for "$query" against "$text"',
+      async ({query, text}) => {
+        const scope = {appName: 'myApp', userId: 'alice'};
+        const session = await sessionService.createSession(scope);
+        const event = createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [{text}]},
+        });
+        await sessionService.appendEvent({session, event});
+        await service.addSessionToMemory(session);
+
+        const result = await service.searchMemory({...scope, query});
+
+        expect(result.memories).toEqual([]);
+      },
+    );
+
     it('does not return memories from a different user', async () => {
       const event = createEvent({
         author: 'user',
