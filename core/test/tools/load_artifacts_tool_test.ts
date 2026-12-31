@@ -19,6 +19,7 @@ import {
 import {Blob, Part, Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
+import {markTransientUserContents} from '../../src/models/llm_request.js';
 import {asSafePartForLlm} from '../../src/tools/load_artifacts_tool.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -1073,5 +1074,45 @@ describe('asSafePartForLlm', () => {
       },
     };
     expect(asSafePartForLlm(filePart, 'doc.pdf')).toBe(filePart);
+  });
+
+  it('loads artifacts when a transient instruction follows the function response', async () => {
+    const artifactName = 'notes.txt';
+    const toolContext = new StubToolContext({
+      [artifactName]: {text: 'hello artifact'},
+    }) as unknown as Context;
+    const instruction = {
+      role: 'user' as const,
+      parts: [{text: 'dynamic instruction'}],
+    };
+    const llmRequest: LlmRequest = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'load_artifacts',
+                response: {artifact_names: [artifactName]},
+              },
+            },
+          ],
+        },
+        instruction,
+      ],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    markTransientUserContents(llmRequest, [instruction]);
+
+    await new LoadArtifactsTool().processLlmRequest({toolContext, llmRequest});
+
+    expect(
+      llmRequest.contents.some((content) =>
+        content.parts?.some(
+          (part) => part.text === `Artifact ${artifactName} is:`,
+        ),
+      ),
+    ).toBe(true);
   });
 });

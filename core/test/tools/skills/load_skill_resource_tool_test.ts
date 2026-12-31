@@ -14,6 +14,8 @@ import {
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
+import {markTransientUserContents} from '../../../src/models/llm_request.js';
+
 describe('LoadSkillResourceTool', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -660,5 +662,49 @@ describe('LoadSkillResourceTool', () => {
       error: "Resource 'scripts/missing.sh' not found in skill 'test-skill'.",
       error_code: 'RESOURCE_NOT_FOUND',
     });
+  });
+
+  it('injects binary content when a transient instruction follows the function response', async () => {
+    const toolset = new SkillToolset([mockSkill]);
+    const tool = new LoadSkillResourceTool(toolset);
+    const instruction = {
+      role: 'user' as const,
+      parts: [{text: 'dynamic instruction'}],
+    };
+    const llmRequest: LlmRequest = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'load_skill_resource',
+                response: {
+                  skill_name: 'test-skill',
+                  path: 'assets/image.png',
+                  status:
+                    'Binary file detected. The content has been injected into the conversation history for you to analyze.',
+                },
+              },
+            },
+          ],
+        },
+        instruction,
+      ],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    markTransientUserContents(llmRequest, [instruction]);
+
+    await tool.processLlmRequest({
+      toolContext: createMockContext(),
+      llmRequest,
+    });
+
+    expect(
+      llmRequest.contents.some(
+        (content) => content.parts?.[1]?.inlineData?.mimeType === 'image/png',
+      ),
+    ).toBe(true);
   });
 });

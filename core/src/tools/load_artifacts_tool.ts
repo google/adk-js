@@ -9,6 +9,7 @@ import {Content, FunctionDeclaration, Part, Type} from '@google/genai';
 import {Context} from '../agents/context.js';
 import {
   appendInstructions,
+  isTransientUserContent,
   LlmRequest,
   markTransientUserContents,
 } from '../models/llm_request.js';
@@ -214,6 +215,11 @@ export class LoadArtifactsTool extends BaseTool {
     let startIndex = 0;
     for (let i = contents.length - 1; i >= 0; i--) {
       const content = contents[i];
+      // Dynamic instructions and loader payloads are appended after the tool
+      // result. Skip them so the current turn's function response is still found.
+      if (isTransientUserContent(llmRequest, content)) {
+        continue;
+      }
       const hasFunctionResponse = content.parts?.some(
         (part) => part.functionResponse !== undefined,
       );
