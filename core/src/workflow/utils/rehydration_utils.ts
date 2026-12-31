@@ -14,7 +14,7 @@
  */
 
 import {requiresUserInput} from '../../agents/user_input_request.js';
-import {Event} from '../../events/event.js';
+import {Event, isContentlessUserEvent} from '../../events/event.js';
 import {RouteValue} from '../graph.js';
 import type {NodeContext, NodeResult} from '../node_context.js';
 import {
@@ -41,6 +41,8 @@ export interface RehydratedNode {
   resolvedResponses: Map<string, unknown>;
   /** The invocation that ran the node. */
   invocationId?: string;
+  /** Whether the run asked its question after the user's last message. */
+  askedAfterLastUserTurn?: boolean;
 }
 
 /**
@@ -376,6 +378,7 @@ function reconstruct(
       if (run.route !== undefined) node.route = run.route;
       if (run.input !== undefined) node.input = run.input;
       for (const id of run.interruptIds) node.interruptIds.add(id);
+      if (run.askedAfterLastUserTurn) node.askedAfterLastUserTurn = true;
       for (const [id, value] of run.resolvedResponses) {
         node.resolvedResponses.set(id, value);
       }
@@ -396,6 +399,10 @@ function reconstructRuns(
   // question does not reach a run that asked it before.
   const interruptOwners = new Map<string, RehydratedNode[]>();
   const resolved = resolvedInterruptResponses(events);
+  // A state update is stored as a user event too, but answers nothing.
+  const lastUserTurn = events
+    .map((e) => e.author === 'user' && !isContentlessUserEvent(e))
+    .lastIndexOf(true);
   // Some node events carry no invocation id; see `eventsForCurrentRun`.
   let invocationId: string | undefined;
 
@@ -418,7 +425,7 @@ function reconstructRuns(
     return run;
   };
 
-  for (const event of events) {
+  for (const [i, event] of events.entries()) {
     invocationId = event.invocationId || invocationId;
     // 1. User function responses resolving prior interrupts. A reply the
     //    schema check refused is absent from `resolved`, leaving its interrupt
@@ -451,6 +458,9 @@ function reconstructRuns(
     }
     for (const id of event.longRunningToolIds ?? []) {
       node.interruptIds.add(id);
+      if (i > lastUserTurn) {
+        node.askedAfterLastUserTurn = true;
+      }
       const owners = interruptOwners.get(id);
       if (!owners || raisedInterrupt(event)) {
         interruptOwners.set(id, [node]);
@@ -526,6 +536,11 @@ export function waitingInterrupts(
 ): string[] | undefined {
   if (!prior || prior.interruptIds.size === 0) {
     return undefined;
+  }
+  // A question asked after the user last wrote is not answered yet. A reply
+  // found under its id belongs to an earlier question that used the same id.
+  if (prior.askedAfterLastUserTurn) {
+    return [...prior.interruptIds];
   }
   const unresolved = [...prior.interruptIds].filter(
     (id) => !Object.hasOwn(resumeInputs, id) || resumeInputs[id] === undefined,
