@@ -12,6 +12,7 @@ import {LlmRequest} from '../../models/llm_request.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+import {filterRewoundEvents} from './content_processor_utils.js';
 
 function findPreviousInteractionId({
   events,
@@ -61,7 +62,7 @@ export class InteractionsRequestProcessor implements BaseLlmRequestProcessor {
     }
     if (isGemini(model) && model.useInteractionsApi) {
       const previousInteractionId = findPreviousInteractionId({
-        events: invocationContext.session.events,
+        events: filterRewoundEvents(invocationContext.session.events),
         agentName: agent.name,
         branch: invocationContext.branch,
       });
