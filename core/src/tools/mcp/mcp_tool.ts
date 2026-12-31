@@ -194,7 +194,12 @@ function getAuthHeaders(
     if (lowerScheme === 'bearer' && credentials?.token) {
       headers = {Authorization: `Bearer ${credentials.token}`};
     } else if (lowerScheme === 'basic') {
-      if (credentials?.username && credentials?.password) {
+      // Empty strings are valid Basic credentials; only a missing username or
+      // password means there is nothing to send.
+      if (
+        typeof credentials?.username === 'string' &&
+        typeof credentials?.password === 'string'
+      ) {
         const encoded = base64Encode(
           `${credentials.username}:${credentials.password}`,
         );
