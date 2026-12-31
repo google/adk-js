@@ -454,14 +454,9 @@ export function extractResourceName(urlOrPath: string): APIHubResourceNames {
   assertSafeRawApiHubPath(urlOrPath);
   const {path: rawPath, query} = splitPathAndQuery(urlOrPath);
 
-  // A console URL carries a prefix, such as `/apigee/api-hub/`, before the
-  // resource path.
-  let path = rawPath;
-  if (path.includes('api-hub/')) {
-    path = path.split('api-hub')[1];
-  }
-
-  const segments = path.split('/').filter((segment) => segment);
+  // Look up resource labels by segment. The console prefix is optional,
+  // and "api-hub" can also be part of a project or API identifier.
+  const segments = rawPath.split('/').filter((segment) => segment);
 
   const project = segments.includes('projects')
     ? segmentAfter(segments, 'projects')

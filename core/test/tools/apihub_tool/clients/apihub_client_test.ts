@@ -352,6 +352,25 @@ describe('extractResourceName', () => {
       },
     },
     {
+      input: 'projects/my-api-hub/locations/us-central1/apis/catalog',
+      expected: {
+        apiResourceName:
+          'projects/my-api-hub/locations/us-central1/apis/catalog',
+        apiVersionResourceName: undefined,
+        apiSpecResourceName: undefined,
+      },
+    },
+    {
+      input:
+        'https://console.cloud.google.com/apigee/api-hub/locations/us-central1/apis/api-hub-v2?project=test-project',
+      expected: {
+        apiResourceName:
+          'projects/test-project/locations/us-central1/apis/api-hub-v2',
+        apiVersionResourceName: undefined,
+        apiSpecResourceName: undefined,
+      },
+    },
+    {
       input:
         'https://console.cloud.google.com/apigee/api-hub/projects/test-project/locations/us-central1/apis/api1/versions/v1?project=test-project',
       expected: {
