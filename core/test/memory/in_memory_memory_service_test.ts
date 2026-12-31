@@ -116,6 +116,47 @@ describe('InMemoryMemoryService', () => {
   });
 
   describe('searchMemory', () => {
+    it('does not match text found only in thought parts', async () => {
+      const key = {appName: 'myApp', userId: 'alice'};
+      const session = await sessionService.createSession(key);
+      session.events.push(
+        createEvent({
+          author: 'agent',
+          content: {role: 'model', parts: [{thought: true, text: 'Berlin'}]},
+        }),
+      );
+      await service.addSessionToMemory(session);
+
+      const result = await service.searchMemory({...key, query: 'Berlin'});
+      expect(result.memories).toEqual([]);
+    });
+
+    it('returns only visible parts without changing the session', async () => {
+      const key = {appName: 'myApp', userId: 'alice'};
+      const session = await sessionService.createSession(key);
+      const thought = {thought: true, text: 'Consider Berlin'};
+      const answer = {text: 'Visit Paris'};
+      const image = {inlineData: {mimeType: 'image/png', data: 'AQID'}};
+      session.events.push(
+        createEvent({
+          author: 'agent',
+          content: {role: 'model', parts: [thought, answer, image]},
+        }),
+      );
+      await service.addSessionToMemory(session);
+
+      const result = await service.searchMemory({...key, query: 'Paris'});
+      expect(result.memories[0].content).toEqual({
+        role: 'model',
+        parts: [answer, image],
+      });
+      expect(session.events[0].content?.parts).toEqual([
+        thought,
+        answer,
+        image,
+      ]);
+    });
+
     it('returns empty memories when no session added for user', async () => {
       const result = await service.searchMemory({
         appName: 'myApp',
