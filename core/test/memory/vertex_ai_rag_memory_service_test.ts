@@ -592,6 +592,51 @@ describe('VertexAiRagMemoryService searchMemory', () => {
     expect(response.memories[2].author).toBe('model');
   });
 
+  it('keeps distinct events that share a timestamp', async () => {
+    const client = fakeRagApiClient();
+    const question = {author: 'user', timestamp: 2, text: 'question'};
+    const reply = {author: 'model', timestamp: 2, text: 'answer'};
+    client.retrieveContexts.mockResolvedValue({
+      contexts: {
+        contexts: [
+          {
+            sourceDisplayName: ALICE_DISPLAY_NAME,
+            text: [question, reply, {...question, author: 'model'}]
+              .map((event) => JSON.stringify(event))
+              .join('\n'),
+          },
+          {
+            sourceDisplayName: ALICE_DISPLAY_NAME,
+            text: [
+              reply,
+              {...question, text: 'follow-up'},
+              {...question, timestamp: 1},
+            ]
+              .map((event) => JSON.stringify(event))
+              .join('\n'),
+          },
+        ],
+      },
+    });
+
+    const response = await searchAsAlice(service(client));
+
+    expect(memoryTexts(response)).toEqual([
+      'question',
+      'question',
+      'answer',
+      'question',
+      'follow-up',
+    ]);
+    expect(response.memories.map(({author}) => author)).toEqual([
+      'user',
+      'user',
+      'model',
+      'model',
+      'user',
+    ]);
+  });
+
   it('orders chunks of one session by time even when they never overlap', async () => {
     const client = fakeRagApiClient();
     client.retrieveContexts.mockResolvedValue({
