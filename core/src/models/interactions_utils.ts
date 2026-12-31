@@ -14,9 +14,11 @@ import {
   Outcome,
   Part,
   SafetyPolicy,
+  Schema,
   Tool,
 } from '@google/genai';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
+import {genaiSchemaToJsonSchema} from '../utils/genai_schema_to_json.js';
 import {logger} from '../utils/logger.js';
 import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
@@ -891,6 +893,33 @@ export function buildGenerationConfig(
   return generationConfig;
 }
 
+function isSchemaObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Build the Interactions API text response format from `responseJsonSchema` or
+ * `responseSchema` when configured.
+ */
+function buildResponseFormat(
+  config: GenerateContentConfig,
+): Interactions.TextResponseFormat | undefined {
+  let schema: Record<string, unknown> | undefined;
+  if (isSchemaObject(config.responseJsonSchema)) {
+    schema = config.responseJsonSchema;
+  } else if (isSchemaObject(config.responseSchema)) {
+    schema = genaiSchemaToJsonSchema(config.responseSchema as Schema);
+  }
+  if (!schema) {
+    return undefined;
+  }
+  return {
+    type: 'text',
+    mime_type: 'application/json',
+    schema,
+  };
+}
+
 /**
  * Extract system instruction.
  */
@@ -969,6 +998,7 @@ export async function* generateContentViaInteractions(
   );
   const systemInstruction = extractSystemInstruction(llmRequest.config || {});
   const generationConfig = buildGenerationConfig(llmRequest.config || {});
+  const responseFormat = buildResponseFormat(llmRequest.config || {});
   const previousInteractionId = llmRequest.previousInteractionId;
   // Interactions.Model enumerates known model literals while BaseLlm.model accepts arbitrary/custom endpoint model strings.
   const resolvedModel = (llmRequest.model ||
@@ -989,6 +1019,7 @@ export async function* generateContentViaInteractions(
       tools: interactionTools.length > 0 ? interactionTools : undefined,
       generation_config:
         Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+      ...(responseFormat ? {response_format: responseFormat} : {}),
       previous_interaction_id: previousInteractionId,
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
@@ -1026,6 +1057,7 @@ export async function* generateContentViaInteractions(
       tools: interactionTools.length > 0 ? interactionTools : undefined,
       generation_config:
         Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+      ...(responseFormat ? {response_format: responseFormat} : {}),
       previous_interaction_id: previousInteractionId,
     })) as ExtendedInteraction;
 
