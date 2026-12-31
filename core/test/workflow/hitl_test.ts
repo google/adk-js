@@ -331,6 +331,91 @@ describe('unwrapResponse', () => {
     ).toEqual({a: 1});
   });
 
+  describe('a declared result field', () => {
+    const schema = toJsonSchema(z4.object({result: z4.string()}));
+    const optionalResult = toJsonSchema(
+      z4.looseObject({result: z4.string().optional()}),
+    );
+
+    it.each(['{}', '{"other":true}', '{"result":42}', '42'])(
+      'keeps literal JSON text %s as the field value',
+      (text) => {
+        expect(unwrapResponse({result: text}, optionalResult)).toEqual({
+          result: text,
+        });
+      },
+    );
+
+    it('decodes a complete reply sent as JSON text', () => {
+      expect(unwrapResponse({result: '{"result":"approved"}'}, schema)).toEqual(
+        {result: 'approved'},
+      );
+    });
+
+    it('unwraps an object envelope when the outer reply does not match', () => {
+      expect(unwrapResponse({result: {result: 'approved'}}, schema)).toEqual({
+        result: 'approved',
+      });
+    });
+
+    it('keeps a valid nested value when both objects match the schema', () => {
+      const nested = toJsonSchema(
+        z4.looseObject({
+          result: z4.object({approved: z4.boolean()}).optional(),
+        }),
+      );
+      const response = {result: {approved: true}};
+
+      expect(unwrapResponse(response, nested)).toEqual(response);
+    });
+
+    it('preserves the field for a nullable object schema', () => {
+      const nullable = toJsonSchema(
+        z4.object({result: z4.string()}).nullable(),
+      );
+      expect(unwrapResponse({result: 'approved'}, nullable)).toEqual({
+        result: 'approved',
+      });
+    });
+
+    it('decodes a complete reply with a reused Zod v3 field schema', () => {
+      const text = z3.string();
+      const reused = toJsonSchema(
+        z3.object({note: text.optional(), result: text}),
+      );
+      expect(reused).toHaveProperty(['properties', 'result', '$ref']);
+      expect(unwrapResponse({result: '{"result":"approved"}'}, reused)).toEqual(
+        {result: 'approved'},
+      );
+    });
+
+    it('uses fields declared across an intersection of reply schemas', () => {
+      const intersection = toJsonSchema(
+        z3.intersection(
+          z3.object({result: z3.string()}).passthrough(),
+          z3.object({note: z3.string().optional()}).passthrough(),
+        ),
+      );
+      expect(unwrapResponse({result: 'approved'}, intersection)).toEqual({
+        result: 'approved',
+      });
+      const reply = {result: 'approved', note: 'reviewed'};
+      expect(
+        unwrapResponse({result: JSON.stringify(reply)}, intersection),
+      ).toEqual(reply);
+    });
+
+    it('preserves the field when the object schema is a root reference', () => {
+      const referenced = toJsonSchema(
+        z4.object({result: z4.string()}).meta({id: 'hitl-decision'}),
+      );
+      expect(referenced).toHaveProperty('$ref');
+      expect(unwrapResponse({result: 'approved'}, referenced)).toEqual({
+        result: 'approved',
+      });
+    });
+  });
+
   it('leaves a non-string result alone whatever the schema says', () => {
     expect(unwrapResponse({result: 42}, toJsonSchema(z4.string()))).toBe(42);
   });

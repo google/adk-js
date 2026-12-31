@@ -54,10 +54,11 @@ export interface RequestInputParams {
  *   This is what the interactive CLI sends, and the dev UI whenever it has no
  *   schema to build a form from.
  * - **A `functionResponse`** named `adk_request_input`, carrying the interrupt
- *   id. Wrap a bare value as `{result: <value>}` — that envelope is unwrapped
- *   for you, and what it holds counts as plain text. Any other object is
- *   delivered to the node unchanged, so it must already match
- *   {@link RequestInputParams.responseSchema} when one is set.
+ *   id. Wrap a bare value as `{result: <value>}`. A structured reply must
+ *   match {@link RequestInputParams.responseSchema} when one is set. If the
+ *   object schema declares a `result` field, that field can be part of the
+ *   reply. A complete JSON reply sent as text inside the envelope is also
+ *   decoded when it matches the declared shape.
  *
  * Ported from `google/adk-python` `events/request_input.py`.
  */

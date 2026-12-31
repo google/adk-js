@@ -15,6 +15,10 @@
 
 import {requiresUserInput} from '../../agents/user_input_request.js';
 import {Event} from '../../events/event.js';
+import {
+  compileJsonSchema,
+  resolveLocalJsonSchemaRef,
+} from '../../utils/schema.js';
 import {RouteValue} from '../graph.js';
 import type {NodeContext, NodeResult} from '../node_context.js';
 import {
@@ -548,41 +552,86 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Unwraps a `{result: value}` FunctionResponse envelope to the bare value.
- *
- * A string value is JSON-parsed when it parses, because the envelope does not
- * say whether the text is structured: a client answering a `RequestInput` that
- * declared a `responseSchema` sends the object as text (the web frontend wraps
- * whatever the user submitted as `{result: text}`), and the node expects the
- * object back. Text that is not JSON — "approve", "shorter" — is returned
- * as-is. That is parity with Python's `_unwrap_response`.
- *
- * `responseSchema`, when the interrupt declared one, decides whether parsing
- * applies at all. Parsing text the schema asked for as text is destructive
- * rather than helpful: an answer of "42" to a `z.string()` interrupt reached
- * the node as the number 42 and crashed it on the first string method, and
- * every JSON literal did the same — "true", "null", "1e3". So a schema that
- * accepts a string keeps the text verbatim, and only a schema that cannot
- * (an object, an array, a number) still parses.
+ * Decodes a `{result: value}` FunctionResponse envelope. An object schema
+ * that declares `result` can also use that shape as the reply itself.
  */
 export function unwrapResponse(
   response: unknown,
   responseSchema?: unknown,
 ): unknown {
   if (
-    response &&
-    typeof response === 'object' &&
-    !Array.isArray(response) &&
-    Object.keys(response).length === 1 &&
-    RESULT_KEY in response
+    !isRecord(response) ||
+    Object.keys(response).length !== 1 ||
+    !Object.hasOwn(response, RESULT_KEY)
   ) {
-    const value = (response as Record<string, unknown>)[RESULT_KEY];
-    if (typeof value !== 'string' || acceptsString(responseSchema)) {
-      return value;
+    return response;
+  }
+
+  const value = response[RESULT_KEY];
+  const unwrapped =
+    typeof value === 'string' && !acceptsString(responseSchema)
+      ? parseJsonIfPossible(value)
+      : value;
+  const properties = declaredReplyProperties(responseSchema);
+  if (!properties.has(RESULT_KEY)) {
+    return unwrapped;
+  }
+
+  const validator = compileJsonSchema(responseSchema);
+
+  // A text client can send a complete JSON reply inside the result envelope.
+  // Empty objects and objects with undeclared keys can be literal field text.
+  // When the schema cannot be compiled, use its declared keys to decide.
+  if (typeof value === 'string' && isRecord(unwrapped)) {
+    const keys = Object.keys(unwrapped);
+    if (
+      keys.length > 0 &&
+      keys.every((key) => properties.has(key)) &&
+      validator?.safeParse(unwrapped).success !== false
+    ) {
+      return unwrapped;
     }
-    return parseJsonIfPossible(value);
+  }
+
+  // A wrapped reply is still accepted when only its inner value matches.
+  if (
+    validator &&
+    !validator.safeParse(response).success &&
+    validator.safeParse(unwrapped).success
+  ) {
+    return unwrapped;
   }
   return response;
+}
+
+/** Collects declared keys of the reply object, including referenced schemas. */
+function declaredReplyProperties(document: unknown): Set<string> {
+  const keys = new Set<string>();
+  const seen = new Set<object>();
+
+  function collect(schema: unknown): void {
+    if (!isRecord(schema) || seen.has(schema)) {
+      return;
+    }
+    seen.add(schema);
+    const {properties, $ref, allOf, anyOf, oneOf} = schema;
+    if (isRecord(properties)) {
+      for (const key of Object.keys(properties)) {
+        keys.add(key);
+      }
+    }
+    if (typeof $ref === 'string') {
+      collect(resolveLocalJsonSchemaRef(document, $ref));
+    }
+    for (const branches of [allOf, anyOf, oneOf]) {
+      if (Array.isArray(branches)) {
+        branches.forEach(collect);
+      }
+    }
+  }
+
+  collect(document);
+  return keys;
 }
 
 /**
