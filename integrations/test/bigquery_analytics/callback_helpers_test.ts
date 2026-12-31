@@ -9,7 +9,9 @@ import {describe, expect, it} from 'vitest';
 import {
   classifyToolResultError,
   isDurableNodeError,
+  markModelErrorRecorded,
   markToolErrorRecorded,
+  popModelErrorRecorded,
   popToolErrorRecorded,
   toolResultClassification,
   type ToolResultClassification,
@@ -199,5 +201,36 @@ describe('markToolErrorRecorded / popToolErrorRecorded', () => {
     markToolErrorRecorded(plugin, second);
     expect(popToolErrorRecorded(plugin, first)).toBe(true);
     expect(popToolErrorRecorded(plugin, second)).toBe(true);
+  });
+});
+
+describe('markModelErrorRecorded / popModelErrorRecorded', () => {
+  it('matches distinct contexts sharing the same event actions', () => {
+    const plugin = {};
+    const otherPlugin = {};
+    const sharedActions = {};
+    const errorContext = {actions: sharedActions};
+    const afterContext = {actions: sharedActions};
+    const otherTurnContext = {actions: {}};
+
+    markModelErrorRecorded(plugin, errorContext);
+    expect(popModelErrorRecorded(otherPlugin, afterContext)).toBe(false);
+    expect(popModelErrorRecorded(plugin, otherTurnContext)).toBe(false);
+    expect(popModelErrorRecorded(plugin, afterContext)).toBe(true);
+    expect(popModelErrorRecorded(plugin, afterContext)).toBe(false);
+  });
+
+  it('falls back to the context object when actions is absent or null', () => {
+    const plugin = {};
+    const noActions = {};
+    const nullActions = {actions: null};
+
+    markModelErrorRecorded(plugin, noActions);
+    expect(popModelErrorRecorded(plugin, noActions)).toBe(true);
+    expect(popModelErrorRecorded(plugin, noActions)).toBe(false);
+
+    markModelErrorRecorded(plugin, nullActions);
+    expect(popModelErrorRecorded(plugin, nullActions)).toBe(true);
+    expect(popModelErrorRecorded(plugin, nullActions)).toBe(false);
   });
 });

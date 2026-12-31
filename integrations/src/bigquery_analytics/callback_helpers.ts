@@ -318,3 +318,43 @@ export function popToolErrorRecorded(
   recorded.delete(toolContext);
   return true;
 }
+
+// Per plugin, the model calls whose failure its onModelErrorCallback recorded.
+// handleOnModelErrorCallback and handleAfterModelCallback each create a fresh
+// Context sharing the same modelResponseEvent.actions, so key on actions when
+// present (falling back to callbackContext for direct calls without actions).
+const recordedModelErrors = new WeakMap<object, WeakSet<object>>();
+
+function modelErrorKey(callbackContext: {readonly actions?: unknown}): object {
+  const {actions} = callbackContext;
+  return typeof actions === 'object' && actions !== null
+    ? actions
+    : callbackContext;
+}
+
+/**
+ * Marks that `plugin` recorded the failure of the model call
+ * `callbackContext` belongs to.
+ */
+export function markModelErrorRecorded(
+  plugin: object,
+  callbackContext: object,
+): void {
+  const recorded = recordedModelErrors.get(plugin) ?? new WeakSet<object>();
+  recorded.add(modelErrorKey(callbackContext));
+  recordedModelErrors.set(plugin, recorded);
+}
+
+/** Reports, and forgets, whether `plugin` recorded this model call's failure. */
+export function popModelErrorRecorded(
+  plugin: object,
+  callbackContext: object,
+): boolean {
+  const recorded = recordedModelErrors.get(plugin);
+  const key = modelErrorKey(callbackContext);
+  if (recorded === undefined || !recorded.has(key)) {
+    return false;
+  }
+  recorded.delete(key);
+  return true;
+}
