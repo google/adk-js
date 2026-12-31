@@ -144,6 +144,23 @@ describe('resuming a workflow run that stopped before it finished', () => {
     expect(ran).toEqual(['c']);
   });
 
+  it('ignores the stored result of a node that is no longer in the graph', async () => {
+    const {runner} = await setup();
+    const invocationId = await runUntilCrash(
+      runner(sequence(steps([], 'c'))),
+      2,
+    );
+    const ran: string[] = [];
+    const step = steps(ran);
+    await lastOutput(
+      runner([['START', step('a'), step('renamed'), step('c')]]).runAsync({
+        ...IDS,
+        invocationId,
+      }),
+    );
+    expect(ran).toEqual(['renamed', 'c']);
+  });
+
   it('still starts from the beginning for a new message', async () => {
     const {runner} = await setup();
     await runUntilCrash(runner(sequence(steps([], 'c'))), 2);
@@ -413,6 +430,141 @@ describe('resuming by id a run that loops back', () => {
         }),
       );
       expect(ran).toEqual(reruns);
+    },
+  );
+});
+
+describe('resuming by id a second pass that paused', () => {
+  /** draft -> review, draft -> lint; a revise answer goes back to draft. */
+  function build(
+    runner: (edges: EdgeItem[]) => Runner,
+    ran: string[],
+    control: {hang?: boolean},
+    review: ReturnType<typeof node>,
+    decide?: ReturnType<typeof node>,
+  ) {
+    let lints = 0;
+    const step = (name: string) =>
+      node(
+        () => {
+          ran.push(name);
+          return name;
+        },
+        {name},
+      );
+    const lint = node(
+      async () => {
+        ran.push('lint');
+        if (control.hang && ++lints === 1) {
+          await new Promise(() => {});
+        }
+        return 'lint';
+      },
+      {name: 'lint'},
+    );
+    const [draft, send] = [step('draft'), step('send')];
+    const router = decide ?? review;
+    return runner([
+      ['START', draft, review],
+      [draft, lint],
+      ...(decide ? ([[review, decide]] as EdgeItem[]) : []),
+      [router, {revise: draft, approve: send}],
+    ]);
+  }
+
+  it.each([
+    {
+      ids: 'a new id',
+      reuse: false,
+      rerunOnResume: false,
+      by: 'function response',
+    },
+    {ids: 'a new id', reuse: false, rerunOnResume: false, by: 'plain text'},
+    {
+      ids: 'a new id',
+      reuse: false,
+      rerunOnResume: true,
+      by: 'function response',
+    },
+    {ids: 'a new id', reuse: false, rerunOnResume: true, by: 'plain text'},
+    {
+      ids: 'a reused id',
+      reuse: true,
+      rerunOnResume: false,
+      by: 'function response',
+    },
+    {ids: 'a reused id', reuse: true, rerunOnResume: false, by: 'plain text'},
+    {
+      ids: 'a reused id',
+      reuse: true,
+      rerunOnResume: true,
+      by: 'function response',
+    },
+    {ids: 'a reused id', reuse: true, rerunOnResume: true, by: 'plain text'},
+  ])(
+    'waits again and finishes the pass ($ids, $by, rerunOnResume $rerunOnResume)',
+    async ({reuse, rerunOnResume, by}) => {
+      const ran: string[] = [];
+      const control: {hang?: boolean} = {};
+      let asked = 0;
+      const ask = () => {
+        ran.push('review?');
+        asked++;
+        return new RequestInput({
+          interruptId: reuse ? 'review' : `review${asked}`,
+          message: 'ok?',
+        });
+      };
+      const review = rerunOnResume
+        ? node(
+            (ctx: NodeContext) => {
+              const answer = Object.values(ctx.resumeInputs)[0];
+              if (answer === undefined) return ask();
+              ran.push(`review=${answer}`);
+              return createEvent({route: `${answer}`});
+            },
+            {name: 'review', rerunOnResume},
+          )
+        : node(ask, {name: 'review', rerunOnResume});
+      const decide = rerunOnResume
+        ? undefined
+        : node(
+            (_ctx: NodeContext, input: unknown) => {
+              ran.push(`decide=${input}`);
+              return createEvent({route: `${input}`});
+            },
+            {name: 'decide'},
+          );
+      const {runner} = await setup();
+      const make = () => build(runner, ran, control, review, decide);
+
+      await lastOutput(make().runAsync({...IDS, newMessage: text('in')}));
+      expect(ran.sort()).toEqual(['draft', 'lint', 'review?']);
+
+      // The second turn: revise, then a second question while lint hangs.
+      control.hang = true;
+      ran.length = 0;
+      const stream = make().runAsync({
+        ...IDS,
+        newMessage:
+          by === 'plain text'
+            ? text('revise')
+            : reply(reuse ? 'review' : 'review1', 'revise'),
+      });
+      let invocationId = '';
+      for (;;) {
+        const {value} = await stream.next();
+        invocationId = (value as Event).invocationId || invocationId;
+        if ((value as Event).longRunningToolIds?.length) break;
+      }
+      void stream.next();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ran).toContain('lint');
+
+      control.hang = false;
+      ran.length = 0;
+      await lastOutput(make().runAsync({...IDS, invocationId}));
+      expect(ran).toEqual(['lint']);
     },
   );
 });
