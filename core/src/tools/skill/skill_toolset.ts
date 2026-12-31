@@ -27,7 +27,7 @@ import {RunSkillInlineScriptTool} from './run_skill_inline_script_tool.js';
 import {RunSkillScriptTool} from './run_skill_script_tool.js';
 import {SearchSkillsTool} from './search_skills_tool.js';
 
-const DEFAULT_SKILL_SYSTEM_INSTRUCTION = `You can use specialized 'skills' to help you with complex tasks. You MUST use the skill tools to interact with these skills.
+export const DEFAULT_SKILL_SYSTEM_INSTRUCTION = `You can use specialized 'skills' to help you with complex tasks. You MUST use the skill tools to interact with these skills.
 
 Skills are folders of instructions and resources that extend your capabilities for specialized tasks. Each skill folder contains:
 - **SKILL.md** (required): The main instruction file with skill metadata and detailed markdown instructions.
@@ -42,6 +42,71 @@ This is very important:
 3. The \`load_skill_resource\` tool is for viewing files within a skill's directory (e.g., \`references/*\`, \`assets/*\`, \`scripts/*\`). Do NOT use other tools to access these files.
 4. Use \`run_skill_script\` to run scripts from a skill's \`scripts/\` directory. Use \`load_skill_resource\` to view script content first if needed.
 `;
+
+export interface SkillSystemInstructionContext {
+  skills: Skill[];
+  skillsXml: string;
+  hasRegistry: boolean;
+  toolContext: Context;
+}
+
+export type SkillSystemInstructionProvider = (
+  context: SkillSystemInstructionContext,
+) => string | null | undefined | Promise<string | null | undefined>;
+
+export interface SkillToolsetOptions {
+  codeExecutor?: BaseCodeExecutor;
+  additionalTools?: Array<BaseTool | BaseToolset>;
+  registry?: SkillRegistry;
+  /**
+   * Whether to expose the `run_skill_inline_script` tool, which executes
+   * model-provided script content in the configured code executor. This is
+   * disabled by default because arbitrary inline-script execution is a
+   * sensitive capability; opt in explicitly by setting this to `true`.
+   * Execution additionally remains gated behind a human-in-the-loop
+   * confirmation.
+   */
+  allowInlineScripts?: boolean;
+  /**
+   * Directory that files produced by `run_skill_script` /
+   * `run_skill_inline_script` are written into. Output file names come from
+   * the executed script, so this must be a directory dedicated to
+   * throwaway script output — never the application's working directory or
+   * a source tree.
+   *
+   * Defaults to a private, randomly named directory created under the OS
+   * temp dir on first use. Nothing removes that directory: `close()` runs
+   * once per invocation on a toolset instance that concurrent invocations
+   * share (see `Runner`), so it cannot tell whose output is still in use.
+   * Set this to own the location and the lifetime of the output.
+   */
+  scriptOutputDir?: string;
+  /**
+   * Customizes or disables the system instruction appended by
+   * `processLlmRequest`.
+   *
+   * - `undefined` (default): appends `DEFAULT_SKILL_SYSTEM_INSTRUCTION`, the
+   *   `<available_skills>` XML block, and (when `registry` is configured) the
+   *   `search_skills` hint.
+   * - `string`: replaces `DEFAULT_SKILL_SYSTEM_INSTRUCTION` with the provided
+   *   string while still appending the `<available_skills>` XML block and
+   *   optional registry hint. Pass `''` to omit the default prose while keeping
+   *   the `<available_skills>` XML block.
+   * - `false` or `null`: disables appending any skill instructions or XML in
+   *   `processLlmRequest`.
+   * - function (`SkillSystemInstructionProvider`): called on each
+   *   `processLlmRequest` with `{skills, skillsXml, hasRegistry, toolContext}`
+   *   and returns the complete instruction string to append, or `null` /
+   *   `undefined` / `''` to skip appending.
+   */
+  systemInstruction?: string | false | null | SkillSystemInstructionProvider;
+  /**
+   * Whether to expose the `list_skills` tool. Defaults to `true`.
+   * Set to `false` when the `<available_skills>` system instruction already
+   * enumerates the available skills and `list_skills` is unnecessary.
+   */
+  includeListSkills?: boolean;
+}
 
 const MAX_LOG_ERROR_LENGTH = 256;
 const MAX_TOOL_CACHE_ENTRIES = 256;
@@ -72,40 +137,15 @@ export class SkillToolset extends BaseToolset {
   public codeExecutor?: BaseCodeExecutor;
   public registry?: SkillRegistry;
   private readonly scriptOutputDir?: string;
+  private readonly systemInstruction?:
+    string | false | null | SkillSystemInstructionProvider;
   private toolCache = new Map<string, BaseTool[]>();
   private fetchedSkillCache = new Map<string, Map<string, Skill>>();
   private tempOutputDir?: Promise<string>;
 
   constructor(
     skills: Record<string, Skill> | Skill[],
-    options: {
-      codeExecutor?: BaseCodeExecutor;
-      additionalTools?: Array<BaseTool | BaseToolset>;
-      registry?: SkillRegistry;
-      /**
-       * Whether to expose the `run_skill_inline_script` tool, which executes
-       * model-provided script content in the configured code executor. This is
-       * disabled by default because arbitrary inline-script execution is a
-       * sensitive capability; opt in explicitly by setting this to `true`.
-       * Execution additionally remains gated behind a human-in-the-loop
-       * confirmation.
-       */
-      allowInlineScripts?: boolean;
-      /**
-       * Directory that files produced by `run_skill_script` /
-       * `run_skill_inline_script` are written into. Output file names come from
-       * the executed script, so this must be a directory dedicated to
-       * throwaway script output — never the application's working directory or
-       * a source tree.
-       *
-       * Defaults to a private, randomly named directory created under the OS
-       * temp dir on first use. Nothing removes that directory: `close()` runs
-       * once per invocation on a toolset instance that concurrent invocations
-       * share (see `Runner`), so it cannot tell whose output is still in use.
-       * Set this to own the location and the lifetime of the output.
-       */
-      scriptOutputDir?: string;
-    } = {},
+    options: SkillToolsetOptions = {},
   ) {
     super([], 'adk_skill_toolset');
     this.skills = Object.create(null);
@@ -122,13 +162,17 @@ export class SkillToolset extends BaseToolset {
     this.additionalTools = options.additionalTools || [];
     this.registry = options.registry;
     this.scriptOutputDir = options.scriptOutputDir;
+    this.systemInstruction = options.systemInstruction;
 
-    this.tools = [
-      new ListSkillsTool(this),
+    this.tools = [];
+    if (options.includeListSkills !== false) {
+      this.tools.push(new ListSkillsTool(this));
+    }
+    this.tools.push(
       new LoadSkillTool(this),
       new LoadSkillResourceTool(this),
       new RunSkillScriptTool(this),
-    ];
+    );
 
     // Inline-script execution is opt-in: only expose the tool when explicitly
     // enabled, so agents are secure-by-default.
@@ -232,10 +276,36 @@ export class SkillToolset extends BaseToolset {
   ): Promise<void> {
     await super.processLlmRequest(toolContext, llmRequest);
 
+    if (this.systemInstruction === false || this.systemInstruction === null) {
+      return;
+    }
+
     const skills = Object.values(this.skills);
     const skillsXml = formatSkillsAsXml(skills);
 
-    const instructions = [DEFAULT_SKILL_SYSTEM_INSTRUCTION, skillsXml];
+    if (typeof this.systemInstruction === 'function') {
+      const custom = await this.systemInstruction({
+        skills,
+        skillsXml,
+        hasRegistry: Boolean(this.registry),
+        toolContext,
+      });
+      if (custom) {
+        appendInstructions(llmRequest, [custom]);
+      }
+      return;
+    }
+
+    const baseInstruction =
+      this.systemInstruction !== undefined
+        ? this.systemInstruction
+        : DEFAULT_SKILL_SYSTEM_INSTRUCTION;
+
+    const instructions: string[] = [];
+    if (baseInstruction) {
+      instructions.push(baseInstruction);
+    }
+    instructions.push(skillsXml);
 
     if (this.registry) {
       instructions.push(

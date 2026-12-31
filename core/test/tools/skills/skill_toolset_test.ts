@@ -132,6 +132,127 @@ describe('skill_toolset', () => {
       );
     });
 
+    it('omits list_skills when includeListSkills is false', async () => {
+      const toolset = new SkillToolset([mockSkill], {
+        includeListSkills: false,
+      });
+      const tools = await toolset.getTools();
+      expect(tools.map((t) => t.name)).toEqual([
+        'load_skill',
+        'load_skill_resource',
+        'run_skill_script',
+      ]);
+    });
+
+    it('replaces default skill instruction when systemInstruction is a string', async () => {
+      const toolset = new SkillToolset([mockSkill], {
+        systemInstruction: 'Use load_skill when a skill applies.',
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      await toolset.processLlmRequest(createMockContext(), llmRequest);
+
+      expect(llmRequest.config?.systemInstruction).toContain(
+        'Use load_skill when a skill applies.',
+      );
+      expect(llmRequest.config?.systemInstruction).not.toContain(
+        "You can use specialized 'skills'",
+      );
+      expect(llmRequest.config?.systemInstruction).toContain(
+        '<name>test-skill</name>',
+      );
+    });
+
+    it('keeps only skills XML when systemInstruction is empty string', async () => {
+      const toolset = new SkillToolset([mockSkill], {
+        systemInstruction: '',
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      await toolset.processLlmRequest(createMockContext(), llmRequest);
+
+      expect(llmRequest.config?.systemInstruction).toContain(
+        '<name>test-skill</name>',
+      );
+      expect(llmRequest.config?.systemInstruction).not.toContain(
+        "You can use specialized 'skills'",
+      );
+    });
+
+    it('disables skill system instruction when systemInstruction is false or null', async () => {
+      for (const value of [false, null] as const) {
+        const toolset = new SkillToolset([mockSkill], {
+          systemInstruction: value,
+        });
+        const llmRequest: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+
+        await toolset.processLlmRequest(createMockContext(), llmRequest);
+
+        expect(llmRequest.config?.systemInstruction).toBeUndefined();
+      }
+    });
+
+    it('supports sync and async function providers for systemInstruction', async () => {
+      const provider = vi.fn(async ({skills, skillsXml, hasRegistry}) => {
+        return `Skills (${skills.length}, registry=${hasRegistry}):\n${skillsXml}`;
+      });
+      const toolset = new SkillToolset([mockSkill], {
+        systemInstruction: provider,
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const context = createMockContext();
+
+      await toolset.processLlmRequest(context, llmRequest);
+
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          skills: [mockSkill],
+          hasRegistry: false,
+          toolContext: context,
+        }),
+      );
+      expect(llmRequest.config?.systemInstruction).toContain(
+        'Skills (1, registry=false):',
+      );
+      expect(llmRequest.config?.systemInstruction).toContain(
+        '<name>test-skill</name>',
+      );
+    });
+
+    it('skips appending instructions when function systemInstruction returns null or empty', async () => {
+      for (const result of [null, undefined, ''] as const) {
+        const toolset = new SkillToolset([mockSkill], {
+          systemInstruction: () => result,
+        });
+        const llmRequest: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+
+        await toolset.processLlmRequest(createMockContext(), llmRequest);
+
+        expect(llmRequest.config?.systemInstruction).toBeUndefined();
+      }
+    });
+
     it('resolves additional tools when skill is activated', async () => {
       class DummyTool extends BaseTool {
         constructor() {
