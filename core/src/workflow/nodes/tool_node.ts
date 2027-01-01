@@ -11,6 +11,7 @@ import {registerTool} from '../../models/llm_request.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {BaseNode, BaseNodeConfig, isContent} from '../base_node.js';
 import {NodeContext} from '../node_context.js';
+import {isPlainObject} from '../utils/workflow_graph_utils.js';
 
 /** Options for a {@link ToolNode}. */
 export interface ToolNodeConfig extends Partial<Omit<BaseNodeConfig, 'name'>> {
@@ -50,18 +51,25 @@ export class ToolNode extends BaseNode {
     this.tool = tool;
   }
 
+  /** Parses JSON-object text first, so `inputSchema` checks the tool args. */
+  protected override validateInput(input: unknown): unknown {
+    return super.validateInput(
+      typeof input === 'string' ? parseJsonObject(input) : input,
+    );
+  }
+
   protected async *runImpl(
     ctx: NodeContext,
     input: unknown,
   ): AsyncGenerator<Event, void, void> {
-    // Coerce the node input into a tool-args object, then re-validate it against
-    // `inputSchema`. BaseNode.validateInput skips genai `Content` up front (a
-    // node coerces it itself), so this is the only point model-authored args are
-    // checked before reaching the tool.
-    const args = this.validateInput(coerceToolArgs(input)) as Record<
-      string,
-      unknown
-    >;
+    // `run()` already validated an object input, and validating it again would
+    // apply schema transforms twice. Input that only becomes args here (genai
+    // `Content`, which `run()` skips, or null) still has to be checked.
+    const coerced = coerceToolArgs(input);
+    const args =
+      coerced === input
+        ? coerced
+        : (this.validateInput(coerced) as Record<string, unknown>);
 
     // Deterministic id so credential/confirmation requests can be matched to
     // their resume response across turns/retries (a fresh UUID never would).
@@ -96,6 +104,19 @@ export class ToolNode extends BaseNode {
       responseEvent.output = responses[0].response;
     }
     yield responseEvent;
+  }
+}
+
+/**
+ * Parses text holding a JSON object. Any other text is returned unchanged, as is
+ * an object shaped like genai `Content`, which would be unwrapped as one.
+ */
+function parseJsonObject(text: string): unknown {
+  try {
+    const parsed: unknown = JSON.parse(text.trim());
+    return isPlainObject(parsed) && !isContent(parsed) ? parsed : text;
+  } catch {
+    return text;
   }
 }
 

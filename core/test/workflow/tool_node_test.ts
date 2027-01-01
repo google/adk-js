@@ -5,10 +5,12 @@
  */
 
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {z} from 'zod';
 import * as functions from '../../src/agents/functions.js';
 import {getFunctionResponses} from '../../src/events/event.js';
 import {BasePlugin} from '../../src/plugins/base_plugin.js';
 import {BaseTool, RunAsyncToolRequest} from '../../src/tools/base_tool.js';
+import {NodeSchemaValidationError} from '../../src/workflow/errors.js';
 import {ToolNode} from '../../src/workflow/nodes/tool_node.js';
 import {createIc, driveNode} from './test_helpers.js';
 
@@ -127,6 +129,10 @@ describe('ToolNode argument coercion', () => {
     expect(await drive('{"a":2}')).toEqual({a: 2});
   });
 
+  it('keeps a "parts" argument in JSON text apart from genai Content', async () => {
+    expect(await drive('{"parts":["bolt"]}')).toEqual({parts: ['bolt']});
+  });
+
   it('extracts and parses text from genai Content', async () => {
     expect(await drive({role: 'user', parts: [{text: '{"a":3}'}]})).toEqual({
       a: 3,
@@ -144,6 +150,47 @@ describe('ToolNode argument coercion', () => {
     ).rejects.toThrow(TypeError);
     await expect(driveNode(new ToolNode(new EchoTool()), 5)).rejects.toThrow(
       TypeError,
+    );
+  });
+});
+
+describe('ToolNode inputSchema', () => {
+  const drive = async (inputSchema: z.ZodType, input: unknown) => {
+    const tool = new EchoTool();
+    await driveNode(new ToolNode(tool, {inputSchema}), input);
+    return tool.lastArgs;
+  };
+
+  it('accepts JSON text that matches the schema', async () => {
+    const schema = z.object({city: z.string()});
+    expect(await drive(schema, '{"city":"Amsterdam"}')).toEqual({
+      city: 'Amsterdam',
+    });
+  });
+
+  it.each([
+    ['an object', {amount: 5}],
+    ['JSON text', '{"amount":5}'],
+    ['genai Content', {role: 'user', parts: [{text: '{"amount":5}'}]}],
+  ])('applies a schema transform once to %s', async (_label, input) => {
+    const schema = z.object({
+      amount: z.number().transform((dollars) => dollars * 100),
+    });
+    expect(await drive(schema, input)).toEqual({amount: 500});
+  });
+
+  it('leaves text that is not a JSON object to the schema', async () => {
+    const schema = z.preprocess(
+      (value) => (typeof value === 'string' ? {city: value} : value),
+      z.object({city: z.string()}),
+    );
+    expect(await drive(schema, 'Amsterdam')).toEqual({city: 'Amsterdam'});
+  });
+
+  it('validates the empty arguments a null input becomes', async () => {
+    const schema = z.object({city: z.string()}).nullable();
+    await expect(drive(schema, null)).rejects.toThrow(
+      NodeSchemaValidationError,
     );
   });
 });
