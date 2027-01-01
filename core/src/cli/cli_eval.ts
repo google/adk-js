@@ -613,12 +613,9 @@ function computeRouge1FMeasure(target: string, prediction: string): number {
     }
   }
 
-  const precision = overlap / predictionTokens.length;
-  const recall = overlap / targetTokens.length;
-  if (precision + recall === 0) {
-    return 0.0;
-  }
-  return (2 * precision * recall) / (precision + recall);
+  // Compute F1 from counts so intermediate rounding cannot move a score
+  // just below the threshold (e.g. 6 matches out of 7 and 8 tokens).
+  return (2 * overlap) / (predictionTokens.length + targetTokens.length);
 }
 
 function evaluateSingleMetric(
@@ -648,6 +645,8 @@ function evaluateSingleMetric(
 
   const perInvocation: EvalMetricResult[] = [];
   let totalScore = 0;
+  let minScore = Infinity;
+  let maxScore = -Infinity;
 
   for (let i = 0; i < numInvocations; i++) {
     const actual = actualInvocations[i];
@@ -672,6 +671,8 @@ function evaluateSingleMetric(
     }
 
     totalScore += score;
+    minScore = Math.min(minScore, score);
+    maxScore = Math.max(maxScore, score);
     perInvocation.push({
       metric_name: metric.metric_name,
       threshold: metric.threshold,
@@ -681,7 +682,12 @@ function evaluateSingleMetric(
     });
   }
 
-  const avgScore = totalScore / numInvocations;
+  // Floating-point addition can put the mean outside the observed range,
+  // e.g. six passing scores of 0.8 would otherwise fail a threshold of 0.8.
+  const avgScore = Math.min(
+    maxScore,
+    Math.max(minScore, totalScore / numInvocations),
+  );
   return {
     overall: {
       metric_name: metric.metric_name,
