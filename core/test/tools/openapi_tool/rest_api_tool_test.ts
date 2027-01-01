@@ -3191,4 +3191,28 @@ describe('RestApiTool required parameter defaults', () => {
       expect.objectContaining({body: undefined}),
     );
   });
+
+  it('sends no body or Content-Type when an optional whole body is omitted', async () => {
+    const tool = createTool({
+      parameters: [user],
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: {
+              type: 'array',
+              items: {type: 'string'},
+              default: ['inbox'],
+            },
+          },
+        },
+      },
+    });
+    const fetchSpy = mockFetch();
+
+    await tool.runAsync({args: {}, toolContext: createParityToolContext()});
+
+    const init = fetchSpy.mock.calls[0][1];
+    expect(init?.body).toBeUndefined();
+    expect(init?.headers).not.toHaveProperty('Content-Type');
+  });
 });

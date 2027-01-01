@@ -238,6 +238,29 @@ describe('OperationParser', () => {
     expect(parser.getJsonSchema().properties).toHaveProperty('body');
   });
 
+  it.each<[string, OpenAPIV3.SchemaObject]>([
+    ['array', {type: 'array', items: {type: 'string'}}],
+    ['primitive', {type: 'string'}],
+    ['unconstrained object', {type: 'object'}],
+  ])(
+    'should require a whole-body %s parameter only when requestBody.required is true',
+    (_, schema) => {
+      const requiredArgs = (required?: boolean) =>
+        new OperationParser(
+          {
+            operationId: 'testOp',
+            requestBody: {required, content: {'application/json': {schema}}},
+            responses: {},
+          },
+          {unconstrainedObjectBodyAsParameter: true},
+        ).getJsonSchema().required;
+
+      expect(requiredArgs(true)).toEqual(['body']);
+      expect(requiredArgs(false)).toEqual([]);
+      expect(requiredArgs(undefined)).toEqual([]);
+    },
+  );
+
   it('should parse no parameter for a request body with empty content', () => {
     const op: OpenAPIV3.OperationObject = {
       operationId: 'testOp',

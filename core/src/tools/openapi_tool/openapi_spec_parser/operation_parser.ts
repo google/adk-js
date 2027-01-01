@@ -212,6 +212,7 @@ export class OperationParser {
     const schema: OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject =
       mediaTypeObject.schema ?? {};
     const description = requestBody.description || '';
+    const required = requestBody.required ?? false;
 
     if (isSchemaObject(schema)) {
       if (schema.type === 'object') {
@@ -235,7 +236,7 @@ export class OperationParser {
             paramLocation: 'body',
             paramSchema: schema,
             description,
-            required: true,
+            required,
             name: 'body',
           });
         }
@@ -245,7 +246,7 @@ export class OperationParser {
           paramLocation: 'body',
           paramSchema: schema,
           description,
-          required: true,
+          required,
           name: 'body',
         });
       } else {
@@ -257,7 +258,7 @@ export class OperationParser {
           paramLocation: 'body',
           paramSchema: schema,
           description,
-          required: true,
+          required,
           name: 'body',
         });
       }
