@@ -88,14 +88,14 @@ export interface LoggingPluginOptions {
  * - Tool calls with arguments and results
  * - Events and final responses, with the path, output and failure of the
  *   workflow node that emitted them
- * - Errors during model and tool execution
+ * - Errors during invocations, agent execution, model requests and tool calls
  *
  * A tool call is logged as a `TOOL ERROR` when the tool throws, and also when
  * its result reports a failure without throwing: a
  * {@link ReflectAndRetryToolPlugin} answer, an MCP result with `isError` set,
  * or a result that `toolResultClassifier` classifies as an error. A thrown
- * error is logged once, even when a later plugin's answer to it reaches
- * `afterToolCallback` as the call's result.
+ * tool error produces one `TOOL ERROR` entry, even when a later plugin's
+ * answer reaches `afterToolCallback` as the call's result.
  *
  * Example:
  * ```typescript
@@ -229,6 +229,19 @@ export class LoggingPlugin extends BasePlugin {
     return undefined;
   }
 
+  override async onRunErrorCallback({
+    invocationContext,
+    error,
+  }: {
+    invocationContext: InvocationContext;
+    error: Error;
+  }): Promise<void> {
+    this.log('❌ INVOCATION ERROR');
+    this.log(`   Invocation ID: ${invocationContext.invocationId}`);
+    this.log(`   Agent: ${invocationContext.agent?.name ?? 'Unknown'}`);
+    this.log(`   ${safeToString(error)}`);
+  }
+
   override async beforeAgentCallback({
     callbackContext,
   }: {
@@ -254,6 +267,21 @@ export class LoggingPlugin extends BasePlugin {
     this.log(`   Agent Name: ${callbackContext.agentName}`);
     this.log(`   Invocation ID: ${callbackContext.invocationId}`);
     return undefined;
+  }
+
+  override async onAgentErrorCallback({
+    agent,
+    callbackContext,
+    error,
+  }: {
+    agent: BaseAgent;
+    callbackContext: Context;
+    error: Error;
+  }): Promise<void> {
+    this.log('❌ AGENT ERROR');
+    this.log(`   Agent Name: ${agent.name}`);
+    this.log(`   Invocation ID: ${callbackContext.invocationId}`);
+    this.log(`   ${safeToString(error)}`);
   }
 
   override async beforeModelCallback({

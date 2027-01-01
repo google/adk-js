@@ -215,6 +215,8 @@ const chartRunner = new InMemoryRunner({
 
 ### `LoggingPluginOptions` and `toolResultClassification`
 
+`LoggingPlugin` logs `AGENT ERROR` when an error leaves an agent and `INVOCATION ERROR` when a run fails. If the same error ends both, the two entries share the invocation ID. A failure before the agent starts can produce just `INVOCATION ERROR`. Recognized cancellation does not trigger either error callback.
+
 `new LoggingPlugin(nameOrOptions?, options?)` accepts an optional instance name or a `LoggingPluginOptions` object:
 
 | Option                 | Type                           | Default            | Description                                                                                                                                   |

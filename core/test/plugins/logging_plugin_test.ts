@@ -436,6 +436,79 @@ describe('LoggingPlugin', () => {
     expect(infoCalls.some((m) => m.includes('test_agent'))).toBe(true);
   });
 
+  it('logs an agent error with its agent and invocation', async () => {
+    await new LoggingPlugin().onAgentErrorCallback({
+      agent: mockAgent,
+      callbackContext: mockCallbackContext,
+      error: new TypeError('invalid input'),
+    });
+
+    const out = infoCalls.join('\n');
+    expect(out).toContain('AGENT ERROR');
+    expect(out).toContain('Agent Name: test_agent');
+    expect(out).toContain('Invocation ID: inv-1');
+    expect(out).toContain('TypeError: invalid input');
+  });
+
+  it('logs an invocation error even when the root is not an agent', async () => {
+    await new LoggingPlugin().onRunErrorCallback({
+      invocationContext: {
+        ...mockInvocationContext,
+        agent: undefined,
+      } as InvocationContext,
+      error: new Error('run failed'),
+    });
+
+    const out = infoCalls.join('\n');
+    expect(out).toContain('INVOCATION ERROR');
+    expect(out).toContain('Invocation ID: inv-1');
+    expect(out).toContain('Error: run failed');
+    expect(out).not.toContain('AGENT ERROR');
+  });
+
+  it.each(['failure', 'cancellation'])(
+    'logs the agent and invocation outcomes for %s',
+    async (outcome) => {
+      const controller = new AbortController();
+      const error = new Error('agent stopped');
+      const agent = new LlmAgent({
+        name: 'worker',
+        model: new ScriptedLlm([]),
+        beforeAgentCallback: () => {
+          if (outcome === 'cancellation') controller.abort(error);
+          throw error;
+        },
+      });
+      const runner = new InMemoryRunner({
+        agent,
+        plugins: [new LoggingPlugin()],
+      });
+      const session = await runner.sessionService.createSession({
+        appName: runner.appName,
+        userId: 'user-1',
+      });
+      const stream = runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'go'}]},
+        abortSignal: controller.signal,
+      });
+
+      await expect(stream.next()).rejects.toBe(error);
+      const out = infoCalls.join('\n');
+      if (outcome === 'cancellation') {
+        expect(out).not.toMatch(/AGENT ERROR|INVOCATION ERROR/);
+        expect(out).toContain('INVOCATION COMPLETED');
+      } else {
+        expect(out.match(/AGENT ERROR|INVOCATION ERROR/g)).toEqual([
+          'AGENT ERROR',
+          'INVOCATION ERROR',
+        ]);
+        expect(out).not.toContain('INVOCATION COMPLETED');
+      }
+    },
+  );
+
   it('beforeModelCallback should log and return undefined', async () => {
     const plugin = new LoggingPlugin();
 
