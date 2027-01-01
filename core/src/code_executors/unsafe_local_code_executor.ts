@@ -261,14 +261,17 @@ export class UnsafeLocalCodeExecutor extends BaseCodeExecutor {
         }, this.timeoutSeconds * 1000);
 
         if (child.stdout) {
-          child.stdout.on('data', (data) => {
-            stdout += data.toString();
+          // Keeps a multi-byte character that is split across two chunks intact.
+          child.stdout.setEncoding('utf8');
+          child.stdout.on('data', (data: string) => {
+            stdout += data;
           });
         }
 
         if (child.stderr) {
-          child.stderr.on('data', (data) => {
-            stderr += data.toString();
+          child.stderr.setEncoding('utf8');
+          child.stderr.on('data', (data: string) => {
+            stderr += data;
           });
         }
 

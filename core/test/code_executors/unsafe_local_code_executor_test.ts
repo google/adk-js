@@ -181,6 +181,27 @@ describe('UnsafeLocalCodeExecutor', () => {
     expect(result.stderr).toContain('An error occurred');
   });
 
+  it.each(['stdout', 'stderr'] as const)(
+    'keeps a character that is split across two %s chunks',
+    async (stream) => {
+      // Write the first byte of "é" alone, and the rest once it has been read.
+      const result = await executor.executeCode({
+        invocationContext,
+        codeExecutionInput: {
+          code: [
+            "const bytes = Buffer.from('caf\\u00e9');",
+            `process.${stream}.write(bytes.subarray(0, 4));`,
+            `setTimeout(() => process.${stream}.write(bytes.subarray(4)), 300);`,
+          ].join('\n'),
+          language: CodeExecutionLanguage.JAVASCRIPT,
+          inputFiles: [],
+        },
+      });
+
+      expect(result[stream]).toBe('caf\u00e9');
+    },
+  );
+
   it('should handle execution errors', async () => {
     const params: ExecuteCodeParams = {
       invocationContext,
