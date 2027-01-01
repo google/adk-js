@@ -481,6 +481,53 @@ describe('cli/cli_eval', () => {
       expect(results[1].session_details).toBeDefined();
     });
 
+    it.each([
+      // Six matches across seven predicted and eight reference tokens.
+      ['a b c d e f', 'Echo: a b c d e g h', 1, 0.8, EvalStatus.PASSED],
+      // Averaging six scores of 0.8 must still meet the default threshold.
+      ['a b c', 'Echo: a b c d e', 6, 0.8, EvalStatus.PASSED],
+      ['a b c d', 'Echo: a b e f', 1, 0.6, EvalStatus.FAILED],
+    ] as const)(
+      'scores %s against %s over %i turn(s) at the default threshold',
+      async (query, reference, turns, score, status) => {
+        const results: EvalResult[] = [];
+        for await (const result of runEvals({
+          rootAgent: new DeterministicEvalAgent(),
+          evalCasesByEvalSetId: {
+            sample: [
+              {
+                name: 'response_boundary',
+                data: Array.from({length: turns}, () => ({
+                  query,
+                  reference,
+                  expected_tool_use: [],
+                  expected_intermediate_agent_responses: [],
+                })),
+              },
+            ],
+          },
+        })) {
+          results.push(result);
+        }
+        const [result] = results;
+        const expected = {
+          metric_name: RESPONSE_MATCH_SCORE_KEY,
+          score,
+          eval_status: status,
+        };
+        expect(result.eval_metric_result_per_invocation).toHaveLength(turns);
+        for (const turn of result.eval_metric_result_per_invocation) {
+          expect(turn.eval_metric_results).toContainEqual(
+            expect.objectContaining(expected),
+          );
+        }
+        expect(result.overall_eval_metric_results).toContainEqual(
+          expect.objectContaining(expected),
+        );
+        expect(result.final_eval_status).toBe(status);
+      },
+    );
+
     it('intercepts mock_tool_output via beforeToolCallback and restores callbacks after run', async () => {
       let interceptedOutput: Record<string, unknown> | undefined;
       const subLlmAgent = new LlmAgent({
