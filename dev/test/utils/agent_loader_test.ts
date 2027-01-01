@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import esbuild from 'esbuild';
+import {shimPlugin} from 'esbuild-shim-plugin';
 import {watch, WatchListener} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -1259,10 +1260,21 @@ describe('AgentLoader', () => {
         content: 'const file = __filename;',
         expected: (filePath: string) => JSON.stringify(filePath),
       },
+      {
+        name: 'replaces import.meta.dirname with original directory',
+        content: 'const dir = import.meta.dirname;',
+        expected: (filePath: string, fileDir: string) =>
+          JSON.stringify(fileDir),
+      },
+      {
+        name: 'replaces import.meta.filename with file path',
+        content: 'const file = import.meta.filename;',
+        expected: (filePath: string) => JSON.stringify(filePath),
+      },
     ])('$name', async ({content, expected}) => {
       const filePath = path.join(tempAgentsDir, 'test_agent.ts');
       const fileDir = path.dirname(filePath);
-      const plugin = replaceDirnamePlugin(filePath, fileDir);
+      const plugin = replaceDirnamePlugin(filePath, fileDir, false, true);
 
       expect(plugin.name).toBe('replace-dirname');
 
@@ -1309,6 +1321,156 @@ describe('AgentLoader', () => {
       expect(result.contents).toContain('const str = "__dirname"');
       expect(result.contents).toContain(JSON.stringify(fileDir));
       expect(result.loader).toBe('js');
+    });
+
+    describe('modules imported by the agent file', () => {
+      let projectDir: string;
+      let agentPath: string;
+
+      beforeEach(async () => {
+        projectDir = await fs.realpath(
+          await fs.mkdtemp(path.join(os.tmpdir(), 'adk_dirname_plugin-')),
+        );
+        agentPath = path.join(projectDir, 'agent.ts');
+        const actual = await vi.importActual<typeof fileUtils>(
+          '../../src/utils/file_utils.js',
+        );
+        vi.mocked(fileUtils.isFileExists).mockImplementation(
+          actual.isFileExists,
+        );
+        vi.mocked(fileUtils.tryToFindFileRecursively).mockImplementation(
+          actual.tryToFindFileRecursively,
+        );
+        await fs.writeFile(path.join(projectDir, 'package.json'), '{}');
+      });
+
+      afterEach(async () => {
+        await fs.rm(projectDir, {recursive: true, force: true});
+      });
+
+      async function bundleAndImport(
+        files: Record<string, string>,
+        {format = 'esm' as 'cjs' | 'esm', localRun = true} = {},
+      ) {
+        for (const [name, content] of Object.entries(files)) {
+          const file = path.join(projectDir, name);
+          await fs.mkdir(path.dirname(file), {recursive: true});
+          await fs.writeFile(file, content);
+        }
+        const {build} =
+          await vi.importActual<typeof import('esbuild')>('esbuild');
+        const outfile = path.join(
+          projectDir,
+          'out',
+          format === 'cjs' ? 'agent.cjs' : 'agent.mjs',
+        );
+        await build({
+          entryPoints: [agentPath],
+          outfile,
+          bundle: true,
+          platform: 'node',
+          format,
+          logLevel: 'silent',
+          plugins: [
+            replaceDirnamePlugin(agentPath, projectDir, false, localRun),
+            shimPlugin(),
+          ],
+        });
+        return import(pathToFileURL(outfile).href);
+      }
+
+      const LOCATIONS = [
+        'export const locations: string[] = [',
+        '  __dirname, __filename, import.meta.url,',
+        '  import.meta.dirname, import.meta.filename,',
+        '];',
+      ].join('\n');
+
+      it.each(['cjs', 'esm'] as const)(
+        'keep their own source location (%s)',
+        async (format) => {
+          const {locations} = await bundleAndImport(
+            {
+              'agent.ts': `export * from './lib/helper.js';`,
+              'lib/helper.ts': LOCATIONS,
+            },
+            {format},
+          );
+
+          const helperDir = path.join(projectDir, 'lib');
+          const helperPath = path.join(helperDir, 'helper.ts');
+          expect(locations).toEqual([
+            helperDir,
+            helperPath,
+            pathToFileURL(helperPath).href,
+            helperDir,
+            helperPath,
+          ]);
+        },
+      );
+
+      it('do not get local paths unless the bundle runs locally', async () => {
+        const {locations} = await bundleAndImport(
+          {
+            'agent.ts': `export * from './lib/helper.js';`,
+            'lib/helper.ts': LOCATIONS,
+          },
+          {localRun: false},
+        );
+
+        expect(locations[0]).toBe(path.join(projectDir, 'out'));
+      });
+
+      it('keep their tsconfig options and re-exported types', async () => {
+        const {args} = await bundleAndImport({
+          'tsconfig.json': `{"compilerOptions": {"experimentalDecorators": true}}`,
+          'agent.ts': `export {args} from './helper.js';`,
+          'types.ts': `export interface Config { name: string }`,
+          'helper.ts': [
+            `import {Config} from './types.js';`,
+            `export {Config};`,
+            `export const dir = __dirname;`,
+            `export let args: unknown[] = [];`,
+            `function record(...a: unknown[]) { args = a; }`,
+            `class Service { @record name?: string; }`,
+            `new Service();`,
+          ].join('\n'),
+        });
+
+        // Standard decorators would be called with (undefined, context).
+        expect(args[1]).toBe('name');
+      });
+
+      it('are left alone when imported as text', async () => {
+        const text = 'const broken = = __dirname;';
+        const {template} = await bundleAndImport({
+          'agent.ts': `export {default as template} from './template.js' with {type: 'text'};`,
+          'template.js': text,
+        });
+
+        expect(template).toBe(text);
+      });
+
+      it('report syntax errors against the original source', async () => {
+        await expect(
+          bundleAndImport({
+            'agent.ts': `export * from './helper.js';`,
+            'helper.ts': `export const dir = __dirname;\nexport const x = = 1;`,
+          }),
+        ).rejects.toMatchObject({
+          errors: [{location: {line: 2, lineText: 'export const x = = 1;'}}],
+        });
+      });
+
+      it('are left alone when they belong to a linked package', async () => {
+        const {dir} = await bundleAndImport({
+          'agent.ts': `export * from './packages/linked/index.js';`,
+          'packages/linked/package.json': '{}',
+          'packages/linked/index.js': 'export const dir = __dirname;',
+        });
+
+        expect(dir).toBe(path.join(projectDir, 'out'));
+      });
     });
 
     it('returns undefined for node_modules', async () => {

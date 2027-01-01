@@ -138,6 +138,74 @@ const DEFAULT_AGENT_FILE_OPTIONS: AgentFileOptions = {
   bundle: true,
 };
 
+/** Matches source text that may ask for its own location on disk. */
+const SOURCE_LOCATION_PATTERN = /__dirname|__filename|import\.meta/;
+
+/** Returns the path of the `package.json` that governs `filePath`, if any. */
+async function getPackageJsonPath(
+  filePath: string,
+): Promise<string | undefined> {
+  try {
+    return await tryToFindFileRecursively(
+      path.dirname(path.resolve(filePath)),
+      'package.json',
+      10,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Replaces the location references in a module imported by the agent file.
+ * Dependencies, including linked packages, are left alone.
+ *
+ * Uses a nested build because, unlike `esbuild.transform`, it applies the
+ * project's `tsconfig.json`. TypeScript stays TypeScript so that the outer build
+ * still tolerates re-exported types.
+ */
+async function loadImportedModule(
+  build: esbuild.PluginBuild,
+  filePath: string,
+  agentFilePath: string,
+  sourcemap: boolean,
+): Promise<esbuild.OnLoadResult | undefined> {
+  const content = await fsPromises.readFile(filePath, 'utf8');
+  if (
+    !SOURCE_LOCATION_PATTERN.test(content) ||
+    (await getPackageJsonPath(filePath)) !==
+      (await getPackageJsonPath(agentFilePath))
+  ) {
+    return undefined;
+  }
+
+  try {
+    const result = await build.esbuild.build({
+      entryPoints: [filePath],
+      outfile: `${filePath}.js`,
+      write: false,
+      platform: 'node',
+      logLevel: 'silent',
+      define: {
+        '__dirname': JSON.stringify(path.dirname(filePath)),
+        '__filename': JSON.stringify(filePath),
+        'import.meta.url': JSON.stringify(pathToFileURL(filePath).href),
+        'import.meta.dirname': JSON.stringify(path.dirname(filePath)),
+        'import.meta.filename': JSON.stringify(filePath),
+      },
+      sourcemap: sourcemap ? 'inline' : false,
+      sourcesContent: false,
+    });
+    return {
+      contents: result.outputFiles[0].text,
+      loader: /\.[cm]?ts$/.test(filePath) ? 'ts' : 'js',
+    };
+  } catch {
+    // Let the outer build report the error against the original source.
+    return undefined;
+  }
+}
+
 /**
  * Returns an esbuild plugin that replaces `__dirname`, `__filename`, and `import.meta.url`
  * with the original directory path, file path, and file URL in the agent file.
@@ -148,12 +216,16 @@ const DEFAULT_AGENT_FILE_OPTIONS: AgentFileOptions = {
  * @param originalDir - The original directory path of the agent file.
  * @param sourcemap - Whether this is a debug build, in which case the entry
  *   file is handed back to the outer build with a chained inline map.
+ * @param localRun - Whether the output runs on this machine only. If so, the
+ *   project modules imported by the agent file also keep their own locations,
+ *   and `import.meta.dirname` and `import.meta.filename` are replaced too.
  * @returns An esbuild plugin that replaces path and URL references in the agent file.
  */
 export function replaceDirnamePlugin(
   filePath: string,
   originalDir: string,
   sourcemap = false,
+  localRun = false,
 ) {
   return {
     name: 'replace-dirname',
@@ -173,6 +245,12 @@ export function replaceDirnamePlugin(
               '__dirname': JSON.stringify(originalDir),
               '__filename': JSON.stringify(filePath),
               'import.meta.url': JSON.stringify(fileUrl),
+              ...(localRun
+                ? {
+                    'import.meta.dirname': JSON.stringify(originalDir),
+                    'import.meta.filename': JSON.stringify(filePath),
+                  }
+                : {}),
             },
             // On a debug build, hand the outer build an inline map back to
             // the original file. Without it the outer build can only map as
@@ -187,6 +265,14 @@ export function replaceDirnamePlugin(
             contents: transformResult.code,
             loader: 'js',
           };
+        }
+        if (
+          localRun &&
+          !args.with?.['type'] &&
+          isJsFile(path.extname(args.path)) &&
+          !args.path.split(path.sep).includes('node_modules')
+        ) {
+          return loadImportedModule(build, args.path, filePath, sourcemap);
         }
         return undefined;
       });
@@ -284,7 +370,9 @@ export class AgentFile implements AgentFileHandle {
         // map halves the size of a debug bundle.
         sourcesContent: false,
         plugins: [
-          replaceDirnamePlugin(filePath, originalDir, debugBuild),
+          // Only the local commands ask for a debug build. A deployed bundle runs
+          // on another machine, where this machine's paths mean nothing.
+          replaceDirnamePlugin(filePath, originalDir, debugBuild, debugBuild),
           shimPlugin(),
         ],
         // esbuild rejects `packages` and `external` unless it is bundling, so

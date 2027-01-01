@@ -487,7 +487,10 @@ async function compileAndImportTypeScriptFile(
       packages: 'external',
       keepNames: true,
       logLevel: 'silent',
-      plugins: [replaceDirnamePlugin(filePath, sourceDir), shimPlugin()],
+      plugins: [
+        replaceDirnamePlugin(filePath, sourceDir, false, true),
+        shimPlugin(),
+      ],
     });
     const mod = await import(pathToFileURL(compiledPath).href);
     if (compiledServiceDirs.size === 0) {
