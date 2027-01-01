@@ -19,10 +19,12 @@ import {
   Part,
   SafetyPolicy,
   Schema,
+  ThinkingLevel,
   Type,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
 import {
+  buildGenerationConfig,
   convertContentToSteps,
   convertInteractionEventToLlmResponse,
   convertInteractionToLlmResponse,
@@ -2350,6 +2352,428 @@ describe('interactions_utils', () => {
         responses.push(res);
       }
       expect(responses[0].interactionId).toBe('int-camel-case');
+    });
+  });
+
+  describe('buildGenerationConfig thinkingConfig', () => {
+    it.each([
+      {level: ThinkingLevel.MINIMAL, expected: 'minimal'},
+      {level: ThinkingLevel.LOW, expected: 'low'},
+      {level: ThinkingLevel.MEDIUM, expected: 'medium'},
+      {level: ThinkingLevel.HIGH, expected: 'high'},
+      {level: 'low' as ThinkingLevel, expected: 'low'},
+      {level: '  Medium  ' as ThinkingLevel, expected: 'medium'},
+    ])(
+      'maps thinkingLevel $level to lowercase thinking_level $expected',
+      ({level, expected}) => {
+        const config: GenerateContentConfig = {
+          thinkingConfig: {thinkingLevel: level},
+        };
+        expect(buildGenerationConfig(config)).toEqual({
+          thinking_level: expected,
+        });
+      },
+    );
+
+    it.each([
+      ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+      'thinking_level_unspecified' as ThinkingLevel,
+      '' as ThinkingLevel,
+      '   ' as ThinkingLevel,
+      undefined,
+    ])('omits thinking_level for %s', (level) => {
+      const config: GenerateContentConfig = {
+        thinkingConfig: {thinkingLevel: level},
+      };
+      expect(buildGenerationConfig(config)).toEqual({});
+    });
+
+    it('maps includeThoughts true to thinking_summaries auto and false to none', () => {
+      expect(
+        buildGenerationConfig({
+          thinkingConfig: {includeThoughts: true},
+        }),
+      ).toEqual({thinking_summaries: 'auto'});
+
+      expect(
+        buildGenerationConfig({
+          thinkingConfig: {includeThoughts: false},
+        }),
+      ).toEqual({thinking_summaries: 'none'});
+
+      expect(
+        buildGenerationConfig({
+          thinkingConfig: {},
+        }),
+      ).toEqual({});
+    });
+
+    it('maps thinkingLevel and includeThoughts alongside other generation config fields', () => {
+      const config: GenerateContentConfig = {
+        temperature: 0.4,
+        maxOutputTokens: 256,
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.LOW,
+          includeThoughts: true,
+        },
+      };
+      expect(buildGenerationConfig(config)).toEqual({
+        temperature: 0.4,
+        max_output_tokens: 256,
+        thinking_level: 'low',
+        thinking_summaries: 'auto',
+      });
+    });
+  });
+
+  describe('thought summaries and thought round-trip', () => {
+    it('converts non-streaming thought step with summary and signature', () => {
+      const step: Interactions.ThoughtStep = {
+        type: 'thought',
+        signature: 'sig-unary-1',
+        summary: [
+          {type: 'text', text: 'First thought.'},
+          {type: 'image', data: 'imgdata', mime_type: 'image/png'},
+          {type: 'text', text: ''},
+          {type: 'text', text: 'Second thought.'},
+        ],
+      };
+
+      expect(convertStepToParts(step)).toEqual([
+        {text: 'First thought.', thought: true},
+        {text: 'Second thought.', thought: true},
+        {thought: true, thoughtSignature: 'sig-unary-1'},
+      ]);
+    });
+
+    it('converts non-streaming thought step with summary only or empty', () => {
+      expect(
+        convertStepToParts({
+          type: 'thought',
+          summary: [{type: 'text', text: 'Summary only.'}],
+        } as Interactions.ThoughtStep),
+      ).toEqual([{text: 'Summary only.', thought: true}]);
+
+      expect(convertStepToParts({type: 'thought'})).toEqual([{thought: true}]);
+    });
+
+    it('turns streamed thought_summary text deltas into partial thought parts', () => {
+      const aggregatedParts: Part[] = [];
+      const response = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'thought_summary',
+            content: {type: 'text', text: 'Let me think...'},
+          },
+        },
+        aggregatedParts,
+        'int-thought',
+      );
+
+      expect(response).toEqual({
+        content: {
+          role: 'model',
+          parts: [{text: 'Let me think...', thought: true}],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-thought',
+      });
+      expect(aggregatedParts).toEqual([
+        {text: 'Let me think...', thought: true},
+      ]);
+    });
+
+    it('ignores streamed thought_summary deltas with non-text, empty, or missing content', () => {
+      const aggregatedParts: Part[] = [];
+
+      expect(
+        convertInteractionEventToLlmResponse(
+          {
+            event_type: 'step.delta',
+            delta: {
+              type: 'thought_summary',
+              content: {
+                type: 'image',
+                data: 'aW1n',
+                mime_type: 'image/png',
+              },
+            },
+          },
+          aggregatedParts,
+          'int-thought',
+        ),
+      ).toBeNull();
+
+      expect(
+        convertInteractionEventToLlmResponse(
+          {
+            event_type: 'step.delta',
+            delta: {
+              type: 'thought_summary',
+              content: {type: 'text', text: ''},
+            },
+          },
+          aggregatedParts,
+          'int-thought',
+        ),
+      ).toBeNull();
+
+      expect(
+        convertInteractionEventToLlmResponse(
+          {
+            event_type: 'step.delta',
+            delta: {
+              type: 'thought_summary',
+            },
+          },
+          aggregatedParts,
+          'int-thought',
+        ),
+      ).toBeNull();
+
+      expect(aggregatedParts).toEqual([]);
+    });
+
+    it('preserves signature and summary parts across step.start, thought_summary, thought_signature, and step.stop', () => {
+      const aggregatedParts: Part[] = [];
+
+      expect(
+        convertInteractionEventToLlmResponse(
+          {event_type: 'step.start', step: {type: 'thought'}} as any,
+          aggregatedParts,
+          'int-1',
+        ),
+      ).toBeNull();
+
+      const summaryRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'thought_summary',
+            content: {type: 'text', text: 'Reasoning step'},
+          },
+        },
+        aggregatedParts,
+        'int-1',
+      );
+      expect(summaryRes?.content?.parts).toEqual([
+        {text: 'Reasoning step', thought: true},
+      ]);
+
+      expect(
+        convertInteractionEventToLlmResponse(
+          {
+            event_type: 'step.delta',
+            delta: {type: 'thought_signature', signature: 'sig-stream-1'},
+          },
+          aggregatedParts,
+          'int-1',
+        ),
+      ).toBeNull();
+
+      expect(
+        convertInteractionEventToLlmResponse(
+          {event_type: 'step.stop'},
+          aggregatedParts,
+          'int-1',
+        ),
+      ).toBeNull();
+
+      expect(aggregatedParts).toEqual([
+        {thought: true, thoughtSignature: 'sig-stream-1'},
+        {text: 'Reasoning step', thought: true},
+      ]);
+    });
+
+    it('drops empty thought placeholder on step.stop when no signature arrived', () => {
+      const aggregatedParts: Part[] = [];
+
+      convertInteractionEventToLlmResponse(
+        {event_type: 'step.start', step: {type: 'thought'}} as any,
+        aggregatedParts,
+        'int-1',
+      );
+      convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'thought_summary',
+            content: {type: 'text', text: 'Reasoning without signature'},
+          },
+        },
+        aggregatedParts,
+        'int-1',
+      );
+      convertInteractionEventToLlmResponse(
+        {event_type: 'step.stop'},
+        aggregatedParts,
+        'int-1',
+      );
+
+      expect(aggregatedParts).toEqual([
+        {text: 'Reasoning without signature', thought: true},
+      ]);
+    });
+
+    it('records standalone thought_signature delta when no step.start preceded it', () => {
+      const aggregatedParts: Part[] = [];
+
+      convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {
+            type: 'thought_summary',
+            content: {type: 'text', text: 'Thinking'},
+          },
+        },
+        aggregatedParts,
+        'int-1',
+      );
+      const sigRes = convertInteractionEventToLlmResponse(
+        {
+          event_type: 'step.delta',
+          delta: {type: 'thought_signature', signature: 'sig-standalone'},
+        },
+        aggregatedParts,
+        'int-1',
+      );
+
+      expect(sigRes).toBeNull();
+      expect(aggregatedParts).toEqual([
+        {text: 'Thinking', thought: true},
+        {thought: true, thoughtSignature: 'sig-standalone'},
+      ]);
+    });
+
+    it('omits unsigned thought summary text parts when converting model content back to steps', () => {
+      const content: Content = {
+        role: 'model',
+        parts: [
+          {text: 'Reasoning chunk 1', thought: true},
+          {text: 'Reasoning chunk 2', thought: true},
+          {thought: true, thoughtSignature: 'sig-keep'},
+          {text: 'Visible answer'},
+        ],
+      };
+
+      expect(convertContentToSteps(content)).toEqual([
+        {type: 'thought', signature: 'sig-keep'},
+        {
+          type: 'model_output',
+          content: [{type: 'text', text: 'Visible answer'}],
+        },
+      ]);
+    });
+
+    it('forwards thinking_level and thinking_summaries and streams thought_summary parts', async () => {
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield {
+            event_type: 'interaction.created',
+            interaction: {id: 'int-think-stream'},
+          };
+          yield {
+            event_type: 'step.start',
+            step: {type: 'thought'},
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {
+              type: 'thought_summary',
+              content: {type: 'text', text: 'Checking details.'},
+            },
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {
+              type: 'thought_signature',
+              signature: 'sig-think-1',
+            },
+          };
+          yield {event_type: 'step.stop'};
+          yield {
+            event_type: 'step.start',
+            step: {type: 'model_output', content: []},
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: {type: 'text', text: 'Done.'},
+          };
+          yield {event_type: 'step.stop'};
+          yield {event_type: 'interaction.completed'};
+        },
+      };
+
+      const mockApiClient = {
+        interactions: {
+          create: vi.fn().mockResolvedValue(mockStream),
+        },
+      };
+
+      const llmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {
+          thinkingConfig: {
+            thinkingLevel: 'low' as ThinkingLevel,
+            includeThoughts: true,
+          },
+        } as GenerateContentConfig,
+      };
+
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient as any,
+        llmRequest as any,
+        true,
+      )) {
+        responses.push(res);
+      }
+
+      expect(mockApiClient.interactions.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: true,
+          generation_config: {
+            thinking_level: 'low',
+            thinking_summaries: 'auto',
+          },
+        }),
+      );
+
+      expect(responses[0]).toEqual({
+        content: {
+          role: 'model',
+          parts: [{text: 'Checking details.', thought: true}],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-think-stream',
+      });
+      expect(responses[1]).toEqual({
+        content: {
+          role: 'model',
+          parts: [{text: 'Done.'}],
+        },
+        partial: true,
+        turnComplete: false,
+        interactionId: 'int-think-stream',
+      });
+      expect(responses[2]).toEqual({
+        content: {
+          role: 'model',
+          parts: [
+            {thought: true, thoughtSignature: 'sig-think-1'},
+            {text: 'Checking details.', thought: true},
+            {text: 'Done.'},
+          ],
+        },
+        partial: false,
+        turnComplete: true,
+        finishReason: FinishReason.STOP,
+        interactionId: 'int-think-stream',
+      });
     });
   });
 });
