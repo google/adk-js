@@ -14,7 +14,7 @@ import type {RunnableNode} from './graph.js';
 import {NodeContext} from './node_context.js';
 import {
   eventsForCurrentRun,
-  reconstructNodeStates,
+  openInterruptIds,
 } from './utils/rehydration_utils.js';
 import {buildNode, isNodeLike} from './utils/workflow_graph_utils.js';
 import {isWorkflow, Workflow} from './workflow.js';
@@ -151,17 +151,15 @@ function resumeInputsFromPlainText(
   }
   const text = parts.map((p) => p.text).join('');
 
-  const pending = new Set<string>();
   // Scoped to the run still in progress: a pause belonging to a run that
   // already finished is not resumable, and must not swallow the new message.
-  const events = eventsForCurrentRun(ic.session?.events ?? [], ic.invocationId);
-  for (const nodeState of reconstructNodeStates(events).values()) {
-    for (const id of nodeState.interruptIds) {
-      if (!nodeState.resolvedResponses.has(id)) {
-        pending.add(id);
-      }
-    }
-  }
+  // Exclude the current invocation's own user event (already appended by
+  // Runner.runAsync) so we inspect what was pending before this reply arrived.
+  const events = eventsForCurrentRun(
+    ic.session?.events ?? [],
+    ic.invocationId,
+  ).filter((e) => !(e.author === 'user' && e.invocationId === ic.invocationId));
+  const pending = openInterruptIds(events);
 
   // Only the unambiguous single-pause case is resumable by plain text.
   if (pending.size !== 1) {

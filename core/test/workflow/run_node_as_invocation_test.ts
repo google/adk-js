@@ -9,6 +9,7 @@ import {describe, expect, it} from 'vitest';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {Event} from '../../src/events/event.js';
 import {PluginManager} from '../../src/plugins/plugin_manager.js';
+import {InMemoryRunner} from '../../src/runner/in_memory_runner.js';
 import {createSession} from '../../src/sessions/session.js';
 import {node} from '../../src/workflow/node.js';
 import {NodeContext} from '../../src/workflow/node_context.js';
@@ -86,6 +87,122 @@ describe('runNodeAsInvocation — plain-text resume', () => {
     // user never gave it; the ambiguous case is dropped (structured function
     // responses are required to address a specific interrupt).
     expect(await resumeInputsFor(['first', 'second'], 'yes')).toEqual({});
+  });
+
+  it('resumes two sequential questions answered with plain text (rerunOnResume: false)', async () => {
+    const asked: string[] = [];
+    const q1 = new FunctionNode(
+      'q1',
+      () => {
+        asked.push('q1');
+        return new RequestInput({interruptId: 'q1', message: 'First?'});
+      },
+      {rerunOnResume: false},
+    );
+    const q2 = new FunctionNode(
+      'q2',
+      () => {
+        asked.push('q2');
+        return new RequestInput({interruptId: 'q2', message: 'Second?'});
+      },
+      {rerunOnResume: false},
+    );
+    const end = new FunctionNode('end', (_ctx, input) => `done:${input}`);
+    const wf = new Workflow({
+      name: 'two_questions',
+      edges: [
+        ['START', q1],
+        [q1, q2],
+        [q2, end],
+      ],
+    });
+    const runner = new InMemoryRunner({agent: wf, appName: 'app'});
+    const session = await runner.sessionService.createSession({
+      appName: 'app',
+      userId: 'u',
+    });
+    const send = async (text: string): Promise<Event[]> => {
+      const out: Event[] = [];
+      for await (const e of runner.runAsync({
+        userId: 'u',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text}]},
+      })) {
+        out.push(e);
+      }
+      return out;
+    };
+
+    const t1 = await send('start');
+    expect(t1.some((e) => e.longRunningToolIds?.includes('q1'))).toBe(true);
+
+    const t2 = await send('first');
+    expect(t2.some((e) => e.longRunningToolIds?.includes('q2'))).toBe(true);
+
+    const t3 = await send('second');
+    expect(t3.some((e) => e.longRunningToolIds?.length)).toBe(false);
+    expect(t3.find((e) => e.output !== undefined)?.output).toBe('done:second');
+    expect(asked).toEqual(['q1', 'q2']);
+  });
+
+  it('resumes two sequential questions answered with plain text (rerunOnResume: true)', async () => {
+    const q1 = new FunctionNode(
+      'q1',
+      (ctx) => {
+        const a = ctx.resumeInputs['q1'];
+        return a !== undefined
+          ? `a1=${a}`
+          : new RequestInput({interruptId: 'q1', message: 'First?'});
+      },
+      {rerunOnResume: true},
+    );
+    const q2 = new FunctionNode(
+      'q2',
+      (ctx, input) => {
+        const a = ctx.resumeInputs['q2'];
+        return a !== undefined
+          ? `${input},a2=${a}`
+          : new RequestInput({interruptId: 'q2', message: 'Second?'});
+      },
+      {rerunOnResume: true},
+    );
+    const end = new FunctionNode('end', (_ctx, input) => `done:${input}`);
+    const wf = new Workflow({
+      name: 'two_questions_rerun',
+      edges: [
+        ['START', q1],
+        [q1, q2],
+        [q2, end],
+      ],
+    });
+    const runner = new InMemoryRunner({agent: wf, appName: 'app'});
+    const session = await runner.sessionService.createSession({
+      appName: 'app',
+      userId: 'u',
+    });
+    const send = async (text: string): Promise<Event[]> => {
+      const out: Event[] = [];
+      for await (const e of runner.runAsync({
+        userId: 'u',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text}]},
+      })) {
+        out.push(e);
+      }
+      return out;
+    };
+
+    const t1 = await send('start');
+    expect(t1.some((e) => e.longRunningToolIds?.includes('q1'))).toBe(true);
+
+    const t2 = await send('first');
+    expect(t2.some((e) => e.longRunningToolIds?.includes('q2'))).toBe(true);
+
+    const t3 = await send('second');
+    expect(t3.some((e) => e.longRunningToolIds?.length)).toBe(false);
+    expect(
+      t3.find((e) => e.output === 'done:a1=first,a2=second'),
+    ).toBeDefined();
   });
 });
 

@@ -193,22 +193,39 @@ export function reconstructNodeStatesByPath(
  * about it once, and is skipped on every replay after that (see
  * {@link interruptResponseMismatch}).
  */
-export function resolvedInterruptResponses(
-  events: Event[],
-): Map<string, unknown> {
+interface InterruptResolution {
+  resolved: Map<string, unknown>;
+  open: Set<string>;
+  resolvedByEvent: Map<Event, Array<[string, unknown]>>;
+}
+
+function resolveInterruptEvents(events: Event[]): InterruptResolution {
   const responseSchemas = responseSchemasByInterruptId(events);
   const newestUserTurn = lastUserEvent(events);
   const raised = new Set<string>();
   const open = new Set<string>();
   const resolved = new Map<string, unknown>();
+  const resolvedByEvent = new Map<Event, Array<[string, unknown]>>();
+  let lastNonUserIndex = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].author !== 'user') {
+      lastNonUserIndex = i;
+      break;
+    }
+  }
 
-  for (const event of events) {
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
     if (event.author === 'user' && event.content?.parts) {
-      for (const part of event.content.parts) {
+      const parts = event.content.parts;
+      let sawFunctionResponse = false;
+      const resolvedHere: Array<[string, unknown]> = [];
+      for (const part of parts) {
         const fr = part.functionResponse;
         if (!fr?.id) {
           continue;
         }
+        sawFunctionResponse = true;
         if (!open.has(fr.id)) {
           if (
             fr.name === REQUEST_INPUT_FUNCTION_CALL_NAME &&
@@ -233,6 +250,23 @@ export function resolvedInterruptResponses(
         }
         open.delete(fr.id);
         resolved.set(fr.id, response);
+        resolvedHere.push([fr.id, response]);
+      }
+      if (
+        !sawFunctionResponse &&
+        i < lastNonUserIndex &&
+        open.size === 1 &&
+        parts.length > 0 &&
+        parts.every((p) => typeof p.text === 'string')
+      ) {
+        const [id] = open;
+        const text = parts.map((p) => p.text).join('');
+        open.delete(id);
+        resolved.set(id, text);
+        resolvedHere.push([id, text]);
+      }
+      if (resolvedHere.length > 0) {
+        resolvedByEvent.set(event, resolvedHere);
       }
       continue;
     }
@@ -242,7 +276,21 @@ export function resolvedInterruptResponses(
     }
   }
 
-  return resolved;
+  return {resolved, open, resolvedByEvent};
+}
+
+export function resolvedInterruptResponses(
+  events: Event[],
+): Map<string, unknown> {
+  return resolveInterruptEvents(events).resolved;
+}
+
+/**
+ * Interrupt ids raised in `events` that have not yet been resolved by either a
+ * structured function response or an unambiguous plain-text user reply.
+ */
+export function openInterruptIds(events: Event[]): Set<string> {
+  return resolveInterruptEvents(events).open;
 }
 
 /** Names the interrupts still awaiting an answer, for a refusal message. */
@@ -360,7 +408,7 @@ function reconstructRuns(
   // the child that asked. Asking again starts over, so the reply to the new
   // question does not reach a run that asked it before.
   const interruptOwners = new Map<string, RehydratedNode[]>();
-  const resolved = resolvedInterruptResponses(events);
+  const {resolvedByEvent} = resolveInterruptEvents(events);
 
   const currentRun = (name: string): RehydratedNode => {
     let runs = nodes.get(name);
@@ -381,17 +429,14 @@ function reconstructRuns(
   };
 
   for (const event of events) {
-    // 1. User function responses resolving prior interrupts. A reply the
-    //    schema check refused is absent from `resolved`, leaving its interrupt
-    //    unresolved so the run pauses there again.
+    // 1. User replies (structured function responses or unambiguous plain text)
+    //    resolving prior interrupts. A reply the schema check refused is absent
+    //    from `resolvedByEvent`, leaving its interrupt unresolved so the run
+    //    pauses there again.
     if (event.author === 'user' && event.content?.parts) {
-      for (const part of event.content.parts) {
-        const fr = part.functionResponse;
-        if (!fr?.id || !resolved.has(fr.id)) {
-          continue;
-        }
-        for (const owner of interruptOwners.get(fr.id) ?? []) {
-          owner.resolvedResponses.set(fr.id, resolved.get(fr.id));
+      for (const [id, response] of resolvedByEvent.get(event) ?? []) {
+        for (const owner of interruptOwners.get(id) ?? []) {
+          owner.resolvedResponses.set(id, response);
         }
       }
       continue;
