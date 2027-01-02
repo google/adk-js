@@ -114,8 +114,12 @@ with a `reason` attribute:
 - `adk.bigquery.rows.dropped` counts rows lost, including the number of rows in a rejected batch.
 - `adk.bigquery.content.failures` counts `formatter_failed` and `content_parse_failed`. These replace content with a placeholder and do not by themselves drop the row.
 
-Alert on increases in the first counter. Reading the local counts or closing
-the writer does not report past drops again.
+Group alerts on dropped rows by `reason`. In addition to `DROP_REASONS`, the
+plugin reports `setup_unavailable` and `shutdown_race` for rows lost before
+enqueueing. `workflow_observation_capacity` counts node summaries omitted
+when a segment reaches `maxObservationSummariesPerSegment`.
+
+Reading the local counts or closing the writer does not report past drops again.
 
 ## Differences from adk-python
 
