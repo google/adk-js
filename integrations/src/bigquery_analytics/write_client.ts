@@ -254,7 +254,9 @@ function recordRowErrors(
   const appendRows = transport.appendRows.bind(transport);
   transport.appendRows = (options) => {
     const stream = appendRows(options);
-    // BigQuery answers the requests of one stream in order.
+    // BigQuery answers the requests of one stream in order. With write retries
+    // disabled, the SDK writes each request once, as the same object that
+    // `PendingWrite.getRequest()` returns.
     const unanswered: Array<object> = [];
     const write = stream.write.bind(stream) as (
       request: object,

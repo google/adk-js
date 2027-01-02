@@ -994,8 +994,8 @@ export class BatchProcessor {
           return;
         }
         // BigQuery rejects the whole request when any row fails; the rows it
-        // did not name are resent. Each resend is smaller, so this ends after
-        // at most one request per row, which does not count as a retry.
+        // did not name are resent. Each rejection removes at least one row, so
+        // this takes at most one request per row, not counting retries.
         encoded = encoded.filter((_row, index) => !rejected.has(index));
         this.unsettledRows -= rejected.size;
         logger.warn(
