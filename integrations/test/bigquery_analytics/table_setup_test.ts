@@ -244,11 +244,44 @@ describe('ensureEventsTable: table creation', () => {
 describe('ensureEventsTable: schema upgrade', () => {
   it('leaves an existing table alone when auto-upgrade is off', async () => {
     const fake = fakeClient({
-      getMetadata: existingTable([{name: 'timestamp', type: 'TIMESTAMP'}]),
+      getMetadata: existingTable([
+        {name: 'timestamp', type: 'TIMESTAMP', mode: 'REQUIRED'},
+      ]),
     });
-    await ensure({client: fake.client, config: {autoSchemaUpgrade: false}});
+    await expect(
+      ensure({client: fake.client, config: {autoSchemaUpgrade: false}}),
+    ).resolves.toBe(true);
     expect(fake.setMetadata).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['STRING', 'REQUIRED'],
+    ['TIMESTAMP', 'NULLABLE'],
+  ])(
+    'rejects an incompatible timestamp (%s/%s) when auto-upgrade is off',
+    async (type, mode) => {
+      const fake = fakeClient({
+        getMetadata: existingTable([{name: 'timestamp', type, mode}]),
+      });
+      const onSchemaReady = vi.fn();
+      const onSchemaError = vi.fn();
+      await expect(
+        ensure({
+          client: fake.client,
+          config: {
+            autoSchemaUpgrade: false,
+            createViews: true,
+            onSchemaReady,
+            onSchemaError,
+          },
+        }),
+      ).rejects.toThrow(/timestamp/);
+      expect(onSchemaError).toHaveBeenCalledOnce();
+      expect(onSchemaReady).not.toHaveBeenCalled();
+      expect(fake.setMetadata).not.toHaveBeenCalled();
+      expect(fake.query).not.toHaveBeenCalled();
+    },
+  );
 
   it('adds missing columns after existing ones and stamps the label, keeping other labels', async () => {
     const fake = fakeClient({

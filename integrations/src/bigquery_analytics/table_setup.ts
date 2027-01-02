@@ -192,27 +192,32 @@ export function createEvalViews({
 }
 
 /**
- * Adds the columns `schema` has and the table lacks (additive only, recursing
- * into RECORDs), then stamps the schema version label in the same update, so a
- * failed upgrade is retried on the next run. A failed label-only refresh is
- * logged and ignored, since the table is still write-compatible.
+ * Always checks existing fields for compatibility. When auto-upgrade is on,
+ * adds missing columns (including nested RECORD fields) and stamps the schema
+ * version label in the same update. A failed label-only refresh is logged and
+ * ignored, since the table is still write-compatible.
  */
-async function maybeUpgradeSchema({
+async function validateAndMaybeUpgradeTable({
   table,
-  metadata,
   schema,
+  config,
   fullTableId,
 }: {
   table: TableHandle;
-  metadata: TableMetadata;
   schema: ReadonlyArray<TableField>;
+  config: Pick<BigQueryLoggerConfig, 'autoSchemaUpgrade'>;
   fullTableId: string;
 }): Promise<void> {
+  const [metadata] = await table.getMetadata();
   const existingFields = metadata.schema?.fields ?? [];
   const {newFields, updatedRecords} = schemaFieldsMatch({
     existing: existingFields,
     desired: schema,
   });
+  if (!config.autoSchemaUpgrade) {
+    return;
+  }
+
   const changed = newFields.length > 0 || updatedRecords.length > 0;
   const labels = metadata.labels ?? {};
 
@@ -270,23 +275,6 @@ async function createViewsIfConfigured({
   return viewsOk;
 }
 
-async function upgradeExistingTable({
-  table,
-  schema,
-  config,
-  fullTableId,
-}: {
-  table: TableHandle;
-  schema: ReadonlyArray<TableField>;
-  config: Pick<BigQueryLoggerConfig, 'autoSchemaUpgrade'>;
-  fullTableId: string;
-}): Promise<void> {
-  const [metadata] = await table.getMetadata();
-  if (config.autoSchemaUpgrade) {
-    await maybeUpgradeSchema({table, metadata, schema, fullTableId});
-  }
-}
-
 async function ensureEventsTableReady(
   setup: EventsTableSetup,
 ): Promise<boolean> {
@@ -300,7 +288,7 @@ async function ensureEventsTableReady(
   const table = dataset.table(tableId);
 
   try {
-    await upgradeExistingTable({table, schema, config, fullTableId});
+    await validateAndMaybeUpgradeTable({table, schema, config, fullTableId});
   } catch (error) {
     if (!hasErrorCode(error, 404)) {
       logger.error(`Error ensuring table ${fullTableId} is ready:`, error);
@@ -324,7 +312,7 @@ async function ensureEventsTableReady(
       }
       // A concurrent creator may have used an incompatible schema, so it takes
       // the existing-table path.
-      await upgradeExistingTable({table, schema, config, fullTableId});
+      await validateAndMaybeUpgradeTable({table, schema, config, fullTableId});
     }
   }
   return createViewsIfConfigured(setup);
