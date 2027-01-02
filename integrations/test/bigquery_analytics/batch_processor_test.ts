@@ -1403,10 +1403,13 @@ describe('BatchProcessor error classification', () => {
     [[null]],
     [['']],
     [[false]],
+    [[[0]]],
   ])(
     'drops the whole batch when row errors without a status have indices %j',
     async (indices) => {
-      const {appender, calls} = fakeAppender(() => rowsRejected(0, ...indices));
+      const {appender, calls} = fakeAppender((_call, index) =>
+        index === 1 ? rowsRejected(0, ...indices) : ok,
+      );
       const processor = defaultProcessor(appender, {batchSize: 2});
       rows(2).forEach((r) => processor.append(r));
       processor.start();

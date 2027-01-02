@@ -88,12 +88,15 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     },
   );
 
-  // The SDK turns in-band CANCELLED, DEADLINE_EXCEEDED, ABORTED, INTERNAL and
-  // UNAVAILABLE into exceptions without their row errors.
   it.each([
     ['no error status', undefined],
     ['INVALID_ARGUMENT', GRPC_CODE.INVALID_ARGUMENT],
     ['RESOURCE_EXHAUSTED', GRPC_CODE.RESOURCE_EXHAUSTED],
+    ['CANCELLED', GRPC_CODE.CANCELLED],
+    ['DEADLINE_EXCEEDED', GRPC_CODE.DEADLINE_EXCEEDED],
+    ['ABORTED', GRPC_CODE.ABORTED],
+    ['INTERNAL', GRPC_CODE.INTERNAL],
+    ['UNAVAILABLE', GRPC_CODE.UNAVAILABLE],
   ])('reads row errors that arrive with %s', async (_name, code) => {
     const {client, requests} = fakeClient({}, (duplex, index) => {
       duplex.push(
@@ -110,6 +113,7 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     });
     const processor = new BatchProcessor({
       writeClient: client,
+      ownsWriteClient: true,
       schema: SCHEMA,
       destinationTable: TABLE,
       batchSize: 2,
@@ -133,6 +137,67 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     expect(nonZero(processor.getDropStats())).toEqual({row_error_drops: 1});
     await processor.shutdown();
   });
+
+  it.each([
+    GRPC_CODE.DEADLINE_EXCEEDED,
+    GRPC_CODE.INTERNAL,
+    GRPC_CODE.UNAVAILABLE,
+  ])(
+    'does not resend possibly committed rows when in-band code %i carries row errors',
+    async (code) => {
+      const {client, requests} = fakeClient({}, (duplex, index) => {
+        if (index === 1) {
+          // The stream closes without answering.
+          duplex.destroy();
+          return;
+        }
+        duplex.push(
+          index === 2
+            ? {
+                error: {code, message: 'rows rejected'},
+                rowErrors: [{index: '0', message: 'bad'}],
+              }
+            : {appendResult: {}},
+        );
+      });
+      const replacement = `${TABLE}/streams/committed-2`;
+      const processor = new BatchProcessor({
+        writeClient: client,
+        ownsWriteClient: true,
+        schema: SCHEMA,
+        destinationTable: TABLE,
+        writeStream: COMMITTED,
+        batchSize: 2,
+        flushInterval: 1,
+        retryConfig: {
+          maxRetries: 3,
+          initialDelay: 0,
+          multiplier: 1,
+          maxDelay: 0,
+        },
+        queueMaxSize: 10,
+        shutdownTimeout: 1,
+        exactlyOnceDelivery: true,
+        createStream: () => Promise.resolve(replacement),
+      });
+      processor.append(row('e1'));
+      processor.append(row('e2'));
+      processor.start();
+      await processor.flush();
+      processor.append(row('e3'));
+      await processor.flush();
+      expect(requests.map((request) => request.writeStream)).toEqual([
+        COMMITTED,
+        COMMITTED,
+        replacement,
+      ]);
+      expect(nonZero(processor.getDropStats())).toEqual({
+        row_error_drops: 1,
+        non_retryable: 1,
+      });
+      await processor.shutdown();
+    },
+  );
 
   it('retries an in-band DEADLINE_EXCEEDED at the same offset without desyncing the committed stream', async () => {
     const {processor, requests} = sdkProcessor({

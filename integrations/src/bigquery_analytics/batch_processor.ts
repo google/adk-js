@@ -234,10 +234,16 @@ function rejectedRowIndices(
   }
   const indices = new Set<number>();
   for (const rowError of rowErrors) {
+    const {index: raw} = rowError as {index?: unknown};
     // gax decodes int64 fields as strings.
-    const text = String((rowError as {index?: unknown}).index);
-    const index = Number(text);
-    if (!/^\d+$/.test(text) || index >= rowCount) {
+    const index =
+      typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+    if (
+      typeof index !== 'number' ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= rowCount
+    ) {
       return undefined;
     }
     indices.add(index);

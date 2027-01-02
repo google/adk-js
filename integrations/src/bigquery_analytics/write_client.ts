@@ -237,6 +237,44 @@ export async function closeWriteClient({
   }
 }
 
+type RowErrors = NonNullable<AppendRowsOutcome>['rowErrors'];
+
+/**
+ * Records the row errors of each rejected request sent through `client`, keyed
+ * by the request. `StreamConnection` turns the codes in
+ * `SDK_RAISED_IN_BAND_CODES` into errors without them, so they are read from
+ * the gRPC stream before it does. This overrides `appendRows` on the client's
+ * transport and is only for a client the plugin created.
+ */
+function recordRowErrors(
+  client: managedwriter.WriterClient,
+): WeakMap<object, RowErrors> {
+  const recorded = new WeakMap<object, RowErrors>();
+  const transport = client.getClient();
+  const appendRows = transport.appendRows.bind(transport);
+  transport.appendRows = (options) => {
+    const stream = appendRows(options);
+    // BigQuery answers the requests of one stream in order.
+    const unanswered: Array<object> = [];
+    const write = stream.write.bind(stream) as (
+      request: object,
+      ...rest: Array<unknown>
+    ) => boolean;
+    stream.write = (request: object, ...rest: Array<unknown>) => {
+      unanswered.push(request);
+      return write(request, ...rest);
+    };
+    stream.on('data', ({rowErrors}: {rowErrors?: RowErrors}) => {
+      const request = unanswered.shift();
+      if (request !== undefined && rowErrors && rowErrors.length > 0) {
+        recorded.set(request, rowErrors);
+      }
+    });
+    return stream;
+  };
+  return recorded;
+}
+
 /**
  * The Storage Write API appender: one `JSONWriter` per stream, encoding rows
  * with a proto2 descriptor derived from the table schema. Library-level write
@@ -249,7 +287,8 @@ export async function closeWriteClient({
  * with the next response. With `ownsClient`, retired connections are released
  * by closing the client's connections once `MAX_RETIRED_CONNECTIONS` build up
  * and no stream has an open writer; a supplied client keeps them until its
- * owner closes it.
+ * owner closes it. Row errors that come with one of the
+ * `SDK_RAISED_IN_BAND_CODES` are also only available with `ownsClient`.
  */
 export function createStorageRowAppender({
   client,
@@ -261,6 +300,7 @@ export function createStorageRowAppender({
   ownsClient?: boolean;
 }): RowAppender {
   client.enableWriteRetries(false);
+  const recordedRowErrors = ownsClient ? recordRowErrors(client) : undefined;
   type ProtoDescriptor = ReturnType<
     StorageWriteModule['adapt']['convertStorageSchemaToProto2Descriptor']
   >;
@@ -447,8 +487,7 @@ export function createStorageRowAppender({
 
   /**
    * The in-band AppendRows error behind an SDK rejection, or null when the
-   * rejection came from the transport and the outcome is unknown. The SDK does
-   * not pass on the row errors of such a response.
+   * rejection came from the transport and the outcome is unknown.
    */
   function inBandError(error: unknown): AppendRowsError | null {
     if (
@@ -495,10 +534,11 @@ export function createStorageRowAppender({
     appendRows: async ({writeStream, rows, offset, signal}) => {
       throwIfAborted(signal);
       const cached = writerFor(writeStream);
+      let pending:
+        ReturnType<managedwriter.JSONWriter['appendRows']> | undefined;
       try {
         const {writer} = await unlessAborted(cached, signal);
         throwIfAborted(signal);
-        let pending: ReturnType<managedwriter.JSONWriter['appendRows']>;
         try {
           // JSONWriter encodes synchronously, before anything is sent.
           pending = writer.appendRows(rows, offset ?? undefined);
@@ -519,7 +559,9 @@ export function createStorageRowAppender({
         // An in-band rejection leaves the connection open and nothing pending.
         const inBand = inBandError(error);
         if (inBand !== null) {
-          return {error: inBand, rowErrors: null};
+          const rowErrors =
+            pending && recordedRowErrors?.get(pending.getRequest());
+          return {error: inBand, rowErrors: rowErrors ?? null};
         }
         // A stalled, abandoned or broken connection is closed; it reopens
         // only when no request is left pending on it.
