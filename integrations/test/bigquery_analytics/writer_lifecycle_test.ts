@@ -6,6 +6,7 @@
 
 import {type BigQuery, type Query} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
+import {createNoopMeter, metrics} from '@opentelemetry/api';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {BatchProcessor} from '../../src/bigquery_analytics/batch_processor.js';
 import {
@@ -16,6 +17,7 @@ import {type BigQueryClient} from '../../src/bigquery_analytics/table_setup.js';
 import {type EventRow} from '../../src/bigquery_analytics/types.js';
 import {
   type AppendRowsOutcome,
+  GRPC_CODE,
   type RowAppender,
 } from '../../src/bigquery_analytics/write_client.js';
 import {WriterLifecycle} from '../../src/bigquery_analytics/writer_lifecycle.js';
@@ -259,6 +261,63 @@ describe('WriterLifecycle', () => {
       queue_full: 1,
       shutdown_timeout: 2,
     });
+  });
+
+  it('exports row deltas once and keeps content failures separate', async () => {
+    const writer = lifecycle({
+      bigQuery: fakeBigQuery().bigQuery,
+      config: {batchSize: 2},
+    });
+    transport.respond = async () => ({
+      error: {code: GRPC_CODE.PERMISSION_DENIED, message: 'denied'},
+    });
+    await writer.ensureStarted();
+    // A provider installed after startup should see only subsequent drops.
+    writer.countLocalDrop('setup_unavailable');
+    const meter = createNoopMeter();
+    const add = vi.fn();
+    vi.spyOn(metrics, 'getMeterProvider').mockReturnValue({
+      getMeter: () => meter,
+    });
+    vi.spyOn(meter, 'createCounter').mockImplementation((name) => ({
+      add: (value, attributes) => add(name, value, attributes),
+    }));
+
+    writer.countLocalDrop('setup_unavailable');
+    writer.countLocalDrop('workflow_observation_capacity', 3);
+    writer.countLocalDrop('formatter_failed');
+    writer.countLocalDrop('content_parse_failed');
+    writer.countLocalDrop('unrecognized');
+    writer.append(row('e0'));
+    writer.append(row('e1'));
+    await writer.flush();
+    expect(writer.getDropStats().permission_denied).toBe(2);
+    await writer.shutdown({onReleased});
+    expect(writer.getDropStats()).toMatchObject({
+      permission_denied: 2,
+      setup_unavailable: 2,
+      unrecognized: 1,
+    });
+    expect(add.mock.calls).toEqual([
+      ['adk.bigquery.rows.dropped', 1, {reason: 'setup_unavailable'}],
+      [
+        'adk.bigquery.rows.dropped',
+        3,
+        {reason: 'workflow_observation_capacity'},
+      ],
+      ['adk.bigquery.content.failures', 1, {reason: 'formatter_failed'}],
+      ['adk.bigquery.content.failures', 1, {reason: 'content_parse_failed'}],
+      ['adk.bigquery.rows.dropped', 2, {reason: 'permission_denied'}],
+    ]);
+  });
+
+  it('keeps drop counts when the meter provider throws', () => {
+    vi.spyOn(metrics, 'getMeterProvider').mockImplementation(() => {
+      throw new Error('meter unavailable');
+    });
+    const writer = lifecycle({bigQuery: fakeBigQuery().bigQuery});
+    writer.countLocalDrop('shutdown_race');
+    expect(writer.getDropStats().shutdown_race).toBe(1);
   });
 
   it('aggregates prototype-key drop reasons while preserving Object.prototype', async () => {
