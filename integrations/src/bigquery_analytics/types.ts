@@ -60,6 +60,7 @@ export const DROP_REASONS = [
   'arrow_prep_failed',
   'retry_exhausted',
   'non_retryable',
+  'row_error_drops',
   'unexpected_error',
   'shutdown_timeout',
   'shutdown_cancelled',

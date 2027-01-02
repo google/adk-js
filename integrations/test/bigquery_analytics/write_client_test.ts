@@ -363,6 +363,92 @@ describe('createStorageRowAppender in-band errors the SDK raises', () => {
     },
   );
 
+  it.each([
+    GRPC_CODE.CANCELLED,
+    GRPC_CODE.DEADLINE_EXCEEDED,
+    GRPC_CODE.ABORTED,
+    GRPC_CODE.INTERNAL,
+    GRPC_CODE.UNAVAILABLE,
+  ])(
+    'keeps the row errors of in-band code %i on an owned client only',
+    async (code) => {
+      const rejected = {
+        error: {code, message: 'rows rejected'},
+        rowErrors: [{index: '0', message: 'bad'}],
+      };
+      for (const ownsClient of [true, false]) {
+        const {client} = fakeClient(rejected);
+        const appender = createStorageRowAppender({
+          client,
+          schema: SCHEMA,
+          ownsClient,
+        });
+        await expect(append(appender)).resolves.toEqual({
+          ...rejected,
+          rowErrors: ownsClient ? rejected.rowErrors : null,
+        });
+        appender.close();
+      }
+    },
+  );
+
+  it('matches row errors to their own request across streams and reconnects', async () => {
+    const code = GRPC_CODE.UNAVAILABLE;
+    const {client, requests, connections} = fakeClient({}, () => undefined);
+    const appender = createStorageRowAppender({
+      client,
+      schema: SCHEMA,
+      ownsClient: true,
+    });
+    const respond = (stream: number, message?: string) =>
+      connections[stream]?.push({
+        error: {code, message: 'transient'},
+        rowErrors: message === undefined ? [] : [{index: '0', message}],
+      });
+    const messages = (outcome: Awaited<ReturnType<typeof append>>) =>
+      outcome?.rowErrors ?? null;
+
+    // Two requests wait on one stream while another stream is rejected.
+    const first = append(appender);
+    const second = append(appender);
+    const other = append(appender, undefined, `${STREAM}2`);
+    await vi.waitUntil(() => requests.length === 3);
+    respond(1, 'other');
+    respond(0);
+    respond(0, 'second');
+    expect(messages(await first)).toBeNull();
+    expect(messages(await second)).toEqual([{index: '0', message: 'second'}]);
+    expect(messages(await other)).toEqual([{index: '0', message: 'other'}]);
+
+    // An abandoned request is not matched with a later stream's response.
+    const controller = new AbortController();
+    const abandoned = append(appender, controller.signal);
+    await vi.waitUntil(() => requests.length === 4);
+    controller.abort();
+    await expect(abandoned).rejects.toBeInstanceOf(AppendAbortedError);
+    const next = append(appender);
+    await vi.waitUntil(() => requests.length === 5);
+    respond(connections.length - 1, 'next');
+    expect(messages(await next)).toEqual([{index: '0', message: 'next'}]);
+    appender.close();
+  });
+
+  it('ignores an empty stream message on an owned client', async () => {
+    const {client, connections} = fakeClient({appendResult: {}});
+    const appender = createStorageRowAppender({
+      client,
+      schema: SCHEMA,
+      ownsClient: true,
+    });
+    await expect(append(appender)).resolves.toMatchObject({error: null});
+    for (const empty of [undefined, null]) {
+      expect(() => connections[0]?.emit('data', empty)).not.toThrow();
+    }
+    await expect(append(appender)).resolves.toMatchObject({error: null});
+    expect(connections).toHaveLength(1);
+    appender.close();
+  });
+
   it('keeps a transport error raised even when its code is an in-band one', async () => {
     const {client} = fakeClient({appendResult: {}}, (duplex) => {
       duplex.emit(
