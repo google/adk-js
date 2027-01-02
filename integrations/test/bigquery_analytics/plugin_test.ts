@@ -704,7 +704,18 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     );
   });
 
-  it('keeps each parallel model request on its own branch', async () => {
+  it('omits branch on unbranched callbacks and keeps null on events', async () => {
+    const {plugin} = makePlugin();
+    await run({plugin, responses: [textResponse('Hello.')]});
+    await plugin.shutdown();
+
+    expect(adkOf(rowsOf('INVOCATION_STARTING')[0])).not.toHaveProperty(
+      'branch',
+    );
+    expect(adkOf(rowsOf('AGENT_RESPONSE')[0])['branch']).toBeNull();
+  });
+
+  it('keeps parallel model requests and responses on their own branches', async () => {
     const {plugin} = makePlugin();
     const agent = new ParallelAgent({
       name: 'team',
@@ -715,13 +726,15 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     await run({plugin, agent, responses: []});
     await plugin.shutdown();
 
-    const requests = rowsOf('LLM_REQUEST');
-    expect(requests).toHaveLength(2);
-    expect(
-      Object.fromEntries(
-        requests.map((row) => [row['agent'], adkOf(row)['branch']]),
-      ),
-    ).toEqual({east: 'team.east', west: 'team.west'});
+    for (const type of ['LLM_REQUEST', 'LLM_RESPONSE']) {
+      const rows = rowsOf(type);
+      expect(rows).toHaveLength(2);
+      expect(
+        Object.fromEntries(
+          rows.map((row) => [row['agent'], adkOf(row)['branch']]),
+        ),
+      ).toEqual({east: 'team.east', west: 'team.west'});
+    }
   });
 
   it('attributes runner events to their author and branch', async () => {
