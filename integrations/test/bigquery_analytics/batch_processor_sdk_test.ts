@@ -88,12 +88,20 @@ describe('BatchProcessor over the managedwriter SDK', () => {
     },
   );
 
-  it('reads row errors that arrive without an error status', async () => {
+  // The SDK turns in-band CANCELLED, DEADLINE_EXCEEDED, ABORTED, INTERNAL and
+  // UNAVAILABLE into exceptions without their row errors.
+  it.each([
+    ['no error status', undefined],
+    ['INVALID_ARGUMENT', GRPC_CODE.INVALID_ARGUMENT],
+    ['RESOURCE_EXHAUSTED', GRPC_CODE.RESOURCE_EXHAUSTED],
+  ])('reads row errors that arrive with %s', async (_name, code) => {
     const {client, requests} = fakeClient({}, (duplex, index) => {
       duplex.push(
         index === 1
           ? {
-              appendResult: {},
+              ...(code === undefined
+                ? {appendResult: {}}
+                : {error: {code, message: 'rows rejected'}}),
               // gax decodes int64 fields as strings.
               rowErrors: [{index: '1', code: 'FIELDS_ERROR', message: 'bad'}],
             }

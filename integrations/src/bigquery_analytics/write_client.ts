@@ -447,7 +447,8 @@ export function createStorageRowAppender({
 
   /**
    * The in-band AppendRows error behind an SDK rejection, or null when the
-   * rejection came from the transport and the outcome is unknown.
+   * rejection came from the transport and the outcome is unknown. The SDK does
+   * not pass on the row errors of such a response.
    */
   function inBandError(error: unknown): AppendRowsError | null {
     if (

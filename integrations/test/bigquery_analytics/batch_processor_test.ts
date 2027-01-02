@@ -108,7 +108,7 @@ function inBand(code: number, message: string): AppendRowsOutcome {
 /** Rejects the rows at `indices`; `code` 0 reports no error status. */
 function rowsRejected(
   code: number,
-  ...indices: Array<number>
+  ...indices: Array<unknown>
 ): AppendRowsOutcome {
   return {
     error: code === 0 ? null : {code, message: 'rows rejected'},
@@ -241,15 +241,20 @@ function committedProcessor(
   appender: RowAppender,
   {
     maxRetries = 0,
+    batchSize = 2,
     createStream,
-  }: {maxRetries?: number; createStream?: () => Promise<string>} = {},
+  }: {
+    maxRetries?: number;
+    batchSize?: number;
+    createStream?: () => Promise<string>;
+  } = {},
 ): BatchProcessor {
   return new BatchProcessor({
     appender,
     schema: SCHEMA,
     destinationTable: TABLE,
     writeStream: STREAM,
-    batchSize: 2,
+    batchSize,
     flushInterval: 1,
     retryConfig: noDelay(maxRetries),
     queueMaxSize: 10,
@@ -743,41 +748,121 @@ describe('BatchProcessor exactly-once delivery', () => {
     },
   );
 
-  it('resends the remaining rows at the same offset and advances past them only', async () => {
+  it('narrows a batch at its own offset and advances past the written rows only', async () => {
+    const rejections = [[], [1, 1], [0, 2], [0]];
+    const {appender, calls} = fakeAppender((_call, index) => {
+      const rejected = rejections[index - 1] ?? [];
+      return rejected.length === 0 ? ok : rowsRejected(0, ...rejected);
+    });
+    const processor = started(committedProcessor(appender, {batchSize: 5}));
+    await write(processor, 1);
+    await write(processor, 5);
+    await write(processor, 1);
+    expect(
+      calls.map(({rows: sent, offset}) => [
+        offset,
+        ...sent.map((r) => r['event_id']),
+      ]),
+    ).toEqual([
+      [0, 'e0'],
+      [1, 'e0', 'e1', 'e2', 'e3', 'e4'],
+      [1, 'e0', 'e2', 'e3', 'e4'],
+      [1, 'e2', 'e4'],
+      [1, 'e4'],
+      [2, 'e0'],
+    ]);
+    expect(nonZero(processor.getDropStats())).toEqual({row_error_drops: 4});
+    await processor.close();
+  });
+
+  it('keeps the offset when every row is rejected', async () => {
     const {appender, calls} = fakeAppender((_call, index) =>
-      index === 1 ? rowsRejected(0, 0) : ok,
+      index === 2 ? rowsRejected(0, 0, 1) : ok,
     );
     const processor = started(committedProcessor(appender));
+    await write(processor, 1);
     await write(processor, 2);
     await write(processor, 1);
-    expect(calls.map(({rows: sent, offset}) => [sent.length, offset])).toEqual([
-      [2, 0],
-      [1, 0],
-      [1, 1],
-    ]);
-    expect(nonZero(processor.getDropStats())).toEqual({row_error_drops: 1});
+    expect(calls.map(({offset}) => offset)).toEqual([0, 1, 1]);
     await processor.close();
   });
 
   it.each([
-    [0, 0, {row_error_drops: 1, non_retryable: 1}],
-    [GRPC_CODE.INVALID_ARGUMENT, 0, {row_error_drops: 1, non_retryable: 1}],
-    [GRPC_CODE.UNAVAILABLE, 0, {row_error_drops: 1, non_retryable: 1}],
-    // Index 5 is not in the batch.
-    [GRPC_CODE.UNAVAILABLE, 5, {non_retryable: 2}],
-  ])(
-    'does not resend rows an ambiguous attempt may have committed when code %i rejects row %i',
-    async (code, rejectedIndex, drops) => {
+    [
+      'row errors',
+      () => rowsRejected(0, 0),
+      {row_error_drops: 2, non_retryable: 1},
+    ],
+    [
+      'an encoding failure',
+      () => Promise.reject(new RowEncodingError(new Error('unencodable'))),
+      {row_error_drops: 1, arrow_prep_failed: 2},
+    ],
+  ] as const)(
+    'rotates the stream when a narrowed batch gets no response, then %s',
+    async (_name, respond, drops) => {
       const createStream = vi.fn(() => Promise.resolve(REPLACEMENT));
       const {appender, calls} = fakeAppender((_call, index) => {
-        if (index === 1) {
+        switch (index) {
+          case 2:
+            return rowsRejected(0, 0);
+          case 3:
+            return Promise.reject(new AppendTimeoutError());
+          case 4:
+            return respond();
+          default:
+            return ok;
+        }
+      });
+      const processor = started(
+        committedProcessor(appender, {
+          maxRetries: 1,
+          batchSize: 3,
+          createStream,
+        }),
+      );
+      await write(processor, 1);
+      await write(processor, 3);
+      await write(processor, 1);
+      expect(
+        calls.map(({writeStream, rows: sent, offset}) => [
+          writeStream,
+          sent.length,
+          offset,
+        ]),
+      ).toEqual([
+        [STREAM, 1, 0],
+        [STREAM, 3, 1],
+        [STREAM, 2, 1],
+        [STREAM, 2, 1],
+        [REPLACEMENT, 1, 0],
+      ]);
+      expect(nonZero(processor.getDropStats())).toEqual(drops);
+      await processor.close();
+    },
+  );
+
+  it.each([
+    [0, [0], {row_error_drops: 1, non_retryable: 1}],
+    [GRPC_CODE.INVALID_ARGUMENT, [0], {row_error_drops: 1, non_retryable: 1}],
+    [GRPC_CODE.UNAVAILABLE, [0], {row_error_drops: 1, non_retryable: 1}],
+    [0, [0, 1], {row_error_drops: 2}],
+    // Index 5 is not in the batch.
+    [GRPC_CODE.UNAVAILABLE, [5], {non_retryable: 2}],
+  ])(
+    'does not resend rows an ambiguous attempt may have committed when code %i rejects rows %j',
+    async (code, rejected, drops) => {
+      const createStream = vi.fn(() => Promise.resolve(REPLACEMENT));
+      const {appender, calls} = fakeAppender((_call, index) => {
+        if (index === 2) {
           return Promise.reject(new AppendTimeoutError());
         }
-        return index === 2 ? rowsRejected(code, rejectedIndex) : ok;
+        return index === 3 ? rowsRejected(code, ...rejected) : ok;
       });
       const processor = started(
         committedProcessor(appender, {maxRetries: 2, createStream}),
       );
+      await write(processor, 1);
       await write(processor, 2);
       await write(processor, 1);
       expect(
@@ -787,8 +872,9 @@ describe('BatchProcessor exactly-once delivery', () => {
           offset,
         ]),
       ).toEqual([
-        [STREAM, 2, 0],
-        [STREAM, 2, 0],
+        [STREAM, 1, 0],
+        [STREAM, 2, 1],
+        [STREAM, 2, 1],
         [REPLACEMENT, 1, 0],
       ]);
       expect(nonZero(processor.getDropStats())).toEqual(drops);
@@ -1308,15 +1394,69 @@ describe('BatchProcessor error classification', () => {
     },
   );
 
-  it('counts the whole batch when row errors without a status name no row in it', async () => {
-    const {appender, calls} = fakeAppender(() => rowsRejected(0, 5));
-    const processor = defaultProcessor(appender, {batchSize: 2});
-    rows(2).forEach((r) => processor.append(r));
+  it.each([
+    [[5]],
+    [[0, 5]],
+    [[2]],
+    [[-1]],
+    [[0.5]],
+    [[null]],
+    [['']],
+    [[false]],
+  ])(
+    'drops the whole batch when row errors without a status have indices %j',
+    async (indices) => {
+      const {appender, calls} = fakeAppender(() => rowsRejected(0, ...indices));
+      const processor = defaultProcessor(appender, {batchSize: 2});
+      rows(2).forEach((r) => processor.append(r));
+      processor.start();
+      await processor.flush();
+      expect(calls).toHaveLength(1);
+      expect(nonZero(processor.getDropStats())).toEqual({non_retryable: 2});
+      await processor.close();
+    },
+  );
+
+  it('keeps the retry budget used before a default stream batch is narrowed', async () => {
+    const {appender, calls} = fakeAppender((_call, index) => {
+      if (index === 1) {
+        return Promise.reject(new AppendTimeoutError());
+      }
+      return index === 2
+        ? rowsRejected(0, 0)
+        : inBand(GRPC_CODE.UNAVAILABLE, 'unavailable');
+    });
+    const processor = defaultProcessor(appender, {
+      batchSize: 3,
+      retryConfig: noDelay(1),
+    });
+    rows(3).forEach((r) => processor.append(r));
     processor.start();
     await processor.flush();
-    expect(calls).toHaveLength(1);
-    expect(nonZero(processor.getDropStats())).toEqual({non_retryable: 2});
+    expect(calls.map((call) => call.rows.length)).toEqual([3, 3, 2]);
+    expect(nonZero(processor.getDropStats())).toEqual({
+      row_error_drops: 1,
+      retry_exhausted: 2,
+    });
     await processor.close();
+  });
+
+  it('counts rejected rows once when shutdown interrupts a resend', async () => {
+    const {appender, calls} = fakeAppender((_call, index) =>
+      index <= 2 ? rowsRejected(0, 0) : never<AppendRowsOutcome>(),
+    );
+    const processor = defaultProcessor(appender, {
+      batchSize: 3,
+      shutdownTimeout: 0.05,
+    });
+    rows(3).forEach((r) => processor.append(r));
+    processor.start();
+    await vi.waitUntil(() => calls.length === 3);
+    await processor.shutdown();
+    expect(nonZero(processor.getDropStats())).toEqual({
+      row_error_drops: 2,
+      shutdown_timeout: 1,
+    });
   });
 
   it('retries the whole batch when a retryable status names no row in it', async () => {

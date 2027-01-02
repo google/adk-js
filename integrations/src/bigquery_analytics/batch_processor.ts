@@ -234,8 +234,10 @@ function rejectedRowIndices(
   }
   const indices = new Set<number>();
   for (const rowError of rowErrors) {
-    const index = Number((rowError as {index?: unknown}).index);
-    if (!Number.isInteger(index) || index < 0 || index >= rowCount) {
+    // gax decodes int64 fields as strings.
+    const text = String((rowError as {index?: unknown}).index);
+    const index = Number(text);
+    if (!/^\d+$/.test(text) || index >= rowCount) {
       return undefined;
     }
     indices.add(index);
@@ -380,6 +382,8 @@ export class BatchProcessor {
   private readonly createStream: (() => Promise<string>) | undefined;
 
   private nextOffset = 0;
+  /** Rows of the current batch that are neither written nor dropped yet. */
+  private unsettledRows = 0;
   private offsetDesynced = false;
   private rotationRetryAt = 0;
   private streamFinalized = false;
@@ -555,6 +559,7 @@ export class BatchProcessor {
   private async batchWriter(): Promise<void> {
     while (!this.shuttingDown || this.queue.length > 0) {
       const batch: Array<EventRow> = [];
+      this.unsettledRows = 0;
       try {
         const first = this.shuttingDown
           ? this.queue.shift()
@@ -584,6 +589,7 @@ export class BatchProcessor {
           }
           batch.push(item);
         }
+        this.unsettledRows = batch.length;
         try {
           await this.writeRowsWithRetry(batch);
         } finally {
@@ -592,10 +598,10 @@ export class BatchProcessor {
         }
       } catch (error) {
         if (error instanceof WorkerCancelledError) {
-          if (batch.length > 0) {
-            this.recordDrop('shutdown_timeout', batch.length);
+          if (this.unsettledRows > 0) {
+            this.recordDrop('shutdown_timeout', this.unsettledRows);
             logger.warn(
-              `${batch.length} in-flight row(s) dropped by shutdown cancellation.`,
+              `${this.unsettledRows} in-flight row(s) dropped by shutdown cancellation.`,
             );
           }
           logger.info('Batch writer task cancelled.');
@@ -841,6 +847,9 @@ export class BatchProcessor {
       this.recordDrop('not_found', rowCount);
       return undefined;
     }
+    // BigQuery writes nothing when it rejects rows. Row errors without an error
+    // status are not documented; they are taken as a rejection too, because
+    // losing rows silently is worse than sending them twice.
     if (rowErrors.length > 0) {
       const rejected = rejectedRowIndices(rowErrors, rowCount);
       const mayBeCommitted = this.exactlyOnceDelivery && hadAmbiguousSend;
@@ -979,8 +988,10 @@ export class BatchProcessor {
           return;
         }
         // BigQuery rejects the whole request when any row fails; the rows it
-        // did not name are resent. Each resend is smaller, so this ends.
+        // did not name are resent. Each resend is smaller, so this ends after
+        // at most one request per row, which does not count as a retry.
         encoded = encoded.filter((_row, index) => !rejected.has(index));
+        this.unsettledRows -= rejected.size;
         logger.warn(
           `Resending ${encoded.length} row(s) rejected only alongside invalid rows.`,
         );
@@ -990,6 +1001,11 @@ export class BatchProcessor {
           throw error;
         }
         if (error instanceof RowEncodingError) {
+          if (this.exactlyOnceDelivery && hadAmbiguousSend) {
+            // An earlier attempt may have committed these rows, so their offset
+            // cannot be used again.
+            this.desyncStream();
+          }
           this.dropUnencodable(rowCount, errorText(error));
           return;
         }
