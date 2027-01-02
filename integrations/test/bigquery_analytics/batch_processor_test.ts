@@ -1478,6 +1478,36 @@ describe('BatchProcessor error classification', () => {
     await processor.close();
   });
 
+  it.each([
+    ['drops', 'no status', 0, 1, {non_retryable: 2}],
+    ['retries', 'a retryable status', GRPC_CODE.UNAVAILABLE, 2, {}],
+  ])(
+    '%s the whole batch when an empty row error comes with %s',
+    async (_action, _status, code, attempts, drops) => {
+      const {appender, calls} = fakeAppender((_call, index) =>
+        index === 1
+          ? {
+              ...rowsRejected(code, 0),
+              // Only an untyped appender can supply an empty entry.
+              rowErrors: [{index: 0}, null as unknown as object],
+            }
+          : ok,
+      );
+      const processor = defaultProcessor(appender, {
+        batchSize: 2,
+        retryConfig: noDelay(1),
+      });
+      rows(2).forEach((r) => processor.append(r));
+      processor.start();
+      await processor.flush();
+      expect(calls.map((call) => call.rows.length)).toEqual(
+        Array(attempts).fill(2),
+      );
+      expect(nonZero(processor.getDropStats())).toEqual(drops);
+      await processor.close();
+    },
+  );
+
   it('drops the whole batch when the row errors name no index', async () => {
     const {appender, calls} = fakeAppender(() => ({
       error: {code: GRPC_CODE.INVALID_ARGUMENT, message: 'bad row'},

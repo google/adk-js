@@ -266,8 +266,9 @@ function recordRowErrors(
       unanswered.push(request);
       return write(request, ...rest);
     };
-    stream.on('data', ({rowErrors}: {rowErrors?: RowErrors}) => {
+    stream.on('data', (response?: {rowErrors?: RowErrors} | null) => {
       const request = unanswered.shift();
+      const rowErrors = response?.rowErrors;
       if (request !== undefined && rowErrors && rowErrors.length > 0) {
         recorded.set(request, rowErrors);
       }

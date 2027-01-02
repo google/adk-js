@@ -433,6 +433,22 @@ describe('createStorageRowAppender in-band errors the SDK raises', () => {
     appender.close();
   });
 
+  it('ignores an empty stream message on an owned client', async () => {
+    const {client, connections} = fakeClient({appendResult: {}});
+    const appender = createStorageRowAppender({
+      client,
+      schema: SCHEMA,
+      ownsClient: true,
+    });
+    await expect(append(appender)).resolves.toMatchObject({error: null});
+    for (const empty of [undefined, null]) {
+      expect(() => connections[0]?.emit('data', empty)).not.toThrow();
+    }
+    await expect(append(appender)).resolves.toMatchObject({error: null});
+    expect(connections).toHaveLength(1);
+    appender.close();
+  });
+
   it('keeps a transport error raised even when its code is an in-band one', async () => {
     const {client} = fakeClient({appendResult: {}}, (duplex) => {
       duplex.emit(

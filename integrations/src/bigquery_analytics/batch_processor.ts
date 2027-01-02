@@ -234,7 +234,8 @@ function rejectedRowIndices(
   }
   const indices = new Set<number>();
   for (const rowError of rowErrors) {
-    const {index: raw} = rowError as {index?: unknown};
+    // A custom appender may supply an empty entry, which names no row.
+    const raw = (rowError as {index?: unknown} | null | undefined)?.index;
     // gax decodes int64 fields as strings.
     const index =
       typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
