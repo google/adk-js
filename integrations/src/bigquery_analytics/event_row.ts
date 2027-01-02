@@ -292,7 +292,7 @@ function buildAdkEnvelope({
   } catch {
     adk.app_name = null;
   }
-  // Model and tool callbacks carry their branch on the invocation context.
+  // Callbacks without a source event inherit the invocation branch.
   const branch = sourceEvent?.branch ?? context.invocationContext.branch;
   if (branch != null || (sourceEvent !== null && 'branch' in sourceEvent)) {
     adk.branch = branch ?? null;
