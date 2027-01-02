@@ -292,6 +292,11 @@ function buildAdkEnvelope({
   } catch {
     adk.app_name = null;
   }
+  // Callbacks without a source event inherit the invocation branch.
+  const branch = sourceEvent?.branch ?? context.invocationContext.branch;
+  if (branch != null || (sourceEvent !== null && 'branch' in sourceEvent)) {
+    adk.branch = branch ?? null;
+  }
   if (sourceEvent === null) {
     return adk;
   }
@@ -304,9 +309,6 @@ function buildAdkEnvelope({
       path: nodeInfo.path ?? '',
       ...nodeRunIds(nodeInfo.path ?? ''),
     };
-  }
-  if ('branch' in sourceEvent) {
-    adk.branch = sourceEvent.branch ?? null;
   }
   if ('isolationScope' in sourceEvent) {
     adk.scope = deriveScope(sourceEvent.isolationScope);

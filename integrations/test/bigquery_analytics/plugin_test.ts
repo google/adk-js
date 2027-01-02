@@ -22,6 +22,7 @@ import {
   type LlmRequest,
   type LlmResponse,
   LongRunningFunctionTool,
+  ParallelAgent,
   PluginManager,
 } from '@google/adk';
 import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
@@ -703,10 +704,43 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     );
   });
 
+  it('omits branch on unbranched callbacks and keeps null on events', async () => {
+    const {plugin} = makePlugin();
+    await run({plugin, responses: [textResponse('Hello.')]});
+    await plugin.shutdown();
+
+    expect(adkOf(rowsOf('INVOCATION_STARTING')[0])).not.toHaveProperty(
+      'branch',
+    );
+    expect(adkOf(rowsOf('AGENT_RESPONSE')[0])['branch']).toBeNull();
+  });
+
+  it('keeps parallel model requests and responses on their own branches', async () => {
+    const {plugin} = makePlugin();
+    const agent = new ParallelAgent({
+      name: 'team',
+      subAgents: ['east', 'west'].map(
+        (name) => new LlmAgent({name, model: new ScriptedLlm([])}),
+      ),
+    });
+    await run({plugin, agent, responses: []});
+    await plugin.shutdown();
+
+    for (const type of ['LLM_REQUEST', 'LLM_RESPONSE']) {
+      const rows = rowsOf(type);
+      expect(rows).toHaveLength(2);
+      expect(
+        Object.fromEntries(
+          rows.map((row) => [row['agent'], adkOf(row)['branch']]),
+        ),
+      ).toEqual({east: 'team.east', west: 'team.west'});
+    }
+  });
+
   it('attributes runner events to their author and branch', async () => {
     const {plugin, invocationContext} = await primedPlugin();
     await plugin.onEventCallback({
-      invocationContext,
+      invocationContext: invocationContext.clone({branch: 'weather_agent'}),
       event: createEvent({
         author: 'sub_agent',
         branch: 'weather_agent.sub_agent',
