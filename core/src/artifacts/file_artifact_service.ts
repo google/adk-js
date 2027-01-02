@@ -38,6 +38,18 @@ const METADATA_FILENAME = 'metadata.json';
 const VERSIONS_DIRNAME = 'versions';
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 const NON_NEGATIVE_INT_RE = /^(?:0|[1-9]\d*)$/;
+const WINDOWS_INVALID_NAME_CHARS: ReadonlySet<string> = new Set([
+  ...'<>:"|?*',
+  ...Array.from({length: 31}, (_, i) => String.fromCharCode(i + 1)),
+]);
+const WINDOWS_RESERVED_DEVICE_NAMES: ReadonlySet<string> = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  ...Array.from({length: 9}, (_, i) => `com${i + 1}`),
+  ...Array.from({length: 9}, (_, i) => `lpt${i + 1}`),
+]);
 
 function isReservedMetadataFilename(name: string): boolean {
   return name.replace(/[ .]+$/, '').toLowerCase() === METADATA_FILENAME;
@@ -50,6 +62,58 @@ function hasReservedVersionsSegment(relativePath: string): boolean {
       (segment) =>
         segment.replace(/[ .]+$/, '').toLowerCase() === VERSIONS_DIRNAME,
     );
+}
+
+function stripUserNamespace(filename: string): string {
+  return filename.startsWith(USER_NAMESPACE_PREFIX)
+    ? filename.substring(USER_NAMESPACE_PREFIX.length)
+    : filename;
+}
+
+/**
+ * Rejects a value that `FileArtifactService` cannot store faithfully on
+ * Windows. Such a value either fails deep inside `mkdir` with a bare `ENOENT`,
+ * or is silently stored under another name: Win32 drops trailing dots and
+ * spaces from each path component, so `notes.` and `notes` share one
+ * directory. No-op on other platforms.
+ *
+ * @throws {InputValidationError} If `value` contains a character Windows does
+ *     not allow in file names, or a path component that ends in a dot or space
+ *     or is a reserved device name.
+ */
+export function checkStorableOnWindows(
+  value: string,
+  fieldName: string,
+  platform: typeof process.platform = process.platform,
+): void {
+  if (platform !== 'win32') {
+    return;
+  }
+  const invalid = [...new Set(value)]
+    .filter((char) => WINDOWS_INVALID_NAME_CHARS.has(char))
+    .sort();
+  const prefix = `[FileArtifactService] ${fieldName} ${JSON.stringify(value)} cannot be stored on Windows:`;
+  if (invalid.length > 0) {
+    throw new InputValidationError(
+      `${prefix} it contains ${JSON.stringify(invalid.join(''))}, which Windows does not allow in file names.`,
+    );
+  }
+  for (const component of value.split(/[\\/]/)) {
+    if (component === '' || component === '.') {
+      continue;
+    }
+    if (component.endsWith('.') || component.endsWith(' ')) {
+      throw new InputValidationError(
+        `${prefix} the part ${JSON.stringify(component)} ends in a dot or space, which Windows drops, so it would be stored under another name.`,
+      );
+    }
+    const device = component.split('.')[0].replace(/ +$/, '').toLowerCase();
+    if (WINDOWS_RESERVED_DEVICE_NAMES.has(device)) {
+      throw new InputValidationError(
+        `${prefix} ${JSON.stringify(component)} is a reserved device name.`,
+      );
+    }
+  }
 }
 
 function isErrorWithCode(e: unknown, ...codes: readonly string[]): boolean {
@@ -387,6 +451,10 @@ interface FileArtifactVersion extends ArtifactVersion {
  *
  * Saves stage into `.{version}.pending` and publish with a single rename so
  * readers observe only complete versions.
+ *
+ * On Windows, saves reject names Windows cannot store faithfully (characters
+ * such as `:` or `?`, components ending in a dot or space, and reserved device
+ * names such as `NUL`).
  */
 export class FileArtifactService implements BaseArtifactService {
   private readonly rootDir: string;
@@ -410,14 +478,13 @@ export class FileArtifactService implements BaseArtifactService {
     artifact,
     customMetadata,
   }: SaveArtifactRequest): Promise<number> {
-    const {artifactDir, relativePath, scopeRoot} =
-      await resolveContainedArtifactLocation({
-        rootDir: this.rootDir,
-        appName,
-        userId,
-        sessionId,
-        filename,
-      });
+    const {artifactDir, relativePath} = resolveArtifactLocation({
+      rootDir: this.rootDir,
+      appName,
+      userId,
+      sessionId,
+      filename,
+    });
     const validated = validateArtifactPayload({
       artifact,
       appName,
@@ -434,6 +501,24 @@ export class FileArtifactService implements BaseArtifactService {
         "Artifact filename must not contain a reserved 'versions' path segment.",
       );
     }
+    // Checked before the containment walk below: on Windows, lstat/realpath of
+    // a device name such as `NUL` fails with a raw fs error (e.g. EISDIR).
+    checkStorableOnWindows(appName, 'appName');
+    checkStorableOnWindows(userId, 'userId');
+    if (
+      sessionId !== undefined &&
+      !filename.startsWith(USER_NAMESPACE_PREFIX)
+    ) {
+      checkStorableOnWindows(sessionId, 'sessionId');
+    }
+    checkStorableOnWindows(stripUserNamespace(filename).trim(), 'filename');
+    const {scopeRoot} = await resolveContainedArtifactLocation({
+      rootDir: this.rootDir,
+      appName,
+      userId,
+      sessionId,
+      filename,
+    });
 
     await fs.mkdir(artifactDir, {recursive: true});
     const {
@@ -981,11 +1066,7 @@ function resolveArtifactLocation({
     ];
   }
 
-  let cleanFilename = filename;
-  if (cleanFilename.startsWith(USER_NAMESPACE_PREFIX)) {
-    cleanFilename = cleanFilename.substring(USER_NAMESPACE_PREFIX.length);
-  }
-  cleanFilename = cleanFilename.trim();
+  const cleanFilename = stripUserNamespace(filename).trim();
 
   if (
     path.isAbsolute(cleanFilename) ||

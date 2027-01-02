@@ -10,10 +10,11 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import {fileURLToPath, pathToFileURL} from 'url';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   assertInsideRoot,
   assertSafeSegment,
+  checkStorableOnWindows,
   getAppUserRoot,
   getSessionArtifactsDir,
 } from '../../src/artifacts/file_artifact_service.js';
@@ -131,6 +132,148 @@ describe('FileArtifactService', () => {
         ]);
         await service.deleteArtifact(artifactKey);
         expect(await service.listArtifactKeys(key)).toEqual([]);
+      },
+    );
+  });
+
+  describe('Windows-unstorable names', () => {
+    const key = {appName: 'app', userId: 'user', sessionId: 'session'};
+    const unstorableNames = [
+      'meeting 10:30.txt',
+      'a*b.txt',
+      'notes/a?b',
+      'x\u0001y',
+      'notes.',
+      'dir /a.txt',
+      'NUL',
+      'com1',
+      'sub/Aux',
+      'con.txt',
+      'nul .txt',
+    ];
+
+    it.each(unstorableNames)('rejects %j on win32', (value) => {
+      expect(() => checkStorableOnWindows(value, 'filename', 'win32')).toThrow(
+        InputValidationError,
+      );
+    });
+
+    it.each([
+      'console.txt',
+      'notes/v1.2/report.txt',
+      'a/./b.txt',
+      'report.txt',
+      'con\u00a0.txt',
+    ])('allows %j on win32', (value) => {
+      expect(() =>
+        checkStorableOnWindows(value, 'filename', 'win32'),
+      ).not.toThrow();
+    });
+
+    it.each(['linux', 'darwin'] as const)(
+      'does not restrict names on %s',
+      (platform) => {
+        for (const value of unstorableNames) {
+          expect(() =>
+            checkStorableOnWindows(value, 'filename', platform),
+          ).not.toThrow();
+        }
+      },
+    );
+
+    it('reports the offending characters without raw control bytes', () => {
+      expect(() =>
+        checkStorableOnWindows('a?b:\u0001?', 'filename', 'win32'),
+      ).toThrow(
+        '[FileArtifactService] filename "a?b:\\u0001?" cannot be stored on Windows: it contains "\\u0001:?", which Windows does not allow in file names.',
+      );
+    });
+
+    describe('saveArtifact on win32', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(
+        process,
+        'platform',
+      )!;
+
+      beforeEach(() => {
+        Object.defineProperty(process, 'platform', {value: 'win32'});
+      });
+
+      afterEach(() => {
+        Object.defineProperty(process, 'platform', originalPlatform);
+      });
+
+      it.each<[field: string, overrides: Record<string, string>]>([
+        ['userId', {userId: 'alice.'}],
+        ['userId', {userId: 'NUL'}],
+        ['sessionId', {sessionId: 's?1'}],
+        ['sessionId', {sessionId: 'com1'}],
+        ['appName', {appName: 'my|app'}],
+        ['filename', {filename: 'meeting 10:30.txt'}],
+        ['filename', {filename: 'user:notes/a*b.txt'}],
+        ['filename', {filename: 'notes.'}],
+        ['filename', {filename: 'sub/Aux'}],
+      ])(
+        'rejects an unstorable %s %j before creating any files',
+        async (field, overrides) => {
+          const service = new FileArtifactService(rootDir);
+          const failure = service.saveArtifact({
+            ...key,
+            filename: 'report.txt',
+            ...overrides,
+            artifact: {text: 'hello'},
+          });
+          await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+          await expect(failure).rejects.toThrow(
+            new RegExp(
+              `^\\[FileArtifactService\\] ${field} ".*" cannot be stored on Windows`,
+            ),
+          );
+          expect(await fs.readdir(rootDir)).toEqual([]);
+        },
+      );
+
+      it.each<[filename: string, sessionId: string]>([
+        ['user:notes/report.txt', 's?1'],
+        [' report.txt\n', 'session'],
+      ])('saves %j with sessionId %j', async (filename, sessionId) => {
+        const service = new FileArtifactService(rootDir);
+        expect(
+          await service.saveArtifact({
+            ...key,
+            sessionId,
+            filename,
+            artifact: {text: 'hello'},
+          }),
+        ).toBe(0);
+      });
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'still saves names with colons on other platforms',
+      async () => {
+        const service = new FileArtifactService(rootDir);
+        const request = {...key, filename: 'report_2026-10-30T11:22:32.txt'};
+        expect(
+          await service.saveArtifact({...request, artifact: {text: 'hello'}}),
+        ).toBe(0);
+        expect(await service.loadArtifact(request)).toEqual({text: 'hello'});
+      },
+    );
+
+    it.runIf(process.platform === 'win32')(
+      'rejects names with colons on Windows instead of failing in mkdir',
+      async () => {
+        const service = new FileArtifactService(rootDir);
+        const failure = service.saveArtifact({
+          ...key,
+          filename: 'report_2026-10-30T11:22:32.txt',
+          artifact: {text: 'hello'},
+        });
+        await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(failure).rejects.toThrow(
+          'which Windows does not allow in file names',
+        );
       },
     );
   });
