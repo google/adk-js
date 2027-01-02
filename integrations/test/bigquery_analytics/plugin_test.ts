@@ -22,6 +22,7 @@ import {
   type LlmRequest,
   type LlmResponse,
   LongRunningFunctionTool,
+  ParallelAgent,
   PluginManager,
 } from '@google/adk';
 import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
@@ -703,10 +704,30 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     );
   });
 
+  it('keeps each parallel model request on its own branch', async () => {
+    const {plugin} = makePlugin();
+    const agent = new ParallelAgent({
+      name: 'team',
+      subAgents: ['east', 'west'].map(
+        (name) => new LlmAgent({name, model: new ScriptedLlm([])}),
+      ),
+    });
+    await run({plugin, agent, responses: []});
+    await plugin.shutdown();
+
+    const requests = rowsOf('LLM_REQUEST');
+    expect(requests).toHaveLength(2);
+    expect(
+      Object.fromEntries(
+        requests.map((row) => [row['agent'], adkOf(row)['branch']]),
+      ),
+    ).toEqual({east: 'team.east', west: 'team.west'});
+  });
+
   it('attributes runner events to their author and branch', async () => {
     const {plugin, invocationContext} = await primedPlugin();
     await plugin.onEventCallback({
-      invocationContext,
+      invocationContext: invocationContext.clone({branch: 'weather_agent'}),
       event: createEvent({
         author: 'sub_agent',
         branch: 'weather_agent.sub_agent',
