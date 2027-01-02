@@ -11,6 +11,7 @@ import {logger} from '@google/adk';
 import {BatchProcessor} from './batch_processor.js';
 import {type BigQueryLoggerConfig} from './config.js';
 import {HybridContentParser} from './content_parser.js';
+import {recordDropMetric} from './drop_metrics.js';
 import {GcsOffloader} from './gcs_offloader.js';
 import {getEventsSchema, projectSchema} from './schema.js';
 import {
@@ -103,6 +104,7 @@ export class WriterLifecycle {
       reason,
       (this.localDropCounts.get(reason) ?? 0) + count,
     );
+    recordDropMetric(reason, count);
   }
 
   getDropStats(): DropStats {

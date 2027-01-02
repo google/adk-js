@@ -8,6 +8,7 @@ import {type TableField} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
 import {logger} from '@google/adk';
 import {type RetryConfig} from './config.js';
+import {recordDropMetric} from './drop_metrics.js';
 import {
   DROP_REASONS,
   type DropReason,
@@ -429,6 +430,7 @@ export class BatchProcessor {
   private recordDrop(reason: DropReason, count = 1): number {
     const total = (this.dropped.get(reason) ?? 0) + count;
     this.dropped.set(reason, total);
+    recordDropMetric(reason, count);
     return total;
   }
 

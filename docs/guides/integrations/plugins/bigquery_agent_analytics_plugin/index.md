@@ -105,6 +105,22 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 3. **Batching**: rows go to an in-memory queue. One worker writes batches through the Storage Write API and retries transient failures with backoff. Rows that cannot be written are dropped and counted by reason.
 4. **Shutdown**: `shutdown()` and `close()` (which delegates to `shutdown()` and implements `BasePlugin.close()` for `runner.pluginManager.close()`) flush the queue and close the write streams and any clients the plugin created.
 
+## Monitoring dropped rows
+
+`plugin.getDropStats()` returns cumulative counts for one plugin. With an
+OpenTelemetry meter provider registered, the plugin also reports each increment
+with a `reason` attribute:
+
+- `adk.bigquery.rows.dropped` counts rows lost, including the number of rows in a rejected batch.
+- `adk.bigquery.content.failures` counts `formatter_failed` and `content_parse_failed`. These replace content with a placeholder and do not by themselves drop the row.
+
+Group alerts on dropped rows by `reason`. In addition to `DROP_REASONS`, the
+plugin reports `setup_unavailable` and `shutdown_race` for rows lost before
+enqueueing. `workflow_observation_capacity` counts node summaries omitted
+when a segment reaches `maxObservationSummariesPerSegment`.
+
+Reading the local counts or closing the writer does not report past drops again.
+
 ## Differences from adk-python
 
 | adk-python                                                                      | adk-js                                                      | Why                                                                                                                      |
