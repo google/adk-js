@@ -13,6 +13,7 @@ import {
   type BigQueryLoggerConfig,
   resolveLoggerConfig,
 } from '../../src/bigquery_analytics/config.js';
+import {recordDropMetric} from '../../src/bigquery_analytics/drop_metrics.js';
 import {type BigQueryClient} from '../../src/bigquery_analytics/table_setup.js';
 import {type EventRow} from '../../src/bigquery_analytics/types.js';
 import {
@@ -284,6 +285,7 @@ describe('WriterLifecycle', () => {
     }));
 
     writer.countLocalDrop('setup_unavailable');
+    writer.countLocalDrop('shutdown_race');
     writer.countLocalDrop('workflow_observation_capacity', 3);
     writer.countLocalDrop('formatter_failed');
     writer.countLocalDrop('content_parse_failed');
@@ -300,6 +302,7 @@ describe('WriterLifecycle', () => {
     });
     expect(add.mock.calls).toEqual([
       ['adk.bigquery.rows.dropped', 1, {reason: 'setup_unavailable'}],
+      ['adk.bigquery.rows.dropped', 1, {reason: 'shutdown_race'}],
       [
         'adk.bigquery.rows.dropped',
         3,
@@ -317,7 +320,49 @@ describe('WriterLifecycle', () => {
     });
     const writer = lifecycle({bigQuery: fakeBigQuery().bigQuery});
     writer.countLocalDrop('shutdown_race');
+    expect(metrics.getMeterProvider).toHaveBeenCalledOnce();
     expect(writer.getDropStats().shutdown_race).toBe(1);
+  });
+
+  it('ignores non-positive and non-finite metric increments', () => {
+    const getProvider = vi.spyOn(metrics, 'getMeterProvider');
+    for (const count of [0, -1, NaN, Infinity]) {
+      recordDropMetric('setup_unavailable', count);
+    }
+    expect(getProvider).not.toHaveBeenCalled();
+  });
+
+  it('reuses counters per provider even when a cached counter throws', () => {
+    const writer = lifecycle({bigQuery: fakeBigQuery().bigQuery});
+    const meter = createNoopMeter();
+    const add = vi.fn();
+    const createCounter = vi
+      .spyOn(meter, 'createCounter')
+      .mockReturnValue({add});
+    const first = {getMeter: () => meter};
+    const provider = vi
+      .spyOn(metrics, 'getMeterProvider')
+      .mockReturnValue(first);
+
+    writer.countLocalDrop('setup_unavailable');
+    add.mockImplementationOnce(() => {
+      throw new Error('counter unavailable');
+    });
+    writer.countLocalDrop('setup_unavailable');
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(createCounter).toHaveBeenCalledTimes(2);
+    expect(writer.getDropStats().setup_unavailable).toBe(2);
+
+    const nextAdd = vi.fn();
+    createCounter.mockReturnValue({add: nextAdd});
+    provider.mockReturnValue({getMeter: () => meter});
+    writer.countLocalDrop('setup_unavailable');
+    expect(nextAdd).toHaveBeenCalledOnce();
+
+    provider.mockReturnValue(first);
+    writer.countLocalDrop('setup_unavailable');
+    expect(add).toHaveBeenCalledTimes(3);
+    expect(createCounter).toHaveBeenCalledTimes(4);
   });
 
   it('aggregates prototype-key drop reasons while preserving Object.prototype', async () => {
