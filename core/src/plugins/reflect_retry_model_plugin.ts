@@ -158,6 +158,10 @@ Formulate a new plan based on your analysis and try a corrected or different app
     callbackContext: Context;
     llmResponse: LlmResponse;
   }): Promise<LlmResponse | undefined> {
+    if (llmResponse.partial) {
+      return undefined;
+    }
+
     if (this.hasReservedToolCall(llmResponse)) {
       return await this.handleReservedToolCall(callbackContext, llmResponse);
     }

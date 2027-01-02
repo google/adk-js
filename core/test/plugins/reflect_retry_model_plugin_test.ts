@@ -12,14 +12,23 @@ import {
   createResumabilityConfig,
   createSession,
   type Event,
+  Gemini,
   getFunctionCalls,
   InMemoryRunner,
   InvocationContext,
   LlmAgent,
   LongRunningFunctionTool,
   PluginManager,
+  StreamingMode,
 } from '@google/adk';
-import {Content, FinishReason, FunctionCall, Part} from '@google/genai';
+import {
+  Content,
+  FinishReason,
+  FunctionCall,
+  GenerateContentResponse,
+  GoogleGenAI,
+  Part,
+} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {Context} from '../../src/agents/context.js';
 import {LlmRequest} from '../../src/models/llm_request.js';
@@ -254,6 +263,129 @@ describe('ReflectAndRetryModelPlugin', () => {
 
       expect(result).toBeUndefined();
     });
+  });
+
+  describe('streamed model errors', () => {
+    const usageMetadata = {
+      promptTokenCount: 10,
+      candidatesTokenCount: 5,
+      totalTokenCount: 15,
+    };
+    const thoughtChunk = {
+      candidates: [
+        {content: {role: 'model', parts: [{text: 'thinking', thought: true}]}},
+      ],
+      usageMetadata,
+    } as GenerateContentResponse;
+    const malformedChunk = {
+      candidates: [
+        {
+          finishReason: FinishReason.MALFORMED_FUNCTION_CALL,
+          finishMessage: 'Malformed function call',
+        },
+      ],
+      usageMetadata,
+    } as GenerateContentResponse;
+    const answerChunk = {
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'Done'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+      usageMetadata,
+    } as GenerateContentResponse;
+
+    function stripUsage(chunks: GenerateContentResponse[]) {
+      return chunks.map((c) => ({...c, usageMetadata: undefined}));
+    }
+
+    async function runStreamed(
+      maxRetries: number,
+      replies: GenerateContentResponse[][],
+      withUsage: boolean,
+    ) {
+      let modelCalls = 0;
+      class ScriptedGemini extends Gemini {
+        override get apiClient(): GoogleGenAI {
+          return {
+            models: {
+              generateContentStream: async () => {
+                const scripted = replies[modelCalls++] ?? [answerChunk];
+                const chunks = withUsage ? scripted : stripUsage(scripted);
+                return (async function* () {
+                  for (const chunk of chunks) yield structuredClone(chunk);
+                })();
+              },
+            },
+            vertexai: false,
+          } as unknown as GoogleGenAI;
+        }
+      }
+      const runner = new InMemoryRunner({
+        agent: new LlmAgent({
+          name: 'agent',
+          model: new ScriptedGemini({model: 'gemini-2.5-flash', apiKey: 'k'}),
+        }),
+        appName: 'streamed-model-errors',
+        plugins: [
+          new ReflectAndRetryModelPlugin({
+            maxRetries,
+            throwExceptionIfRetryExceeded: false,
+          }),
+        ],
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'streamed-model-errors',
+        userId: 'user',
+      });
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        runConfig: {streamingMode: StreamingMode.SSE},
+      })) {
+        if (!event.partial) events.push(event);
+      }
+      const retryCalls = events
+        .flatMap(getFunctionCalls)
+        .filter((fc) => fc.name === ADK_HANDLE_MODEL_ERROR_TOOL_NAME);
+      return {modelCalls, events, retryCalls};
+    }
+
+    it.each([true, false])(
+      'counts one streamed error once (usage=%s)',
+      async (withUsage) => {
+        const {modelCalls, events, retryCalls} = await runStreamed(
+          1,
+          [[thoughtChunk, malformedChunk]],
+          withUsage,
+        );
+
+        expect(retryCalls).toHaveLength(1);
+        expect(modelCalls).toBe(2);
+        expect(events.some((e) => e.errorCode !== undefined)).toBe(false);
+      },
+    );
+
+    it.each([true, false])(
+      'keeps the count across partial chunks (usage=%s)',
+      async (withUsage) => {
+        const {modelCalls, retryCalls} = await runStreamed(
+          2,
+          [
+            [thoughtChunk, malformedChunk],
+            [thoughtChunk, malformedChunk],
+            [thoughtChunk, malformedChunk],
+          ],
+          withUsage,
+        );
+
+        expect(retryCalls).toHaveLength(2);
+        expect(modelCalls).toBe(3);
+      },
+    );
   });
 
   describe('adkHandleModelError reflection tool execution', () => {
