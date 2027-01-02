@@ -92,7 +92,7 @@ Register the plugin before plugins that answer or re-raise tool callbacks, such 
 | `maxContentLength`    | `512000`                             | Code points of text kept per field before it is truncated or offloaded. `-1` keeps all of it. |
 | `gcsBucketName`       | `null`                               | Bucket for large text and binary content parts.                                               |
 | `clusteringFields`    | `['event_type', 'agent', 'user_id']` | Clustering of a newly created table.                                                          |
-| `autoSchemaUpgrade`   | `true`                               | Add missing columns to an existing table.                                                     |
+| `autoSchemaUpgrade`   | `true`                               | Add missing columns. Setup always rejects incompatible column types or modes.                 |
 | `createViews`         | `true`                               | Create one view per event type, named with `viewPrefix` (`'v'`).                              |
 | `createEvalViews`     | `false`                              | Also create the evaluation views.                                                             |
 | `exactlyOnceDelivery` | `false`                              | Write through committed streams with offsets instead of the default stream.                   |
