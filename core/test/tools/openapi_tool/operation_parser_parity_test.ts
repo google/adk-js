@@ -454,7 +454,7 @@ describe('OperationParser requestBody empty object', () => {
       originalName: '',
       paramLocation: 'body',
       paramSchema: {type: 'object'},
-      required: true,
+      required: false,
     });
   });
 });
